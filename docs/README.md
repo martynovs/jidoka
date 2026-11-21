@@ -1,0 +1,10 @@
+# Docs
+
+The vocabulary is [`CONTEXT.md`](../CONTEXT.md). Behavior is in [events](./events.md) (what happens to an Event, a Failure and a Message), [work](./work.md) (issues, Pipelines, Jobs, placement, Sessions, configuration) and [access](./access.md) (identity and Access). Decisions with their reasons are in [`adr/`](./adr).
+
+## Deferred, on purpose
+
+- Pipeline shortcuts that end a Pipeline early, beyond Triage's proposal to drop an issue, which a person decides.
+- The exact Steps of each Pipeline kind (dev, architecting, planning, sync, UI design); they are configured per Project.
+- Collecting the history of Sessions; today the Factory tracks only where a Session lives.
+- Moving a Session to another Host; a new Session starts from the branch on the Forge instead.
