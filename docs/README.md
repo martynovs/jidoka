@@ -1,6 +1,6 @@
 # Docs
 
-The vocabulary is [`CONTEXT.md`](../CONTEXT.md). Behavior is in [events](./events.md) (what happens to an Event, a Failure and a Message), [work](./work.md) (issues, Pipelines, Jobs, placement, Sessions, configuration) and [access](./access.md) (identity and Access). Decisions with their reasons are in [`adr/`](./adr).
+The vocabulary is [`CONTEXT.md`](../CONTEXT.md). Behavior is in [events](./events.md) (what happens to an Event, a Failure and a Message), [work](./work.md) (issues, Pipelines, Jobs, placement, Sessions, configuration) and [access](./access.md) (identity and Access). The shape of the code is in [architecture](./architecture.md). Decisions with their reasons are in [`adr/`](./adr), and what they were judged on is in [`research/`](./research).
 
 ## Deferred, on purpose
 

@@ -7,11 +7,11 @@ How these terms behave is in [`docs/`](./docs): [events](./docs/events.md), [wor
 ## Language
 
 **Forge**:
-A service that hosts repositories, issues, merge requests and accounts (GitHub, GitLab, Forgejo, Gitea). It is the source of truth for a Project's work; jidoka tracks it and never replaces it.
+A service that hosts repositories, issues, merge requests and accounts (GitHub, GitLab, Forgejo, Gitea). It is the source of truth for a Project's issues and merge requests; jidoka tracks it and never replaces it.
 _Avoid_: platform, git host, provider, remote
 
 **User**:
-A person invited to the Factory who signs in with their Forge account. What a User may do in a Project is their Access there.
+A person invited to the Factory, or named a Factory admin, who signs in with their Forge account. What a User may do in a Project is their Access there.
 _Avoid_: operator, member, account
 
 **Access**:
@@ -47,11 +47,11 @@ The Role whose Job chooses the Pipeline of an issue the Factory has no record of
 _Avoid_: sorting, intake
 
 **Role**:
-The part played on an issue, in a Step or, for Triage, before it has a Pipeline, by an Agent, mechanically, or by a person or their Manager (developer, reviewer, UI reviewer, planner, merger, triage, coordinator, ...). A Worker has the Role of its Job; the Coordinator has a Role of its own, for its Project, and no Job.
+The part played on an issue, in a Step or, for Triage, before it has a Pipeline, by an Agent, mechanically, or by a person or their Manager (developer, reviewer, UI reviewer, planner, merger, Triage, Coordinator, ...). A Worker has the Role of its Job; the Coordinator has a Role of its own, for its Project, and no Job.
 _Avoid_: job kind, persona, type
 
 **Agent**:
-A coding-agent program, such as Claude Code or Codex.
+A running coding agent. Its program is its Agent kind: Claude Code, Codex or Pi.
 _Avoid_: bot, process
 
 **Coordinator**:
@@ -63,7 +63,7 @@ An Agent a User runs, acting as that User, to work with the Factory without the 
 _Avoid_: bot, admin
 
 **Outpost**:
-A program a User runs that connects out to the Factory and provides one or more Hosts, running and driving the Agents on them. The User who runs it is its owner.
+A program a User runs that connects out to the Factory and provides one or more Hosts, running and driving the Agents on them. The User who registered it is its owner.
 _Avoid_: relay, gateway, runner, daemon
 
 **Host**:
@@ -78,13 +78,21 @@ _Avoid_: prompt, system prompt, instructions
 One part of a Brief. The Factory supplies some Brief sections for every Role; the others are configurable.
 _Avoid_: section, block, chunk
 
+**Command**:
+An instruction that the Factory records when it decides it and carries to an Outpost, which applies it only after the Factory grants it a claim.
+_Avoid_: order, task
+
 **Worker**:
-The binding of an Agent to a slot on a Host, for an issue and a Role, using a Worktree; the Coordinator's is for its Project and needs no Worktree. It ends when the Factory closes the Agent, and the slot is released for other Workers.
+The binding of an Agent to a slot on a Host, a terminal window, for an issue and a Role, using a Worktree; the Coordinator's is for its Project. Restarting the Agent in its window keeps the Worker; a later visit of a Step is a new Worker. One Worker at a time is the current one for its issue and Role (the Coordinator's, for its Project); a Worker that a replacement made not current is superseded. It ends when the Factory closes the Agent, and the slot is released for other Workers.
 _Avoid_: subagent, child, agent (for the binding)
 
 **Worktree**:
-A working copy of a Project's repository on one Host, belonging to the issue and Role it serves.
+A working copy of a Project's repository on one Host, belonging to the issue and Role it serves, or, for the Coordinator, to its Project.
 _Avoid_: checkout, workspace
+
+**Leftovers**:
+Whatever a Worker left in a Worktree that is not committed and pushed.
+_Avoid_: debris, orphans
 
 **Session**:
 An Agent's conversation history. A Session belongs to the issue it works on and to a Role there (or to the Roles configured to share it); the Coordinator's belongs to its Project.
@@ -95,7 +103,7 @@ A stretch in which an issue whose Pipeline is in progress is not being worked. I
 _Avoid_: idle, pause, blocked
 
 **Inbox**:
-Where Messages are found. Each Project has one human Inbox, shared by its people; each Outpost has one for the faults of its Hosts and of itself; an Agent run by an Outpost has an Inbox of its own.
+Where Messages are found. Each Project has one human Inbox, shared by its people; each Outpost has one for the faults of its Hosts and of itself; an Agent run by an Outpost has one of its own, which belongs to its issue and Role (the Coordinator's, to its Project) and outlives its Workers.
 _Avoid_: notifications, queue
 
 ### Events and failures
@@ -105,7 +113,7 @@ A recorded change to something the Factory tracks, about one subject: what, why,
 _Avoid_: activity, log entry
 
 **Failure**:
-A fault in the machinery, not the work (hardware, network, a service, a crashed or silent Agent), with one subject (a Host, an Outpost, a Forge, a Worker, a Coordinator, ...), tracked as a single record however many Events report it. A Failure is a state visible to everyone who can see what it affects; Messages about it are attached to it and hide when it is resolved.
+A fault in the machinery, not the work (hardware, network, a service, a crashed or silent Agent), with one subject (a Host, an Outpost, a Forge, a Worker, the Coordinator's included, ..., or one of these as seen by one Project), tracked as a single record however many Events report it. A Failure is a state visible to everyone who can see what it affects; Messages about it are attached to it and hide when it is resolved.
 _Avoid_: incident, error
 
 ### Messages
@@ -115,7 +123,7 @@ What is delivered to an Inbox. It has a type, so that the UI can show it appropr
 _Avoid_: notification, ticket
 
 **Decision request**:
-A Message type: something cannot move forward without a decision or data, sent to the Coordinator by an Agent, its Outpost or the Factory.
+A Message type: something cannot move forward without a decision or data, sent to the Coordinator by an Agent, an Outpost or the Factory.
 _Avoid_: hurdle, stop, blocker, stuck
 
 **Handoff**:
