@@ -1,0 +1,95 @@
+# Jidoka
+
+A software factory in Rust: runs and watches coding agents across Projects and Hosts through Outposts, and stops the line for a human when it must.
+
+# Working in this repo
+
+## 1. Think before coding
+
+**Don't assume. Don't hide confusion. Surface tradeoffs.**
+
+- State your assumptions explicitly. If uncertain, ask.
+- If multiple interpretations exist, present them — don't pick silently.
+- If a simpler approach exists, say so. Push back when warranted.
+- If something is unclear, stop. Name what's confusing. Ask.
+
+## 2. Simplicity first
+
+**Minimum code that solves the problem. Nothing speculative.**
+
+- No features beyond what was asked.
+- No abstractions for single-use code.
+- No "flexibility" or "configurability" that wasn't requested.
+- No error handling for impossible scenarios.
+- If you write 200 lines and it could be 50, rewrite it.
+
+Ask: "Would a senior engineer say this is overcomplicated?" If yes, simplify.
+
+## 3. Surgical changes
+
+**Touch only what you must. Clean up only your own mess.**
+
+- Don't "improve" adjacent code, comments, or formatting.
+- Don't refactor things that aren't broken.
+- Match existing style, even if you'd do it differently.
+- If you notice unrelated dead code, mention it — don't delete it.
+- Remove only imports/variables your changes made unused.
+
+The test: every changed line should trace directly to the request.
+
+**A comment earns its place or goes.** Keep only what the code cannot say: why, an invariant, a
+non-obvious contract, a hazard. A comment that restates the code, a name, `CONTEXT.md` or an
+ADR, narrates history ("previously…", "after review…"), or no longer matches the code only
+misleads: delete it from the code you change, and rewrite a needed one in place rather than
+append to it. Docs, specs and ADRs follow the same rule: each fact once, where it belongs,
+linked elsewhere. Comments, `docs/`, ADRs and `CONTEXT.md` name no issue or PR number, which
+goes stale: name the change, the ADR or the term instead (only a change's working files,
+its `tasks.md` and `design.md`, may say which issue builds what).
+
+## 4. Goal-driven execution
+
+**Define success criteria. Loop until verified.**
+
+- "Add validation" → "Write tests for invalid inputs, then make them pass."
+- "Fix the bug" → "Write a test that reproduces it, then make it pass."
+- "Refactor X" → "Ensure tests pass before and after."
+- For multi-step work, state the plan up front with a verification checkpoint per step.
+
+**Before calling anything done, find its writer and its caller — not its symbol.** A grep that
+finds the table, the field or the function proves only that it exists. Ask instead: what writes
+this row, and what reads it? What calls this function outside its own tests? A column with no
+writer, a field nothing reads and an accessor nobody calls all compile, pass, and look finished.
+Every false "done" in this repo so far has been caught by one of those two questions and by
+nothing else.
+
+The same test applies to a claim in a doc or a task: it is a hypothesis until its subject is
+grepped for. Prose goes stale silently — a comment describing a schema we removed, or a task
+naming a mechanism nothing invokes, reads exactly like one that is still true.
+
+## 5. Use the project's words
+
+**The vocabulary is [`CONTEXT.md`](./CONTEXT.md). Read it before naming anything.**
+
+- Use its terms in code, comments, docs, specs and commit messages. The `_Avoid_` words are
+  banned — they are the ones that cause a misreading.
+- A new concept gets a term there **in the same change** that introduces it; a renamed one is
+  renamed there too. A term whose meaning the code has outgrown is fixed there, not worked around.
+- If two things share a word, split them in the glossary first, then in the code.
+
+---
+
+## Commands
+
+`just --list` shows the recipes.
+
+- `just check`: format check, then clippy (pedantic + strict, warnings denied). Must pass before every commit.
+- `just test`: the suite under nextest; extra arguments go to it, e.g. `just test -E 'test(name)'`.
+- `just crap`: the CRAP report. `just crap-baseline` regenerates `.cargo-crap.json`; a function enters the baseline only on purpose, since a function over the threshold (`.cargo-crap.toml`) otherwise fails the gate.
+- `just gate`: `check`, then the suite under coverage, the CRAP gate against `.cargo-crap.json` and the per-function coverage floor (90%). Run it before opening a PR.
+
+## Conventions
+
+- Scratch files, logs and reference clones live in `./tmp/` (git-ignored), never `/tmp` or the repo root.
+- Tee operation logs into `./tmp/`: `set -o pipefail; <cmd> 2>&1 | tee ./tmp/<name>.log | tail -50`.
+- JSON through `jq`. Search with `rg -n`, spelling uncertain flags long.
+- Commit and push only when asked.

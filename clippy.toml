@@ -1,0 +1,17 @@
+allow-indexing-slicing-in-tests = true
+allow-panic-in-tests = true
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-dbg-in-tests = true
+
+# Proper nouns that `clippy::doc_markdown` shouldn't demand backticks around.
+# `..` keeps clippy's built-in defaults; add project nouns after it.
+doc-valid-idents = [".."]
+
+# A function taking ten arguments is allowed; more needs an `#[expect]` with its reason.
+too-many-arguments-threshold = 10
+
+# Wait on observed state or schedule work; never sleep.
+disallowed-methods = [
+    { path = "std::thread::sleep", reason = "wait on observed state or schedule work instead of sleeping" },
+]

@@ -1,0 +1,2 @@
+# CRAP threshold: a function above it is refused unless the baseline (.cargo-crap.json) already holds it.
+threshold = 20

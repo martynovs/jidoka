@@ -1,0 +1,9 @@
+[package]
+name = "jidoka"
+description = "A software factory: runs and watches coding agents through Outposts, and stops the line for a human."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true

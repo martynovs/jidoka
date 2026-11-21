@@ -1,0 +1,4 @@
+[toolchain]
+# Pinned: a new Rust brings new lints, so moving it is a change of its own.
+channel = "1.99.1"
+components = ["rustfmt", "clippy", "llvm-tools-preview"]
