@@ -293,3 +293,134 @@ fn only_a_factory_admin_invites_whoever_else_is_a_user() {
         Err(Refusal::NotFactoryAdmin)
     );
 }
+
+#[test]
+fn a_user_registers_an_outpost_and_owns_it_and_the_factory_routes_it_what_its_owner_may_write() {
+    let (mut directory, admin) = with_admin();
+    directory.invite(admin, "gitlab", "bob", 100).unwrap();
+    let bob = directory
+        .forge_sign_in(&account("gitlab", "2", "bob"), 1)
+        .unwrap();
+    assert_eq!(
+        directory.register_outpost(UserId(9), "o1"),
+        Err(Refusal::NoSuchUser)
+    );
+    directory.register_outpost(bob, "o1").unwrap();
+    assert_eq!(
+        directory.register_outpost(admin, "o1"),
+        Err(Refusal::AlreadyRegistered),
+        "an endpoint id has one owner"
+    );
+    assert!(directory.accepts("o1") && !directory.accepts("o2"));
+    assert_eq!(directory.outposts().get("o1"), Some(&bob));
+
+    // The owner's Access decides what is routed to the Outpost.
+    let widgets = project("widgets");
+    directory.adopt(admin, &widgets).unwrap();
+    assert!(!directory.routes("o1", &widgets), "Bob has no Access there");
+    directory.grant(admin, &widgets, bob, Access::Read).unwrap();
+    assert!(!directory.routes("o1", &widgets), "reading is not enough");
+    directory
+        .grant(admin, &widgets, bob, Access::Write)
+        .unwrap();
+    assert!(directory.routes("o1", &widgets));
+    directory.grant(admin, &widgets, bob, Access::Read).unwrap();
+    assert!(
+        !directory.routes("o1", &widgets),
+        "the owner lost write Access"
+    );
+    assert!(
+        !directory.routes("o2", &widgets),
+        "an unregistered Outpost gets nothing"
+    );
+}
+
+#[test]
+fn only_the_owner_and_a_factory_admin_act_on_an_outposts_inbox_and_remove_its_registration() {
+    let (mut directory, admin) = with_admin();
+    directory.invite(admin, "gitlab", "bob", 100).unwrap();
+    directory.invite(admin, "gitlab", "eve", 100).unwrap();
+    let bob = directory
+        .forge_sign_in(&account("gitlab", "2", "bob"), 1)
+        .unwrap();
+    let eve = directory
+        .forge_sign_in(&account("gitlab", "3", "eve"), 1)
+        .unwrap();
+    directory.register_outpost(bob, "o1").unwrap();
+    assert!(directory.may_act_on_outpost(bob, "o1"));
+    assert!(directory.may_act_on_outpost(admin, "o1"));
+    assert!(!directory.may_act_on_outpost(eve, "o1"));
+    assert_eq!(
+        directory.remove_outpost(eve, "o1"),
+        Err(Refusal::NotOwnerOrAdmin)
+    );
+    assert_eq!(
+        directory.remove_outpost(bob, "nowhere"),
+        Err(Refusal::NoSuchOutpost)
+    );
+    directory.remove_outpost(bob, "o1").unwrap();
+    assert!(
+        !directory.accepts("o1"),
+        "removing the registration ends its access"
+    );
+    assert!(
+        !directory.may_act_on_outpost(admin, "o1"),
+        "a removed Outpost has no Inbox"
+    );
+    assert!(
+        !directory.may_act_on_outpost(admin, "o1"),
+        "a removed Outpost has no Inbox"
+    );
+    directory.register_outpost(eve, "o1").unwrap();
+    directory.remove_outpost(admin, "o1").unwrap();
+}
+
+#[test]
+fn reading_a_projects_inbox_needs_read_and_answering_in_it_needs_write() {
+    let (mut directory, admin) = with_admin();
+    directory.invite(admin, "gitlab", "bob", 100).unwrap();
+    let bob = directory
+        .forge_sign_in(&account("gitlab", "2", "bob"), 1)
+        .unwrap();
+    let widgets = project("widgets");
+    directory.adopt(bob, &widgets).unwrap();
+    assert!(
+        directory.may_read(admin, &widgets),
+        "a Factory admin reads every Project"
+    );
+    assert!(
+        !directory.may_answer(admin, &widgets),
+        "and answers none until granted"
+    );
+    directory
+        .grant(bob, &widgets, admin, Access::Write)
+        .unwrap();
+    assert!(directory.may_answer(admin, &widgets));
+    assert!(directory.may_read(bob, &widgets) && directory.may_answer(bob, &widgets));
+    assert!(!directory.may_read(UserId(9), &widgets));
+}
+
+#[test]
+fn what_the_directory_holds_can_be_listed() {
+    let (mut directory, admin) = with_admin();
+    directory.invite(admin, "gitlab", "bob", 100).unwrap();
+    directory.register_passkey(admin, b"key").unwrap();
+    directory.adopt(admin, &project("widgets")).unwrap();
+    assert_eq!(
+        directory.invitations(),
+        [("gitlab".to_owned(), "bob".to_owned(), 100)]
+    );
+    assert!(
+        directory
+            .claimed()
+            .contains(&("gitlab".to_owned(), "root".to_owned()))
+    );
+    let users = directory.users();
+    assert_eq!(users.len(), 1);
+    assert!(users[0].factory_admin && users[0].passkeys.iter().any(|key| key == b"key"));
+    assert_eq!(users[0].account.username, "root");
+    assert_eq!(
+        directory.grants()[&project("widgets")][&admin],
+        Access::Admin
+    );
+}

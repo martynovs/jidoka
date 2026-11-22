@@ -1,0 +1,8 @@
+[jobs.access]
+kind = "quint"
+model = "access.qnt"
+module = "access"
+init = "init"
+step = "step"
+invariants = ["OnlyTheInvitedAreUsers", "OnlyTheNamedIsFactoryAdmin", "NoForgeSignInOverAPasskey", "APasskeyBelongsToOne", "OnlyAnAdminGrants", "WritersHoldAGrant", "RoutedOutpostsHaveOwnersWhoHoldAGrant", "OnlyOwnersAndAdminsAct"]
+size = "medium"

@@ -47,6 +47,12 @@ pub enum Refusal {
     AlreadyAdopted,
     /// There is no such User.
     NoSuchUser,
+    /// The Outpost is registered already: its endpoint id has one owner.
+    AlreadyRegistered,
+    /// There is no such Outpost.
+    NoSuchOutpost,
+    /// Only the Outpost's owner and the Factory admins may do this.
+    NotOwnerOrAdmin,
 }
 
 #[derive(Debug, Clone)]
@@ -75,6 +81,19 @@ pub enum Change {
     },
 }
 
+/// A User as the directory holds them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Listed {
+    /// Their number.
+    pub id: UserId,
+    /// The Forge account they first signed in with.
+    pub account: Account,
+    /// Whether the deployment named them a Factory admin.
+    pub factory_admin: bool,
+    /// Their passkeys' credentials.
+    pub passkeys: BTreeSet<Vec<u8>>,
+}
+
 /// The Users, their invitations and their Access.
 #[derive(Debug, Default)]
 pub struct Directory {
@@ -84,6 +103,8 @@ pub struct Directory {
     /// The configured names that an account has signed in as: a name is bound to its first account like an invitation.
     claimed_names: BTreeSet<(String, String)>,
     projects: BTreeMap<ProjectId, BTreeMap<UserId, Access>>,
+    /// The Outposts that were registered, by endpoint id, and the User who owns each.
+    outposts: BTreeMap<String, UserId>,
     next: u64,
 }
 
@@ -98,6 +119,47 @@ impl Directory {
                 .collect(),
             ..Self::default()
         }
+    }
+
+    /// The Users.
+    #[must_use]
+    pub fn users(&self) -> Vec<Listed> {
+        self.users
+            .iter()
+            .map(|(id, user)| Listed {
+                id: *id,
+                account: user.account.clone(),
+                factory_admin: user.factory_admin,
+                passkeys: user.passkeys.clone(),
+            })
+            .collect()
+    }
+
+    /// The invitations not used up, as Forge, username and the time they expire.
+    #[must_use]
+    pub fn invitations(&self) -> Vec<(String, String, i64)> {
+        self.invitations
+            .iter()
+            .map(|invitation| {
+                (
+                    invitation.forge.clone(),
+                    invitation.username.clone(),
+                    invitation.expires_at,
+                )
+            })
+            .collect()
+    }
+
+    /// The configured admin names that an account has signed in as, by Forge and username.
+    #[must_use]
+    pub fn claimed(&self) -> &BTreeSet<(String, String)> {
+        &self.claimed_names
+    }
+
+    /// The Access that Users were granted in each Project that was adopted.
+    #[must_use]
+    pub fn grants(&self) -> &BTreeMap<ProjectId, BTreeMap<UserId, Access>> {
+        &self.projects
     }
 
     /// A Factory admin invites a person, named by Forge and username; the invitation expires at `expires_at`.
@@ -290,6 +352,82 @@ impl Directory {
             (None, true) => Some(Access::Read),
             (None, false) => None,
         }
+    }
+
+    /// A User registers an Outpost's endpoint id and becomes its owner.
+    ///
+    /// # Errors
+    /// [`Refusal::NoSuchUser`] or [`Refusal::AlreadyRegistered`].
+    pub fn register_outpost(&mut self, user: UserId, outpost: &str) -> Result<(), Refusal> {
+        if !self.users.contains_key(&user) {
+            return Err(Refusal::NoSuchUser);
+        }
+        if self.outposts.contains_key(outpost) {
+            return Err(Refusal::AlreadyRegistered);
+        }
+        self.outposts.insert(outpost.to_owned(), user);
+        Ok(())
+    }
+
+    /// The Outpost's owner, or a Factory admin, removes its registration, which ends its access.
+    ///
+    /// # Errors
+    /// [`Refusal::NoSuchOutpost`] or [`Refusal::NotOwnerOrAdmin`].
+    pub fn remove_outpost(&mut self, by: UserId, outpost: &str) -> Result<(), Refusal> {
+        if !self.outposts.contains_key(outpost) {
+            return Err(Refusal::NoSuchOutpost);
+        }
+        if !self.may_act_on_outpost(by, outpost) {
+            return Err(Refusal::NotOwnerOrAdmin);
+        }
+        self.outposts.remove(outpost);
+        Ok(())
+    }
+
+    /// The Outposts that were registered and their owners.
+    #[must_use]
+    pub fn outposts(&self) -> &BTreeMap<String, UserId> {
+        &self.outposts
+    }
+
+    /// Whether the Factory accepts a connection from this endpoint id.
+    #[must_use]
+    pub fn accepts(&self, outpost: &str) -> bool {
+        self.outposts.contains_key(outpost)
+    }
+
+    /// Whether the Factory routes the work of a Project to an Outpost: only if its owner has write or admin Access to the Project, so that an
+    /// owner who loses it stops being sent new work.
+    #[must_use]
+    pub fn routes(&self, outpost: &str, project: &ProjectId) -> bool {
+        self.outposts
+            .get(outpost)
+            .is_some_and(|owner| self.may(*owner, project, Access::Write))
+    }
+
+    /// Whether a User may read and act on the Inbox of a registered Outpost, the faults of its Hosts and of itself: its owner and the Factory
+    /// admins.
+    #[must_use]
+    pub fn may_act_on_outpost(&self, user: UserId, outpost: &str) -> bool {
+        self.outposts.get(outpost).is_some_and(|owner| {
+            *owner == user
+                || self
+                    .users
+                    .get(&user)
+                    .is_some_and(|found| found.factory_admin)
+        })
+    }
+
+    /// Whether a User may read a Project and its human Inbox.
+    #[must_use]
+    pub fn may_read(&self, user: UserId, project: &ProjectId) -> bool {
+        self.may(user, project, Access::Read)
+    }
+
+    /// Whether a User, or their Manager, may answer a Handoff or an Escalation in the human Inbox of a Project.
+    #[must_use]
+    pub fn may_answer(&self, user: UserId, project: &ProjectId) -> bool {
+        self.may(user, project, Access::Write)
     }
 
     /// Whether a User may do what `needed` says in a Project.

@@ -76,14 +76,37 @@ quint-wrq-run:
     shopt -s nullglob
     files=(specs/*/.wrq.toml)
     [ "${#files[@]}" -gt 0 ] || { echo "no specs/*/.wrq.toml: nothing to check" >&2; exit 1; }
-    declare -A ids
+    declare -A ids models
     for file in "${files[@]}"; do
         job="$(basename "$(dirname "$file")")"
+        models[$job]="$file"
         ids[$job]="$(wrq submit -f "$file" "$job")"
         echo "[progress] $job: submitted as ${ids[$job]:0:12}"
     done
+    # A job that outgrows the size it was declared with pauses at its cap and keeps its checkpoint: it is resumed with the next size up, and
+    # that size is written to its `.wrq.toml`, so that the next run starts with the size the model needs.
+    sizes=(small medium large)
     status=0
     for job in "${!ids[@]}"; do
-        if wrq wait "${ids[$job]}"; then echo "[progress] $job: passed"; else echo "[progress] $job: FAILED"; status=1; fi
+        id="${ids[$job]}"
+        file="${models[$job]}"
+        outcome=0
+        while :; do
+            outcome=0
+            wait_log="$(wrq wait "$id" 2>&1)" || outcome=$?
+            printf '%s\n' "$wait_log"
+            [ "$outcome" -ne 0 ] && grep -q 'paused at its' <<<"$wait_log" || break
+            current="$(sed -n 's/^size = "\(.*\)"$/\1/p' "$file")"
+            next=""
+            for i in "${!sizes[@]}"; do
+                if [ "${sizes[$i]}" = "$current" ] && [ "$((i + 1))" -lt "${#sizes[@]}" ]; then next="${sizes[$((i + 1))]}"; fi
+            done
+            [ -n "$next" ] || { echo "[progress] $job: paused at its cap and size $current is the largest"; break; }
+            gsed -i 's/^size = ".*"$/size = "'"$next"'"/' "$file"
+            grep -q "^size = \"$next\"\$" "$file" || { echo "$file: the size was not written" >&2; exit 1; }
+            echo "[progress] $job: paused at its cap, size $current -> $next in $file, resuming"
+            wrq tla resume "$id" --size "$next"
+        done
+        if [ "$outcome" -eq 0 ]; then echo "[progress] $job: passed"; else echo "[progress] $job: FAILED"; status=1; fi
     done
     exit "$status"

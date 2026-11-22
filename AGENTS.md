@@ -91,7 +91,7 @@ Tools the recipes call: `cargo-nextest` (0.9.99 or newer), `cargo-llvm-cov`, `ca
 - `just itest`: the few tests that need a system outside the repository: the Postgres engines against a throwaway Postgres in Docker, and the `hc` adapter against the `hc` on this machine. The gate runs none of them: every test in it needs nothing external and stays under 5 s (10 s at most).
 - `just layers`: fails when a crate names no layer or depends on a higher one (runs in the gate).
 - `just api`: regenerate the Rust that the emitter writes from `api/` into its crate; the gate fails when the committed files are stale.
-- `just quint-wrq`: the models' invariants checked over their whole state space on wrq's queue (outside the gate; needs a current `wrq`).
+- `just quint-wrq`: the models' invariants checked over their whole state space on wrq's queue (outside the gate; needs a current `wrq`); a job that pauses at its cap is resumed with the next size up, which is written to the model's `.wrq.toml`).
 - `just quint`: the Quint models under `specs/` on the simulator (outside the gate); `bun run check` in `api/` compiles the TypeSpec.
 - `just gate`: `check`, `layers`, `api-check` (which needs the npm registry or a warm bun cache), then the suite under coverage, the CRAP gate against `.cargo-crap.json` and the per-function coverage floor (90%). Run it before opening a PR.
   If the coverage floor names a function whose code you did not change, the instrumented build holds stale data: run `cargo llvm-cov clean` once (without `--workspace`, which leaves it) and gate again.

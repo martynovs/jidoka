@@ -1,0 +1,52 @@
+{
+  "spec": "access.qnt",
+  "max_steps": 40,
+  "samples": 40000,
+  "invariants": [
+    "OnlyTheInvitedAreUsers",
+    "OnlyTheNamedIsFactoryAdmin",
+    "NoForgeSignInOverAPasskey",
+    "APasskeyBelongsToOne",
+    "OnlyAnAdminGrants",
+    "WritersHoldAGrant",
+    "RoutedOutpostsHaveOwnersWhoHoldAGrant",
+    "OnlyOwnersAndAdminsAct"
+  ],
+  "witnesses": [
+    "NeverASecondUser",
+    "NeverAPasskeyRegistered",
+    "NeverAProjectAdopted",
+    "NeverAGrant",
+    "NeverRouted",
+    "NeverAnOutpostRegistered"
+  ],
+  "mutants": [
+    {
+      "knob": "INVITE_REQUIRED",
+      "to": "false",
+      "violates": "OnlyTheInvitedAreUsers"
+    },
+    {
+      "knob": "SIGN_IN_CLOSED",
+      "to": "false",
+      "violates": "NoForgeSignInOverAPasskey"
+    },
+    {
+      "knob": "ADMIN_GRANTS",
+      "to": "false",
+      "violates": "OnlyAnAdminGrants"
+    },
+    {
+      "knob": "FACTORY_ADMIN_READS_ONLY",
+      "to": "false",
+      "violates": "WritersHoldAGrant"
+    },
+    {
+      "knob": "ONLY_OWNER_AND_ADMIN_ACT",
+      "to": "false",
+      "violates": "OnlyOwnersAndAdminsAct"
+    }
+  ],
+  "crate": "jidoka-auth",
+  "replay": "access_replay"
+}

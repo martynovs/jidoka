@@ -10,3 +10,8 @@ layer = "services"
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+anyhow = "1"
+quint-connect = "0.1.2"
+serde = { version = "1", features = ["derive"] }
