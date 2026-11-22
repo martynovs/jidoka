@@ -93,6 +93,10 @@ pub enum Command {
     SetRole(roles::SetRole),
     /// Make the global default or a Project's override say nothing of a Role.
     ClearRole(roles::RoleTarget),
+    /// Make the global default or a Project's override hold a Pipeline of a name, from a file.
+    SetPipeline(roles::SetPipeline),
+    /// Make the global default or a Project's override hold no Pipeline of a name.
+    ClearPipeline(roles::PipelineTarget),
     /// Make a Worker the current Worker of an issue and Role, replacing the one before it.
     Supersede(Target),
 }
@@ -119,6 +123,8 @@ pub async fn run_to(
         Command::Serve(args) => serve(args, out, shutdown).await?,
         Command::SetRole(args) => roles::set(args, out).await?,
         Command::ClearRole(target) => roles::clear(target, out).await?,
+        Command::SetPipeline(args) => roles::set_pipeline(args, out).await?,
+        Command::ClearPipeline(target) => roles::clear_pipeline(target, out).await?,
         Command::Place(target) => {
             let command = decide(&target, |store, key, worker, at| {
                 store.place(key, worker, at)

@@ -33,6 +33,10 @@ CREATE TABLE IF NOT EXISTS role_settings (
     scope TEXT NOT NULL, role TEXT NOT NULL, section TEXT, kind TEXT,
     PRIMARY KEY (scope, role)
 );
+CREATE TABLE IF NOT EXISTS pipelines (
+    scope TEXT NOT NULL, name TEXT NOT NULL, body TEXT NOT NULL,
+    PRIMARY KEY (scope, name)
+);
 CREATE TABLE IF NOT EXISTS kinds (
     outpost TEXT PRIMARY KEY, names TEXT NOT NULL
 );
@@ -566,6 +570,47 @@ impl Store for Postgres {
             section: row.get(0),
             kind: row.get(1),
         }))
+    }
+
+    fn set_pipeline(&self, scope: &str, name: &str, body: Option<&str>) -> Result<(), Error> {
+        let mut client = self.lock()?;
+        match body {
+            Some(text) => client.execute(
+                "INSERT INTO pipelines (scope, name, body) VALUES ($1, $2, $3)
+                 ON CONFLICT (scope, name) DO UPDATE SET body = excluded.body",
+                &[&scope, &name, &text],
+            ),
+            None => client.execute(
+                "DELETE FROM pipelines WHERE scope = $1 AND name = $2",
+                &[&scope, &name],
+            ),
+        }
+        .map_err(storage)?;
+        Ok(())
+    }
+
+    fn pipeline(&self, scope: &str, name: &str) -> Result<Option<String>, Error> {
+        let mut client = self.lock()?;
+        let row = client
+            .query_opt(
+                "SELECT body FROM pipelines WHERE scope = $1 AND name = $2",
+                &[&scope, &name],
+            )
+            .map_err(storage)?;
+        Ok(row.map(|row| row.get(0)))
+    }
+
+    fn pipeline_names(&self, scope: &str) -> Result<Vec<String>, Error> {
+        let mut client = self.lock()?;
+        Ok(client
+            .query(
+                "SELECT name FROM pipelines WHERE scope = $1 ORDER BY name",
+                &[&scope],
+            )
+            .map_err(storage)?
+            .iter()
+            .map(|row| row.get(0))
+            .collect())
     }
 
     fn advance(

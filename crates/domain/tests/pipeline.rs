@@ -323,3 +323,33 @@ fn the_default_pipeline_is_a_pipeline_and_goes_plan_then_development_and_review_
     course.done(&pipeline, &outcome("merged")).unwrap();
     assert_eq!(course.state(), &State::Completed);
 }
+
+#[test]
+fn a_course_that_has_not_moved_has_no_visits() {
+    let course = Course::begin(&jidoka_domain::pipeline::dev());
+    assert_eq!(course.visits(), []);
+}
+
+#[test]
+fn a_long_pipeline_costs_no_more_than_its_length_to_check() {
+    // A chain of three thousand Steps, each leading to the next, the last to the end.
+    let count = 3000;
+    let steps: Vec<Step> = (0..count)
+        .map(|number| {
+            let next = format!("s{}", number + 1);
+            step(
+                &format!("s{number}"),
+                "r",
+                false,
+                &[("done", (number + 1 < count).then_some(next.as_str()))],
+            )
+        })
+        .collect();
+    let began = std::time::Instant::now();
+    Pipeline::new(steps).unwrap();
+    assert!(
+        began.elapsed() < std::time::Duration::from_secs(2),
+        "checking it took {:?}",
+        began.elapsed()
+    );
+}

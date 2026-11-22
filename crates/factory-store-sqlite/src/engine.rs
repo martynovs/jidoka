@@ -34,6 +34,10 @@ CREATE TABLE IF NOT EXISTS role_settings (
     scope TEXT NOT NULL, role TEXT NOT NULL, section TEXT, kind TEXT,
     PRIMARY KEY (scope, role)
 );
+CREATE TABLE IF NOT EXISTS pipelines (
+    scope TEXT NOT NULL, name TEXT NOT NULL, body TEXT NOT NULL,
+    PRIMARY KEY (scope, name)
+);
 CREATE TABLE IF NOT EXISTS kinds (
     outpost TEXT PRIMARY KEY, names TEXT NOT NULL
 );
@@ -605,6 +609,46 @@ impl Store for Sqlite {
             )
             .optional()
             .map_err(storage)
+    }
+
+    fn set_pipeline(&self, scope: &str, name: &str, body: Option<&str>) -> Result<(), Error> {
+        let connection = self.lock()?;
+        match body {
+            Some(text) => connection.execute(
+                "INSERT INTO pipelines (scope, name, body) VALUES (?1, ?2, ?3)
+                 ON CONFLICT (scope, name) DO UPDATE SET body = excluded.body",
+                params![scope, name, text],
+            ),
+            None => connection.execute(
+                "DELETE FROM pipelines WHERE scope = ?1 AND name = ?2",
+                params![scope, name],
+            ),
+        }
+        .map_err(storage)?;
+        Ok(())
+    }
+
+    fn pipeline(&self, scope: &str, name: &str) -> Result<Option<String>, Error> {
+        self.lock()?
+            .query_row(
+                "SELECT body FROM pipelines WHERE scope = ?1 AND name = ?2",
+                params![scope, name],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(storage)
+    }
+
+    fn pipeline_names(&self, scope: &str) -> Result<Vec<String>, Error> {
+        let connection = self.lock()?;
+        let mut statement = connection
+            .prepare("SELECT name FROM pipelines WHERE scope = ?1 ORDER BY name")
+            .map_err(storage)?;
+        statement
+            .query_map(params![scope], |row| row.get::<_, String>(0))
+            .map_err(storage)?
+            .map(|name| name.map_err(storage))
+            .collect()
     }
 
     fn advance(

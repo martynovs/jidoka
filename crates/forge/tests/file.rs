@@ -40,3 +40,19 @@ fn a_path_keeps_its_slashes_and_encodes_the_rest() {
         "dir%20with%20space/%C3%BC.md"
     );
 }
+
+#[test]
+fn a_status_that_may_pass_is_the_forge_out_of_reach_and_one_that_will_not_is_an_answer() {
+    use jidoka_forge::from_status;
+
+    for status in [429, 500, 502, 503] {
+        assert!(
+            matches!(from_status(status, "f"), Error::Unreachable(_)),
+            "{status}"
+        );
+    }
+    assert!(matches!(from_status(401, "f"), Error::Denied(_)));
+    assert!(matches!(from_status(403, "f"), Error::Denied(_)));
+    assert!(matches!(from_status(404, "f"), Error::NotFound(_)));
+    assert!(matches!(from_status(418, "f"), Error::Bad(_)));
+}

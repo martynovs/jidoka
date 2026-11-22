@@ -7,7 +7,8 @@
 
 use std::sync::Arc;
 
-use crate::layers::{Files, NoFiles, resolve};
+use crate::layers::{Files, LayerError, NoFiles, resolve};
+use crate::pipelines;
 use jidoka_domain::pipeline::{Course, Outcome, Pipeline, State, StepName};
 use jidoka_factory_store::{Advance, CourseRow, Event, Store, WorkerId};
 use serde_json::{Value, json};
@@ -17,10 +18,19 @@ use crate::poll::TRIAGE;
 
 const PAGE: u32 = 100;
 
-/// The Pipeline a name stands for.
+/// The Pipeline a Course is following: the one it was begun with, as its state keeps it, so that a layer changing a Pipeline does not change
+/// the Courses already begun on it; a Course stored without one follows the Pipeline of the code of its name.
 #[must_use]
-pub fn pipeline_named(name: &str) -> Option<Pipeline> {
-    (name == "dev").then(jidoka_domain::pipeline::dev)
+pub fn pipeline_of(row: &CourseRow) -> Option<Pipeline> {
+    snapshot(&row.state)
+        .and_then(|text| pipelines::parse(&text).ok())
+        .or_else(|| pipelines::built_in().remove(&row.pipeline))
+}
+
+/// The Pipeline a stored Course was begun with, as the text of the layer it came from.
+fn snapshot(state: &str) -> Option<String> {
+    let value: Value = serde_json::from_str(state).ok()?;
+    value.get("definition").map(Value::to_string)
 }
 
 /// What a pass found wrong with an Event that it then went past.
@@ -184,7 +194,7 @@ impl<S: Store> Driver<S> {
         };
         let existing = self.store.course(&key.issue)?;
         match existing {
-            None if key.role == TRIAGE => begin(&key.issue, outcome),
+            None if key.role == TRIAGE => self.begin(&key.issue, outcome),
             None => Err(Reaction::nothing(format!(
                 "the done of {} on an issue with no Course",
                 worker.0
@@ -194,15 +204,20 @@ impl<S: Store> Driver<S> {
     }
 }
 
-/// Triage said which Pipeline an issue goes through: the Course begins at its first Step.
-fn begin(issue: &str, outcome: &str) -> Result<Option<Advance>, Reaction> {
-    let Some(pipeline) = pipeline_named(outcome) else {
-        return Err(Reaction::nothing(format!(
-            "Triage named {outcome:?}, which is not a Pipeline"
-        )));
-    };
-    let course = Course::begin(&pipeline);
-    Ok(Some(advance(issue, outcome, &pipeline, &course)))
+impl<S: Store> Driver<S> {
+    /// Triage said which Pipeline an issue goes through, by a name: the Pipeline of that name that the layers give the issue's Project, and
+    /// the Course begins at its first Step.
+    fn begin(&self, issue: &str, outcome: &str) -> Result<Option<Advance>, Reaction> {
+        let Some((pipeline, text)) =
+            pipelines::resolve(&*self.store, &*self.files, issue, outcome)?
+        else {
+            return Err(Reaction::nothing(format!(
+                "Triage named {outcome:?}, which is not a Pipeline"
+            )));
+        };
+        let course = Course::begin(&pipeline);
+        Ok(Some(advance(issue, outcome, &pipeline, &text, &course)))
+    }
 }
 
 /// A Worker of the Step a Course is at said it is done, with an outcome.
@@ -212,7 +227,7 @@ fn carry_on(
     row: &CourseRow,
     outcome: &str,
 ) -> Result<Option<Advance>, Reaction> {
-    let pipeline = pipeline_named(&row.pipeline).ok_or_else(|| {
+    let pipeline = pipeline_of(row).ok_or_else(|| {
         Reaction::nothing(format!(
             "a Course of {:?}, which is not a Pipeline",
             row.pipeline
@@ -230,11 +245,24 @@ fn carry_on(
     course
         .done(&pipeline, &Outcome(outcome.to_owned()))
         .map_err(|refusal| Reaction::nothing(format!("{refusal:?}: {outcome:?}")))?;
-    Ok(Some(advance(issue, &row.pipeline, &pipeline, &course)))
+    let text = snapshot(&row.state).unwrap_or_else(|| pipelines::body(&pipeline));
+    Ok(Some(advance(
+        issue,
+        &row.pipeline,
+        &pipeline,
+        &text,
+        &course,
+    )))
 }
 
 /// The change that a Course in its new state makes: stored, and with the Worker of the Step it stands at.
-fn advance(issue: &str, pipeline_name: &str, pipeline: &Pipeline, course: &Course) -> Advance {
+fn advance(
+    issue: &str,
+    pipeline_name: &str,
+    pipeline: &Pipeline,
+    definition: &str,
+    course: &Course,
+) -> Advance {
     let next = match course.state() {
         State::At(step) => pipeline.role_of(step).map(|role| {
             (
@@ -249,7 +277,7 @@ fn advance(issue: &str, pipeline_name: &str, pipeline: &Pipeline, course: &Cours
         issue: issue.to_owned(),
         course: CourseRow {
             pipeline: pipeline_name.to_owned(),
-            state: to_json(course),
+            state: to_json_with(course, definition),
         },
         next,
     }
@@ -266,9 +294,8 @@ fn fnv(text: &str) -> u64 {
     })
 }
 
-/// A Course as the store keeps it.
-#[must_use]
-pub fn to_json(course: &Course) -> String {
+/// The state of a Course and its visits, as the store keeps them.
+fn course_parts(course: &Course) -> (Value, Vec<Value>) {
     let state = match course.state() {
         State::At(step) => json!({"at": step.0}),
         State::Deciding(step) => json!({"deciding": step.0}),
@@ -279,6 +306,13 @@ pub fn to_json(course: &Course) -> String {
         .iter()
         .map(|(step, outcome)| json!([step.0, outcome.0]))
         .collect();
+    (state, visits)
+}
+
+/// A Course as the store keeps it, with no Pipeline of its own: it follows the Pipeline of the code of its name.
+#[must_use]
+pub fn to_json(course: &Course) -> String {
+    let (state, visits) = course_parts(course);
     json!({"state": state, "visits": visits}).to_string()
 }
 
@@ -332,5 +366,22 @@ impl Reaction {
 impl From<jidoka_factory_store::Error> for Reaction {
     fn from(error: jidoka_factory_store::Error) -> Self {
         Self::Store(error)
+    }
+}
+
+/// A Course as the store keeps it, with the Pipeline it follows as the text of the layer that gave it.
+fn to_json_with(course: &Course, definition: &str) -> String {
+    let (state, visits) = course_parts(course);
+    let definition: Option<Value> = serde_json::from_str(definition).ok();
+    json!({"state": state, "visits": visits, "definition": definition}).to_string()
+}
+
+impl From<LayerError> for Reaction {
+    fn from(error: LayerError) -> Self {
+        match error {
+            LayerError::Store(error) => Self::Store(error),
+            // A file that could not be read says nothing yet: the Event waits for it, and the layers below do not answer in its place.
+            files @ LayerError::Files(_) => Self::Wait(files.to_string()),
+        }
     }
 }

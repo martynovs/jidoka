@@ -17,10 +17,10 @@ use jidoka_factory_store_sqlite::Sqlite;
 struct Repo(Mutex<Option<String>>);
 
 impl Files for Repo {
-    fn read(&self, project: &str, path: &str) -> Option<String> {
-        (project == "widgets" && path == ROLES_FILE)
+    fn read(&self, project: &str, path: &str) -> Result<Option<String>, String> {
+        Ok((project == "widgets" && path == ROLES_FILE)
             .then(|| self.0.lock().unwrap().clone())
-            .flatten()
+            .flatten())
     }
 }
 
@@ -180,4 +180,57 @@ fn a_section_with_nothing_in_it_is_no_section() {
             .section,
         "global"
     );
+}
+
+#[test]
+fn a_file_that_could_not_be_read_stops_the_layers_and_one_too_long_says_nothing() {
+    use jidoka_factory_cli::layers::{LayerError, MAX_FILE};
+    struct Down(Result<Option<String>, String>);
+    impl Files for Down {
+        fn read(&self, _: &str, _: &str) -> Result<Option<String>, String> {
+            self.0.clone()
+        }
+    }
+    let store = Sqlite::memory().unwrap();
+    let down = Down(Err("no answer".to_owned()));
+    assert!(matches!(
+        resolve(&store, &down, "widgets#1", "developer"),
+        Err(LayerError::Files(_))
+    ));
+    assert!(
+        resolve(&store, &down, "no-project", "developer").is_ok(),
+        "no Project, no repository to ask"
+    );
+    let huge = Down(Ok(Some(format!(
+        r#"{{"developer": {{"section": "{}"}}}}"#,
+        "x".repeat(MAX_FILE)
+    ))));
+    let resolved = resolve(&store, &huge, "widgets#1", "developer").unwrap();
+    assert!(resolved.section.starts_with("Do the work in your Worktree"));
+    // A failure of the Forge is told as a failure of the store to whoever asks for a Brief.
+    let error: jidoka_factory_store::Error = LayerError::Files("no answer".to_owned()).into();
+    assert!(error.to_string().contains("could not be read"));
+}
+
+#[test]
+fn a_store_that_fails_is_a_failure_of_the_layers_and_is_told_as_it_was() {
+    use jidoka_factory_cli::layers::LayerError;
+    let dir = std::env::temp_dir().join(format!("jidoka-layers-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("factory.db");
+    let store = Sqlite::open(&file).unwrap();
+    rusqlite::Connection::open(&file)
+        .unwrap()
+        .execute_batch("DROP TABLE role_settings;")
+        .unwrap();
+    let failure = resolve(&store, &NoFiles, "widgets#1", "developer").unwrap_err();
+    assert!(matches!(failure, LayerError::Store(_)));
+    let text = failure.to_string();
+    assert!(text.contains("storage"), "{text}");
+    let back: jidoka_factory_store::Error = failure.into();
+    assert!(
+        matches!(back, jidoka_factory_store::Error::Storage(_)),
+        "{back}"
+    );
+    drop(std::fs::remove_dir_all(dir));
 }

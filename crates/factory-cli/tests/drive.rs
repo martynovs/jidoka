@@ -384,6 +384,21 @@ impl Store for Panicking {
     ) -> Result<Option<jidoka_factory_store::RoleSetting>, jidoka_factory_store::Error> {
         panic!("role_setting")
     }
+
+    fn set_pipeline(
+        &self,
+        _: &str,
+        _: &str,
+        _: Option<&str>,
+    ) -> Result<(), jidoka_factory_store::Error> {
+        panic!("set_pipeline")
+    }
+    fn pipeline(&self, _: &str, _: &str) -> Result<Option<String>, jidoka_factory_store::Error> {
+        panic!("pipeline")
+    }
+    fn pipeline_names(&self, _: &str) -> Result<Vec<String>, jidoka_factory_store::Error> {
+        panic!("pipeline_names")
+    }
 }
 
 #[tokio::test]
@@ -615,4 +630,143 @@ fn the_kind_a_project_configures_for_a_role_is_the_one_the_outpost_must_run() {
         .unwrap();
     assert_eq!(world.done(&planner, "planned"), Vec::<String>::new());
     assert_eq!(world.stands(), at("develop"));
+}
+
+const DOCS: &str = r#"{"steps": [
+    {"name": "write", "role": "writer", "routes": {"written": "publish"}},
+    {"name": "publish", "role": "merger", "routes": {"published": null}}
+]}"#;
+
+#[test]
+fn triage_names_a_pipeline_the_layers_define_and_the_course_follows_it() {
+    let mut world = world();
+    world
+        .store
+        .set_pipeline(jidoka_factory_store::GLOBAL, "docs", Some(DOCS))
+        .unwrap();
+    assert_eq!(world.done("triage-p-1", "docs"), Vec::<String>::new());
+    assert_eq!(world.store.course("p#1").unwrap().unwrap().pipeline, "docs");
+    assert_eq!(world.stands(), at("write"));
+    let writer = world.latest("writer");
+    world.done(&writer, "written");
+    assert_eq!(world.stands(), at("publish"));
+    let merger = world.latest("merger");
+    world.done(&merger, "published");
+    assert_eq!(world.stands(), State::Completed);
+}
+
+#[test]
+fn a_course_keeps_the_pipeline_it_began_with_when_a_layer_changes_it() {
+    let mut world = world();
+    world.done("triage-p-1", "dev");
+    let planner = world.latest("planner");
+    // The default `dev` is replaced by a Pipeline with no `develop` Step while this Course is on it.
+    world
+        .store
+        .set_pipeline(jidoka_factory_store::GLOBAL, "dev", Some(DOCS))
+        .unwrap();
+    world.done(&planner, "planned");
+    assert_eq!(
+        world.stands(),
+        at("develop"),
+        "it goes on along the Pipeline it began with"
+    );
+    // A Course begun now follows the new one.
+    world
+        .store
+        .adopt_issue(
+            &Issue {
+                project: "q".into(),
+                number: 1,
+                title: "t".into(),
+            },
+            "triage",
+            WorkerId("triage-q-1".into()),
+            1,
+        )
+        .unwrap();
+    world.done("triage-q-1", "dev");
+    let row = world.store.course("q#1").unwrap().unwrap();
+    let course = from_json(&row.state).unwrap();
+    assert_eq!(course.state(), &at("write"));
+}
+
+#[test]
+fn a_done_waits_while_the_repository_cannot_be_read_and_is_not_answered_by_a_layer_below() {
+    use jidoka_factory_cli::layers::Files;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// A repository that is down until it is told it is up, and then has a Pipeline of its own that the code does not.
+    struct Flaky(AtomicBool);
+    impl Files for Flaky {
+        fn read(&self, _: &str, path: &str) -> Result<Option<String>, String> {
+            if !self.0.load(Ordering::Relaxed) {
+                return Err("no answer".to_owned());
+            }
+            Ok((path == ".jidoka/pipelines.json").then(|| format!("{{\"docs\": {DOCS}}}")))
+        }
+    }
+    let up = Arc::new(Flaky(AtomicBool::new(false)));
+    let mut world = world();
+    world.driver = Driver::new(Arc::clone(&world.store), vec!["o1".to_owned()])
+        .with_files(Arc::clone(&up) as Arc<dyn Files>);
+    let waiting = world.done("triage-p-1", "docs");
+    assert_eq!(waiting.len(), 1);
+    assert!(waiting[0].contains("could not be read"), "{waiting:?}");
+    assert!(world.store.course("p#1").unwrap().is_none());
+    assert_eq!(
+        world.store.driven("o1").unwrap(),
+        0,
+        "the Event waits, it is not gone past"
+    );
+    up.0.store(true, Ordering::Relaxed);
+    let (skipped, failure) = world.driver.pass();
+    assert_eq!(skipped, vec![]);
+    assert!(failure.is_none());
+    assert_eq!(
+        world.stands(),
+        at("write"),
+        "the Course follows the Pipeline of the repository"
+    );
+}
+
+#[test]
+fn a_store_that_cannot_give_the_layers_stops_the_pass_and_the_event_waits() {
+    let dir = std::env::temp_dir().join(format!("jidoka-drive-layers-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("factory.db");
+    let store = Arc::new(Sqlite::open(&file).unwrap());
+    store
+        .adopt_issue(
+            &Issue {
+                project: "p".into(),
+                number: 1,
+                title: "t".into(),
+            },
+            "triage",
+            WorkerId("triage-p-1".into()),
+            1,
+        )
+        .unwrap();
+    store.set_kinds("o1", &["claude-code".to_owned()]).unwrap();
+    store
+        .accept_events(
+            "o1",
+            &[Event {
+                seq: 1,
+                at: 1,
+                kind: "agent_done".to_owned(),
+                body: r#"{"worker":"triage-p-1","outcome":"dev"}"#.to_owned(),
+            }],
+        )
+        .unwrap();
+    rusqlite::Connection::open(&file)
+        .unwrap()
+        .execute_batch("DROP TABLE pipelines;")
+        .unwrap();
+    let (skipped, failure) = Driver::new(Arc::clone(&store), vec!["o1".to_owned()]).pass();
+    assert_eq!(skipped, vec![]);
+    assert!(failure.is_some());
+    assert_eq!(store.driven("o1").unwrap(), 0);
+    drop(std::fs::remove_dir_all(dir));
 }

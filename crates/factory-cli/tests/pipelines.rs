@@ -1,0 +1,206 @@
+//! The Pipelines of an issue by the layers of the configuration, and the JSON a layer writes them in.
+
+#![expect(
+    clippy::unwrap_used,
+    reason = "the helpers of a test: a failed step is a failed test"
+)]
+
+use std::sync::Mutex;
+
+use jidoka_domain::pipeline::dev;
+use jidoka_factory_cli::layers::{Files, NoFiles};
+use jidoka_factory_cli::pipelines::{PIPELINES_FILE, body, built_in, names, parse, resolve};
+use jidoka_factory_store::{GLOBAL, Store, project_scope};
+use jidoka_factory_store_sqlite::Sqlite;
+
+const DOCS: &str = r#"{"steps": [
+    {"name": "write", "role": "writer", "routes": {"written": "publish"}},
+    {"name": "publish", "role": "merger", "routes": {"published": null}}
+]}"#;
+
+/// A repository with one file, that of the Project `widgets`.
+struct Repo(Mutex<Option<String>>);
+
+impl Files for Repo {
+    fn read(&self, project: &str, path: &str) -> Result<Option<String>, String> {
+        Ok((project == "widgets" && path == PIPELINES_FILE)
+            .then(|| self.0.lock().unwrap().clone())
+            .flatten())
+    }
+}
+
+#[test]
+fn a_pipeline_is_written_and_read_back_as_json() {
+    assert_eq!(parse(&body(&dev())).unwrap(), dev());
+    assert!(built_in().contains_key("dev"));
+    let docs = parse(DOCS).unwrap();
+    assert_eq!(parse(&body(&docs)).unwrap(), docs);
+}
+
+#[test]
+fn what_is_not_a_pipeline_is_refused_with_why() {
+    for text in [
+        "not json",
+        "{}",
+        r#"{"steps": []}"#,
+        r#"{"steps": [{"role": "r", "routes": {"a": null}}]}"#,
+        r#"{"steps": [{"name": "a", "routes": {"x": null}}]}"#,
+        r#"{"steps": [{"name": "a", "role": "r"}]}"#,
+        r#"{"steps": [{"name": "a", "role": "r", "routes": {"x": 3}}]}"#,
+        // A route to a Step that is not there.
+        r#"{"steps": [{"name": "a", "role": "r", "routes": {"x": "nowhere"}}]}"#,
+        // A Step that only leads back to itself has no way out.
+        r#"{"steps": [{"name": "a", "role": "r", "routes": {"x": "a"}}]}"#,
+    ] {
+        assert!(parse(text).is_err(), "{text}");
+    }
+}
+
+#[test]
+fn each_layer_wins_over_the_ones_below_it_by_name() {
+    let store = Sqlite::memory().unwrap();
+    let repo = Repo(Mutex::new(None));
+    let first_role = |store: &Sqlite, repo: &Repo, name: &str| {
+        resolve(store, repo, "widgets#1", name)
+            .unwrap()
+            .map(|(pipeline, _)| pipeline.role_of(pipeline.first_step()).unwrap().to_owned())
+    };
+    assert_eq!(first_role(&store, &repo, "dev").as_deref(), Some("planner"));
+    assert_eq!(
+        first_role(&store, &repo, "docs"),
+        None,
+        "the code has no such Pipeline"
+    );
+
+    store.set_pipeline(GLOBAL, "docs", Some(DOCS)).unwrap();
+    assert_eq!(first_role(&store, &repo, "docs").as_deref(), Some("writer"));
+    // The global default replaces the Pipeline of the code of the same name, whole.
+    store.set_pipeline(GLOBAL, "dev", Some(DOCS)).unwrap();
+    assert_eq!(first_role(&store, &repo, "dev").as_deref(), Some("writer"));
+
+    let own = DOCS.replace("writer", "author");
+    *repo.0.lock().unwrap() = Some(format!(r#"{{"docs": {own}}}"#));
+    assert_eq!(
+        first_role(&store, &repo, "docs").as_deref(),
+        Some("author"),
+        "the repository over the global default"
+    );
+    let override_ = DOCS.replace("writer", "scribe");
+    store
+        .set_pipeline(&project_scope("widgets"), "docs", Some(&override_))
+        .unwrap();
+    assert_eq!(
+        first_role(&store, &repo, "docs").as_deref(),
+        Some("scribe"),
+        "the Project's override over its repository"
+    );
+    // Another Project has none of this Project's layers.
+    assert_eq!(
+        resolve(&store, &repo, "gadgets#1", "docs")
+            .unwrap()
+            .map(|(p, _)| p.role_of(p.first_step()).unwrap().to_owned())
+            .as_deref(),
+        Some("writer")
+    );
+}
+
+#[test]
+fn a_layer_whose_pipeline_is_not_one_says_nothing_and_the_next_layer_does() {
+    let store = Sqlite::memory().unwrap();
+    store.set_pipeline(GLOBAL, "docs", Some(DOCS)).unwrap();
+    store
+        .set_pipeline(&project_scope("widgets"), "docs", Some("garbage"))
+        .unwrap();
+    let repo = Repo(Mutex::new(Some(
+        r#"{"docs": {"steps": []}, "other": "text", "ok": {"steps": [{"name": "a", "role": "r", "routes": {"x": null}}]}}"#.to_owned(),
+    )));
+    let found = resolve(&store, &repo, "widgets#1", "docs")
+        .unwrap()
+        .unwrap();
+    assert_eq!(found.0.role_of(found.0.first_step()), Some("writer"));
+    assert!(
+        resolve(&store, &repo, "widgets#1", "other")
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        names(&store, &repo, "widgets#1").unwrap(),
+        ["dev", "docs", "ok"]
+    );
+    assert_eq!(
+        names(&store, &NoFiles, "no-project").unwrap(),
+        ["dev", "docs"]
+    );
+}
+
+#[test]
+fn a_repository_file_that_is_not_an_object_of_pipelines_says_nothing() {
+    let store = Sqlite::memory().unwrap();
+    for text in ["not json", "[1, 2]", "3"] {
+        let repo = Repo(Mutex::new(Some(text.to_owned())));
+        assert_eq!(
+            names(&store, &repo, "widgets#1").unwrap(),
+            ["dev"],
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn a_pipeline_with_more_steps_than_a_layer_may_hold_is_no_pipeline() {
+    use jidoka_factory_cli::pipelines::MAX_STEPS;
+    let chain = |count: usize| {
+        let steps: Vec<String> = (0..count)
+            .map(|number| {
+                let next = if number + 1 < count {
+                    format!("\"s{}\"", number + 1)
+                } else {
+                    "null".to_owned()
+                };
+                format!(r#"{{"name": "s{number}", "role": "r", "routes": {{"done": {next}}}}}"#)
+            })
+            .collect();
+        format!(r#"{{"steps": [{}]}}"#, steps.join(","))
+    };
+    parse(&chain(MAX_STEPS)).unwrap();
+    assert!(
+        parse(&chain(MAX_STEPS + 1))
+            .unwrap_err()
+            .contains("at most")
+    );
+}
+
+/// A repository whose Forge cannot be asked, or whose file is too long to be read.
+struct Unreadable(Result<Option<String>, String>);
+
+impl Files for Unreadable {
+    fn read(&self, _: &str, _: &str) -> Result<Option<String>, String> {
+        self.0.clone()
+    }
+}
+
+#[test]
+fn a_file_that_could_not_be_read_is_not_a_file_that_says_nothing() {
+    use jidoka_factory_cli::layers::{LayerError, MAX_FILE};
+    let store = Sqlite::memory().unwrap();
+    store.set_pipeline(GLOBAL, "docs", Some(DOCS)).unwrap();
+    let down = Unreadable(Err("the Forge did not answer".to_owned()));
+    assert!(matches!(
+        resolve(&store, &down, "widgets#1", "docs"),
+        Err(LayerError::Files(_))
+    ));
+    assert!(matches!(
+        names(&store, &down, "widgets#1"),
+        Err(LayerError::Files(_))
+    ));
+    // A file longer than a layer may be says nothing, as no file does.
+    let huge = Unreadable(Ok(Some(format!(
+        r#"{{"docs": {}, "pad": "{}"}}"#,
+        DOCS.replace("writer", "huge"),
+        "x".repeat(MAX_FILE)
+    ))));
+    let found = resolve(&store, &huge, "widgets#1", "docs")
+        .unwrap()
+        .unwrap();
+    assert_eq!(found.0.role_of(found.0.first_step()), Some("writer"));
+}

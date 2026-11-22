@@ -194,6 +194,25 @@ pub trait Store: Send + Sync {
     /// [`Error::Storage`] when the database fails.
     fn driven(&self, outpost: &str) -> Result<u64, Error>;
 
+    /// Make a layer of the configuration hold a Pipeline of a name, as the JSON text it is written in, replacing what it held; `None` removes
+    /// the Pipeline from the layer. The store does not read the text.
+    ///
+    /// # Errors
+    /// [`Error::Storage`] when the database fails.
+    fn set_pipeline(&self, scope: &str, name: &str, body: Option<&str>) -> Result<(), Error>;
+
+    /// The Pipeline of a name a layer holds, as the text it was written in; `None` when it holds none.
+    ///
+    /// # Errors
+    /// [`Error::Storage`] when the database fails.
+    fn pipeline(&self, scope: &str, name: &str) -> Result<Option<String>, Error>;
+
+    /// The names of the Pipelines a layer holds, sorted.
+    ///
+    /// # Errors
+    /// [`Error::Storage`] when the database fails.
+    fn pipeline_names(&self, scope: &str) -> Result<Vec<String>, Error>;
+
     /// What a layer of the configuration says of a Role, replacing what it said; a setting with nothing set removes the layer's say.
     ///
     /// # Errors
@@ -308,6 +327,18 @@ impl Store for Dynamic {
 
     fn driven(&self, outpost: &str) -> Result<u64, Error> {
         self.0.driven(outpost)
+    }
+
+    fn set_pipeline(&self, scope: &str, name: &str, body: Option<&str>) -> Result<(), Error> {
+        self.0.set_pipeline(scope, name, body)
+    }
+
+    fn pipeline(&self, scope: &str, name: &str) -> Result<Option<String>, Error> {
+        self.0.pipeline(scope, name)
+    }
+
+    fn pipeline_names(&self, scope: &str) -> Result<Vec<String>, Error> {
+        self.0.pipeline_names(scope)
     }
 
     fn set_role_setting(

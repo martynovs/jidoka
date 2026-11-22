@@ -189,13 +189,18 @@ impl std::fmt::Debug for Project {
 pub struct Projects(Vec<Project>);
 
 impl Files for Projects {
-    fn read(&self, project: &str, path: &str) -> Option<String> {
-        let found = self.0.iter().find(|candidate| candidate.id == project)?;
+    fn read(&self, project: &str, path: &str) -> Result<Option<String>, String> {
+        let Some(found) = self.0.iter().find(|candidate| candidate.id == project) else {
+            return Ok(None);
+        };
         match found.forge.read_file(&found.repo, path) {
-            Ok(text) => text,
+            Ok(text) => Ok(text),
+            // The Forge cannot be reached: what the file says is not known, and the caller waits for it.
+            Err(jidoka_forge::Error::Unreachable(why)) => Err(why),
+            // It answered, and not with a file that can be read (it refuses the token, or the file is no text): that is no file, said so in the log.
             Err(error) => {
-                tracing::warn!(project, path, %error, "a file of the repository could not be read");
-                None
+                tracing::warn!(project, path, %error, "a file of the repository cannot be read");
+                Ok(None)
             }
         }
     }

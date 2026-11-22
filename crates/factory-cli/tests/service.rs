@@ -440,6 +440,21 @@ impl Store for Broken {
     ) -> Result<Option<jidoka_factory_store::RoleSetting>, jidoka_factory_store::Error> {
         Err(storage())
     }
+
+    fn set_pipeline(
+        &self,
+        _: &str,
+        _: &str,
+        _: Option<&str>,
+    ) -> Result<(), jidoka_factory_store::Error> {
+        Err(storage())
+    }
+    fn pipeline(&self, _: &str, _: &str) -> Result<Option<String>, jidoka_factory_store::Error> {
+        Err(storage())
+    }
+    fn pipeline_names(&self, _: &str) -> Result<Vec<String>, jidoka_factory_store::Error> {
+        Err(storage())
+    }
 }
 
 fn is_server_error<T, R: std::fmt::Debug>(result: &Result<T, Error<R>>) -> bool {
@@ -615,6 +630,21 @@ impl Store for Huge {
         _: &str,
     ) -> Result<Option<jidoka_factory_store::RoleSetting>, jidoka_factory_store::Error> {
         Ok(None)
+    }
+
+    fn set_pipeline(
+        &self,
+        _: &str,
+        _: &str,
+        _: Option<&str>,
+    ) -> Result<(), jidoka_factory_store::Error> {
+        Ok(())
+    }
+    fn pipeline(&self, _: &str, _: &str) -> Result<Option<String>, jidoka_factory_store::Error> {
+        Ok(None)
+    }
+    fn pipeline_names(&self, _: &str) -> Result<Vec<String>, jidoka_factory_store::Error> {
+        Ok(Vec::new())
     }
 }
 

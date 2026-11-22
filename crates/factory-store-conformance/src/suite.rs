@@ -50,6 +50,7 @@ pub fn conformance<S: Store>(make: impl Fn() -> S) {
     roles_of_one_issue_are_kept_apart(&make());
     what_an_outpost_can_run_is_what_it_last_said(&make());
     a_layer_says_of_a_role_what_it_was_last_told(&make());
+    a_layer_holds_pipelines_by_name(&make());
     an_issue_is_found_by_the_id_the_factory_gave_it(&make());
     a_course_is_advanced_with_its_next_worker_and_the_place_looked_at(&make());
     reads_by_cursor_come_in_order_a_page_at_a_time(&make());
@@ -614,5 +615,48 @@ fn a_layer_says_of_a_role_what_it_was_last_told(store: &impl Store) {
     assert_eq!(
         store.role_setting("project/p", "developer").unwrap(),
         Some(both)
+    );
+}
+
+fn a_layer_holds_pipelines_by_name(store: &impl Store) {
+    assert_eq!(store.pipeline("global", "dev").unwrap(), None);
+    assert_eq!(
+        store.pipeline_names("global").unwrap(),
+        Vec::<String>::new()
+    );
+    store
+        .set_pipeline("global", "dev", Some("{\"steps\": 1}"))
+        .unwrap();
+    store
+        .set_pipeline("global", "docs", Some("{\"steps\": 2}"))
+        .unwrap();
+    store
+        .set_pipeline("project/p", "dev", Some("{\"steps\": 3}"))
+        .unwrap();
+    assert_eq!(
+        store.pipeline("global", "dev").unwrap().as_deref(),
+        Some("{\"steps\": 1}")
+    );
+    assert_eq!(store.pipeline_names("global").unwrap(), ["dev", "docs"]);
+    assert_eq!(
+        store.pipeline_names("project/p").unwrap(),
+        ["dev"],
+        "each layer has its own"
+    );
+    store
+        .set_pipeline("global", "dev", Some("{\"steps\": 4}"))
+        .unwrap();
+    assert_eq!(
+        store.pipeline("global", "dev").unwrap().as_deref(),
+        Some("{\"steps\": 4}"),
+        "what is written now replaces what was"
+    );
+    store.set_pipeline("global", "dev", None).unwrap();
+    assert_eq!(store.pipeline("global", "dev").unwrap(), None);
+    assert_eq!(store.pipeline_names("global").unwrap(), ["docs"]);
+    store.set_pipeline("global", "missing", None).unwrap();
+    assert_eq!(
+        store.pipeline("project/p", "dev").unwrap().as_deref(),
+        Some("{\"steps\": 3}")
     );
 }

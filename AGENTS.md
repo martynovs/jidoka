@@ -94,6 +94,7 @@ Tools the recipes call: `cargo-nextest` (0.9.99 or newer), `cargo-llvm-cov`, `ca
 - `just quint-wrq`: the models' invariants checked over their whole state space on wrq's queue (outside the gate; needs a current `wrq`).
 - `just quint`: the Quint models under `specs/` on the simulator (outside the gate); `bun run check` in `api/` compiles the TypeSpec.
 - `just gate`: `check`, `layers`, `api-check` (which needs the npm registry or a warm bun cache), then the suite under coverage, the CRAP gate against `.cargo-crap.json` and the per-function coverage floor (90%). Run it before opening a PR.
+  If the coverage floor names a function whose code you did not change, the instrumented build holds stale data: run `cargo llvm-cov clean` once (without `--workspace`, which leaves it) and gate again.
 
 ## Conventions
 

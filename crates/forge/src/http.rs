@@ -62,7 +62,11 @@ impl Client {
         let text = response
             .body_mut()
             .read_to_string()
-            .map_err(|error| Error::Bad(format!("{what}: {error}")))?;
+            .map_err(|error| match error {
+                // More than the limit will never fit: that is an answer, not a Forge out of reach.
+                ureq::Error::BodyExceedsLimit(_) => Error::Bad(format!("{what}: {error}")),
+                _ => Error::Unreachable(format!("{what}: {error}")),
+            })?;
         if text.trim().is_empty() {
             return Ok(Value::Null);
         }

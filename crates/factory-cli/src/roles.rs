@@ -1,4 +1,4 @@
-//! The configuration of a Role that is kept in the Factory's database, set from the command line until the UI does it: the global default
+//! The configuration of the Roles and the Pipelines that is kept in the Factory's database, set from the command line until the UI does it: the global default
 //! and each Project's own override ([layers](crate::layers)).
 
 use std::io::Write;
@@ -105,6 +105,83 @@ async fn write(target: &RoleTarget, setting: &RoleSetting) -> Result<()> {
     tokio::task::spawn_blocking(move || -> Result<()> {
         let store = engine::open(db.as_deref(), postgres.as_deref())?;
         Ok(store.set_role_setting(&scope, &role, &setting)?)
+    })
+    .await?
+}
+
+/// The Pipeline and the layer a Pipeline is for.
+#[derive(Debug, Args)]
+pub struct PipelineTarget {
+    /// The Factory's database, a SQLite file; or name `--postgres`.
+    #[arg(long)]
+    pub db: Option<PathBuf>,
+    /// A Postgres database to use instead, by URL.
+    #[arg(long)]
+    pub postgres: Option<String>,
+    /// The name of the Pipeline: the name Triage's done gives to choose it.
+    #[arg(long)]
+    pub name: String,
+    /// The Project whose own override this is; none means the global default.
+    #[arg(long)]
+    pub project: Option<String>,
+}
+
+/// A Pipeline a layer holds.
+#[derive(Debug, Args)]
+pub struct SetPipeline {
+    /// The Pipeline and the layer.
+    #[command(flatten)]
+    pub target: PipelineTarget,
+    /// The file that holds the Pipeline, as JSON: `{"steps": [{"name", "role", "optional", "routes": {"<outcome>": "<step>" | null}}]}`.
+    #[arg(long)]
+    pub file: PathBuf,
+}
+
+fn pipeline_scope(target: &PipelineTarget) -> String {
+    target
+        .project
+        .as_deref()
+        .map_or_else(|| GLOBAL.to_owned(), project_scope)
+}
+
+/// Make the layer hold a Pipeline of a name, as the file says it, replacing what it held.
+///
+/// # Errors
+/// When the file cannot be read or does not describe a Pipeline (steps that cannot all be reached, a Step with no way out, a route to a Step
+/// that is not there), or the store fails.
+pub async fn set_pipeline(args: SetPipeline, out: &mut (dyn Write + Send)) -> Result<()> {
+    let text =
+        std::fs::read_to_string(&args.file).with_context(|| args.file.display().to_string())?;
+    let pipeline = crate::pipelines::parse(&text)
+        .map_err(|why| anyhow::anyhow!("{}: {why}", args.file.display()))?;
+    // What is held is the Pipeline as it is checked and written back, not the file's own spelling.
+    write_pipeline(&args.target, Some(crate::pipelines::body(&pipeline))).await?;
+    writeln!(
+        out,
+        "{} set in {}",
+        args.target.name,
+        pipeline_scope(&args.target)
+    )?;
+    Ok(())
+}
+
+/// Make the layer hold no Pipeline of a name.
+///
+/// # Errors
+/// When the store fails.
+pub async fn clear_pipeline(target: PipelineTarget, out: &mut (dyn Write + Send)) -> Result<()> {
+    write_pipeline(&target, None).await?;
+    let (name, scope) = (&target.name, pipeline_scope(&target));
+    writeln!(out, "{name} cleared in {scope}")?;
+    Ok(())
+}
+
+async fn write_pipeline(target: &PipelineTarget, body: Option<String>) -> Result<()> {
+    let (db, postgres) = (target.db.clone(), target.postgres.clone());
+    let (scope, name) = (pipeline_scope(target), target.name.clone());
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        let store = engine::open(db.as_deref(), postgres.as_deref())?;
+        Ok(store.set_pipeline(&scope, &name, body.as_deref())?)
     })
     .await?
 }

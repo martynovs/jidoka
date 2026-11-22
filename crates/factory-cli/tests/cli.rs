@@ -386,3 +386,101 @@ async fn what_cannot_be_set_for_a_role_is_refused_and_nothing_is_written() {
     );
     drop(std::fs::remove_dir_all(dir));
 }
+
+#[tokio::test]
+async fn a_pipeline_a_layer_holds_is_set_checked_and_cleared_from_the_command_line() {
+    use jidoka_factory_store::{GLOBAL, project_scope};
+
+    let dir = dir("pipelines");
+    let db = dir.join("factory.db").display().to_string();
+    let file = dir.join("docs.json");
+    std::fs::write(
+        &file,
+        r#"{"steps": [{"name": "write", "role": "writer", "routes": {"written": null}}]}"#,
+    )
+    .unwrap();
+    let file = file.display().to_string();
+    let held = |scope: &str| {
+        Sqlite::open(&dir.join("factory.db"))
+            .unwrap()
+            .pipeline(scope, "docs")
+            .unwrap()
+    };
+
+    let (done, said) = factory(&[
+        "set-pipeline",
+        "--db",
+        &db,
+        "--name",
+        "docs",
+        "--file",
+        &file,
+    ])
+    .await;
+    done.unwrap();
+    assert_eq!(said.trim(), "docs set in global");
+    assert!(held(GLOBAL).unwrap().contains("\"writer\""));
+    let (done, said) = factory(&[
+        "set-pipeline",
+        "--db",
+        &db,
+        "--name",
+        "docs",
+        "--project",
+        "widgets",
+        "--file",
+        &file,
+    ])
+    .await;
+    done.unwrap();
+    assert_eq!(said.trim(), "docs set in project/widgets");
+    assert!(held(&project_scope("widgets")).is_some());
+    let (done, said) = factory(&[
+        "clear-pipeline",
+        "--db",
+        &db,
+        "--name",
+        "docs",
+        "--project",
+        "widgets",
+    ])
+    .await;
+    done.unwrap();
+    assert_eq!(said.trim(), "docs cleared in project/widgets");
+    assert_eq!(held(&project_scope("widgets")), None);
+    assert!(held(GLOBAL).is_some(), "the other layer is as it was");
+
+    // What is not a Pipeline is refused with why, and nothing is written.
+    let bad = dir.join("bad.json");
+    std::fs::write(
+        &bad,
+        r#"{"steps": [{"name": "a", "role": "r", "routes": {"x": "nowhere"}}]}"#,
+    )
+    .unwrap();
+    let bad = bad.display().to_string();
+    let (refused, _) =
+        factory(&["set-pipeline", "--db", &db, "--name", "bad", "--file", &bad]).await;
+    assert!(refused.unwrap_err().to_string().contains("not a Pipeline"));
+    assert!(
+        factory(&[
+            "set-pipeline",
+            "--db",
+            &db,
+            "--name",
+            "x",
+            "--file",
+            "/nonexistent/p.json"
+        ])
+        .await
+        .0
+        .is_err()
+    );
+    assert_eq!(
+        Sqlite::open(&dir.join("factory.db"))
+            .unwrap()
+            .pipeline_names(GLOBAL)
+            .unwrap(),
+        ["docs"]
+    );
+    drop(std::fs::remove_dir_all(dir));
+}

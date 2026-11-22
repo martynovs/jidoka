@@ -274,6 +274,21 @@ impl Store for Unwell {
     ) -> Result<Option<jidoka_factory_store::RoleSetting>, jidoka_factory_store::Error> {
         Err(sick())
     }
+
+    fn set_pipeline(
+        &self,
+        _: &str,
+        _: &str,
+        _: Option<&str>,
+    ) -> Result<(), jidoka_factory_store::Error> {
+        Err(sick())
+    }
+    fn pipeline(&self, _: &str, _: &str) -> Result<Option<String>, jidoka_factory_store::Error> {
+        Err(sick())
+    }
+    fn pipeline_names(&self, _: &str) -> Result<Vec<String>, jidoka_factory_store::Error> {
+        Err(sick())
+    }
 }
 
 #[tokio::test]

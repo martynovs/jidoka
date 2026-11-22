@@ -6,8 +6,9 @@ use jidoka_domain::agent::AgentKind;
 use jidoka_domain::pipeline::State;
 use jidoka_factory_store::{Error, Store, WorkerId};
 
-use crate::drive::{from_json, pipeline_named};
+use crate::drive::{from_json, pipeline_of};
 use crate::layers::{Files, resolve};
+use crate::pipelines;
 use crate::poll::TRIAGE;
 
 /// What an Outpost needs to start the Agent of a Worker.
@@ -54,7 +55,7 @@ pub fn build<S: Store>(
         what = resolved.section,
     )];
     let outcomes = if key.role == TRIAGE {
-        vec!["dev".to_owned()]
+        pipelines::names(store, files, &key.issue)?
     } else {
         outcomes_of_step(store, &key.issue, &key.role)?
     };
@@ -72,8 +73,7 @@ fn outcomes_of_step<S: Store>(store: &S, issue: &str, role: &str) -> Result<Vec<
     let Some(row) = store.course(issue)? else {
         return Ok(Vec::new());
     };
-    let (Some(pipeline), Ok(course)) = (pipeline_named(&row.pipeline), from_json(&row.state))
-    else {
+    let (Some(pipeline), Ok(course)) = (pipeline_of(&row), from_json(&row.state)) else {
         return Ok(Vec::new());
     };
     let State::At(step) = course.state() else {

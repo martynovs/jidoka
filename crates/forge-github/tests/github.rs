@@ -194,7 +194,7 @@ fn an_answer_that_is_not_what_the_api_says_is_bad() {
     });
     assert!(matches!(
         Github::new(broken.url(), "secret").open_issues(&repo),
-        Err(Error::Bad(_))
+        Err(Error::Unreachable(_))
     ));
     let empty = Stub::start(|_, _| Reply {
         status: 204,

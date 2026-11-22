@@ -11,17 +11,74 @@ use crate::poll::TRIAGE;
 
 /// The files of a Project's repository, as the Factory can read them.
 pub trait Files: Send + Sync {
-    /// The text of the file at `path` of the Project's repository; `None` when there is none, or it cannot be read.
-    fn read(&self, project: &str, path: &str) -> Option<String>;
+    /// The text of the file at `path` of the Project's repository: `None` when there is no such file, an error when it could not be read at
+    /// all (the Forge did not answer), which is not the same thing.
+    ///
+    /// # Errors
+    /// Why the Forge could not be asked.
+    fn read(&self, project: &str, path: &str) -> Result<Option<String>, String>;
 }
 
 /// No repository can be read: the Factory knows none.
 pub struct NoFiles;
 
 impl Files for NoFiles {
-    fn read(&self, _: &str, _: &str) -> Option<String> {
-        None
+    fn read(&self, _: &str, _: &str) -> Result<Option<String>, String> {
+        Ok(None)
     }
+}
+
+/// The longest file of a repository that says anything: a longer one is read as no file, so that a repository cannot make the Factory chew on
+/// what it likes.
+pub const MAX_FILE: usize = 256 * 1024;
+
+/// Why the layers of a configuration could not be laid over each other.
+#[derive(Debug)]
+pub enum LayerError {
+    /// The store failed.
+    Store(Error),
+    /// A file of a repository could not be read, as opposed to there being none: what it says is not known, and a layer below must not
+    /// answer in its place.
+    Files(String),
+}
+
+impl std::fmt::Display for LayerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Store(error) => write!(f, "{error}"),
+            Self::Files(why) => write!(f, "a file of the repository could not be read: {why}"),
+        }
+    }
+}
+
+impl From<Error> for LayerError {
+    fn from(error: Error) -> Self {
+        Self::Store(error)
+    }
+}
+
+impl From<LayerError> for Error {
+    fn from(error: LayerError) -> Self {
+        match error {
+            LayerError::Store(error) => error,
+            other @ LayerError::Files(_) => Self::Storage(other.to_string()),
+        }
+    }
+}
+
+/// A file of a Project's repository, the text of it that counts: nothing when there is none or it is too long.
+///
+/// # Errors
+/// [`LayerError::Files`] when it could not be read.
+pub fn read_file(
+    files: &dyn Files,
+    project: &str,
+    path: &str,
+) -> Result<Option<String>, LayerError> {
+    Ok(files
+        .read(project, path)
+        .map_err(LayerError::Files)?
+        .filter(|text| text.len() <= MAX_FILE))
 }
 
 /// Where a Project's repository says how its Roles are configured: an object by Role, each with an optional `section` and `kind`.
@@ -83,20 +140,19 @@ fn from_file(text: &str, role: &str) -> RoleSetting {
 /// The configuration of a Role on an issue: each setting from the highest layer that says it.
 ///
 /// # Errors
-/// [`Error`] when the store fails.
+/// [`LayerError`] when the store fails or a file of the repository could not be read.
 pub fn resolve<S: Store>(
     store: &S,
     files: &dyn Files,
     issue: &str,
     role: &str,
-) -> Result<Resolved, Error> {
+) -> Result<Resolved, LayerError> {
     let project = project_of(issue);
     let mut layers = Vec::new();
     if let Some(project) = project {
         layers.extend(store.role_setting(&project_scope(project), role)?);
         layers.push(
-            files
-                .read(project, ROLES_FILE)
+            read_file(files, project, ROLES_FILE)?
                 .map_or_else(RoleSetting::default, |text| from_file(&text, role)),
         );
     }

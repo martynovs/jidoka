@@ -454,19 +454,121 @@ fn the_repository_of_a_project_is_read_through_its_forge_and_what_cannot_be_read
     );
     let files = poller.projects();
     assert_eq!(
-        files.read("widgets", ".jidoka/roles.json").as_deref(),
-        Some("{}")
+        files.read("widgets", ".jidoka/roles.json"),
+        Ok(Some("{}".to_owned()))
     );
-    assert_eq!(files.read("widgets", "other.json"), None, "no such file");
+    assert_eq!(
+        files.read("widgets", "other.json"),
+        Ok(None),
+        "no such file"
+    );
     assert_eq!(
         files.read("gadgets", ".jidoka/roles.json"),
-        None,
+        Ok(None),
         "no such Project"
     );
+    // A Forge that refuses the token has answered: no file, said so in the log.
     stub.model().reject = true;
+    assert_eq!(files.read("widgets", ".jidoka/roles.json"), Ok(None));
+    // One that cannot be reached has not: what the file says is not known.
+    let down = json!([config(
+        &dir,
+        "forgejo",
+        "http://127.0.0.1:1",
+        "acme/widgets",
+        "widgets"
+    )])
+    .to_string();
+    let unreachable = Poller::new(
+        Arc::new(Sqlite::memory().unwrap()),
+        projects(&down).unwrap(),
+    );
+    let unknown = unreachable.projects().read("widgets", ".jidoka/roles.json");
+    assert_ne!(unknown.unwrap_err(), "");
+}
+
+#[test]
+fn a_file_the_forge_answers_with_what_cannot_be_decoded_is_no_file() {
+    use jidoka_factory_cli::layers::Files;
+
+    let dir = Dir::new("garbled");
+    let stub = Stub::start(|_, _| Reply {
+        status: 200,
+        body: json!({"encoding": "base64", "content": "!!not base64!!"}),
+    });
+    let list = json!([config(
+        &dir,
+        "forgejo",
+        stub.url(),
+        "acme/widgets",
+        "widgets"
+    )])
+    .to_string();
+    let poller = Poller::new(
+        Arc::new(Sqlite::memory().unwrap()),
+        projects(&list).unwrap(),
+    );
     assert_eq!(
-        files.read("widgets", ".jidoka/roles.json"),
-        None,
-        "a Forge that refuses is no file, and is logged"
+        poller.projects().read("widgets", ".jidoka/roles.json"),
+        Ok(None)
+    );
+}
+
+#[test]
+fn a_forge_that_fails_for_now_has_not_said_what_the_file_is() {
+    use jidoka_factory_cli::layers::Files;
+
+    let dir = Dir::new("failing");
+    for status in [429, 500, 502, 503] {
+        let stub = Stub::start(move |_, _| Reply {
+            status,
+            body: json!({"message": "try later"}),
+        });
+        let list = json!([config(
+            &dir,
+            "forgejo",
+            stub.url(),
+            "acme/widgets",
+            "widgets"
+        )])
+        .to_string();
+        let poller = Poller::new(
+            Arc::new(Sqlite::memory().unwrap()),
+            projects(&list).unwrap(),
+        );
+        let unknown = poller.projects().read("widgets", ".jidoka/roles.json");
+        assert!(
+            unknown.is_err(),
+            "HTTP {status} is not an answer about the file"
+        );
+    }
+}
+
+#[test]
+fn a_file_too_large_to_be_read_is_no_file_and_no_reason_to_wait() {
+    use jidoka_factory_cli::layers::Files;
+
+    let dir = Dir::new("huge");
+    // More than the 10 MiB a body may be: no wait will make it smaller.
+    let huge = "A".repeat(11 * 1024 * 1024);
+    let stub = Stub::start(move |_, _| Reply {
+        status: 200,
+        body: json!({"encoding": "base64", "content": huge}),
+    });
+    let list = json!([config(
+        &dir,
+        "forgejo",
+        stub.url(),
+        "acme/widgets",
+        "widgets"
+    )])
+    .to_string();
+    let poller = Poller::new(
+        Arc::new(Sqlite::memory().unwrap()),
+        projects(&list).unwrap(),
+    );
+    assert_eq!(
+        poller.projects().read("widgets", ".jidoka/roles.json"),
+        Ok(None)
     );
 }

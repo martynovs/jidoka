@@ -25,7 +25,7 @@ pub struct Issue {
 /// Why a call failed.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    /// The Forge cannot be reached.
+    /// The Forge cannot be reached, or is failing or overloaded for now.
     #[error("cannot reach the Forge: {0}")]
     Unreachable(String),
     /// The Forge refused the token, or the token may not do this.
@@ -78,12 +78,14 @@ pub trait Forge: Send + Sync {
     fn read_file(&self, repo: &Repo, path: &str) -> Result<Option<String>, Error>;
 }
 
-/// What an adapter does with an HTTP failure, the same on every Forge.
+/// What an adapter does with an HTTP failure, the same on every Forge. A Forge that is overloaded or failing (429, 5xx) has not answered: it
+/// is out of reach for now, as when it cannot be connected to.
 #[must_use]
 pub fn from_status(status: u16, what: &str) -> Error {
     match status {
         401 | 403 => Error::Denied(what.to_owned()),
         404 => Error::NotFound(what.to_owned()),
+        429 | 500..=599 => Error::Unreachable(format!("{what}: HTTP {status}")),
         other => Error::Bad(format!("{what}: HTTP {other}")),
     }
 }

@@ -198,10 +198,10 @@ fn the_brief_says_what_the_layers_say_of_the_role_and_the_worker_is_of_the_kind_
 
     struct Repo;
     impl Files for Repo {
-        fn read(&self, project: &str, path: &str) -> Option<String> {
-            (project == "widgets" && path == ROLES_FILE).then(|| {
+        fn read(&self, project: &str, path: &str) -> Result<Option<String>, String> {
+            Ok((project == "widgets" && path == ROLES_FILE).then(|| {
                 r#"{"triage": {"section": "The repository's words.", "kind": "codex"}}"#.to_owned()
-            })
+            }))
         }
     }
     let store = store();
@@ -235,4 +235,22 @@ fn the_brief_says_what_the_layers_say_of_the_role_and_the_worker_is_of_the_kind_
         AgentKind::Codex,
         "the kind is still the repository's"
     );
+}
+
+#[test]
+fn triage_is_told_every_pipeline_the_layers_give_the_project() {
+    let store = store();
+    store
+        .set_pipeline(
+            &jidoka_factory_store::project_scope("widgets"),
+            "docs",
+            Some(
+                r#"{"steps": [{"name": "write", "role": "writer", "routes": {"written": null}}]}"#,
+            ),
+        )
+        .unwrap();
+    let brief = build(&*store, &NoFiles, &WorkerId("triage-widgets-12".into()))
+        .unwrap()
+        .unwrap();
+    assert!(brief.text.contains("`dev`, `docs`"), "{}", brief.text);
 }

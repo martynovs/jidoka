@@ -92,9 +92,12 @@ impl Pipeline {
         Ok(pipeline)
     }
 
-    /// Every Step can be reached from the first, and some route of those reached leads to the end.
+    /// Every Step can be reached from the first, some route of those reached leads to the end, and the end can be reached from every Step.
+    /// The checks go by an index of the Steps, so that a long Pipeline costs no more than its length.
     fn check_reach(&self) -> Result<(), Invalid> {
-        let mut reached = BTreeSet::from([self.first.name.clone()]);
+        let index: BTreeMap<&StepName, &Step> =
+            self.steps().map(|step| (&step.name, step)).collect();
+        let mut reached = BTreeSet::from([&self.first.name]);
         let mut ending = false;
         let mut frontier = vec![&self.first];
         while let Some(step) = frontier.pop() {
@@ -102,8 +105,8 @@ impl Pipeline {
                 match next {
                     Next::End => ending = true,
                     Next::Step(target) => {
-                        if let Some(found) = self.step(target)
-                            && reached.insert(target.clone())
+                        if let Some(found) = index.get(target)
+                            && reached.insert(target)
                         {
                             frontier.push(found);
                         }
@@ -117,34 +120,31 @@ impl Pipeline {
         if let Some(step) = self.steps().find(|step| !reached.contains(&step.name)) {
             return Err(Invalid::Unreachable(step.name.clone()));
         }
-        match self.steps().find(|step| !self.can_end(step)) {
+        // The Steps from which the end can be reached: those with a route to it, and, going back along the routes, those that lead to them.
+        let mut leads_to: BTreeMap<&StepName, Vec<&StepName>> = BTreeMap::new();
+        let mut frontier: Vec<&StepName> = Vec::new();
+        for step in self.steps() {
+            for next in step.routes.values() {
+                match next {
+                    Next::End => frontier.push(&step.name),
+                    Next::Step(target) => leads_to.entry(target).or_default().push(&step.name),
+                }
+            }
+        }
+        let mut can_end = BTreeSet::new();
+        while let Some(name) = frontier.pop() {
+            if can_end.insert(name) {
+                frontier.extend(leads_to.get(name).into_iter().flatten());
+            }
+        }
+        match self.steps().find(|step| !can_end.contains(&step.name)) {
             Some(step) => Err(Invalid::NoWayOut(step.name.clone())),
             None => Ok(()),
         }
     }
 
-    /// Some chain of routes from the Step leads to the end.
-    fn can_end(&self, from: &Step) -> bool {
-        let mut seen = BTreeSet::from([from.name.clone()]);
-        let mut frontier = vec![from];
-        while let Some(step) = frontier.pop() {
-            for next in step.routes.values() {
-                match next {
-                    Next::End => return true,
-                    Next::Step(target) => {
-                        if let Some(found) = self.step(target)
-                            && seen.insert(target.clone())
-                        {
-                            frontier.push(found);
-                        }
-                    }
-                }
-            }
-        }
-        false
-    }
-
-    fn steps(&self) -> impl Iterator<Item = &Step> {
+    /// The Steps of the Pipeline, the first first.
+    pub fn steps(&self) -> impl Iterator<Item = &Step> {
         std::iter::once(&self.first).chain(&self.others)
     }
 
@@ -365,15 +365,4 @@ fn check(step: &Step, names: &BTreeSet<StepName>) -> Result<(), Invalid> {
         }
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_course_that_has_not_moved_has_no_visits() {
-        let course = Course::begin(&dev());
-        assert_eq!(course.visits(), []);
-    }
 }
