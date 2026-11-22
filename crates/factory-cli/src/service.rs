@@ -207,7 +207,11 @@ impl<S: Store + 'static> Api for Service<S> {
         let worker = WorkerId(request.id);
         let files = Arc::clone(&self.files);
         let built = self
-            .call(move |store| brief::build(store, &*files, &worker))
+            .call(move |store| match store.worker_standing(&worker)? {
+                // Only the Worker now current for its Role on the issue is told what to do: one that was superseded has no work left.
+                Some((_, true)) => brief::build(store, &*files, &worker),
+                _ => Ok(None),
+            })
             .await
             .map_err(|message| internal(&message))?;
         built

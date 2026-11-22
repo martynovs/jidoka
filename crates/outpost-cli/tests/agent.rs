@@ -68,3 +68,34 @@ fn every_kind_the_outpost_advertises_has_a_command_line() {
         assert!(command(kind, &launch()).is_ok(), "{kind:?}");
     }
 }
+
+#[test]
+fn a_configuration_that_defines_the_jidoka_server_is_found_and_others_are_not() {
+    use jidoka_outpost_cli::agent::{codex_config_files, defines_jidoka};
+
+    let dir = std::env::temp_dir().join(format!("jidoka-codex-config-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let write = |name: &str, text: &str| {
+        let file = dir.join(name);
+        std::fs::write(&file, text).unwrap();
+        file
+    };
+    let other = write("other.toml", "[mcp_servers.repo]\ncommand = \"x\"\n");
+    let jidoka = write("jidoka.toml", "[mcp_servers.jidoka]\nenabled = false\n");
+    let broken = write("broken.toml", "this is [not toml");
+    let none = dir.join("absent.toml");
+    let files = [other, broken, none, jidoka.clone()];
+    assert_eq!(defines_jidoka(&files), Some(jidoka.as_path()));
+    assert_eq!(defines_jidoka(&files[..3]), None);
+    assert_eq!(defines_jidoka(&[]), None);
+
+    let cwd = dir.join("work").join("w1");
+    let layers = codex_config_files(&cwd);
+    assert!(layers.contains(&cwd.join(".codex").join("config.toml")));
+    assert!(
+        layers.contains(&dir.join(".codex").join("config.toml")),
+        "a directory above is a project's too"
+    );
+    assert!(layers.contains(&std::path::PathBuf::from("/etc/codex/config.toml")));
+    drop(std::fs::remove_dir_all(dir));
+}

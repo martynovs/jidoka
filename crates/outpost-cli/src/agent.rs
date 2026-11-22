@@ -4,7 +4,7 @@
 //! The Factory knows every kind of Agent; the Outpost advertises only the kinds it can start here.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use jidoka_domain::agent::AgentKind;
 
@@ -83,4 +83,43 @@ pub fn command(
         }
         AgentKind::Pi => Err(Unsupported(kind)),
     }
+}
+
+/// The files whose `mcp_servers` Codex merges with the `-c` settings of a run started in `cwd`: the `.codex/config.toml` of the directory and
+/// of each directory above it (a trusted project's), the user's (`CODEX_HOME`, else `~/.codex`) and the system's.
+#[must_use]
+pub fn codex_config_files(cwd: &Path) -> Vec<PathBuf> {
+    let mut files: Vec<PathBuf> = cwd
+        .ancestors()
+        .map(|dir| dir.join(".codex").join("config.toml"))
+        .collect();
+    let user = std::env::var_os("CODEX_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".codex")));
+    files.extend(user.map(|dir| dir.join("config.toml")));
+    files.push(PathBuf::from("/etc/codex/config.toml"));
+    files
+}
+
+/// The first of `files` that defines the `jidoka` MCP server. Codex merges the tables of a server of one name key by key, so the Agent of a
+/// run that sets `jidoka` itself would get a repository's `command`, `enabled = false` or bearer variable as well: such a run is not started.
+/// A file that is not there, cannot be read or is not TOML defines nothing: Codex would not load it either.
+#[must_use]
+pub fn defines_jidoka(files: &[PathBuf]) -> Option<&Path> {
+    files
+        .iter()
+        .find(|file| {
+            std::fs::read_to_string(file)
+                .ok()
+                .and_then(|text| text.parse::<toml::Table>().ok())
+                .and_then(|table| {
+                    table
+                        .get("mcp_servers")?
+                        .as_table()?
+                        .get("jidoka")
+                        .map(|_| ())
+                })
+                .is_some()
+        })
+        .map(PathBuf::as_path)
 }

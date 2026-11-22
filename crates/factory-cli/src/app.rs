@@ -172,10 +172,10 @@ async fn serve(
     let poller = match &args.projects {
         Some(file) => {
             let text = std::fs::read_to_string(file).with_context(|| file.display().to_string())?;
-            Some(Arc::new(poll::Poller::new(
-                Arc::clone(&store),
-                poll::projects(&text)?,
-            )))
+            Some(Arc::new(
+                poll::Poller::new(Arc::clone(&store), poll::projects(&text)?)
+                    .with_outposts(registered.iter().map(ToString::to_string).collect()),
+            ))
         }
         None => None,
     };

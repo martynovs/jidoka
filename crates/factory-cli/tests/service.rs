@@ -721,7 +721,8 @@ async fn an_outpost_says_which_kinds_of_agent_it_runs_and_only_kinds_are_taken()
 }
 
 #[tokio::test]
-async fn the_brief_of_a_worker_is_built_on_request_and_a_stranger_has_none() {
+async fn the_brief_of_the_current_worker_is_built_on_request_and_a_stranger_or_a_replaced_worker_has_none()
+ {
     let (store, service) = service();
     store
         .adopt_issue(
@@ -753,4 +754,31 @@ async fn the_brief_of_a_worker_is_built_on_request_and_a_stranger_has_none() {
         stranger,
         Error::Refused(read_brief::Refusal::Status404)
     ));
+    // A Worker that another has replaced is told nothing.
+    store
+        .supersede(
+            &jidoka_factory_store::Key {
+                issue: "p#1".to_owned(),
+                role: "triage".to_owned(),
+            },
+            worker("triage-p-1-again"),
+            2,
+        )
+        .unwrap();
+    let replaced = service
+        .read_brief(read_brief::Request {
+            id: "triage-p-1".to_owned(),
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        replaced,
+        Error::Refused(read_brief::Refusal::Status404)
+    ));
+    service
+        .read_brief(read_brief::Request {
+            id: "triage-p-1-again".to_owned(),
+        })
+        .await
+        .unwrap();
 }

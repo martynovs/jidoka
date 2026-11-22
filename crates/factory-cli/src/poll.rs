@@ -14,7 +14,7 @@ use jidoka_forge_gitlab::Gitlab;
 use serde::Deserialize;
 
 use crate::clock;
-use crate::layers::Files;
+use crate::layers::{Files, resolve};
 
 /// The Role whose Job chooses the Pipeline of an issue the Factory has no record of.
 pub const TRIAGE: &str = "triage";
@@ -122,6 +122,7 @@ pub struct Trouble {
 pub struct Poller<S> {
     store: Arc<S>,
     projects: Arc<Projects>,
+    outposts: Vec<String>,
 }
 
 impl<S: Store> Poller<S> {
@@ -131,7 +132,47 @@ impl<S: Store> Poller<S> {
         Self {
             store,
             projects: Arc::new(Projects(projects)),
+            outposts: Vec::new(),
         }
+    }
+
+    /// The poller, registering an issue only when one of `outposts` says it can run the kind of Agent of the Triage Role of its Project: one
+    /// that cannot would be sent a Worker it must refuse. With no Outpost named, every issue is registered.
+    #[must_use]
+    pub fn with_outposts(mut self, outposts: Vec<String>) -> Self {
+        self.outposts = outposts;
+        self
+    }
+
+    /// Whether the issue `id` is one to register: the Factory has no record of it, and an Outpost could run its Triage Worker. `runs` keeps the
+    /// answer of the second for the Project, which the layers decide and not the issue, so that it is asked once.
+    fn to_register(&self, id: &str, runs: &mut Option<Result<(), String>>) -> Result<bool, String> {
+        if self.store.issue(id).map_err(|e| e.to_string())?.is_some() {
+            return Ok(false);
+        }
+        if !self.outposts.is_empty() {
+            runs.get_or_insert_with(|| self.triage_runs(id)).clone()?;
+        }
+        Ok(true)
+    }
+
+    /// Whether an Outpost says it can run the kind of Agent of the Triage Role of the Project of the issue `id`, and why not if none does.
+    fn triage_runs(&self, id: &str) -> Result<(), String> {
+        let kind = resolve(&*self.store, &*self.projects, id, TRIAGE)
+            .map_err(|e| e.to_string())?
+            .kind
+            .name();
+        let mut runnable = false;
+        for outpost in &self.outposts {
+            let said = self.store.kinds(outpost).map_err(|e| e.to_string())?;
+            runnable |= said.iter().any(|said| said == kind);
+        }
+        if runnable {
+            return Ok(());
+        }
+        Err(format!(
+            "no Outpost says it can run {kind}, the kind of Agent of the {TRIAGE} Role: the issue is registered when one does"
+        ))
     }
 
     /// Read each Project's open issues and register those the Factory has no record of. Blocking: the ports are.
@@ -148,7 +189,21 @@ impl<S: Store> Poller<S> {
                     continue;
                 }
             };
+            // What the layers say of the Triage Role is the Project's, so it is asked once, for the first issue the Factory has no record of.
+            let mut runs: Option<Result<(), String>> = None;
             for issue in issues {
+                let id = format!("{}#{}", project.id, issue.number);
+                match self.to_register(&id, &mut runs) {
+                    Ok(true) => {}
+                    Ok(false) => continue,
+                    Err(why) => {
+                        troubles.push(Trouble {
+                            project: project.id.clone(),
+                            what: format!("issue {}: {why}", issue.number),
+                        });
+                        continue;
+                    }
+                }
                 let first = Issue {
                     project: project.id.clone(),
                     number: issue.number,

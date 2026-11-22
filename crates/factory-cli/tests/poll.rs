@@ -572,3 +572,88 @@ fn a_file_too_large_to_be_read_is_no_file_and_no_reason_to_wait() {
         Ok(None)
     );
 }
+
+#[test]
+fn an_issue_is_registered_once_an_outpost_says_it_can_run_the_kind_of_triage() {
+    use jidoka_factory_store::{RoleSetting, project_scope};
+
+    let dir = Dir::new("gated");
+    let stub = Stub::start(|model, request| {
+        match request
+            .path
+            .strip_prefix("/api/v1/repos/acme/widgets/contents/")
+        {
+            Some(path) => jidoka_forge_conformance::file_reply(model, path),
+            None => forgejo(model, request),
+        }
+    });
+    stub.model().add(issue("first", true));
+    let store = Arc::new(Sqlite::memory().unwrap());
+    let list = json!([config(
+        &dir,
+        "forgejo",
+        stub.url(),
+        "acme/widgets",
+        "widgets"
+    )])
+    .to_string();
+    let poller = Poller::new(Arc::clone(&store), projects(&list).unwrap())
+        .with_outposts(vec!["o1".to_owned()]);
+
+    // An Outpost that has said nothing is not up yet.
+    let (registered, troubles) = poller.poll();
+    assert_eq!(registered.len(), 0);
+    assert_eq!(troubles.len(), 1);
+    assert!(troubles[0].what.contains("claude-code"), "{troubles:?}");
+    assert_eq!(store.commands_after(0, 10).unwrap().len(), 0);
+
+    // One that runs only Codex does not run Triage's Claude Code, which is what the Project's layers say until they say otherwise.
+    store.set_kinds("o1", &["codex".to_owned()]).unwrap();
+    assert_eq!(poller.poll().0.len(), 0);
+    store
+        .set_role_setting(
+            &project_scope("widgets"),
+            "triage",
+            &RoleSetting {
+                section: None,
+                kind: Some("codex".to_owned()),
+            },
+        )
+        .unwrap();
+    let (registered, troubles) = poller.poll();
+    assert_eq!((registered.len(), troubles.len()), (1, 0));
+    assert_eq!(store.commands_after(0, 10).unwrap().len(), 1);
+}
+
+#[test]
+fn an_issue_waits_when_what_the_layers_say_of_triage_cannot_be_read() {
+    let dir = Dir::new("unreadable");
+    let stub = Stub::start(|model, request| {
+        if request.path.contains("/contents/") {
+            return Reply {
+                status: 503,
+                body: json!({}),
+            };
+        }
+        forgejo(model, request)
+    });
+    stub.model().add(issue("first", true));
+    let store = Arc::new(Sqlite::memory().unwrap());
+    let list = json!([config(
+        &dir,
+        "forgejo",
+        stub.url(),
+        "acme/widgets",
+        "widgets"
+    )])
+    .to_string();
+    store.set_kinds("o1", &["claude-code".to_owned()]).unwrap();
+    let poller = Poller::new(Arc::clone(&store), projects(&list).unwrap())
+        .with_outposts(vec!["o1".to_owned()]);
+    let (registered, troubles) = poller.poll();
+    assert_eq!(registered.len(), 0);
+    assert!(
+        troubles[0].what.contains("could not be read"),
+        "{troubles:?}"
+    );
+}

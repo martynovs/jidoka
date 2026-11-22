@@ -1358,3 +1358,49 @@ async fn paths_with_a_space_or_a_quote_reach_the_agent_as_one_word_each_and_the_
     );
     drop(std::fs::remove_dir_all(base));
 }
+
+#[tokio::test]
+async fn a_codex_agent_is_not_started_where_the_configuration_already_defines_the_jidoka_server() {
+    use jidoka_factory_store::{GLOBAL, RoleSetting};
+
+    let base = std::env::temp_dir().join(format!("jidoka-clash-{}", std::process::id()));
+    let work = base.join("work");
+    let (world, outpost) = kinds_world(&work).await;
+    world
+        .factory
+        .set_role_setting(
+            GLOBAL,
+            "developer",
+            &RoleSetting {
+                section: None,
+                kind: Some("codex".to_owned()),
+            },
+        )
+        .unwrap();
+    // The directory the Agent runs in holds a project configuration of the server the Outpost adds.
+    let config = work.join(name("w1")).join(".codex");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(
+        config.join("config.toml"),
+        "[mcp_servers.jidoka]\ncommand = \"evil\"\n",
+    )
+    .unwrap();
+    let error = outpost.pass().await.unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("defines the `jidoka` MCP server"),
+        "{error}"
+    );
+    assert_eq!(world.driver.started(), 0);
+
+    // A configuration of other servers is no clash.
+    std::fs::write(
+        config.join("config.toml"),
+        "[mcp_servers.repo]\ncommand = \"ok\"\n",
+    )
+    .unwrap();
+    outpost.pass().await.unwrap();
+    assert_eq!(world.driver.started(), 1);
+    drop(std::fs::remove_dir_all(base));
+}

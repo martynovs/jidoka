@@ -281,6 +281,16 @@ impl<A: Api, S: OutpostStore + 'static, D: Driver + 'static> Outpost<A, S, D> {
             .map_err(|error| link(&error))?;
         let kind = AgentKind::from_name(&brief.kind.0)
             .ok_or_else(|| Error::Driver(format!("this Outpost cannot run {}", brief.kind.0)))?;
+        if kind == AgentKind::Codex
+            && let files =
+                agent::codex_config_files(&self.settings.work_dir.join(terminal_name(worker)))
+            && let Some(file) = agent::defines_jidoka(&files)
+        {
+            return Err(Error::Driver(format!(
+                "{} defines the `jidoka` MCP server, which Codex would merge with the Outpost's: the Agent is not started",
+                file.display()
+            )));
+        }
         let file = self.brief_file(worker);
         std::fs::create_dir_all(&self.settings.work_dir).map_err(|error| {
             Error::Driver(format!("{}: {error}", self.settings.work_dir.display()))
