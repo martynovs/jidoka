@@ -1,0 +1,15 @@
+[package]
+name = "jidoka-testkit"
+description = "Fakes for the ports, for tests."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[package.metadata.jidoka]
+layer = "tooling"
+
+[dependencies]
+jidoka-outpost-driver = { path = "../outpost-driver" }
+
+[lints]
+workspace = true

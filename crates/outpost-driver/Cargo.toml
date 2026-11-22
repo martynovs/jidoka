@@ -1,0 +1,19 @@
+[package]
+name = "jidoka-outpost-driver"
+description = "The terminal-driver port: how an Outpost runs and watches an Agent in a terminal."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[package.metadata.jidoka]
+layer = "services"
+
+[dependencies]
+serde_json = "1"
+thiserror = "2"
+
+[dev-dependencies]
+jidoka-testkit = { path = "../testkit" }
+
+[lints]
+workspace = true

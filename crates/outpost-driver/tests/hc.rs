@@ -1,0 +1,104 @@
+//! The `hc` adapter against a real `hc` server: it starts and ends real terminals, so it runs only when asked
+//! (`just itest`).
+
+use jidoka_outpost_driver::Driver;
+use jidoka_outpost_driver::hc::Hc;
+use jidoka_testkit::driver_conformance;
+
+fn owner() -> String {
+    format!("test-{}", std::process::id())
+}
+
+#[test]
+#[ignore = "needs an hc server on this machine, and starts terminals in it"]
+fn hc_conforms_to_the_port() {
+    let hc = |args: &[&str]| {
+        std::process::Command::new("hc")
+            .args(args)
+            .output()
+            .unwrap();
+    };
+    driver_conformance(
+        || Hc::new("hc", &owner()),
+        &["cat"],
+        // The screen of a real terminal lags what was sent: read it until the text is there, with no sleeping.
+        |driver, terminal, text| {
+            for _ in 0..500 {
+                if driver
+                    .read(terminal, 50)
+                    .is_ok_and(|screen| screen.contains(text))
+                {
+                    break;
+                }
+            }
+        },
+        |_, terminal| hc(&["kill", &terminal.0]),
+    );
+}
+
+#[test]
+#[ignore = "needs an hc server on this machine, and starts terminals in it"]
+fn hc_observes_a_program_that_ends() {
+    use jidoka_outpost_driver::{Change, Exit, Open};
+    use std::collections::BTreeMap;
+
+    let hc = Hc::new("hc", &format!("{}-exit", owner()));
+    let terminal = hc
+        .open(&Open {
+            name: format!("jidoka-test-exit-{}", std::process::id()),
+            argv: vec!["sh".into(), "-c".into(), "exit 3".into()],
+            cwd: std::env::temp_dir(),
+            env: BTreeMap::from([("JIDOKA_WORKER".to_owned(), "w1".to_owned())]),
+            labels: BTreeMap::new(),
+        })
+        .unwrap();
+    // `hc wait` blocks until the program has stopped, so the test never sleeps.
+    let waited = std::process::Command::new("hc")
+        .args(["wait", &terminal.0])
+        .output()
+        .unwrap();
+    assert!(waited.status.success(), "{waited:?}");
+    let seen = hc.observe(0).unwrap();
+    hc.close(&terminal).unwrap();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].change, Change::Exited(Exit::Code(3)));
+}
+
+#[test]
+#[ignore = "needs an hc server on this machine, and starts terminals in it"]
+fn hc_observes_what_a_program_says_about_itself() {
+    use jidoka_outpost_driver::{Change, Open};
+    use std::collections::BTreeMap;
+
+    let hc = Hc::new("hc", &format!("{}-status", owner()));
+    let terminal = hc
+        .open(&Open {
+            name: format!("jidoka-test-status-{}", std::process::id()),
+            // OSC 7501: the program says it is blocked on a question ("hi", base64).
+            argv: vec![
+                "sh".into(),
+                "-c".into(),
+                r"printf '\033]7501;state=blocked:kind=question:app=probe:msg=aGk=\033\\'; sleep 30".into(),
+            ],
+            cwd: std::env::temp_dir(),
+            env: BTreeMap::new(),
+            labels: BTreeMap::new(),
+        })
+        .unwrap();
+    // The status is on the terminal a moment after it is printed: ask until it is there, with no sleeping.
+    let mut seen = Vec::new();
+    for _ in 0..2000 {
+        seen = hc.observe(0).unwrap();
+        if !seen.is_empty() {
+            break;
+        }
+    }
+    hc.close(&terminal).unwrap();
+    assert_eq!(
+        seen.first().map(|observation| observation.change.clone()),
+        Some(Change::Status {
+            state: "blocked".to_owned(),
+            message: "hi".to_owned()
+        })
+    );
+}

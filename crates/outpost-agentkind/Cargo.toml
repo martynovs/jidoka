@@ -1,0 +1,12 @@
+[package]
+name = "jidoka-outpost-agentkind"
+description = "How each kind of Agent (Claude Code, Codex, Pi) is started, resumed and pointed at the Outpost's MCP endpoint."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[package.metadata.jidoka]
+layer = "services"
+
+[lints]
+workspace = true
