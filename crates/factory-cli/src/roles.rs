@@ -5,7 +5,7 @@ use std::io::Write;
 use std::path::PathBuf;
 
 use anyhow::{Context as _, Result, bail};
-use clap::{Args, Subcommand};
+use clap::Args;
 use jidoka_domain::agent::AgentKind;
 use jidoka_factory_store::{GLOBAL, RoleSetting, Store, project_scope};
 
@@ -43,35 +43,6 @@ pub struct SetRole {
     /// The kind of Agent its Workers are: `claude-code`, `codex` or `pi`.
     #[arg(long)]
     pub kind: Option<String>,
-}
-
-/// What a person says to the Factory's database: the configuration of Roles and Pipelines, and the decision on an optional Step.
-#[derive(Debug, Subcommand)]
-pub enum Configure {
-    /// Say what the global default or a Project's override is for a Role: the section of its Brief and the kind of its Agent.
-    SetRole(SetRole),
-    /// Make the global default or a Project's override say nothing of a Role.
-    ClearRole(RoleTarget),
-    /// Make the global default or a Project's override hold a Pipeline of a name, from a file.
-    SetPipeline(SetPipeline),
-    /// Make the global default or a Project's override hold no Pipeline of a name.
-    ClearPipeline(PipelineTarget),
-    /// Decide the optional Step that the Course of an issue waits at: run it, or go past it.
-    Decide(Decide),
-}
-
-/// Say it.
-///
-/// # Errors
-/// What the command refuses, or the store.
-pub async fn configure(command: Configure, out: &mut (dyn Write + Send)) -> Result<()> {
-    match command {
-        Configure::SetRole(args) => set(args, out).await,
-        Configure::ClearRole(target) => clear(target, out).await,
-        Configure::SetPipeline(args) => set_pipeline(args, out).await,
-        Configure::ClearPipeline(target) => clear_pipeline(target, out).await,
-        Configure::Decide(args) => decide(args, out).await,
-    }
 }
 
 fn scope_of(target: &RoleTarget) -> String {
@@ -213,49 +184,4 @@ async fn write_pipeline(target: &PipelineTarget, body: Option<String>) -> Result
         Ok(store.set_pipeline(&scope, &name, body.as_deref())?)
     })
     .await?
-}
-
-/// A decision on the optional Step that the Course of an issue waits at.
-#[derive(Debug, Args)]
-pub struct Decide {
-    /// The Factory's database, a SQLite file; or name `--postgres`.
-    #[arg(long)]
-    pub db: Option<PathBuf>,
-    /// A Postgres database to use instead, by URL.
-    #[arg(long)]
-    pub postgres: Option<String>,
-    /// The Factory's id of the issue, such as `widgets#12`.
-    #[arg(long)]
-    pub issue: String,
-    /// Run the Step.
-    #[arg(long, conflicts_with = "skip", required_unless_present = "skip")]
-    pub run: bool,
-    /// Go past the Step: it is not run.
-    #[arg(long)]
-    pub skip: bool,
-}
-
-/// Decide the optional Step the Course of an issue waits at: it runs, and its Worker is placed, or it does not.
-///
-/// # Errors
-/// When the issue has no Course, its Course waits for no decision, or the store fails.
-pub async fn decide(args: Decide, out: &mut (dyn Write + Send)) -> Result<()> {
-    let (db, postgres) = (args.db.clone(), args.postgres.clone());
-    let (issue, run) = (args.issue.clone(), args.run);
-    tokio::task::spawn_blocking(move || -> Result<()> {
-        let store = engine::open(db.as_deref(), postgres.as_deref())?;
-        crate::drive::decide(&store, &issue, run).map_err(anyhow::Error::msg)
-    })
-    .await??;
-    writeln!(
-        out,
-        "{} {}",
-        args.issue,
-        if args.run {
-            "runs the Step"
-        } else {
-            "goes past the Step"
-        }
-    )?;
-    Ok(())
 }

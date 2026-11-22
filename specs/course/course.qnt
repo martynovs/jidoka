@@ -2,7 +2,8 @@
 // merge) as the Factory drives it: only an explicit done of the current Worker of the Role of the Step the Course stands at moves it,
 // along the route of its outcome, and the Worker of the next Step is made the current one of its Role (docs/work.md, ADR 0004).
 // An Agent may say done at any time, with any outcome, from any Worker it ever was: what does not move the Course changes nothing.
-// Triage's Worker stays the current Worker of its Role, and its late done moves nothing either.
+// Triage's Worker stays the current Worker of its Role until the Course is complete, which closes the Workers of the issue, and its late done
+// moves nothing either.
 module course {
   // How many visits of Steps a trace may make: a bound on the exploration, not a rule of the Factory.
   pure val MAX = 6
@@ -67,7 +68,8 @@ module course {
         badMove: st.badMove or role != st.at or w != cur(st, role),
         backs: st.backs + (if (st.at == 2 and outcome == 3) 1 else 0),
       }
-      if (target == END) moved else withCur(moved, target, st.visits + 1)
+      // The end of the Course closes the current Worker of every Role.
+      if (target == END) { ...moved, c0: -1, c1: -1, c2: -1, c3: -1 } else withCur(moved, target, st.visits + 1)
     } else {
       st
     }
@@ -112,6 +114,9 @@ module course {
 
   // The Step a Course stands at has its Worker, the current one of its Role, numbered by the visit under way.
   val AtHasItsWorker = s.at == END or cur(s, s.at) == s.visits
+
+  // A completed Course has no current Worker.
+  val CompletedHasNoWorker = s.at != END or 0.to(3).forall(r => cur(s, r) == -1)
 
   // No Role has a current Worker from a visit that has not been made.
   val NoWorkerFromTheFuture = 0.to(3).forall(r => cur(s, r) <= s.visits)

@@ -4,5 +4,5 @@ model = "course.qnt"
 module = "course"
 init = "init"
 step = "step"
-invariants = ["OnlyTheRightWorkerMoves", "AtHasItsWorker", "NoWorkerFromTheFuture"]
+invariants = ["OnlyTheRightWorkerMoves", "AtHasItsWorker", "NoWorkerFromTheFuture", "CompletedHasNoWorker"]
 size = "small"

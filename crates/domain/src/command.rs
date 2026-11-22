@@ -159,6 +159,24 @@ impl Factory {
         Ok(self.record(worker))
     }
 
+    /// Close the Worker that is current, with no replacement: it is superseded and its unclaimed Commands are voided, so that the Outpost stops
+    /// its Agent. Nothing is current afterwards, until a Worker that never was is placed.
+    ///
+    /// # Errors
+    /// [`Refusal::NoCurrent`] when no Worker is current.
+    pub fn close(&mut self) -> Result<(), Refusal> {
+        let Some(old) = self.current.take() else {
+            return Err(Refusal::NoCurrent);
+        };
+        for record in self.commands.values_mut() {
+            if record.worker == old && record.status == Status::Offered {
+                record.status = Status::Voided;
+            }
+        }
+        self.superseded.insert(old);
+        Ok(())
+    }
+
     /// Answer a claim from the Factory's own record: granted while the Command's Worker is current and the Command is not voided.
     /// Asking again for a granted claim grants it again. `None` when there is no such Command.
     pub fn claim(&mut self, id: CommandId) -> Option<Claim> {

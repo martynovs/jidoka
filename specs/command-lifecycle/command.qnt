@@ -80,6 +80,22 @@ module command {
     },
   }
 
+  // The current Worker is closed with no replacement: it is superseded and its unclaimed Commands are voided, in one transaction.
+  action close: bool = all {
+    s.current != NONE,
+    val old = s.current
+    val voided = s.cmds.keys().filter(id => s.cmds.get(id).worker == old and s.cmds.get(id).status == Offered)
+    s' = {
+      ...s,
+      current: NONE,
+      superseded: s.superseded.union(Set(old)),
+      cmds: s.cmds
+        .keys()
+        .fold(s.cmds, (m, id) => if (voided.contains(id)) m.put(id, { worker: old, status: Voided }) else m),
+      everVoided: s.everVoided.union(voided),
+    },
+  }
+
   // The claim is granted from the Factory's own store: the Command is not voided and its Worker is the current one. In this model a voided
   // Command always belongs to a Worker that is no longer current, so the second test refuses it too and no invariant tells them apart;
   // voiding is what a refusal's reason is read from.
@@ -165,6 +181,7 @@ module command {
     place(w),
     nondet w = WORKERS.oneOf()
     supersede(w),
+    close,
     nondet id = s.asked.oneOf()
     answerClaim(id),
     read,

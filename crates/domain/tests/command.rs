@@ -179,3 +179,28 @@ fn a_stored_record_restores_to_the_same_machines() {
     );
     assert_eq!(restored, outpost);
 }
+
+#[test]
+fn closing_the_current_worker_supersedes_it_with_no_replacement_and_voids_its_unclaimed_commands() {
+    let mut factory = Factory::default();
+    assert_eq!(factory.close(), Err(Refusal::NoCurrent));
+    let first = factory.place(worker("w1")).unwrap();
+    factory.claim(first).unwrap();
+    let second = factory.supersede(worker("w2")).unwrap();
+    factory.close().unwrap();
+    assert_eq!(factory.current(), None);
+    assert_eq!(factory.superseded(), &set(&["w1", "w2"]));
+    assert_eq!(factory.commands()[&first].status, Status::Claimed);
+    assert_eq!(factory.commands()[&second].status, Status::Voided);
+    assert!(
+        !factory.claim(second).unwrap().granted,
+        "a closed Worker's Command is refused"
+    );
+    assert_eq!(factory.close(), Err(Refusal::NoCurrent));
+    assert_eq!(
+        factory.place(worker("w2")),
+        Err(Refusal::WasSuperseded),
+        "a Worker never comes back"
+    );
+    factory.place(worker("w3")).unwrap();
+}

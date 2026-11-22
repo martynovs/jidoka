@@ -244,13 +244,6 @@ impl Store for Unwell {
     ) -> Result<(), jidoka_factory_store::Error> {
         Err(sick())
     }
-    fn move_course(
-        &self,
-        _: &jidoka_factory_store::Advance,
-        _: i64,
-    ) -> Result<(), jidoka_factory_store::Error> {
-        Err(sick())
-    }
 
     fn set_kinds(&self, _: &str, _: &[String]) -> Result<(), jidoka_factory_store::Error> {
         Err(sick())

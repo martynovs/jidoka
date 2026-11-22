@@ -410,13 +410,6 @@ impl Store for Broken {
     ) -> Result<(), jidoka_factory_store::Error> {
         Err(storage())
     }
-    fn move_course(
-        &self,
-        _: &jidoka_factory_store::Advance,
-        _: i64,
-    ) -> Result<(), jidoka_factory_store::Error> {
-        Err(storage())
-    }
 
     fn set_kinds(&self, _: &str, _: &[String]) -> Result<(), jidoka_factory_store::Error> {
         Err(storage())
@@ -604,13 +597,6 @@ impl Store for Huge {
         _: &str,
         _: u64,
         _: Option<&jidoka_factory_store::Advance>,
-        _: i64,
-    ) -> Result<(), jidoka_factory_store::Error> {
-        Ok(())
-    }
-    fn move_course(
-        &self,
-        _: &jidoka_factory_store::Advance,
         _: i64,
     ) -> Result<(), jidoka_factory_store::Error> {
         Ok(())

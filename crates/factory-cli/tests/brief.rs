@@ -176,6 +176,7 @@ fn a_course_that_stands_nowhere_a_done_could_move_it_says_nothing_to_report() {
                         state: state.to_owned(),
                     },
                     next: None,
+                    close: false,
                 }),
                 1,
             )

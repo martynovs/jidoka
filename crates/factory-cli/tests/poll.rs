@@ -734,16 +734,24 @@ fn an_issue_whose_pipeline_completed_is_labelled_and_closed_on_the_forge() {
             state: state.to_owned(),
         },
         next: None,
+        close: false,
     };
     store
-        .move_course(
-            &course("widgets#1", r#"{"state":{"at":"plan"},"visits":[]}"#),
+        .advance(
+            "o1",
+            0,
+            Some(&course(
+                "widgets#1",
+                r#"{"state":{"at":"plan"},"visits":[]}"#,
+            )),
             1,
         )
         .unwrap();
     store
-        .move_course(
-            &course("widgets#2", r#"{"state":"completed","visits":[]}"#),
+        .advance(
+            "o1",
+            0,
+            Some(&course("widgets#2", r#"{"state":"completed","visits":[]}"#)),
             2,
         )
         .unwrap();
@@ -789,15 +797,18 @@ fn what_could_not_be_written_to_the_forge_is_written_at_the_next_poll() {
     let poller = Poller::new(Arc::clone(&store), projects(&list).unwrap());
     poller.poll();
     store
-        .move_course(
-            &Advance {
+        .advance(
+            "o1",
+            0,
+            Some(&Advance {
                 issue: "widgets#1".to_owned(),
                 course: CourseRow {
                     pipeline: "dev".to_owned(),
                     state: r#"{"state":"completed","visits":[]}"#.to_owned(),
                 },
                 next: None,
-            },
+                close: false,
+            }),
             1,
         )
         .unwrap();

@@ -672,10 +672,6 @@ impl Store for Sqlite {
             Ok(())
         })
     }
-
-    fn move_course(&self, change: &Advance, at: i64) -> Result<(), Error> {
-        self.transact(|transaction| write_course(transaction, change, at))
-    }
 }
 
 /// Write a Course and its Event, and make the Worker of the Step it stands at current, in the caller's transaction.
@@ -705,6 +701,45 @@ fn write_course(transaction: &Transaction<'_>, change: &Advance, at: i64) -> Res
             role: role.clone(),
         };
         make_current(transaction, &key, worker, at)?;
+    }
+    if change.close {
+        close_workers(transaction, &change.issue, at)?;
+    }
+    Ok(())
+}
+
+/// Close the current Worker of every Role of an issue, with an Event each, in the caller's transaction.
+fn close_workers(transaction: &Transaction<'_>, issue: &str, at: i64) -> Result<(), Error> {
+    let mut statement = transaction
+        .prepare("SELECT role FROM ledgers WHERE issue = ?1 AND current IS NOT NULL ORDER BY role")
+        .map_err(storage)?;
+    let roles = statement
+        .query_map(params![issue], |row| row.get::<_, String>(0))
+        .map_err(storage)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(storage)?;
+    for role in roles {
+        let key = Key {
+            issue: issue.to_owned(),
+            role,
+        };
+        let before = load(transaction, &key)?;
+        let mut after = before.clone();
+        let closed = before.current().cloned();
+        after.close().map_err(Error::Refused)?;
+        let body = serde_json::json!({
+            "issue": key.issue,
+            "role": key.role,
+            "worker": closed.map(|worker| worker.0),
+        })
+        .to_string();
+        save(
+            transaction,
+            &key,
+            &before,
+            &after,
+            (at, "worker_closed", &body),
+        )?;
     }
     Ok(())
 }

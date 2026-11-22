@@ -73,6 +73,9 @@ pub struct Advance {
     pub course: CourseRow,
     /// The Role and the new Worker of the next Step: made the current Worker of that Role on the issue, replacing the one before it.
     pub next: Option<(String, WorkerId)>,
+    /// Whether the Course is over: every Worker that is current on the issue, of any Role, is closed, with an Event each, so that its Outpost
+    /// stops its Agent when it reconciles.
+    pub close: bool,
 }
 
 /// What a layer of the configuration says of a Role: the text of its Brief section and the kind of its Agent, each absent unless set.
@@ -257,13 +260,6 @@ pub trait Store: Send + Sync {
         change: Option<&Advance>,
         at: i64,
     ) -> Result<(), Error>;
-
-    /// Apply a change that no Event of an Outpost made, such as a person's decision on an optional Step: what [`Store::advance`] writes, in one
-    /// transaction, and no place looked at is moved.
-    ///
-    /// # Errors
-    /// [`Error::Refused`] when the rules refuse the Worker, [`Error::Storage`] when the database fails.
-    fn move_course(&self, change: &Advance, at: i64) -> Result<(), Error>;
 }
 
 /// A store of any engine, chosen when the Factory starts: it passes every call to the engine it holds.
@@ -381,9 +377,5 @@ impl Store for Dynamic {
         at: i64,
     ) -> Result<(), Error> {
         self.0.advance(outpost, upto, change, at)
-    }
-
-    fn move_course(&self, change: &Advance, at: i64) -> Result<(), Error> {
-        self.0.move_course(change, at)
     }
 }

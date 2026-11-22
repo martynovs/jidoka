@@ -89,9 +89,14 @@ pub enum Command {
     Serve(Serve),
     /// Make a Worker the first current Worker of an issue and Role and record its start.
     Place(Target),
-    /// Say to the database what a person decides: the configuration of Roles and Pipelines, and the optional Steps.
-    #[command(flatten)]
-    Configure(roles::Configure),
+    /// Say what the global default or a Project's override is for a Role: the section of its Brief and the kind of its Agent.
+    SetRole(roles::SetRole),
+    /// Make the global default or a Project's override say nothing of a Role.
+    ClearRole(roles::RoleTarget),
+    /// Make the global default or a Project's override hold a Pipeline of a name, from a file.
+    SetPipeline(roles::SetPipeline),
+    /// Make the global default or a Project's override hold no Pipeline of a name.
+    ClearPipeline(roles::PipelineTarget),
     /// Make a Worker the current Worker of an issue and Role, replacing the one before it.
     Supersede(Target),
 }
@@ -116,7 +121,10 @@ pub async fn run_to(
     match cli.command {
         Command::Id { key_file } => writeln!(out, "{}", load_or_create_key(&key_file)?.public())?,
         Command::Serve(args) => serve(args, out, shutdown).await?,
-        Command::Configure(command) => roles::configure(command, out).await?,
+        Command::SetRole(args) => roles::set(args, out).await?,
+        Command::ClearRole(target) => roles::clear(target, out).await?,
+        Command::SetPipeline(args) => roles::set_pipeline(args, out).await?,
+        Command::ClearPipeline(target) => roles::clear_pipeline(target, out).await?,
         Command::Place(target) => {
             let command = decide(&target, |store, key, worker, at| {
                 store.place(key, worker, at)

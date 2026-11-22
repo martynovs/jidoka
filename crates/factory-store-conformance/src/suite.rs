@@ -53,7 +53,7 @@ pub fn conformance<S: Store>(make: impl Fn() -> S) {
     a_layer_holds_pipelines_by_name(&make());
     an_issue_is_found_by_the_id_the_factory_gave_it(&make());
     a_course_is_advanced_with_its_next_worker_and_the_place_looked_at(&make());
-    a_course_is_moved_without_an_event_looked_at(&make());
+    the_end_of_a_course_closes_the_workers_of_its_issue(&make());
     reads_by_cursor_come_in_order_a_page_at_a_time(&make());
 }
 
@@ -466,6 +466,7 @@ fn a_course_is_advanced_with_its_next_worker_and_the_place_looked_at(store: &imp
             state: state.to_owned(),
         },
         next: next.map(|(role, name)| (role.to_owned(), worker(name))),
+        close: false,
     };
     store
         .advance("o1", 3, Some(&step("s1", Some(("planner", "w2")))), 10)
@@ -523,36 +524,65 @@ fn a_course_is_advanced_with_its_next_worker_and_the_place_looked_at(store: &imp
     assert_eq!(kinds(store).len(), 5);
 }
 
-fn a_course_is_moved_without_an_event_looked_at(store: &impl Store) {
-    let step = |state: &str, next: Option<(&str, &str)>| Advance {
+fn the_end_of_a_course_closes_the_workers_of_its_issue(store: &impl Store) {
+    let step = |state: &str, next: Option<(&str, &str)>, close: bool| Advance {
         issue: "i1".to_owned(),
         course: CourseRow {
             pipeline: "dev".to_owned(),
             state: state.to_owned(),
         },
         next: next.map(|(role, name)| (role.to_owned(), worker(name))),
+        close,
     };
     store
-        .move_course(&step("s1", Some(("ui_reviewer", "w1"))), 10)
+        .advance(
+            "o1",
+            1,
+            Some(&step("s1", Some(("ui_reviewer", "w1")), false)),
+            10,
+        )
         .unwrap();
-    assert_eq!(store.course("i1").unwrap().unwrap().state, "s1");
+    store.place(&key("i1b"), worker("w9"), 11).unwrap();
+    store
+        .place(
+            &Key {
+                issue: "i1".to_owned(),
+                role: "developer".to_owned(),
+            },
+            worker("w2"),
+            12,
+        )
+        .unwrap();
+    let before = kinds(store).len();
+    let over = step("completed", None, true);
+    store.advance("o1", 2, Some(&over), 13).unwrap();
+    for (name, current) in [("w1", false), ("w2", false), ("w9", true)] {
+        assert_eq!(
+            store.worker_standing(&worker(name)).unwrap().map(|s| s.1),
+            Some(current),
+            "{name}"
+        );
+    }
     assert_eq!(
-        store.worker_standing(&worker("w1")).unwrap().map(|s| s.1),
-        Some(true)
+        kinds(store)[before..],
+        ["course_advanced", "worker_closed", "worker_closed"],
+        "the Role's Workers in order, and no other issue's"
     );
-    assert_eq!(kinds(store), ["course_advanced", "worker_placed"]);
-    assert_eq!(store.driven("o1").unwrap(), 0, "no place was looked at");
-    // A refused move writes nothing.
-    let taken = Advance {
-        issue: "i2".to_owned(),
-        ..step("s2", Some(("ui_reviewer", "w1")))
-    };
-    assert!(matches!(
-        store.move_course(&taken, 11),
-        Err(Error::Refused(Refusal::UsedElsewhere))
-    ));
-    assert_eq!(store.course("i2").unwrap(), None);
-    assert_eq!(kinds(store).len(), 2);
+    let mut closed: Vec<String> = store
+        .superseded_after(0, 10)
+        .unwrap()
+        .into_iter()
+        .map(|(_, worker)| worker.0)
+        .collect();
+    closed.sort();
+    assert_eq!(
+        closed,
+        ["w1", "w2"],
+        "the Outpost learns of both when it reconciles"
+    );
+    // Closing again closes nothing.
+    store.advance("o1", 3, Some(&over), 14).unwrap();
+    assert_eq!(kinds(store).len(), before + 4);
 }
 
 fn what_an_outpost_can_run_is_what_it_last_said(store: &impl Store) {

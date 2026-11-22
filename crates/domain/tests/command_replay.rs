@@ -151,6 +151,11 @@ impl Driver for Replay {
                     bail!("the model superseded a Worker that the code refuses: {refusal:?}");
                 }
             },
+            close => {
+                if let Err(refusal) = self.factory.close() {
+                    bail!("the model closed a Worker that the code refuses: {refusal:?}");
+                }
+            },
             answerClaim(id: u64) => {
                 let id = CommandId(id);
                 ensure!(self.asked.remove(&id), "the claim of {id:?} was not asked for");
