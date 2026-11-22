@@ -11,7 +11,7 @@ A service that hosts repositories, issues, merge requests and accounts (GitHub, 
 _Avoid_: platform, git host, provider, remote
 
 **User**:
-A person invited to the Factory, or named a Factory admin, who signs in with their Forge account. What a User may do in a Project is their Access there.
+A person invited to the Factory, or named a Factory admin, who signs in with a passkey registered after a first sign-in with their Forge account. What a User may do in a Project is their Access there.
 _Avoid_: operator, member, account
 
 **Access**:
