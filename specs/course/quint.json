@@ -1,0 +1,28 @@
+{
+  "spec": "course.qnt",
+  "max_steps": 30,
+  "samples": 20000,
+  "invariants": [
+    "OnlyTheRightWorkerMoves",
+    "AtHasItsWorker",
+    "NoWorkerFromTheFuture"
+  ],
+  "witnesses": [
+    "NeverCompleted",
+    "NeverSentBack"
+  ],
+  "mutants": [
+    {
+      "knob": "ROLE_CHECKED",
+      "to": "false",
+      "violates": "OnlyTheRightWorkerMoves"
+    },
+    {
+      "knob": "CURRENT_CHECKED",
+      "to": "false",
+      "violates": "OnlyTheRightWorkerMoves"
+    }
+  ],
+  "crate": "jidoka-factory-cli",
+  "replay": "course_replay"
+}

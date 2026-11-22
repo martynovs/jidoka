@@ -40,5 +40,6 @@ workspace = true
 
 [dev-dependencies]
 jidoka-forge-conformance = { path = "../forge-conformance" }
+quint-connect = "0.1.2"
 rusqlite = { version = "0.43", features = ["bundled"] }
 ureq = { version = "3", features = ["json"] }

@@ -1833,6 +1833,7 @@ dependencies = [
  "jidoka-forge-gitlab",
  "jidoka-protocol",
  "jidoka-transport",
+ "quint-connect",
  "rusqlite",
  "serde",
  "serde_json",
