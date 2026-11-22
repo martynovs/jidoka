@@ -7,6 +7,7 @@
 
 use std::sync::Arc;
 
+use jidoka_domain::agent::default_kind;
 use jidoka_domain::pipeline::{Course, Outcome, Pipeline, State, StepName};
 use jidoka_factory_store::{Advance, CourseRow, Event, Store, WorkerId};
 use serde_json::{Value, json};
@@ -70,7 +71,10 @@ impl<S: Store> Driver<S> {
                 return Ok(());
             }
             for event in &events {
-                let change = match self.react(event) {
+                let change = match self
+                    .react(event)
+                    .and_then(|change| self.runnable(outpost, change))
+                {
                     Ok(change) => change,
                     Err(Reaction::Nothing(why)) => {
                         skipped.push(Skipped {
@@ -80,11 +84,38 @@ impl<S: Store> Driver<S> {
                         });
                         None
                     }
+                    Err(Reaction::Wait(why)) => {
+                        skipped.push(Skipped {
+                            outpost: outpost.to_owned(),
+                            seq: event.seq,
+                            why,
+                        });
+                        return Ok(());
+                    }
                     Err(Reaction::Store(error)) => return Err(error),
                 };
                 self.apply(outpost, event.seq, change.as_ref(), skipped)?;
             }
         }
+    }
+
+    /// A change that places the Worker of a Step only when the Outpost says it can run the kind of Agent of the Step's Role; until it does, the
+    /// Event waits, and every Event after it with it: an Outpost that runs nothing moves nothing.
+    fn runnable(
+        &self,
+        outpost: &str,
+        change: Option<Advance>,
+    ) -> Result<Option<Advance>, Reaction> {
+        let Some((role, _)) = change.as_ref().and_then(|change| change.next.as_ref()) else {
+            return Ok(change);
+        };
+        let kind = default_kind(role).name();
+        if self.store.kinds(outpost)?.iter().any(|said| said == kind) {
+            return Ok(change);
+        }
+        Err(Reaction::Wait(format!(
+            "the Outpost does not advertise {kind}, the kind of Agent of the {role} Role"
+        )))
     }
 
     /// Write what an Event changed. The rules refusing it (a Worker id that belongs to another issue) is a reason to go past the Event, not
@@ -264,6 +295,8 @@ pub fn from_json(text: &str) -> Result<Course, String> {
 
 /// Why an Event moves nothing, or why it could not be looked at.
 enum Reaction {
+    /// The Event is not to be gone past yet: what it needs may come, and the next pass looks at it again.
+    Wait(String),
     Nothing(String),
     Store(jidoka_factory_store::Error),
 }

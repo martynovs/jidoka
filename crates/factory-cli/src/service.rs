@@ -3,17 +3,18 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use jidoka_domain::command::CommandId;
+use jidoka_domain::agent::AgentKind;
+use jidoka_domain::command::{CommandId, WorkerId};
 use jidoka_factory_store::{Answer, Event, Status, Store, Stored};
 use jidoka_protocol::client::Error;
 use jidoka_protocol::client::jidoka_link::{
-    Api, claim, read_commands, read_held, read_superseded, report_events,
+    Api, advertise, claim, read_brief, read_commands, read_held, read_superseded, report_events,
 };
 use jidoka_protocol::irpc::jidoka_link::{Protocol, handler};
 use jidoka_protocol::types as wire;
 use jidoka_transport::{Endpoint, EndpointId};
 
-use crate::clock;
+use crate::{brief, clock};
 
 const DEFAULT_PAGE: u32 = 100;
 const MAX_PAGE: u32 = 1000;
@@ -155,6 +156,51 @@ impl<S: Store + 'static> Api for Service<S> {
                 })))
             }
         }
+    }
+
+    async fn advertise(
+        &self,
+        request: advertise::Request,
+    ) -> Result<advertise::Answer, advertise::Error> {
+        let kinds: Vec<String> = request
+            .body
+            .kinds
+            .iter()
+            .map(|kind| kind.0.clone())
+            .collect();
+        if let Some(unknown) = kinds
+            .iter()
+            .find(|kind| AgentKind::from_name(kind).is_none())
+        {
+            return Err(Error::Request(format!(
+                "{unknown:?} is not a kind of Agent"
+            )));
+        }
+        let outpost = self.outpost.clone();
+        let recorded = kinds.clone();
+        self.call(move |store| store.set_kinds(&outpost, &recorded))
+            .await
+            .map_err(|message| internal(&message))?;
+        Ok(wire::Advertised {
+            kinds: kinds.into_iter().map(wire::AgentKind).collect(),
+        })
+    }
+
+    async fn read_brief(
+        &self,
+        request: read_brief::Request,
+    ) -> Result<read_brief::Answer, read_brief::Error> {
+        let worker = WorkerId(request.id);
+        let built = self
+            .call(move |store| brief::build(store, &worker))
+            .await
+            .map_err(|message| internal(&message))?;
+        built
+            .map(|built| wire::Brief {
+                kind: wire::AgentKind(built.kind.name().to_owned()),
+                text: built.text,
+            })
+            .ok_or(Error::Refused(read_brief::Refusal::Status404))
     }
 
     async fn report_events(

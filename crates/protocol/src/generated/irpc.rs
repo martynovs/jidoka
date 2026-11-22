@@ -247,9 +247,15 @@ pub mod jidoka_link {
     #[rpc_requests(message = Message)]
     #[derive(Debug, Serialize, Deserialize)]
     pub enum Protocol {
+        #[rpc(tx = oneshot::Sender<Reply<api::advertise::Answer, api::advertise::Refusal>>)]
+        #[wrap(Advertise)]
+        Advertise(Wire<api::advertise::Request>, String),
         #[rpc(tx = oneshot::Sender<Reply<api::claim::Answer, api::claim::Refusal>>)]
         #[wrap(Claim)]
         Claim(Wire<api::claim::Request>, String),
+        #[rpc(tx = oneshot::Sender<Reply<api::read_brief::Answer, api::read_brief::Refusal>>)]
+        #[wrap(ReadBrief)]
+        ReadBrief(Wire<api::read_brief::Request>, String),
         #[rpc(tx = oneshot::Sender<Reply<api::read_commands::Answer, api::read_commands::Refusal>>)]
         #[wrap(ReadCommands)]
         ReadCommands(Wire<api::read_commands::Request>, String),
@@ -269,6 +275,21 @@ pub mod jidoka_link {
     pub struct Remote(pub ::irpc::Client<Protocol>);
 
     impl api::Api for Remote {
+        fn advertise(
+            &self,
+            request: api::advertise::Request,
+        ) -> impl Future<Output = Result<api::advertise::Answer, api::advertise::Error>> + Send
+        {
+            let client = self.0.clone();
+            async move {
+                let reply: Reply<_, _> = client
+                    .rpc(Advertise(Wire(request), "advertise".to_owned()))
+                    .await
+                    .map_err(|error| Error::Transport(TransportError::new(error)))?;
+                reply.into()
+            }
+        }
+
         fn claim(
             &self,
             request: api::claim::Request,
@@ -277,6 +298,21 @@ pub mod jidoka_link {
             async move {
                 let reply: Reply<_, _> = client
                     .rpc(Claim(Wire(request), "claim".to_owned()))
+                    .await
+                    .map_err(|error| Error::Transport(TransportError::new(error)))?;
+                reply.into()
+            }
+        }
+
+        fn read_brief(
+            &self,
+            request: api::read_brief::Request,
+        ) -> impl Future<Output = Result<api::read_brief::Answer, api::read_brief::Error>> + Send
+        {
+            let client = self.0.clone();
+            async move {
+                let reply: Reply<_, _> = client
+                    .rpc(ReadBrief(Wire(request), "read_brief".to_owned()))
                     .await
                     .map_err(|error| Error::Transport(TransportError::new(error)))?;
                 reply.into()
@@ -353,6 +389,23 @@ pub mod jidoka_link {
         while let Some(message) = messages.recv().await {
             let api = api.clone();
             match message {
+                Message::Advertise(WithChannels { inner, tx, .. }) => {
+                    let Advertise(Wire(request), operation) = inner;
+                    tokio::spawn(async move {
+                        if operation != "advertise" {
+                            tx.send(Reply::Failed(Failure::Request(wrong_contract(
+                                &operation,
+                                "advertise",
+                            ))))
+                            .await
+                            .ok();
+                            return;
+                        }
+                        tx.send(Reply::from(api.advertise(request).await))
+                            .await
+                            .ok();
+                    });
+                }
                 Message::Claim(WithChannels { inner, tx, .. }) => {
                     let Claim(Wire(request), operation) = inner;
                     tokio::spawn(async move {
@@ -365,6 +418,23 @@ pub mod jidoka_link {
                             return;
                         }
                         tx.send(Reply::from(api.claim(request).await)).await.ok();
+                    });
+                }
+                Message::ReadBrief(WithChannels { inner, tx, .. }) => {
+                    let ReadBrief(Wire(request), operation) = inner;
+                    tokio::spawn(async move {
+                        if operation != "read_brief" {
+                            tx.send(Reply::Failed(Failure::Request(wrong_contract(
+                                &operation,
+                                "read_brief",
+                            ))))
+                            .await
+                            .ok();
+                            return;
+                        }
+                        tx.send(Reply::from(api.read_brief(request).await))
+                            .await
+                            .ok();
                     });
                 }
                 Message::ReadCommands(WithChannels { inner, tx, .. }) => {

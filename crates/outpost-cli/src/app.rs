@@ -64,8 +64,9 @@ pub struct Run {
     /// Make one pass and exit.
     #[arg(long)]
     pub once: bool,
-    /// The program of an Agent and its arguments.
-    #[arg(last = true, required = true)]
+    /// The program of every Agent and its arguments; none means each Worker gets the kind of Agent the Factory says, started with its Brief
+    /// and the MCP endpoint (which then needs `--mcp-bind`).
+    #[arg(last = true)]
     pub agent: Vec<String>,
 }
 
@@ -77,6 +78,13 @@ pub enum Command {
         /// The key file.
         #[arg(long)]
         key_file: PathBuf,
+    },
+    /// Print the header an Agent presents to the Outpost's MCP endpoint, from the file that holds its bearer: the command an Agent runs to
+    /// get it, so that no bearer is in its argument list.
+    Header {
+        /// The file that holds the bearer.
+        #[arg(long)]
+        file: PathBuf,
     },
     /// Dial the Factory and run Agents until interrupted.
     Run(Box<Run>),
@@ -114,6 +122,15 @@ pub async fn run_to<D: Driver + 'static>(
 ) -> Result<()> {
     match cli.command {
         Command::Id { key_file } => writeln!(out, "{}", load_or_create_key(&key_file)?.public())?,
+        Command::Header { file } => {
+            let bearer =
+                std::fs::read_to_string(&file).with_context(|| file.display().to_string())?;
+            writeln!(
+                out,
+                "{}",
+                serde_json::json!({"Authorization": format!("Bearer {}", bearer.trim())})
+            )?;
+        }
         Command::Run(args) => run_agents(*args, out, shutdown, driver).await?,
     }
     Ok(())
@@ -125,6 +142,10 @@ async fn run_agents<D: Driver + 'static>(
     shutdown: impl Future<Output = ()> + Send,
     driver: impl FnOnce(&str) -> Arc<D> + Send,
 ) -> Result<()> {
+    anyhow::ensure!(
+        !args.agent.is_empty() || args.mcp_bind.is_some(),
+        "give a program after `--`, or `--mcp-bind` so that each Worker gets the Agent of its kind"
+    );
     let (db, postgres) = (args.db.clone(), args.postgres.clone());
     // On a thread of its own: the Postgres client runs a runtime of its own, which cannot start inside this one.
     let store = Arc::new(

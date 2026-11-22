@@ -83,3 +83,24 @@ async fn it_says_what_it_does_and_needs_an_agent_to_run() {
         .is_err()
     );
 }
+
+#[tokio::test]
+async fn the_header_an_agent_presents_is_printed_from_the_file_of_its_bearer() {
+    let dir = dir("header");
+    let file = dir.join("w1.bearer");
+    std::fs::write(&file, "abc123\n").unwrap();
+    let (result, said) = outpost(&["header", "--file", &file.display().to_string()]).await;
+    result.unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&said).unwrap(),
+        serde_json::json!({"Authorization": "Bearer abc123"})
+    );
+    let (missing, _) = outpost(&["header", "--file", "/nonexistent/bearer"]).await;
+    assert!(
+        missing
+            .unwrap_err()
+            .to_string()
+            .contains("/nonexistent/bearer")
+    );
+    drop(std::fs::remove_dir_all(dir));
+}

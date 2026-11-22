@@ -1,0 +1,40 @@
+//! The kinds of Agent the Factory knows ([CONTEXT](../../../CONTEXT.md)): the program an Agent is. The Factory supports all of them in its
+//! rules; which of them an Outpost can run is what that Outpost advertises.
+
+/// The kind of an Agent: its program.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum AgentKind {
+    /// Claude Code.
+    ClaudeCode,
+    /// Codex.
+    Codex,
+    /// Pi.
+    Pi,
+}
+
+impl AgentKind {
+    /// Every kind.
+    pub const ALL: [Self; 3] = [Self::ClaudeCode, Self::Codex, Self::Pi];
+
+    /// The name the configuration and the link use.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::ClaudeCode => "claude-code",
+            Self::Codex => "codex",
+            Self::Pi => "pi",
+        }
+    }
+
+    /// The kind a name stands for.
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|kind| kind.name() == name)
+    }
+}
+
+/// The kind of Agent the Workers of a Role are, until a Project configures it: Claude Code for every Role.
+#[must_use]
+pub fn default_kind(_role: &str) -> AgentKind {
+    AgentKind::ClaudeCode
+}

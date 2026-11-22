@@ -27,6 +27,9 @@ CREATE TABLE IF NOT EXISTS events (
 CREATE TABLE IF NOT EXISTS courses (
     issue TEXT PRIMARY KEY, pipeline TEXT NOT NULL, state TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS kinds (
+    outpost TEXT PRIMARY KEY, names TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS driven (
     outpost TEXT PRIMARY KEY, seq BIGINT NOT NULL
 );
@@ -470,6 +473,53 @@ impl Store for Postgres {
             .query_opt("SELECT seq FROM driven WHERE outpost = $1", &[&outpost])
             .map_err(storage)?;
         row.map_or(Ok(0), |row| unsigned(row.get(0)))
+    }
+
+    fn set_kinds(&self, outpost: &str, kinds: &[String]) -> Result<(), Error> {
+        let mut sorted = kinds.to_vec();
+        sorted.sort();
+        sorted.dedup();
+        self.lock()?
+            .execute(
+                "INSERT INTO kinds (outpost, names) VALUES ($1, $2)
+                 ON CONFLICT (outpost) DO UPDATE SET names = excluded.names",
+                &[&outpost, &sorted.join("\n")],
+            )
+            .map_err(storage)?;
+        Ok(())
+    }
+
+    fn kinds(&self, outpost: &str) -> Result<Vec<String>, Error> {
+        let row = self
+            .lock()?
+            .query_opt("SELECT names FROM kinds WHERE outpost = $1", &[&outpost])
+            .map_err(storage)?;
+        Ok(row
+            .map_or_else(String::new, |row| row.get::<_, String>(0))
+            .lines()
+            .map(str::to_owned)
+            .collect())
+    }
+
+    fn issue(&self, id: &str) -> Result<Option<Issue>, Error> {
+        let Some((project, number)) = id.rsplit_once('#') else {
+            return Ok(None);
+        };
+        let Ok(number) = number.parse::<u64>() else {
+            return Ok(None);
+        };
+        let row = self
+            .lock()?
+            .query_opt(
+                "SELECT title FROM issues WHERE project = $1 AND number = $2",
+                &[&project, &signed(number)?],
+            )
+            .map_err(storage)?;
+        Ok(row.map(|row| Issue {
+            project: project.to_owned(),
+            number,
+            title: row.get(0),
+        }))
     }
 
     fn advance(

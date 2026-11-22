@@ -1181,3 +1181,180 @@ async fn a_done_through_the_outpost_moves_the_course_and_starts_the_next_steps_a
         "the Agent of the Plan Step runs"
     );
 }
+
+#[tokio::test]
+async fn an_outpost_given_no_program_starts_the_agent_of_the_kind_the_factory_says_with_its_brief()
+{
+    use jidoka_outpost_cli::sync::Mcp;
+
+    let world = world(true).await;
+    let tokens = Arc::new(jidoka_outpost_cli::mcp::Tokens::default());
+    let link = Remote(client::<Protocol>(
+        world.outpost_endpoint.clone(),
+        world.factory_endpoint.addr(),
+        ALPN,
+    ));
+    let outpost = Outpost::new(
+        link,
+        Arc::clone(&world.outpost_store),
+        Arc::clone(&world.driver),
+        Settings {
+            agent: vec![],
+            work_dir: world.work.clone(),
+            page: 10,
+            mcp: Some(Mcp {
+                tokens,
+                url: "http://127.0.0.1:18111/mcp".to_owned(),
+                tools: vec!["done".to_owned()],
+            }),
+        },
+    );
+    let triage = Key {
+        issue: "p#1".to_owned(),
+        role: "triage".to_owned(),
+    };
+    world
+        .factory
+        .place(&triage, worker("triage-p-1"), 1)
+        .unwrap();
+    outpost.pass().await.unwrap();
+
+    // It said which kinds it runs, and what the Factory holds of it is what it said.
+    assert_eq!(
+        world
+            .factory
+            .kinds(&world.outpost_endpoint.id().to_string())
+            .unwrap(),
+        ["claude-code", "codex"]
+    );
+    // The Agent of the kind the Factory named was started with the Brief in a file and the endpoint in its configuration.
+    let terminal = world.driver.list().unwrap().remove(0).id;
+    let argv = world.driver.argv(&terminal).unwrap();
+    assert_eq!(argv[0], "claude");
+    let brief_file = world.work.join(format!("{}.brief.md", name("triage-p-1")));
+    assert!(argv.contains(&brief_file.display().to_string()), "{argv:?}");
+    let brief = std::fs::read_to_string(&brief_file).unwrap();
+    assert!(brief.contains("Your Role: triage"), "{brief}");
+    let config = &argv[argv.iter().position(|a| a == "--mcp-config").unwrap() + 1];
+    assert!(config.contains("header --file"), "{config}");
+    assert!(
+        world
+            .work
+            .join(format!("{}.bearer", name("triage-p-1")))
+            .exists(),
+        "the helper prints the bearer from this file"
+    );
+    drop(std::fs::remove_dir_all(&world.work));
+}
+
+#[tokio::test]
+async fn an_outpost_without_the_endpoint_and_without_a_program_cannot_start_an_agent() {
+    let world = world(true).await;
+    let link = Remote(client::<Protocol>(
+        world.outpost_endpoint.clone(),
+        world.factory_endpoint.addr(),
+        ALPN,
+    ));
+    let outpost = Outpost::new(
+        link,
+        Arc::clone(&world.outpost_store),
+        Arc::clone(&world.driver),
+        Settings {
+            agent: vec![],
+            work_dir: world.work.clone(),
+            page: 10,
+            mcp: None,
+        },
+    );
+    world.factory.place(&key(), worker("w1"), 1).unwrap();
+    let error = outpost.pass().await.unwrap_err();
+    assert!(error.to_string().contains("--mcp-bind"), "{error}");
+    assert_eq!(world.driver.started(), 0);
+    drop(std::fs::remove_dir_all(&world.work));
+}
+
+/// An Outpost in kinds mode, with a Worker placed for it, and the path its work directory is given.
+async fn kinds_world(work: &std::path::Path) -> (World, Outpost<Remote, OutpostDb, FakeDriver>) {
+    use jidoka_outpost_cli::sync::Mcp;
+
+    let world = world(true).await;
+    let link = Remote(client::<Protocol>(
+        world.outpost_endpoint.clone(),
+        world.factory_endpoint.addr(),
+        ALPN,
+    ));
+    let outpost = Outpost::new(
+        link,
+        Arc::clone(&world.outpost_store),
+        Arc::clone(&world.driver),
+        Settings {
+            agent: vec![],
+            work_dir: work.to_path_buf(),
+            page: 10,
+            mcp: Some(Mcp {
+                tokens: Arc::new(jidoka_outpost_cli::mcp::Tokens::default()),
+                url: "http://127.0.0.1:18111/mcp".to_owned(),
+                tools: vec!["done".to_owned()],
+            }),
+        },
+    );
+    world.factory.place(&key(), worker("w1"), 1).unwrap();
+    (world, outpost)
+}
+
+#[tokio::test]
+async fn a_brief_that_cannot_be_written_is_a_driver_error_and_starts_nothing() {
+    let base = std::env::temp_dir().join(format!("jidoka-brief-{}", std::process::id()));
+    std::fs::create_dir_all(&base).unwrap();
+    // The work directory is a file: nothing can be made in it.
+    let file = base.join("not-a-directory");
+    std::fs::write(&file, "x").unwrap();
+    let (world, outpost) = kinds_world(&file).await;
+    let error = outpost.pass().await.unwrap_err();
+    assert!(matches!(error, Error::Driver(_)), "{error}");
+    assert_eq!(world.driver.started(), 0);
+
+    // The brief's own path is a directory: it cannot be written.
+    let work = base.join("work");
+    std::fs::create_dir_all(work.join(format!("{}.brief.md", name("w1")))).unwrap();
+    let (world, outpost) = kinds_world(&work).await;
+    let error = outpost.pass().await.unwrap_err();
+    assert!(matches!(error, Error::Driver(_)), "{error}");
+    assert_eq!(world.driver.started(), 0);
+    drop(std::fs::remove_dir_all(base));
+}
+
+#[tokio::test]
+async fn paths_with_a_space_or_a_quote_reach_the_agent_as_one_word_each_and_the_brief_goes_with_the_agent()
+ {
+    let base = std::env::temp_dir().join(format!("jidoka it's {}", std::process::id()));
+    let work = base.join("work dir");
+    let (world, outpost) = kinds_world(&work).await;
+    outpost.pass().await.unwrap();
+    let terminal = world.driver.list().unwrap().remove(0).id;
+    let argv = world.driver.argv(&terminal).unwrap();
+    let config = &argv[argv.iter().position(|a| a == "--mcp-config").unwrap() + 1];
+    let helper = serde_json::from_str::<serde_json::Value>(config).unwrap()["mcpServers"]["jidoka"]
+        ["headersHelper"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let bearer_file = work.join(format!("{}.bearer", name("w1")));
+    // The path with a space and a quote is one word of the shell command, in single quotes with the quote escaped.
+    assert!(
+        helper.ends_with(&format!(
+            "--file '{}'",
+            bearer_file.display().to_string().replace('\'', r"'\''")
+        )),
+        "{helper}"
+    );
+    let brief_file = work.join(format!("{}.brief.md", name("w1")));
+    assert!(brief_file.exists());
+    world.driver.exit(&terminal, Exit::Code(0));
+    outpost.pass().await.unwrap();
+    assert!(
+        !brief_file.exists(),
+        "the Brief goes when the Agent has ended"
+    );
+    drop(std::fs::remove_dir_all(base));
+}

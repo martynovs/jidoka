@@ -36,6 +36,11 @@ scalar IssueId extends string;
 @maxLength(64)
 scalar RoleName extends string;
 
+/** The name of a kind of Agent: `claude-code`, `codex` or `pi`. */
+@minLength(1)
+@maxLength(32)
+scalar AgentKind extends string;
+
 /** Start the Agent of a Worker in a slot of a Host. */
 model StartWorker {
   kind: "start_worker";
@@ -215,3 +220,35 @@ op reportEvents(@body batch: EventBatch): Held;
 @route("/events/held")
 @get
 op readHeld(): Held;
+
+/** The kinds of Agent an Outpost can run. */
+model Advertised {
+  kinds: AgentKind[];
+}
+
+/**
+ * Say which kinds of Agent this Outpost can run, as the Outpost does when it starts and on every pass. The Factory supports every kind in
+ * its rules and sends an Outpost only the Workers of the kinds it advertises. It answers what it recorded.
+ */
+@route("/advertise")
+@post
+op advertise(@body advertised: Advertised): Advertised;
+
+/** What an Outpost needs to start the Agent of a Worker whose start it was granted: the kind of Agent and its Brief. */
+model Brief {
+  kind: AgentKind;
+
+  /** The Brief as text: the fixed sections the Factory supplies and the configured ones. */
+  text: string;
+}
+
+/** The Factory has no Worker of that id. */
+@error
+model BriefNotFound {
+  @statusCode _: 404;
+}
+
+/** Ask for the Brief of a Worker, built when it is asked for from the Factory's state of the issue and its Course. */
+@route("/workers/{id}/brief")
+@get
+op readBrief(@path id: WorkerId): Brief | BriefNotFound;

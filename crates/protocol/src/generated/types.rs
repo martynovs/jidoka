@@ -469,3 +469,47 @@ fn literal_agentdone_kind<'de, D: serde::Deserializer<'de>>(
 ) -> Result<String, D::Error> {
     one_of(deserializer, &["agent_done"])
 }
+
+/// The kinds of Agent an Outpost can run.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Advertised {
+    #[serde(rename = "kinds")]
+    pub kinds: Vec<AgentKind>,
+}
+
+impl Advertised {
+    pub const DESCRIPTION: &'static str = r#"The kinds of Agent an Outpost can run."#;
+}
+
+/// The name of a kind of Agent: `claude-code`, `codex` or `pi`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct AgentKind(pub String);
+
+impl std::fmt::Display for AgentKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.0, f)
+    }
+}
+impl AgentKind {
+    pub const MIN_LENGTH: usize = 1;
+    pub const MAX_LENGTH: usize = 32;
+    pub const DESCRIPTION: &'static str =
+        r#"The name of a kind of Agent: `claude-code`, `codex` or `pi`."#;
+}
+
+/// What an Outpost needs to start the Agent of a Worker whose start it was granted: the kind of Agent and its Brief.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Brief {
+    #[serde(rename = "kind")]
+    pub kind: AgentKind,
+    /// The Brief as text: the fixed sections the Factory supplies and the configured ones.
+    #[serde(rename = "text")]
+    pub text: String,
+}
+
+impl Brief {
+    pub const DESCRIPTION: &'static str = r#"What an Outpost needs to start the Agent of a Worker whose start it was granted: the kind of Agent and its Brief."#;
+    pub const TEXT_DESCRIPTION: &'static str =
+        r#"The Brief as text: the fixed sections the Factory supplies and the configured ones."#;
+}

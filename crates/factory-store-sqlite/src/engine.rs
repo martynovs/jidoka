@@ -28,6 +28,9 @@ CREATE TABLE IF NOT EXISTS events (
 CREATE TABLE IF NOT EXISTS courses (
     issue TEXT PRIMARY KEY, pipeline TEXT NOT NULL, state TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS kinds (
+    outpost TEXT PRIMARY KEY, names TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS driven (
     outpost TEXT PRIMARY KEY, seq INTEGER NOT NULL
 );
@@ -499,6 +502,61 @@ impl Store for Sqlite {
             .optional()
             .map_err(storage)?;
         seq.map_or(Ok(0), unsigned)
+    }
+
+    fn set_kinds(&self, outpost: &str, kinds: &[String]) -> Result<(), Error> {
+        let mut sorted = kinds.to_vec();
+        sorted.sort();
+        sorted.dedup();
+        self.lock()?
+            .execute(
+                "INSERT INTO kinds (outpost, names) VALUES (?1, ?2)
+                 ON CONFLICT (outpost) DO UPDATE SET names = excluded.names",
+                params![outpost, sorted.join("\n")],
+            )
+            .map_err(storage)?;
+        Ok(())
+    }
+
+    fn kinds(&self, outpost: &str) -> Result<Vec<String>, Error> {
+        let names: Option<String> = self
+            .lock()?
+            .query_row(
+                "SELECT names FROM kinds WHERE outpost = ?1",
+                params![outpost],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(storage)?;
+        Ok(names
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect())
+    }
+
+    fn issue(&self, id: &str) -> Result<Option<Issue>, Error> {
+        let Some((project, number)) = id.rsplit_once('#') else {
+            return Ok(None);
+        };
+        let Ok(number) = number.parse::<u64>() else {
+            return Ok(None);
+        };
+        self.lock()?
+            .query_row(
+                "SELECT title FROM issues WHERE project = ?1 AND number = ?2",
+                params![project, signed(number)?],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(storage)
+            .map(|title| {
+                title.map(|title| Issue {
+                    project: project.to_owned(),
+                    number,
+                    title,
+                })
+            })
     }
 
     fn advance(

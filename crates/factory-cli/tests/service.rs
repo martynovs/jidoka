@@ -13,7 +13,7 @@ use jidoka_factory_store::{Answer, CommandId, Event, Key, Store, Stored, WorkerI
 use jidoka_factory_store_sqlite::Sqlite;
 use jidoka_protocol::client::Error;
 use jidoka_protocol::client::jidoka_link::{
-    Api, claim, read_commands, read_held, read_superseded, report_events,
+    Api, advertise, claim, read_brief, read_commands, read_held, read_superseded, report_events,
 };
 use jidoka_protocol::types as wire;
 
@@ -410,6 +410,20 @@ impl Store for Broken {
     ) -> Result<(), jidoka_factory_store::Error> {
         Err(storage())
     }
+
+    fn set_kinds(&self, _: &str, _: &[String]) -> Result<(), jidoka_factory_store::Error> {
+        Err(storage())
+    }
+    fn kinds(&self, _: &str) -> Result<Vec<String>, jidoka_factory_store::Error> {
+        Err(storage())
+    }
+
+    fn issue(
+        &self,
+        _: &str,
+    ) -> Result<Option<jidoka_factory_store::Issue>, jidoka_factory_store::Error> {
+        Err(storage())
+    }
 }
 
 fn is_server_error<T, R: std::fmt::Debug>(result: &Result<T, Error<R>>) -> bool {
@@ -419,6 +433,22 @@ fn is_server_error<T, R: std::fmt::Debug>(result: &Result<T, Error<R>>) -> bool 
 #[tokio::test]
 async fn a_store_that_fails_is_a_server_error_on_every_operation() {
     let service = Service::new(Arc::new(Broken), "o1".to_owned());
+    assert!(is_server_error(
+        &service
+            .advertise(advertise::Request {
+                body: wire::Advertised {
+                    kinds: vec![wire::AgentKind("codex".to_owned())]
+                }
+            })
+            .await
+            .map(drop)
+    ));
+    assert!(is_server_error(
+        &service
+            .read_brief(read_brief::Request { id: "w".to_owned() })
+            .await
+            .map(drop)
+    ));
     assert!(is_server_error(
         &service.read_commands(commands("0", None)).await.map(drop)
     ));
@@ -540,6 +570,20 @@ impl Store for Huge {
     ) -> Result<(), jidoka_factory_store::Error> {
         Ok(())
     }
+
+    fn set_kinds(&self, _: &str, _: &[String]) -> Result<(), jidoka_factory_store::Error> {
+        Ok(())
+    }
+    fn kinds(&self, _: &str) -> Result<Vec<String>, jidoka_factory_store::Error> {
+        Ok(Vec::new())
+    }
+
+    fn issue(
+        &self,
+        _: &str,
+    ) -> Result<Option<jidoka_factory_store::Issue>, jidoka_factory_store::Error> {
+        Ok(None)
+    }
 }
 
 #[tokio::test]
@@ -586,4 +630,65 @@ async fn a_page_is_never_longer_than_the_most_and_never_empty_for_a_limit_of_zer
         .await
         .unwrap();
     assert_eq!(zero.commands.len(), 1, "a page always makes progress");
+}
+
+#[tokio::test]
+async fn an_outpost_says_which_kinds_of_agent_it_runs_and_only_kinds_are_taken() {
+    let (store, service) = service();
+    let said = |kinds: &[&str]| advertise::Request {
+        body: wire::Advertised {
+            kinds: kinds
+                .iter()
+                .map(|kind| wire::AgentKind((*kind).to_owned()))
+                .collect(),
+        },
+    };
+    let answered = service
+        .advertise(said(&["codex", "claude-code"]))
+        .await
+        .unwrap();
+    assert_eq!(answered.kinds.len(), 2);
+    assert_eq!(store.kinds("o1").unwrap(), ["claude-code", "codex"]);
+    let refused = service.advertise(said(&["gemini"])).await.unwrap_err();
+    assert!(request_message(refused).contains("gemini"));
+    assert_eq!(
+        store.kinds("o1").unwrap(),
+        ["claude-code", "codex"],
+        "what was refused changes nothing"
+    );
+}
+
+#[tokio::test]
+async fn the_brief_of_a_worker_is_built_on_request_and_a_stranger_has_none() {
+    let (store, service) = service();
+    store
+        .adopt_issue(
+            &jidoka_factory_store::Issue {
+                project: "p".to_owned(),
+                number: 1,
+                title: "A title".to_owned(),
+            },
+            "triage",
+            worker("triage-p-1"),
+            1,
+        )
+        .unwrap();
+    let brief = service
+        .read_brief(read_brief::Request {
+            id: "triage-p-1".to_owned(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(brief.kind, wire::AgentKind("claude-code".to_owned()));
+    assert!(brief.text.contains("A title"), "{}", brief.text);
+    let stranger = service
+        .read_brief(read_brief::Request {
+            id: "nobody".to_owned(),
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        stranger,
+        Error::Refused(read_brief::Refusal::Status404)
+    ));
 }

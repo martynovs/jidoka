@@ -244,6 +244,20 @@ impl Store for Unwell {
     ) -> Result<(), jidoka_factory_store::Error> {
         Err(sick())
     }
+
+    fn set_kinds(&self, _: &str, _: &[String]) -> Result<(), jidoka_factory_store::Error> {
+        Err(sick())
+    }
+    fn kinds(&self, _: &str) -> Result<Vec<String>, jidoka_factory_store::Error> {
+        Err(sick())
+    }
+
+    fn issue(
+        &self,
+        _: &str,
+    ) -> Result<Option<jidoka_factory_store::Issue>, jidoka_factory_store::Error> {
+        Err(sick())
+    }
 }
 
 #[tokio::test]

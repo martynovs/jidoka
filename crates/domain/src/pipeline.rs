@@ -154,6 +154,18 @@ impl Pipeline {
         self.step(step).map(|step| step.role.as_str())
     }
 
+    /// The outcomes a Step is marked done with, in order: all its routes but `not_run`, which only the Coordinator's decision means.
+    #[must_use]
+    pub fn outcomes_of(&self, step: &StepName) -> Vec<&str> {
+        self.step(step).map_or_else(Vec::new, |step| {
+            step.routes
+                .keys()
+                .filter(|outcome| **outcome != Outcome::not_run())
+                .map(|outcome| outcome.0.as_str())
+                .collect()
+        })
+    }
+
     /// The Step where a Course begins.
     #[must_use]
     pub fn first_step(&self) -> &StepName {
@@ -220,6 +232,7 @@ impl Course {
         &self.state
     }
 
+    // One copy, in this crate: a function this small is copied into each crate that calls it, and the copy no test there reaches is measured as uncovered.
     /// The visits that were marked done, with their outcomes, in order.
     #[must_use]
     pub fn visits(&self) -> &[(StepName, Outcome)] {
@@ -352,4 +365,15 @@ fn check(step: &Step, names: &BTreeSet<StepName>) -> Result<(), Invalid> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_course_that_has_not_moved_has_no_visits() {
+        let course = Course::begin(&dev());
+        assert_eq!(course.visits(), []);
+    }
 }

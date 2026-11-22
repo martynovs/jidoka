@@ -6,15 +6,17 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 
+use jidoka_domain::agent::AgentKind;
 use jidoka_domain::command::{Claim, CommandId, Outcome, WorkerId};
 use jidoka_outpost_driver::{Change, Driver, Exit, Open, Terminal, TerminalId};
 use jidoka_outpost_store::{Known, OutpostStore};
 use jidoka_protocol::client::Error as LinkError;
 use jidoka_protocol::client::jidoka_link::{
-    Api, claim, read_commands, read_held, read_superseded, report_events,
+    Api, advertise, claim, read_brief, read_commands, read_held, read_superseded, report_events,
 };
 use jidoka_protocol::types as wire;
 
+use crate::agent::{self, ADVERTISED, Launch};
 use crate::mcp::Tokens;
 use crate::{clock, events};
 
@@ -178,6 +180,7 @@ impl<A: Api, S: OutpostStore + 'static, D: Driver + 'static> Outpost<A, S, D> {
 
     async fn steps(&self, report: &mut Report, late: &mut Option<Error>) -> Result<(), Error> {
         self.check_continuity().await?;
+        self.advertise().await?;
         // Before the supersessions are learned and any terminal is closed: an Agent that ended and was superseded since the last pass is
         // recorded as ended, and not stopped as well.
         keep(late, self.watch().await)?;
@@ -227,9 +230,11 @@ impl<A: Api, S: OutpostStore + 'static, D: Driver + 'static> Outpost<A, S, D> {
             env.insert("JIDOKA_ROLE".to_owned(), known.role.clone());
             labels.insert("command".to_owned(), known.id.0.to_string());
         }
+        let (argv, kind_env) = self.launch(worker).await?;
+        env.extend(kind_env);
         let open = Open {
             name: terminal_name(worker),
-            argv: self.settings.agent.clone(),
+            argv,
             cwd: self.settings.work_dir.join(terminal_name(worker)),
             env,
             labels,
@@ -251,6 +256,70 @@ impl<A: Api, S: OutpostStore + 'static, D: Driver + 'static> Outpost<A, S, D> {
             self.revoke(worker);
         }
         opened
+    }
+
+    /// The program of the Agent of a Worker, with its arguments and environment: the program the Outpost was given, or, when it was given
+    /// none, the Agent of the kind the Factory says the Worker is, started with its Brief and the Outpost's MCP endpoint.
+    async fn launch(
+        &self,
+        worker: &WorkerId,
+    ) -> Result<(Vec<String>, BTreeMap<String, String>), Error> {
+        if !self.settings.agent.is_empty() {
+            return Ok((self.settings.agent.clone(), BTreeMap::new()));
+        }
+        let Some(mcp) = &self.settings.mcp else {
+            return Err(Error::Driver(
+                "an Agent of a kind needs the MCP endpoint of the Outpost (--mcp-bind), or a program after `--`".to_owned(),
+            ));
+        };
+        let brief = self
+            .link
+            .read_brief(read_brief::Request {
+                id: worker.0.clone(),
+            })
+            .await
+            .map_err(|error| link(&error))?;
+        let kind = AgentKind::from_name(&brief.kind.0)
+            .ok_or_else(|| Error::Driver(format!("this Outpost cannot run {}", brief.kind.0)))?;
+        let file = self.brief_file(worker);
+        std::fs::create_dir_all(&self.settings.work_dir).map_err(|error| {
+            Error::Driver(format!("{}: {error}", self.settings.work_dir.display()))
+        })?;
+        write_private(&file, &brief.text)
+            .map_err(|error| Error::Driver(format!("{}: {error}", file.display())))?;
+        let program = std::env::current_exe()
+            .map_err(|error| Error::Driver(format!("the Outpost's own program: {error}")))?;
+        let helper = format!(
+            "{} header --file {}",
+            quoted(&program.display().to_string()),
+            quoted(&self.bearer_file(worker).display().to_string())
+        );
+        agent::command(
+            kind,
+            &Launch {
+                mcp_url: &mcp.url,
+                bearer_helper: &helper,
+                brief: &file,
+            },
+        )
+        .map_err(|unsupported| {
+            Error::Driver(format!("this Outpost cannot run {}", unsupported.0.name()))
+        })
+    }
+
+    /// Say which kinds of Agent this Outpost can run, so that the Factory sends it only Workers of those.
+    async fn advertise(&self) -> Result<(), Error> {
+        let kinds = ADVERTISED
+            .iter()
+            .map(|kind| wire::AgentKind(kind.name().to_owned()))
+            .collect();
+        self.link
+            .advertise(advertise::Request {
+                body: wire::Advertised { kinds },
+            })
+            .await
+            .map_err(|error| link(&error))?;
+        Ok(())
     }
 
     async fn read_commands(&self) -> Result<usize, Error> {
@@ -494,7 +563,14 @@ impl<A: Api, S: OutpostStore + 'static, D: Driver + 'static> Outpost<A, S, D> {
         if let Some(mcp) = &self.settings.mcp {
             mcp.tokens.revoke(worker);
             drop(std::fs::remove_file(self.bearer_file(worker)));
+            drop(std::fs::remove_file(self.brief_file(worker)));
         }
+    }
+
+    fn brief_file(&self, worker: &WorkerId) -> PathBuf {
+        self.settings
+            .work_dir
+            .join(format!("{}.brief.md", terminal_name(worker)))
     }
 
     fn bearer_file(&self, worker: &WorkerId) -> PathBuf {
@@ -575,4 +651,9 @@ fn write_private(path: &std::path::Path, text: &str) -> std::io::Result<()> {
         .mode(0o600)
         .open(path)?;
     file.write_all(text.as_bytes())
+}
+
+/// A word for a shell, in single quotes.
+fn quoted(text: &str) -> String {
+    format!("'{}'", text.replace('\'', r"'\''"))
 }

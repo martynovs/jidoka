@@ -18,7 +18,7 @@ use jidoka_outpost_store::{Claim, CommandId, Event, Known, Outcome, OutpostStore
 use jidoka_outpost_store_sqlite::Sqlite;
 use jidoka_protocol::client::Error as LinkError;
 use jidoka_protocol::client::jidoka_link::{
-    Api, claim, read_commands, read_held, read_superseded, report_events,
+    Api, advertise, claim, read_brief, read_commands, read_held, read_superseded, report_events,
 };
 use jidoka_protocol::types as wire;
 use jidoka_testkit::FakeDriver;
@@ -31,6 +31,8 @@ struct Link {
     report_events:
         fn(&report_events::Request) -> Result<report_events::Answer, report_events::Error>,
     read_superseded: fn() -> Result<read_superseded::Answer, read_superseded::Error>,
+    advertise: fn(&advertise::Request) -> Result<advertise::Answer, advertise::Error>,
+    read_brief: fn() -> Result<read_brief::Answer, read_brief::Error>,
 }
 
 fn cursor(value: i64) -> wire::Cursor {
@@ -79,6 +81,12 @@ fn silent() -> Link {
                 next: cursor(0),
             })
         },
+        advertise: |request| {
+            Ok(wire::Advertised {
+                kinds: request.body.kinds.clone(),
+            })
+        },
+        read_brief: || Err(LinkError::Refused(read_brief::Refusal::Status404)),
     }
 }
 
@@ -116,6 +124,20 @@ impl Api for Link {
         _: read_superseded::Request,
     ) -> impl Future<Output = Result<read_superseded::Answer, read_superseded::Error>> + Send {
         ready((self.read_superseded)())
+    }
+
+    fn advertise(
+        &self,
+        request: advertise::Request,
+    ) -> impl Future<Output = Result<advertise::Answer, advertise::Error>> + Send {
+        ready((self.advertise)(&request))
+    }
+
+    fn read_brief(
+        &self,
+        _: read_brief::Request,
+    ) -> impl Future<Output = Result<read_brief::Answer, read_brief::Error>> + Send {
+        ready((self.read_brief)())
     }
 }
 
@@ -683,4 +705,61 @@ async fn a_grant_for_a_worker_the_outpost_knows_is_superseded_starts_nothing() {
         .map(|event| event.kind)
         .collect();
     assert!(kinds.contains(&"grant_dropped".to_owned()), "{kinds:?}");
+}
+
+/// An Outpost with no program of its own, which asks the Factory for the kind of Agent of each Worker and its Brief.
+fn kinds_outpost(link: Link) -> Outpost<Link, Sqlite, FakeDriver> {
+    use jidoka_outpost_cli::sync::Mcp;
+    Outpost::new(
+        link,
+        Arc::new(Sqlite::memory().unwrap()),
+        Arc::new(FakeDriver::default()),
+        Settings {
+            agent: vec![],
+            mcp: Some(Mcp {
+                tokens: Arc::new(jidoka_outpost_cli::mcp::Tokens::default()),
+                url: "http://127.0.0.1:1/mcp".to_owned(),
+                tools: vec!["done".to_owned()],
+            }),
+            ..settings()
+        },
+    )
+}
+
+fn granting(read_brief: fn() -> Result<read_brief::Answer, read_brief::Error>) -> Link {
+    let mut link = silent();
+    link.read_commands = || {
+        Ok(wire::CommandPage {
+            commands: vec![start("1", "w1")],
+            next: cursor(1),
+        })
+    };
+    link.claim = || {
+        Ok(wire::ClaimGranted {
+            command: start("1", "w1"),
+        })
+    };
+    link.read_brief = read_brief;
+    link
+}
+
+fn brief_of(kind: &str) -> wire::Brief {
+    wire::Brief {
+        kind: wire::AgentKind(kind.to_owned()),
+        text: "Do it.".to_owned(),
+    }
+}
+
+#[tokio::test]
+async fn a_kind_of_agent_this_outpost_does_not_run_is_not_started() {
+    for link in [
+        granting(|| Ok(brief_of("pi"))),
+        granting(|| Ok(brief_of("gemini"))),
+    ] {
+        let error = kinds_outpost(link).pass().await.unwrap_err();
+        assert!(matches!(error, Error::Driver(_)), "{error}");
+        assert!(error.to_string().contains("cannot run"), "{error}");
+    }
+    let refused = kinds_outpost(granting(|| Err(LinkError::Request("down".to_owned()))));
+    assert!(matches!(refused.pass().await, Err(Error::Link(_))));
 }

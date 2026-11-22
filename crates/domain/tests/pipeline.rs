@@ -275,6 +275,16 @@ fn a_course_that_was_stored_goes_on_where_it_stood() {
     assert_eq!(pipeline.first_step(), &name("plan"));
     assert_eq!(pipeline.role_of(&name("review")), Some("reviewer"));
     assert_eq!(pipeline.role_of(&name("nowhere")), None);
+    assert_eq!(
+        pipeline.outcomes_of(&name("review")),
+        ["approved", "changes_requested"]
+    );
+    assert_eq!(pipeline.outcomes_of(&name("nowhere")), Vec::<&str>::new());
+    assert_eq!(
+        pipeline.outcomes_of(&name("ui")),
+        ["approved", "changes_requested"],
+        "not_run is the Coordinator's, not an outcome an Agent names"
+    );
 }
 
 #[test]

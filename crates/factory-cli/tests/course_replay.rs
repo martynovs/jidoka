@@ -56,6 +56,7 @@ impl Default for Replay {
                 1,
             )
             .unwrap();
+        store.set_kinds("o1", &["claude-code".to_owned()]).unwrap();
         Self {
             driver: FactoryDriver::new(Arc::clone(&store), vec!["o1".to_owned()]),
             store,

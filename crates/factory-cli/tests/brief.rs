@@ -1,0 +1,188 @@
+//! A Worker's Brief: the fixed sections the Factory supplies, built from what it holds of the issue and its Course.
+
+#![expect(
+    clippy::unwrap_used,
+    reason = "the helpers of a test: a failed step is a failed test"
+)]
+
+use jidoka_domain::agent::AgentKind;
+use jidoka_factory_cli::brief::build;
+use jidoka_factory_cli::drive::{Driver, worker_for};
+use jidoka_factory_store::{Event, Issue, Store, WorkerId};
+use jidoka_factory_store_sqlite::Sqlite;
+use std::sync::Arc;
+
+fn store() -> Arc<Sqlite> {
+    let store = Arc::new(Sqlite::memory().unwrap());
+    store
+        .adopt_issue(
+            &Issue {
+                project: "widgets".into(),
+                number: 12,
+                title: "Make the widget faster".into(),
+            },
+            "triage",
+            WorkerId("triage-widgets-12".into()),
+            1,
+        )
+        .unwrap();
+    store.set_kinds("o1", &["claude-code".to_owned()]).unwrap();
+    store
+}
+
+#[test]
+fn a_worker_the_factory_never_placed_has_no_brief() {
+    assert_eq!(build(&*store(), &WorkerId("nobody".into())).unwrap(), None);
+}
+
+#[test]
+fn triage_is_told_the_issue_and_to_name_the_pipeline() {
+    let brief = build(&*store(), &WorkerId("triage-widgets-12".into()))
+        .unwrap()
+        .unwrap();
+    assert_eq!(brief.kind, AgentKind::ClaudeCode);
+    assert!(
+        brief.text.contains("Make the widget faster"),
+        "{}",
+        brief.text
+    );
+    assert!(brief.text.contains("#12 of widgets"), "{}", brief.text);
+    assert!(
+        brief.text.contains("`dev`"),
+        "the Pipelines it may name: {}",
+        brief.text
+    );
+    assert!(
+        brief
+            .text
+            .contains("`done` tool of the `jidoka` MCP server")
+    );
+}
+
+#[test]
+fn a_worker_of_a_step_is_told_the_outcomes_of_that_step_only() {
+    let store = store();
+    let driver = Driver::new(Arc::clone(&store), vec!["o1".to_owned()]);
+    let done = |seq: u64, worker: &str, outcome: &str| {
+        store
+            .accept_events(
+                "o1",
+                &[Event {
+                    seq,
+                    at: 1,
+                    kind: "agent_done".to_owned(),
+                    body: serde_json::json!({"worker": worker, "outcome": outcome}).to_string(),
+                }],
+            )
+            .unwrap();
+        let (_, failure) = driver.pass();
+        assert!(failure.is_none());
+    };
+    done(1, "triage-widgets-12", "dev");
+    let planner = worker_for("widgets#12", "planner", 0);
+    let brief = build(&*store, &planner).unwrap().unwrap();
+    assert!(brief.text.contains("Your Role: planner"), "{}", brief.text);
+    assert!(brief.text.contains("`planned`"), "{}", brief.text);
+    assert!(!brief.text.contains("`approved`"));
+
+    done(2, &planner.0, "planned");
+    done(3, &worker_for("widgets#12", "developer", 1).0, "done");
+    let reviewer = build(&*store, &worker_for("widgets#12", "reviewer", 2))
+        .unwrap()
+        .unwrap();
+    assert!(
+        reviewer.text.contains("`approved`, `changes_requested`"),
+        "{}",
+        reviewer.text
+    );
+    // The planner's Step is over: its Worker, still current, is told no outcome to report.
+    let old = build(&*store, &planner).unwrap().unwrap();
+    assert!(!old.text.contains("Reporting"), "{}", old.text);
+}
+
+#[test]
+fn a_role_the_factory_has_no_words_for_is_told_to_do_its_role() {
+    let store = store();
+    store
+        .place(
+            &jidoka_factory_store::Key {
+                issue: "widgets#12".to_owned(),
+                role: "ui_reviewer".to_owned(),
+            },
+            WorkerId("ui-1".to_owned()),
+            1,
+        )
+        .unwrap();
+    let brief = build(&*store, &WorkerId("ui-1".to_owned()))
+        .unwrap()
+        .unwrap();
+    assert!(
+        brief.text.contains("Do the work of your Role"),
+        "{}",
+        brief.text
+    );
+    for (role, word) in [
+        ("planner", "Plan the work"),
+        ("developer", "Do the work in your Worktree"),
+        ("reviewer", "Review the work"),
+        ("merger", "Merge the approved change"),
+    ] {
+        let id = format!("{role}-x");
+        store
+            .place(
+                &jidoka_factory_store::Key {
+                    issue: format!("widgets#{role}"),
+                    role: role.to_owned(),
+                },
+                WorkerId(id.clone()),
+                1,
+            )
+            .unwrap();
+        let brief = build(&*store, &WorkerId(id)).unwrap().unwrap();
+        assert!(brief.text.contains(word), "{role}: {}", brief.text);
+    }
+}
+
+#[test]
+fn a_course_that_stands_nowhere_a_done_could_move_it_says_nothing_to_report() {
+    let store = store();
+    store
+        .place(
+            &jidoka_factory_store::Key {
+                issue: "widgets#12".to_owned(),
+                role: "planner".to_owned(),
+            },
+            WorkerId("planner-x".to_owned()),
+            1,
+        )
+        .unwrap();
+    for (pipeline, state) in [
+        ("nowhere", r#"{"state":{"at":"plan"},"visits":[]}"#),
+        ("dev", "garbage"),
+        ("dev", r#"{"state":"completed","visits":[]}"#),
+    ] {
+        store
+            .advance(
+                "o1",
+                1,
+                Some(&jidoka_factory_store::Advance {
+                    issue: "widgets#12".to_owned(),
+                    course: jidoka_factory_store::CourseRow {
+                        pipeline: pipeline.to_owned(),
+                        state: state.to_owned(),
+                    },
+                    next: None,
+                }),
+                1,
+            )
+            .unwrap();
+        let brief = build(&*store, &WorkerId("planner-x".to_owned()))
+            .unwrap()
+            .unwrap();
+        assert!(
+            !brief.text.contains("Reporting"),
+            "{pipeline} {state}: {}",
+            brief.text
+        );
+    }
+}

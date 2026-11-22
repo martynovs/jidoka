@@ -176,6 +176,24 @@ pub trait Store: Send + Sync {
     /// [`Error::Storage`] when the database fails.
     fn driven(&self, outpost: &str) -> Result<u64, Error>;
 
+    /// The issue the Factory has recorded under its own id (`project#number`); `None` when it has none.
+    ///
+    /// # Errors
+    /// [`Error::Storage`] when the database fails.
+    fn issue(&self, id: &str) -> Result<Option<Issue>, Error>;
+
+    /// Record which kinds of Agent an Outpost says it can run, replacing what it said before.
+    ///
+    /// # Errors
+    /// [`Error::Storage`] when the database fails.
+    fn set_kinds(&self, outpost: &str, kinds: &[String]) -> Result<(), Error>;
+
+    /// The kinds of Agent an Outpost last said it can run, sorted; none until it says.
+    ///
+    /// # Errors
+    /// [`Error::Storage`] when the database fails.
+    fn kinds(&self, outpost: &str) -> Result<Vec<String>, Error>;
+
     /// Look at the Events of an Outpost up to `upto`, and apply what they changed (`None` when they changed nothing), all in one
     /// transaction: the Course is written, the next Step's Worker is made current (placed, or superseding the Role's Worker before it) and
     /// the place looked at is moved on, so a crash repeats nothing and loses nothing.
@@ -259,6 +277,18 @@ impl Store for Dynamic {
 
     fn driven(&self, outpost: &str) -> Result<u64, Error> {
         self.0.driven(outpost)
+    }
+
+    fn issue(&self, id: &str) -> Result<Option<Issue>, Error> {
+        self.0.issue(id)
+    }
+
+    fn set_kinds(&self, outpost: &str, kinds: &[String]) -> Result<(), Error> {
+        self.0.set_kinds(outpost, kinds)
+    }
+
+    fn kinds(&self, outpost: &str) -> Result<Vec<String>, Error> {
+        self.0.kinds(outpost)
     }
 
     fn advance(

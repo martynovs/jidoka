@@ -48,6 +48,8 @@ pub fn conformance<S: Store>(make: impl Fn() -> S) {
     an_issue_is_registered_once_with_its_first_worker(&make());
     what_was_written_is_what_is_read_back(&make());
     roles_of_one_issue_are_kept_apart(&make());
+    what_an_outpost_can_run_is_what_it_last_said(&make());
+    an_issue_is_found_by_the_id_the_factory_gave_it(&make());
     a_course_is_advanced_with_its_next_worker_and_the_place_looked_at(&make());
     reads_by_cursor_come_in_order_a_page_at_a_time(&make());
 }
@@ -516,4 +518,48 @@ fn a_course_is_advanced_with_its_next_worker_and_the_place_looked_at(store: &imp
     assert_eq!(store.course("i1").unwrap().unwrap().state, "s2");
     assert_eq!(store.driven("o1").unwrap(), 9);
     assert_eq!(kinds(store).len(), 5);
+}
+
+fn what_an_outpost_can_run_is_what_it_last_said(store: &impl Store) {
+    assert_eq!(store.kinds("o1").unwrap(), Vec::<String>::new());
+    store
+        .set_kinds(
+            "o1",
+            &[
+                "codex".to_owned(),
+                "claude-code".to_owned(),
+                "codex".to_owned(),
+            ],
+        )
+        .unwrap();
+    assert_eq!(store.kinds("o1").unwrap(), ["claude-code", "codex"]);
+    store.set_kinds("o1", &["claude-code".to_owned()]).unwrap();
+    assert_eq!(
+        store.kinds("o1").unwrap(),
+        ["claude-code"],
+        "what it says now replaces what it said"
+    );
+    assert_eq!(
+        store.kinds("o2").unwrap(),
+        Vec::<String>::new(),
+        "each Outpost has its own"
+    );
+    store.set_kinds("o1", &[]).unwrap();
+    assert_eq!(store.kinds("o1").unwrap(), Vec::<String>::new());
+}
+
+fn an_issue_is_found_by_the_id_the_factory_gave_it(store: &impl Store) {
+    assert_eq!(store.issue("p#3").unwrap(), None);
+    let issue = Issue {
+        project: "p".to_owned(),
+        number: 3,
+        title: "a title".to_owned(),
+    };
+    store
+        .adopt_issue(&issue, "triage", worker("triage-p-3"), 1)
+        .unwrap();
+    assert_eq!(store.issue("p#3").unwrap(), Some(issue));
+    assert_eq!(store.issue("p#4").unwrap(), None);
+    assert_eq!(store.issue("not an id").unwrap(), None);
+    assert_eq!(store.issue("p#x").unwrap(), None);
 }
