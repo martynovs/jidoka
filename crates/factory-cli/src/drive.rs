@@ -11,10 +11,11 @@ use std::sync::{Arc, Mutex, PoisonError};
 use crate::layers::{Files, LayerError, NoFiles, resolve};
 use crate::pipelines;
 use jidoka_domain::pipeline::{Course, Outcome, Pipeline, State, StepName};
-use jidoka_factory_store::{Advance, CourseRow, Event, Store, WorkerId};
+use jidoka_factory_store::{Advance, CourseRow, Event, Failures, Store, WorkerId};
 use serde_json::{Value, json};
 
 use crate::clock;
+use crate::faults;
 use crate::poll::TRIAGE;
 
 const PAGE: u32 = 100;
@@ -56,7 +57,7 @@ pub struct Driver<S> {
     waiting: Mutex<BTreeMap<String, (u64, String)>>,
 }
 
-impl<S: Store> Driver<S> {
+impl<S: Store + Failures> Driver<S> {
     /// A driver of the Courses that the Agents of `outposts` move.
     #[must_use]
     pub fn new(store: Arc<S>, outposts: Vec<String>) -> Self {
@@ -79,6 +80,9 @@ impl<S: Store> Driver<S> {
     /// with the reason, and the first failure of the store: the next pass goes on from where this one stopped.
     pub fn pass(&self) -> (Vec<Skipped>, Option<jidoka_factory_store::Error>) {
         let mut skipped = Vec::new();
+        if let Err(error) = faults::sweep_replaced(&*self.store) {
+            return (skipped, Some(error));
+        }
         for outpost in &self.outposts {
             if let Err(error) = self.drive(outpost, &mut skipped) {
                 return (skipped, Some(error));
@@ -103,6 +107,7 @@ impl<S: Store> Driver<S> {
                 return Ok(());
             }
             for event in &events {
+                self.note(event)?;
                 let change = match self
                     .react(event)
                     .and_then(|change| self.runnable(outpost, change))
@@ -167,6 +172,21 @@ impl<S: Store> Driver<S> {
         })
     }
 
+    /// What an Event says of the faults the Factory keeps: an Agent that could not be started is a Failure, and a Worker that says it is done
+    /// is a Worker whose Agent runs.
+    fn note(&self, event: &Event) -> Result<(), jidoka_factory_store::Error> {
+        match event.kind.as_str() {
+            "worker_start_failed" => faults::start_failed(&*self.store, &event.body),
+            "agent_done" => {
+                let said: Value = serde_json::from_str(&event.body).unwrap_or(Value::Null);
+                said.get("worker")
+                    .and_then(Value::as_str)
+                    .map_or(Ok(()), |worker| faults::working(&*self.store, worker))
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// Write what an Event changed. The rules refusing it (a Worker id that belongs to another issue) is a reason to go past the Event, not
     /// to look at it for ever.
     fn apply(
@@ -222,7 +242,7 @@ impl<S: Store> Driver<S> {
     }
 }
 
-impl<S: Store> Driver<S> {
+impl<S: Store + Failures> Driver<S> {
     /// Triage said which Pipeline an issue goes through, by a name: the Pipeline of that name that the layers give the issue's Project, and
     /// the Course begins at its first Step.
     fn begin(&self, issue: &str, outcome: &str) -> Result<Option<Advance>, Reaction> {

@@ -5,6 +5,7 @@ pub mod brief;
 pub mod clock;
 pub mod drive;
 pub mod engine;
+pub mod faults;
 pub mod layers;
 pub mod pipelines;
 pub mod poll;

@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use anyhow::{Context as _, Result, bail};
-use jidoka_factory_store::{Issue, Store, WorkerId};
+use jidoka_factory_store::{Failures, Issue, Store, WorkerId};
 use jidoka_forge::{Forge, Repo};
 use jidoka_forge_forgejo::Forgejo;
 use jidoka_forge_github::Github;
@@ -16,6 +16,7 @@ use serde::Deserialize;
 
 use crate::clock;
 use crate::drive::from_json;
+use crate::faults;
 use crate::layers::{Files, resolve};
 use jidoka_domain::pipeline::State;
 
@@ -54,6 +55,8 @@ pub struct Project {
     repo: Repo,
     forge: Box<dyn Forge>,
     close_on_completion: bool,
+    /// The address of its Forge, which names the Forge in a Failure; the Projects on one Forge share it.
+    address: String,
 }
 
 impl Project {
@@ -65,6 +68,23 @@ impl Project {
             repo,
             forge,
             close_on_completion: true,
+            address: String::new(),
+        }
+    }
+
+    /// The Project, on the Forge at `address`.
+    #[must_use]
+    pub fn at(mut self, address: &str) -> Self {
+        address.clone_into(&mut self.address);
+        self
+    }
+
+    /// What names its Forge in a Failure: its address, or its own id when it has none.
+    fn forge_name(&self) -> &str {
+        if self.address.is_empty() {
+            &self.id
+        } else {
+            &self.address
         }
     }
 }
@@ -111,6 +131,7 @@ fn project(config: &ProjectConfig) -> Result<Project> {
         },
         forge,
         close_on_completion: config.close_on_completion,
+        address: config.url.trim_end_matches('/').to_owned(),
     })
 }
 
@@ -146,7 +167,7 @@ pub struct Poller<S> {
     waiting: Mutex<BTreeMap<String, String>>,
 }
 
-impl<S: Store> Poller<S> {
+impl<S: Store + Failures> Poller<S> {
     /// A poller of `projects`, registering what it finds in `store`.
     #[must_use]
     pub fn new(store: Arc<S>, projects: Vec<Project>) -> Self {
@@ -209,9 +230,11 @@ impl<S: Store> Poller<S> {
                         what: error.to_string(),
                         again: false,
                     });
+                    troubles.extend(self.forge_down(project, &error));
                     continue;
                 }
             };
+            troubles.extend(self.forge_up(project));
             // What the layers say of the Triage Role is the Project's, so it is asked once, for the first issue the Factory has no record of.
             let mut runs: Option<Result<(), String>> = None;
             let mut waiting: BTreeMap<String, Vec<u64>> = BTreeMap::new();
@@ -294,6 +317,54 @@ impl<S: Store> Poller<S> {
         }
         tracing::info!(project = %project.id, issue = issue.number, "an issue whose Pipeline completed was closed");
         None
+    }
+
+    /// The Projects on the same Forge as `project`, itself included.
+    fn on_the_forge_of(&self, project: &Project) -> Vec<String> {
+        self.projects
+            .0
+            .iter()
+            .filter(|other| other.forge_name() == project.forge_name())
+            .map(|other| other.id.clone())
+            .collect()
+    }
+
+    /// The Forge of a Project could not be polled: a Failure, told to the Projects it concerns. Not being able to say so is a Trouble.
+    fn forge_down(&self, project: &Project, error: &jidoka_forge::Error) -> Option<Trouble> {
+        let unreachable = matches!(error, jidoka_forge::Error::Unreachable(_));
+        let kept = if unreachable {
+            Ok(())
+        } else {
+            // It answered, so it can be reached.
+            faults::forge_answered(&*self.store, project.forge_name())
+        }
+        .and_then(|()| {
+            faults::forge_down(
+                &*self.store,
+                project.forge_name(),
+                &project.id,
+                &self.on_the_forge_of(project),
+                unreachable,
+                &error.to_string(),
+            )
+        });
+        kept.err().map(|failed| Trouble {
+            project: project.id.clone(),
+            what: format!("the Failure of its Forge could not be kept: {failed}"),
+            again: false,
+        })
+    }
+
+    /// The Forge of a Project was polled: it can be reached and it accepted the Project, so what the Factory kept of that is over.
+    fn forge_up(&self, project: &Project) -> Option<Trouble> {
+        faults::forge_answered(&*self.store, project.forge_name())
+            .and_then(|()| faults::forge_accepted(&*self.store, project.forge_name(), &project.id))
+            .err()
+            .map(|failed| Trouble {
+                project: project.id.clone(),
+                what: format!("the Failure of its Forge could not be resolved: {failed}"),
+                again: false,
+            })
     }
 
     /// One Trouble for the issues of a Project that wait for the same reason, which it says as often as it is new.

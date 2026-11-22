@@ -192,6 +192,7 @@ impl Failures for Sqlite {
 
     fn failures(
         &self,
+        kind: Option<&str>,
         open_only: bool,
         after: FailureId,
         limit: u32,
@@ -199,8 +200,8 @@ impl Failures for Sqlite {
         let connection = self.lock()?;
         let found = query_failures(
             &connection,
-            "id > ?1 AND (?2 = 0 OR standing = 'open') ORDER BY id LIMIT ?3",
-            params![signed(after.0)?, open_only, limit],
+            "id > ?1 AND (?2 = 0 OR standing = 'open') AND (?3 IS NULL OR kind = ?3) ORDER BY id LIMIT ?4",
+            params![signed(after.0)?, open_only, kind, limit],
         )?;
         Ok(found.into_iter().collect())
     }

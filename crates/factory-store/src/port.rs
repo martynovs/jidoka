@@ -332,11 +332,12 @@ impl Failures for Dynamic {
 
     fn failures(
         &self,
+        kind: Option<&str>,
         open_only: bool,
         after: FailureId,
         limit: u32,
     ) -> Result<Vec<(FailureId, Failure)>, Error> {
-        self.0.failures(open_only, after, limit)
+        self.0.failures(kind, open_only, after, limit)
     }
 }
 

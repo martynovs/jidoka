@@ -885,3 +885,260 @@ fn a_project_that_closes_no_issue_has_its_completed_issues_labelled_and_left_ope
         "labelled once, not at every poll"
     );
 }
+
+#[test]
+fn a_forge_that_cannot_be_polled_is_a_failure_told_to_the_projects_on_it_until_it_answers() {
+    use jidoka_factory_store::{
+        FailureId, Failures, Inbox, MessageId, Messages, Resolution, Standing, Thing,
+    };
+
+    let dir = Dir::new("forge-failure");
+    let stub = Stub::start(|model, _| {
+        if model.reject {
+            Reply {
+                status: 401,
+                body: json!({}),
+            }
+        } else {
+            Reply {
+                status: 200,
+                body: json!([]),
+            }
+        }
+    });
+    stub.model().reject = true;
+    let store = Arc::new(Sqlite::memory().unwrap());
+    let list = json!([
+        config(&dir, "forgejo", stub.url(), "acme/widgets", "widgets"),
+        config(&dir, "forgejo", stub.url(), "acme/gadgets", "gadgets"),
+        config(&dir, "forgejo", "http://127.0.0.1:1", "acme/other", "other"),
+    ])
+    .to_string();
+    let poller = Poller::new(Arc::clone(&store), projects(&list).unwrap());
+    poller.poll();
+    let open = store.failures(None, true, FailureId(0), 10).unwrap();
+    let kinds: Vec<(&str, Thing)> = open
+        .iter()
+        .map(|(_, failure)| (failure.kind.as_str(), failure.subject.thing))
+        .collect();
+    // Each Project that a Forge refused has a Failure of its own, and a Forge that cannot be reached has one for all that are on it.
+    assert_eq!(
+        kinds,
+        [
+            ("refused", Thing::Forge),
+            ("refused", Thing::Forge),
+            ("unreachable", Thing::Forge)
+        ]
+    );
+    let told = |project: &str, inbox: &Inbox| {
+        store
+            .inbox(Some(project), inbox, false, MessageId(0), 100)
+            .unwrap()
+            .len()
+    };
+    for project in ["widgets", "gadgets"] {
+        assert_eq!(told(project, &Inbox::Human), 1, "{project}");
+        assert_eq!(told(project, &Inbox::Coordinator), 1, "{project}");
+    }
+    assert_eq!(told("other", &Inbox::Human), 1);
+
+    // Polling again joins the same Failures.
+    poller.poll();
+    assert_eq!(
+        store.failures(None, true, FailureId(0), 10).unwrap().len(),
+        3
+    );
+    assert_eq!(told("widgets", &Inbox::Human), 1);
+
+    // The Forge answers: its Failures are over and their Alerts hidden; the other Forge's stays.
+    stub.model().reject = false;
+    poller.poll();
+    let still = store.failures(None, true, FailureId(0), 10).unwrap();
+    assert_eq!(still.len(), 1);
+    assert_eq!(still[0].1.kind, "unreachable");
+    assert_eq!(told("widgets", &Inbox::Human), 0);
+    assert_eq!(told("gadgets", &Inbox::Human), 0);
+    assert_eq!(told("other", &Inbox::Human), 1);
+    assert_eq!(
+        store.failure(FailureId(1)).unwrap().unwrap().standing,
+        Standing::Resolved(Resolution::Cleared)
+    );
+}
+
+/// A Forge that is down, or answers well, as the test says.
+struct Switch(std::sync::atomic::AtomicBool);
+
+impl jidoka_forge::Forge for Switch {
+    fn open_issues(
+        &self,
+        _: &jidoka_forge::Repo,
+    ) -> Result<Vec<jidoka_forge::Issue>, jidoka_forge::Error> {
+        if self.0.load(std::sync::atomic::Ordering::SeqCst) {
+            Err(jidoka_forge::Error::Unreachable("down".to_owned()))
+        } else {
+            Ok(vec![])
+        }
+    }
+    fn create_issue(
+        &self,
+        _: &jidoka_forge::Repo,
+        _: &str,
+        _: &str,
+    ) -> Result<jidoka_forge::Issue, jidoka_forge::Error> {
+        unreachable!()
+    }
+    fn comment(&self, _: &jidoka_forge::Repo, _: u64, _: &str) -> Result<(), jidoka_forge::Error> {
+        unreachable!()
+    }
+    fn set_labels(
+        &self,
+        _: &jidoka_forge::Repo,
+        _: u64,
+        _: &[String],
+    ) -> Result<(), jidoka_forge::Error> {
+        unreachable!()
+    }
+    fn close(&self, _: &jidoka_forge::Repo, _: u64) -> Result<(), jidoka_forge::Error> {
+        unreachable!()
+    }
+    fn read_file(
+        &self,
+        _: &jidoka_forge::Repo,
+        _: &str,
+    ) -> Result<Option<String>, jidoka_forge::Error> {
+        unreachable!()
+    }
+}
+
+#[test]
+fn a_failure_that_cannot_be_kept_or_resolved_is_trouble_and_a_project_is_named_by_its_address_or_its_id()
+ {
+    use jidoka_factory_cli::poll::Project;
+    use jidoka_factory_store::{FailureId, Failures};
+
+    let repo = || jidoka_forge::Repo {
+        owner: "acme".into(),
+        name: "widgets".into(),
+    };
+    let dir = std::env::temp_dir().join(format!("jidoka-poll-broken-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("factory.db");
+    let store = Arc::new(Sqlite::open(&file).unwrap());
+    let forge = || Box::new(Switch(std::sync::atomic::AtomicBool::new(true)));
+    // Two Projects, one with an address and one without: they are on two Forges, and so there are two Failures.
+    let poller = Poller::new(
+        Arc::clone(&store),
+        vec![
+            Project::new("widgets", repo(), forge()).at("https://forge.example"),
+            Project::new("gadgets", repo(), forge()),
+        ],
+    );
+    poller.poll();
+    let names: Vec<String> = store
+        .failures(None, true, FailureId(0), 10)
+        .unwrap()
+        .into_iter()
+        .map(|(_, failure)| failure.subject.name)
+        .collect();
+    assert_eq!(names, ["https://forge.example", "gadgets"]);
+
+    // The Forge at that address answers, from another Project on it: what cannot be reached there is reachable.
+    let answers = Poller::new(
+        Arc::clone(&store),
+        vec![
+            Project::new(
+                "gadgets-too",
+                repo(),
+                Box::new(Switch(std::sync::atomic::AtomicBool::new(false))),
+            )
+            .at("https://forge.example"),
+        ],
+    );
+    assert_eq!(answers.poll().1.len(), 0);
+    let open: Vec<String> = store
+        .failures(None, true, FailureId(0), 10)
+        .unwrap()
+        .into_iter()
+        .map(|(_, failure)| failure.subject.name)
+        .collect();
+    assert_eq!(open, ["gadgets"]);
+
+    // A store that has lost its table cannot keep a Failure, and the poll says so.
+    rusqlite::Connection::open(&file)
+        .unwrap()
+        .execute_batch("DROP TABLE failures")
+        .unwrap();
+    let (_, troubles) = poller.poll();
+    assert!(
+        troubles
+            .iter()
+            .any(|trouble| trouble.what.contains("could not be kept")),
+        "{troubles:?}"
+    );
+    let up = Poller::new(
+        Arc::clone(&store),
+        vec![Project::new(
+            "widgets",
+            repo(),
+            Box::new(Switch(std::sync::atomic::AtomicBool::new(false))),
+        )],
+    );
+    let (_, troubles) = up.poll();
+    assert!(
+        troubles
+            .iter()
+            .any(|trouble| trouble.what.contains("could not be resolved")),
+        "{troubles:?}"
+    );
+    drop(std::fs::remove_dir_all(dir));
+}
+
+#[test]
+fn a_project_the_forge_refuses_does_not_make_the_failure_flap_for_the_others_on_it() {
+    use jidoka_factory_store::{FailureId, Failures, Inbox, MessageId, Messages};
+
+    let dir = Dir::new("flap");
+    let stub = Stub::start(|_, request| {
+        // One Project's repository is refused, and the other's is well.
+        if request.path.contains("acme/bad") {
+            Reply {
+                status: 401,
+                body: json!({}),
+            }
+        } else {
+            Reply {
+                status: 200,
+                body: json!([]),
+            }
+        }
+    });
+    let store = Arc::new(Sqlite::memory().unwrap());
+    let list = json!([
+        config(&dir, "forgejo", stub.url(), "acme/good", "good"),
+        config(&dir, "forgejo", stub.url(), "acme/bad", "bad"),
+    ])
+    .to_string();
+    let poller = Poller::new(Arc::clone(&store), projects(&list).unwrap());
+    for _ in 0..3 {
+        poller.poll();
+    }
+    let open = store.failures(None, true, FailureId(0), 10).unwrap();
+    assert_eq!(
+        open.len(),
+        1,
+        "one Failure, kept open, not one for each poll"
+    );
+    assert_eq!(open[0].1.subject.seen_by.as_deref(), Some("bad"));
+    let told = |project: &str, inbox: &Inbox| {
+        store
+            .inbox(Some(project), inbox, false, MessageId(0), 100)
+            .unwrap()
+            .len()
+    };
+    assert_eq!(told("bad", &Inbox::Human), 1);
+    assert_eq!(
+        told("good", &Inbox::Human),
+        0,
+        "it concerns the Project that was refused"
+    );
+}

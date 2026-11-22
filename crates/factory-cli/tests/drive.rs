@@ -935,6 +935,7 @@ impl jidoka_factory_store::Failures for Panicking {
     }
     fn failures(
         &self,
+        _: Option<&str>,
         _: bool,
         _: jidoka_factory_store::FailureId,
         _: u32,
@@ -967,4 +968,142 @@ impl jidoka_factory_store::People for Panicking {
     ) -> Result<(), StoreError> {
         panic!("change_directory")
     }
+}
+
+fn start_failed(worker: &str, reason: &str) -> String {
+    serde_json::json!({"kind": "worker_start_failed", "worker": worker, "reason": reason})
+        .to_string()
+}
+
+fn open_failures(world: &World) -> Vec<jidoka_factory_store::Failure> {
+    use jidoka_factory_store::{FailureId, Failures};
+    world
+        .store
+        .failures(None, true, FailureId(0), 100)
+        .unwrap()
+        .into_iter()
+        .map(|(_, failure)| failure)
+        .collect()
+}
+
+fn told(world: &World, project: &str, inbox: &jidoka_factory_store::Inbox) -> usize {
+    use jidoka_factory_store::{MessageId, Messages};
+    world
+        .store
+        .inbox(Some(project), inbox, false, MessageId(0), 100)
+        .unwrap()
+        .len()
+}
+
+#[test]
+fn an_agent_that_could_not_be_started_is_a_failure_told_to_the_coordinator_and_the_people_until_it_says_it_is_working()
+ {
+    use jidoka_factory_store::{FailureId, Failures, Inbox, Standing, Thing};
+
+    let mut world = world();
+    world.report(
+        "worker_start_failed",
+        &start_failed("triage-p-1", "a Codex configuration defines jidoka"),
+    );
+    let open = open_failures(&world);
+    assert_eq!(open.len(), 1);
+    assert_eq!(
+        (open[0].kind.as_str(), open[0].subject.thing),
+        ("start_failed", Thing::Worker)
+    );
+    assert_eq!(open[0].subject.name, "triage-p-1");
+    assert_eq!(told(&world, "p", &Inbox::Coordinator), 1);
+    assert_eq!(told(&world, "p", &Inbox::Human), 1);
+
+    // The same again joins it and tells no one more.
+    world.report("worker_start_failed", &start_failed("triage-p-1", "again"));
+    assert_eq!(open_failures(&world)[0].events, 2);
+    assert_eq!(told(&world, "p", &Inbox::Human), 1);
+
+    // Another Worker's Agent could not be started either, and it stays a Failure when the first says something.
+    world
+        .store
+        .place(
+            &Key {
+                issue: "p#1".to_owned(),
+                role: "planner".to_owned(),
+            },
+            WorkerId("planner-x".to_owned()),
+            4,
+        )
+        .unwrap();
+    world.report("worker_start_failed", &start_failed("planner-x", "no kind"));
+    assert_eq!(open_failures(&world).len(), 2);
+
+    // The Worker says something: its Agent runs, and the Failure is over, its Alerts hidden.
+    world.done("triage-p-1", "nonsense");
+    let open = open_failures(&world);
+    assert_eq!(open.len(), 1);
+    assert_eq!(open[0].subject.name, "planner-x");
+    assert_eq!(
+        world.store.failure(FailureId(1)).unwrap().unwrap().standing,
+        Standing::Resolved(jidoka_factory_store::Resolution::Cleared)
+    );
+    assert_eq!(
+        told(&world, "p", &Inbox::Human),
+        1,
+        "the other Failure's Alert stays"
+    );
+}
+
+#[test]
+fn the_start_failure_of_a_worker_that_was_replaced_is_over_and_what_names_no_worker_is_none() {
+    use jidoka_factory_store::{FailureId, Failures, Inbox, Resolution, Standing, Thing};
+
+    let mut world = world();
+    world.report(
+        "worker_start_failed",
+        &start_failed("triage-p-1", "no kind"),
+    );
+    assert_eq!(open_failures(&world).len(), 1);
+    world
+        .store
+        .supersede(
+            &Key {
+                issue: "p#1".to_owned(),
+                role: "triage".to_owned(),
+            },
+            WorkerId("triage-p-1b".to_owned()),
+            5,
+        )
+        .unwrap();
+    let (_, failure) = world.driver.pass();
+    assert!(failure.is_none());
+    assert_eq!(
+        world.store.failure(FailureId(1)).unwrap().unwrap().standing,
+        Standing::Resolved(Resolution::Replaced)
+    );
+
+    // A report that names no Worker, or one the Factory never placed, or is not JSON, is no Failure.
+    for body in [
+        "not json".to_owned(),
+        r#"{"worker": "triage-p-1b"}"#.to_owned(),
+        start_failed("nobody", "x"),
+    ] {
+        world.report("worker_start_failed", &body);
+    }
+    assert_eq!(open_failures(&world), []);
+
+    // The Coordinator's Worker is a Failure of the Coordinator, which only the people are told of.
+    world
+        .store
+        .place(
+            &Key {
+                issue: "p#0".to_owned(),
+                role: "coordinator".to_owned(),
+            },
+            WorkerId("coordinator-p".to_owned()),
+            6,
+        )
+        .unwrap();
+    world.report("worker_start_failed", &start_failed("coordinator-p", "x"));
+    let open = open_failures(&world);
+    assert_eq!(open[0].subject.thing, Thing::Coordinator);
+    assert_eq!(told(&world, "p", &Inbox::Human), 1);
+    assert_eq!(told(&world, "p", &Inbox::Coordinator), 0);
 }

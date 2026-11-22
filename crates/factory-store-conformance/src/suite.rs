@@ -1000,14 +1000,20 @@ fn a_failure_is_one_record_whose_alerts_hide_when_it_is_resolved(
         .unwrap();
     assert_eq!((later.id, later.opened), (FailureId(3), true));
     let open: Vec<u64> = store
-        .failures(true, FailureId(0), 10)
+        .failures(None, true, FailureId(0), 10)
         .unwrap()
         .into_iter()
         .map(|(id, _)| id.0)
         .collect();
     assert_eq!(open, [2, 3]);
-    assert_eq!(store.failures(false, FailureId(1), 1).unwrap().len(), 1);
-    assert_eq!(store.failures(false, FailureId(0), 10).unwrap().len(), 3);
+    assert_eq!(
+        store.failures(None, false, FailureId(1), 1).unwrap().len(),
+        1
+    );
+    assert_eq!(
+        store.failures(None, false, FailureId(0), 10).unwrap().len(),
+        3
+    );
 }
 
 fn hosts_of_one_name_on_two_outposts_are_two_failures(store: &(impl Store + Messages + Failures)) {

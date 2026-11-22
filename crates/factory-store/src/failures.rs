@@ -35,12 +35,13 @@ pub trait Failures: Send + Sync {
     /// [`Error::Storage`] when the database fails.
     fn failure(&self, id: FailureId) -> Result<Option<Failure>, Error>;
 
-    /// The Failures after a number, in order, up to `limit`: the open ones only, or all of them.
+    /// The Failures after a number, in order, up to `limit`: of one kind of fault or of any, the open ones only or all of them.
     ///
     /// # Errors
     /// [`Error::Storage`] when the database fails.
     fn failures(
         &self,
+        kind: Option<&str>,
         open_only: bool,
         after: FailureId,
         limit: u32,

@@ -179,6 +179,7 @@ impl Failures for Postgres {
 
     fn failures(
         &self,
+        kind: Option<&str>,
         open_only: bool,
         after: FailureId,
         limit: u32,
@@ -186,8 +187,8 @@ impl Failures for Postgres {
         let mut client = self.lock()?;
         let found = query_failures(
             &mut *client,
-            "id > $1 AND (NOT $2 OR standing = 'open') ORDER BY id LIMIT $3",
-            &[&signed(after.0)?, &open_only, &i64::from(limit)],
+            "id > $1 AND (NOT $2 OR standing = 'open') AND ($3::TEXT IS NULL OR kind = $3) ORDER BY id LIMIT $4",
+            &[&signed(after.0)?, &open_only, &kind, &i64::from(limit)],
         )?;
         Ok(found.into_iter().collect())
     }
