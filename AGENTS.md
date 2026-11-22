@@ -93,7 +93,7 @@ Tools the recipes call: `cargo-nextest` (0.9.99 or newer), `cargo-llvm-cov`, `ca
 - `just api`: regenerate the Rust that the emitter writes from `api/` into its crate; the gate fails when the committed files are stale.
 - `just quint-wrq`: the models' invariants checked over their whole state space on wrq's queue (outside the gate; needs a current `wrq`).
 - `just quint`: the Quint models under `specs/` on the simulator (outside the gate); `bun run check` in `api/` compiles the TypeSpec.
-- `just gate`: `check`, then the suite under coverage, the CRAP gate against `.cargo-crap.json` and the per-function coverage floor (90%). Run it before opening a PR.
+- `just gate`: `check`, `layers`, `api-check` (which needs the npm registry or a warm bun cache), then the suite under coverage, the CRAP gate against `.cargo-crap.json` and the per-function coverage floor (90%). Run it before opening a PR.
 
 ## Conventions
 
