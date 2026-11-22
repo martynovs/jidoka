@@ -1,0 +1,16 @@
+{
+  "spec": "cursors.qnt",
+  "max_steps": 30,
+  "samples": 20000,
+  "invariants": [
+    "NoGap",
+    "HeldIsRecorded",
+    "HeardIsHeld"
+  ],
+  "witnesses": [
+    "NeverCaughtUp"
+  ],
+  "mutants": [
+    { "knob": "GAPLESS", "to": "false", "violates": "NoGap" }
+  ]
+}

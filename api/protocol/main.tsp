@@ -1,0 +1,201 @@
+import "@typespec/http";
+
+using Http;
+
+/**
+ * The link between the Factory and one Outpost, as the Outpost sees it: every operation is a call the Outpost makes to the
+ * Factory over its registered iroh link, and the Factory has no call of its own to the Outpost ([ADR 0005], [ADR 0009]).
+ * What a call means is in `docs/`; this file says only what crosses.
+ *
+ * This is the part the first slice needs, the Command lifecycle: read Commands by cursor, ask for a claim, report Events and
+ * reconcile their cursor. The Outpost is identified by its endpoint id on the link, so no message names it.
+ */
+@service(#{ title: "Jidoka link" })
+namespace Jidoka.Link;
+
+/** A position in an Event stream or a Command stream: the sequence number of the last record read or held. 0 is before the first. */
+scalar Cursor extends int64;
+
+/** The id the Factory gave a Command when it decided it. */
+@minLength(1)
+@maxLength(64)
+scalar CommandId extends string;
+
+/** The id of a Worker, issued by the Factory when it records the Worker as current. */
+@minLength(1)
+@maxLength(64)
+scalar WorkerId extends string;
+
+/** The Factory's id of an issue (or of a merge request that has none). */
+@minLength(1)
+@maxLength(64)
+scalar IssueId extends string;
+
+/** The name of a Role as the Project's configuration spells it. */
+@minLength(1)
+@maxLength(64)
+scalar RoleName extends string;
+
+/** Start the Agent of a Worker in a slot of a Host. */
+model StartWorker {
+  kind: "start_worker";
+  worker: WorkerId;
+  issue: IssueId;
+  role: RoleName;
+}
+
+/**
+ * Stop the Agent of a Worker that is still the current one and release its slot, which is claimed like any Command. A superseded
+ * Worker's Agent is not stopped by a Command: its Commands are voided, and the Outpost learns of the supersession by `readSuperseded`.
+ */
+model StopWorker {
+  kind: "stop_worker";
+  worker: WorkerId;
+}
+
+/** What a Command tells the Outpost to do. */
+union CommandBody {
+  start_worker: StartWorker,
+  stop_worker: StopWorker,
+}
+
+/** An instruction the Factory recorded when it decided it. The Outpost applies it only after the Factory grants a claim. */
+model Command {
+  id: CommandId;
+
+  /** Its place in the stream of Commands for this Outpost, which is what a cursor counts. */
+  seq: Cursor;
+
+  body: CommandBody;
+}
+
+/** A stretch of the Command stream. */
+model CommandPage {
+  commands: Command[];
+
+  /** Where to read on: the `seq` of the last Command in `commands`, or the `after` asked for when there is none. */
+  next: Cursor;
+}
+
+/** The Factory grants the claim: the Outpost may apply the Command, once. Asking again for a granted claim grants it again. */
+model ClaimGranted {
+  command: Command;
+}
+
+/** Why the Factory refuses a claim. */
+enum RefusalReason {
+  /** The Command was voided, or no longer exists. */
+  voided,
+
+  /** The Command's Worker is no longer the current one for its issue and Role. */
+  superseded,
+
+  /** The Factory has no such Command for this Outpost. */
+  not_found,
+}
+
+/** The Factory refuses the claim and records the refusal as an Event. The Outpost applies nothing. */
+@error
+model ClaimRefused {
+  @statusCode _: 409;
+  reason: RefusalReason;
+}
+
+/** How a Worker's Agent ended. */
+union ExitStatus {
+  /** The program's exit code. */
+  code: int32,
+
+  /** The signal that ended it. */
+  signal: string,
+}
+
+/** An Agent was started for a Command. */
+model WorkerStarted {
+  kind: "worker_started";
+  worker: WorkerId;
+  command: CommandId;
+}
+
+/** An Agent ended. */
+model WorkerExited {
+  kind: "worker_exited";
+  worker: WorkerId;
+  status: ExitStatus;
+}
+
+/** The Outpost stopped the Agent of a superseded Worker, which it learned when it reconciled. */
+model WorkerStopped {
+  kind: "worker_stopped";
+  worker: WorkerId;
+}
+
+/** What happened. */
+union EventBody {
+  worker_started: WorkerStarted,
+  worker_exited: WorkerExited,
+  worker_stopped: WorkerStopped,
+}
+
+/** A recorded change the Outpost observed, with the time it happened on the Host. */
+model Event {
+  /** Its place in this Outpost's own Event stream, counted by the Outpost from 1. */
+  seq: Cursor;
+
+  /** When it happened on the Host. */
+  at: utcDateTime;
+
+  body: EventBody;
+}
+
+/** Events the Outpost sends, in order and each with its own `seq`, which is all the Factory needs to place the batch. */
+model EventBatch {
+  events: Event[];
+}
+
+/** How far the Factory holds this Outpost's Event stream without a gap. */
+model Held {
+  held: Cursor;
+}
+
+/** Read the Commands after a cursor, up to `limit`. The Outpost reads on from `next`. */
+@route("/commands")
+@get
+op readCommands(@query after: Cursor, @query limit?: int32 = 100): CommandPage;
+
+/** A Worker that a replacement made not current, with its place in the stream of supersessions for this Outpost. */
+model Superseded {
+  seq: Cursor;
+  worker: WorkerId;
+}
+
+/** A stretch of the stream of supersessions. */
+model SupersededPage {
+  superseded: Superseded[];
+
+  /** Where to read on: the `seq` of the last one in `superseded`, or the `after` asked for when there is none. */
+  next: Cursor;
+}
+
+/** Read the supersessions after a cursor, as the Outpost does when it reconciles: it stops the Agent of each Worker named. */
+@route("/superseded")
+@get
+op readSuperseded(@query after: Cursor, @query limit?: int32 = 100): SupersededPage;
+
+/** Ask for the claim of a Command before applying it. */
+@route("/commands/{id}/claim")
+@post
+op claim(@path id: CommandId): ClaimGranted | ClaimRefused;
+
+/**
+ * Send Events. The Factory keeps those that continue its stream and ignores those it already holds, and answers how far it holds
+ * the stream, so a batch that is repeated, overlaps or starts after a gap does no harm: the Outpost sends again from `held + 1`.
+ */
+@route("/events")
+@post
+op reportEvents(@body batch: EventBatch): Held;
+
+/** Ask how far the Factory holds this Outpost's Event stream, as the Outpost does after a restart or a reconnect. */
+@route("/events/held")
+@get
+op readHeld(): Held;

@@ -1,0 +1,10 @@
+[jobs.command-lifecycle]
+kind = "quint"
+model = "command.qnt"
+module = "command"
+init = "init"
+step = "step"
+invariants = ["StartOnce", "NoGrantOfVoided", "NoStaleGrant", "NoAgentForSeen"]
+# The ghost counters and the start log only grow, so the state space is infinite without a bound: at most two of each.
+constraint = "s.refusals <= 2 /\\ s.regrants <= 2 /\\ s.staleGrants <= 2 /\\ Len(s.startLog) <= 3"
+size = "small"

@@ -1,0 +1,8 @@
+[jobs.event-cursors]
+kind = "quint"
+model = "cursors.qnt"
+module = "cursors"
+init = "init"
+step = "step"
+invariants = ["NoGap", "HeldIsRecorded", "HeardIsHeld"]
+size = "small"

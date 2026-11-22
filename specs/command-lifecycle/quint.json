@@ -1,0 +1,39 @@
+{
+  "spec": "command.qnt",
+  "max_steps": 25,
+  "samples": 20000,
+  "invariants": [
+    "StartOnce",
+    "NoGrantOfVoided",
+    "NoStaleGrant",
+    "NoAgentForSeen"
+  ],
+  "witnesses": [
+    "NeverRefused",
+    "NeverRegranted",
+    "NeverStaleAgent",
+    "NeverStopped"
+  ],
+  "mutants": [
+    {
+      "knob": "CLAIM_CHECKED",
+      "to": "false",
+      "violates": "NoGrantOfVoided"
+    },
+    {
+      "knob": "CURRENT_CHECKED",
+      "to": "false",
+      "violates": "NoStaleGrant"
+    },
+    {
+      "knob": "DEDUPED",
+      "to": "false",
+      "violates": "StartOnce"
+    },
+    {
+      "knob": "SEEN_CHECKED",
+      "to": "false",
+      "violates": "NoAgentForSeen"
+    }
+  ]
+}

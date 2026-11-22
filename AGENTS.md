@@ -82,9 +82,13 @@ naming a mechanism nothing invokes, reads exactly like one that is still true.
 
 `just --list` shows the recipes.
 
+- `just check`, `test`, `gate` and `quint` write their whole output to `tmp/<recipe>.log` and print a result line and, on failure, the lines that say why (`just/scripts/quiet.sh`), so a run does not fill an agent's context; read the log for the rest.
 - `just check`: format check, then clippy (pedantic + strict, warnings denied). Must pass before every commit.
 - `just test`: the suite under nextest; extra arguments go to it, e.g. `just test -E 'test(name)'`.
 - `just crap`: the CRAP report. `just crap-baseline` regenerates `.cargo-crap.json`; a function enters the baseline only on purpose, since a function over the threshold (`.cargo-crap.toml`) otherwise fails the gate.
+- `just api`: regenerate the Rust that the emitter writes from `api/` into its crate; the gate fails when the committed files are stale.
+- `just quint-wrq`: the models' invariants checked over their whole state space on wrq's queue (outside the gate; needs a current `wrq`).
+- `just quint`: the Quint models under `specs/` on the simulator (outside the gate); `bun run check` in `api/` compiles the TypeSpec.
 - `just gate`: `check`, then the suite under coverage, the CRAP gate against `.cargo-crap.json` and the per-function coverage floor (90%). Run it before opening a PR.
 
 ## Conventions
