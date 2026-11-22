@@ -209,13 +209,97 @@ fn a_listing_that_never_ends_is_an_error_and_not_a_poll_that_never_returns() {
         owner: "acme".into(),
         name: "widgets".into(),
     };
-    // A Forge, or a proxy in front of one, that ignores the page and always answers with the same issue.
-    let endless = Stub::start(|_, _| Reply {
+    // A Forge, or a proxy in front of one, that ignores the page and always answers with the same full page of issues.
+    let endless = Stub::start(|_, _| {
+        Reply {
         status: 200,
-        body: json!([{"number": 1, "title": "again", "body": "", "description": "", "state": "open", "labels": [], "iid": 1}]),
+        body: Value::Array(
+            (0..100)
+                .map(|_| json!({"number": 1, "title": "again", "body": "", "state": "open", "labels": []}))
+                .collect(),
+        ),
+    }
     });
     assert!(matches!(
         Github::new(endless.url(), "secret").open_issues(&repo),
         Err(Error::Bad(_))
     ));
+}
+
+#[test]
+fn a_repository_with_more_than_the_pages_github_serves_is_refused_with_the_limit() {
+    let stub = Stub::start(|model, request| {
+        // As GitHub does: no page past the tenth of 100.
+        let page: usize = request
+            .path
+            .split("&page=")
+            .nth(1)
+            .and_then(|rest| rest.split('&').next())
+            .and_then(|page| page.parse().ok())
+            .unwrap_or(1);
+        if page > 10 {
+            return Reply {
+                status: 422,
+                body: json!({"message": "Pagination with the page parameter is not supported for large datasets"}),
+            };
+        }
+        api(model, request)
+    });
+    {
+        let mut model = stub.model();
+        for number in 0..1001 {
+            model.add(ModelIssue {
+                title: format!("issue {number}"),
+                open: true,
+                ..ModelIssue::default()
+            });
+        }
+    }
+    let repo = Repo {
+        owner: "acme".into(),
+        name: "widgets".into(),
+    };
+    let refused = Github::new(stub.url(), "secret").open_issues(&repo);
+    assert!(
+        matches!(&refused, Err(Error::Bad(message)) if message.contains("at most 1000")),
+        "{refused:?}"
+    );
+}
+
+#[test]
+fn a_repository_that_fills_exactly_the_pages_it_may_read_is_refused_and_one_short_of_it_is_not() {
+    let repo = Repo {
+        owner: "acme".into(),
+        name: "widgets".into(),
+    };
+    for (count, listed) in [(999, true), (1000, false)] {
+        let stub = Stub::start(|model, request| {
+            let page: usize = request
+                .path
+                .split("&page=")
+                .nth(1)
+                .and_then(|rest| rest.split('&').next())
+                .and_then(|page| page.parse().ok())
+                .unwrap_or(1);
+            if page > 10 {
+                return Reply {
+                    status: 422,
+                    body: json!({"message": "Pagination with the page parameter is not supported for large datasets"}),
+                };
+            }
+            api(model, request)
+        });
+        {
+            let mut model = stub.model();
+            for number in 0..count {
+                model.add(ModelIssue {
+                    title: format!("issue {number}"),
+                    open: true,
+                    ..ModelIssue::default()
+                });
+            }
+        }
+        let outcome = Github::new(stub.url(), "secret").open_issues(&repo);
+        assert_eq!(outcome.is_ok(), listed, "{count}: {outcome:?}");
+    }
 }

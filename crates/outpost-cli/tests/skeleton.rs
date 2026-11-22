@@ -1071,3 +1071,43 @@ async fn every_agent_that_still_runs_gets_a_bearer_after_the_outpost_restarts() 
     server.abort();
     drop(std::fs::remove_dir_all(&world.work));
 }
+
+#[tokio::test]
+async fn an_outpost_whose_database_was_lost_does_nothing_until_a_person_decides() {
+    let world = world(true).await;
+    world.factory.place(&key(), worker("w1"), 1).unwrap();
+    pass(&world.outpost()).await.unwrap();
+    let before = world.factory_kinds();
+    assert_eq!(world.driver.started(), 1);
+
+    // The same Outpost, key and driver, with a store that has none of what it recorded.
+    let link = Remote(client::<Protocol>(
+        world.outpost_endpoint.clone(),
+        world.factory_endpoint.addr(),
+        ALPN,
+    ));
+    let reborn = Outpost::new(
+        link,
+        Arc::new(OutpostDb::memory().unwrap()),
+        Arc::clone(&world.driver),
+        Settings {
+            agent: vec!["agent".to_owned()],
+            work_dir: world.work.clone(),
+            page: 2,
+            mcp: None,
+        },
+    );
+    world.factory.supersede(&key(), worker("w2"), 2).unwrap();
+    assert!(matches!(reborn.pass().await, Err(Error::Contract(_))));
+    assert_eq!(
+        world.driver.started(),
+        1,
+        "no Command is read and granted again"
+    );
+    assert_eq!(
+        world.factory_kinds().len(),
+        before.len() + 1,
+        "only the supersession is new"
+    );
+    drop(std::fs::remove_dir_all(&world.work));
+}

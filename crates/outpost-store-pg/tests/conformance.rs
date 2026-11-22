@@ -105,3 +105,28 @@ fn two_writers_at_once_get_distinct_numbers() {
         .collect();
     assert_eq!(seqs, (1..=80).collect::<Vec<u64>>());
 }
+
+#[test]
+#[ignore = "needs a Postgres: just itest"]
+fn a_connection_the_database_ended_is_made_again() {
+    let name = format!("reconnect{}", std::process::id());
+    let tag = format!("jd-reconnect-o-{}", std::process::id());
+    let store = Postgres::connect(&format!("{}?application_name={tag}", url()), &name).unwrap();
+    store.record_event("k", "{}", 1).unwrap();
+    let mut admin = postgres::Client::connect(&url(), postgres::NoTls).unwrap();
+    admin
+        .execute(
+            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name = $1",
+            &[&tag],
+        )
+        .unwrap();
+    let mut attempts = 0;
+    let events = loop {
+        attempts += 1;
+        match store.events_after(0, 10) {
+            Ok(events) => break events,
+            Err(error) => assert!(attempts < 3, "{error}"),
+        }
+    };
+    assert_eq!(events.len(), 1);
+}

@@ -71,6 +71,8 @@ fn signed(value: u64) -> Result<i64, Error> {
 /// The Factory's store in one Postgres schema.
 pub struct Postgres {
     client: Mutex<Client>,
+    url: String,
+    schema: String,
 }
 
 impl Postgres {
@@ -85,21 +87,24 @@ impl Postgres {
         {
             return Err(Error::Storage(format!("not a schema name: {schema}")));
         }
-        let mut client = Client::connect(url, NoTls).map_err(storage)?;
-        client
-            .batch_execute(&format!(
-                "CREATE SCHEMA IF NOT EXISTS {schema}; SET search_path TO {schema}; {TABLES}"
-            ))
-            .map_err(storage)?;
         Ok(Self {
-            client: Mutex::new(client),
+            client: Mutex::new(open(url, schema)?),
+            url: url.to_owned(),
+            schema: schema.to_owned(),
         })
     }
 
+    /// The connection, made again first if the database ended it (a restart, a failover, a proxy that dropped it): the call that found it
+    /// gone failed, and the next one finds it back.
     fn lock(&self) -> Result<MutexGuard<'_, Client>, Error> {
-        self.client
+        let mut client = self
+            .client
             .lock()
-            .map_err(|error| Error::Storage(format!("the connection lock is poisoned: {error}")))
+            .map_err(|error| Error::Storage(format!("the connection lock is poisoned: {error}")))?;
+        if client.is_closed() {
+            *client = open(&self.url, &self.schema)?;
+        }
+        Ok(client)
     }
 
     /// Run `body` in one transaction under the advisory lock: it commits when `body` succeeds and is undone when it fails.
@@ -478,4 +483,15 @@ fn place_in(
         (at, "worker_placed", &body(key, worker, command)),
     )?;
     Ok(command)
+}
+
+/// A connection that uses the schema, which is made with its tables if it is not there.
+fn open(url: &str, schema: &str) -> Result<Client, Error> {
+    let mut client = Client::connect(url, NoTls).map_err(storage)?;
+    client
+        .batch_execute(&format!(
+            "CREATE SCHEMA IF NOT EXISTS {schema}; SET search_path TO {schema}; {TABLES}"
+        ))
+        .map_err(storage)?;
+    Ok(client)
 }

@@ -6,6 +6,9 @@ use serde_json::{Value, json};
 
 const PAGE: usize = 100;
 
+/// The last page GitHub serves at 100 an item: it refuses the next with 422.
+const GITHUB_MAX_PAGE: usize = 10;
+
 /// A GitHub at `base`, reached with a token.
 pub struct Github {
     client: Client,
@@ -61,10 +64,11 @@ impl Forge for Github {
     fn open_issues(&self, repo: &Repo) -> Result<Vec<Issue>, Error> {
         let mut issues = Vec::new();
         for page in 1.. {
-            if page > jidoka_forge::MAX_PAGES {
+            if page > GITHUB_MAX_PAGE {
+                // GitHub answers 422 for a page past the tenth of 100: say what the limit is, and do not ask.
                 return Err(Error::Bad(format!(
-                    "more than {} pages",
-                    jidoka_forge::MAX_PAGES
+                    "GitHub lists at most {} issues and pull requests of a repository by page, and this one has that many open or more",
+                    GITHUB_MAX_PAGE * PAGE
                 )));
             }
             let listing = self.client.call(
@@ -84,7 +88,8 @@ impl Forge for Github {
             {
                 issues.push(issue_of(item)?);
             }
-            if items.is_empty() {
+            // A page that is not full is the last: the next would be empty, or refused where GitHub cuts a listing short.
+            if items.len() < PAGE {
                 break;
             }
         }

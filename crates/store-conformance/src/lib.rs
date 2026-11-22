@@ -53,6 +53,8 @@ pub fn conformance<S: Store>(make: impl Fn() -> S) {
     a_worker_belongs_to_one_issue_and_role(&make());
     an_issue_is_registered_once_with_its_first_worker(&make());
     what_was_written_is_what_is_read_back(&make());
+    roles_of_one_issue_are_kept_apart(&make());
+    reads_by_cursor_come_in_order_a_page_at_a_time(&make());
 }
 
 fn placing_records_the_command_and_its_event(store: &impl Store) {
@@ -369,4 +371,76 @@ fn what_was_written_is_what_is_read_back(store: &impl Store) {
         0,
         "and the store is still there to ask"
     );
+}
+
+fn roles_of_one_issue_are_kept_apart(store: &impl Store) {
+    let role = |name: &str| Key {
+        issue: "i1".to_owned(),
+        role: name.to_owned(),
+    };
+    store.place(&role("developer"), worker("dev1"), 1).unwrap();
+    store.place(&role("reviewer"), worker("rev1"), 2).unwrap();
+    // Replacing the developer is not replacing the reviewer: each Role has its own current Worker.
+    store
+        .supersede(&role("developer"), worker("dev2"), 3)
+        .unwrap();
+    store
+        .supersede(&role("reviewer"), worker("rev2"), 4)
+        .unwrap();
+    let superseded: Vec<WorkerId> = store
+        .superseded_after(0, 10)
+        .unwrap()
+        .into_iter()
+        .map(|(_, worker)| worker)
+        .collect();
+    assert_eq!(superseded, [worker("dev1"), worker("rev1")]);
+    assert!(matches!(
+        store.supersede(&role("reviewer"), worker("rev1"), 5),
+        Err(Error::Refused(Refusal::WasSuperseded))
+    ));
+}
+
+fn reads_by_cursor_come_in_order_a_page_at_a_time(store: &impl Store) {
+    for number in 1..=5 {
+        let key = key(&format!("i{number}"));
+        store.place(&key, worker(&format!("a{number}")), 1).unwrap();
+        store
+            .supersede(&key, worker(&format!("b{number}")), 2)
+            .unwrap();
+    }
+    let mut after = 0;
+    let mut seen = Vec::new();
+    loop {
+        let page = store.superseded_after(after, 2).unwrap();
+        let Some(last) = page.last() else { break };
+        assert!(page.len() <= 2, "a page is at most the limit");
+        after = last.0;
+        seen.extend(page.into_iter().map(|(_, worker)| worker.0));
+    }
+    assert_eq!(seen, ["a1", "a2", "a3", "a4", "a5"], "in order, none twice");
+
+    let mut after = 0;
+    let mut seqs = Vec::new();
+    loop {
+        let page = store.events(after, 3).unwrap();
+        let Some(last) = page.last() else { break };
+        assert!(page.len() <= 3);
+        after = last.seq;
+        seqs.extend(page.into_iter().map(|event| event.seq));
+    }
+    assert_eq!(seqs, (1..=seqs.len() as u64).collect::<Vec<_>>());
+    assert!(seqs.len() >= 10);
+
+    let batch: Vec<Event> = (1..=5).map(event).collect();
+    store.accept_events("o1", &batch).unwrap();
+    let mut after = 0;
+    let mut seqs = Vec::new();
+    loop {
+        let page = store.outpost_events("o1", after, 2).unwrap();
+        let Some(last) = page.last() else { break };
+        assert!(page.len() <= 2);
+        after = last.seq;
+        seqs.extend(page.into_iter().map(|event| event.seq));
+    }
+    assert_eq!(seqs, [1, 2, 3, 4, 5]);
 }

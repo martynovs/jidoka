@@ -168,7 +168,7 @@ impl<A: Api, S: OutpostStore + 'static, D: Driver + 'static> Outpost<A, S, D> {
         // A terminal that will not open is the driver's trouble, and does not stop the Commands, the Events and the other Agents.
         let mut late = None;
         let outcome = self.steps(&mut report, &mut late).await;
-        if outcome.is_err() {
+        if matches!(outcome, Err(Error::Link(_))) {
             // An Agent that ended while the link was down is recorded when it is seen, so that its Event carries the time it ended.
             drop(self.watch().await);
         }
@@ -177,6 +177,7 @@ impl<A: Api, S: OutpostStore + 'static, D: Driver + 'static> Outpost<A, S, D> {
     }
 
     async fn steps(&self, report: &mut Report, late: &mut Option<Error>) -> Result<(), Error> {
+        self.check_continuity().await?;
         self.reconcile().await?;
         report.stopped = keep(late, self.stop_superseded().await)?.unwrap_or(0);
         keep(late, self.adopt().await)?;
@@ -414,6 +415,38 @@ impl<A: Api, S: OutpostStore + 'static, D: Driver + 'static> Outpost<A, S, D> {
             self.local().observed = observation.seq;
         }
         Ok(())
+    }
+
+    /// The Factory holds this Outpost's Events up to the place it says, and every one of them was recorded in this store. If the store does
+    /// not have the last one, it is not the store that wrote them (the database was lost or replaced): its Events would be counted from the
+    /// start again and ignored as already held, and its Commands would be read and granted again. The Outpost does nothing until a person
+    /// decides.
+    async fn check_continuity(&self) -> Result<(), Error> {
+        let held = self.link_holds().await?;
+        if held == 0 {
+            return Ok(());
+        }
+        let last = self
+            .store(move |store| store.events_after(held - 1, 1))
+            .await?;
+        if last.first().map(|event| event.seq) == Some(held) {
+            return Ok(());
+        }
+        Err(Error::Contract(format!(
+            "the Factory holds this Outpost's Events up to {held}, but the store has no Event {held}: its database was lost or replaced, so the Outpost does nothing until a person decides"
+        )))
+    }
+
+    /// How far the Factory says it holds this Outpost's Events.
+    async fn link_holds(&self) -> Result<u64, Error> {
+        let held = self
+            .link
+            .read_held(read_held::Request {})
+            .await
+            .map_err(|error| link(&error))?
+            .held
+            .0;
+        u64::try_from(held).map_err(|error| Error::Contract(format!("held {held}: {error}")))
     }
 
     /// Send the Events the Factory does not hold, from what it says it holds.

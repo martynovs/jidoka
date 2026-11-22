@@ -152,3 +152,38 @@ fn two_writers_at_once_get_distinct_numbers() {
         .collect();
     assert_eq!(seqs, (1..=80).collect::<Vec<u64>>());
 }
+
+#[test]
+#[ignore = "needs a Postgres: just itest"]
+fn a_connection_the_database_ended_is_made_again() {
+    let name = format!("reconnect{}", std::process::id());
+    let tag = format!("jd-reconnect-{}", std::process::id());
+    let store = Postgres::connect(&format!("{}?application_name={tag}", url()), &name).unwrap();
+    store
+        .place(
+            &Key {
+                issue: "i1".into(),
+                role: "developer".into(),
+            },
+            WorkerId("w1".into()),
+            1,
+        )
+        .unwrap();
+    let mut admin = postgres::Client::connect(&url(), postgres::NoTls).unwrap();
+    admin
+        .execute(
+            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name = $1",
+            &[&tag],
+        )
+        .unwrap();
+    // The call that finds the connection gone fails; the next one finds it back, with what was written still there.
+    let mut attempts = 0;
+    let commands = loop {
+        attempts += 1;
+        match store.commands_after(0, 10) {
+            Ok(commands) => break commands,
+            Err(error) => assert!(attempts < 3, "{error}"),
+        }
+    };
+    assert_eq!(commands.len(), 1);
+}
