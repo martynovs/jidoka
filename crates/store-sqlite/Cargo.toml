@@ -1,0 +1,21 @@
+[package]
+name = "jidoka-store-sqlite"
+description = "The Factory's store on SQLite."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[package.metadata.jidoka]
+layer = "services"
+
+[dependencies]
+jidoka-domain = { path = "../domain" }
+jidoka-store = { path = "../store" }
+serde_json = "1"
+rusqlite = { version = "0.43", features = ["bundled"] }
+
+[dev-dependencies]
+jidoka-store-conformance = { path = "../store-conformance" }
+
+[lints]
+workspace = true

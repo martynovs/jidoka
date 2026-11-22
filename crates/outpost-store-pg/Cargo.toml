@@ -1,0 +1,22 @@
+[package]
+name = "jidoka-outpost-store-pg"
+description = "The Outpost's own store on Postgres."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[package.metadata.jidoka]
+layer = "services"
+
+[dependencies]
+jidoka-domain = { path = "../domain" }
+jidoka-outpost-store = { path = "../outpost-store" }
+postgres = "0.19"
+serde_json = "1"
+
+[dev-dependencies]
+jidoka-outpost-store-conformance = { path = "../outpost-store-conformance" }
+postgres = "0.19"
+
+[lints]
+workspace = true

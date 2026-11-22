@@ -1,0 +1,15 @@
+[package]
+name = "jidoka-outpost-store-conformance"
+description = "The Outpost store's tests, written once and run on every engine."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[package.metadata.jidoka]
+layer = "tooling"
+
+[dependencies]
+jidoka-outpost-store = { path = "../outpost-store" }
+
+[lints]
+workspace = true

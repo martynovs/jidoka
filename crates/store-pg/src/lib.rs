@@ -1,0 +1,481 @@
+//! The Factory's store on Postgres: a change of state and its Events are written in one transaction, as on SQLite. Each write transaction
+//! takes one advisory lock, so Command ids, which count from the store's highest, stay unique when two Factories share a database.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Mutex, MutexGuard};
+
+use jidoka_domain::command::{CommandId, Factory, Record, Refusal, Status, WorkerId};
+use jidoka_domain::cursor::{Batch, Held};
+use jidoka_store::{Answer, Error, Event, Issue, Key, Store, Stored};
+use postgres::{Client, NoTls, Transaction};
+
+const TABLES: &str = "
+CREATE TABLE IF NOT EXISTS ledgers (
+    issue TEXT NOT NULL, role TEXT NOT NULL, current TEXT,
+    PRIMARY KEY (issue, role)
+);
+CREATE TABLE IF NOT EXISTS commands (
+    id BIGINT PRIMARY KEY, issue TEXT NOT NULL, role TEXT NOT NULL, worker TEXT NOT NULL, status TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS superseded (
+    seq BIGINT PRIMARY KEY, issue TEXT NOT NULL, role TEXT NOT NULL, worker TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS issues (
+    project TEXT NOT NULL, number BIGINT NOT NULL, title TEXT NOT NULL,
+    PRIMARY KEY (project, number)
+);
+CREATE TABLE IF NOT EXISTS events (
+    seq BIGINT PRIMARY KEY, at BIGINT NOT NULL, kind TEXT NOT NULL, body TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS outpost_events (
+    outpost TEXT NOT NULL, seq BIGINT NOT NULL, at BIGINT NOT NULL, kind TEXT NOT NULL, body TEXT NOT NULL,
+    PRIMARY KEY (outpost, seq)
+);
+";
+
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "a function path for `map_err`, which hands the error over by value"
+)]
+fn storage(error: postgres::Error) -> Error {
+    Error::Storage(error.to_string())
+}
+
+fn text(status: Status) -> &'static str {
+    match status {
+        Status::Offered => "offered",
+        Status::Claimed => "claimed",
+        Status::Voided => "voided",
+    }
+}
+
+fn status(text: &str) -> Result<Status, Error> {
+    match text {
+        "offered" => Ok(Status::Offered),
+        "claimed" => Ok(Status::Claimed),
+        "voided" => Ok(Status::Voided),
+        other => Err(Error::Storage(format!("unknown status {other:?}"))),
+    }
+}
+
+fn unsigned(value: i64) -> Result<u64, Error> {
+    u64::try_from(value)
+        .map_err(|error| Error::Storage(format!("negative number {value}: {error}")))
+}
+
+fn signed(value: u64) -> Result<i64, Error> {
+    i64::try_from(value)
+        .map_err(|error| Error::Storage(format!("number {value} out of range: {error}")))
+}
+
+/// The Factory's store in one Postgres schema.
+pub struct Postgres {
+    client: Mutex<Client>,
+}
+
+impl Postgres {
+    /// Connect to the database at `url` and use the schema `schema`, made if it is not there with its tables.
+    ///
+    /// # Errors
+    /// [`Error::Storage`] when the database cannot be reached or the schema made.
+    pub fn connect(url: &str, schema: &str) -> Result<Self, Error> {
+        if !schema
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+        {
+            return Err(Error::Storage(format!("not a schema name: {schema}")));
+        }
+        let mut client = Client::connect(url, NoTls).map_err(storage)?;
+        client
+            .batch_execute(&format!(
+                "CREATE SCHEMA IF NOT EXISTS {schema}; SET search_path TO {schema}; {TABLES}"
+            ))
+            .map_err(storage)?;
+        Ok(Self {
+            client: Mutex::new(client),
+        })
+    }
+
+    fn lock(&self) -> Result<MutexGuard<'_, Client>, Error> {
+        self.client
+            .lock()
+            .map_err(|error| Error::Storage(format!("the connection lock is poisoned: {error}")))
+    }
+
+    /// Run `body` in one transaction under the advisory lock: it commits when `body` succeeds and is undone when it fails.
+    fn transact<T>(
+        &self,
+        body: impl FnOnce(&mut Transaction<'_>) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        let mut client = self.lock()?;
+        let mut transaction = client.transaction().map_err(storage)?;
+        transaction
+            .execute("SELECT pg_advisory_xact_lock(7281001)", &[])
+            .map_err(storage)?;
+        let value = body(&mut transaction)?;
+        transaction.commit().map_err(storage)?;
+        Ok(value)
+    }
+}
+
+fn load(transaction: &mut Transaction<'_>, key: &Key) -> Result<Factory, Error> {
+    let current: Option<String> = transaction
+        .query_opt(
+            "SELECT current FROM ledgers WHERE issue = $1 AND role = $2",
+            &[&key.issue, &key.role],
+        )
+        .map_err(storage)?
+        .and_then(|row| row.get(0));
+    let superseded = transaction
+        .query(
+            "SELECT worker FROM superseded WHERE issue = $1 AND role = $2",
+            &[&key.issue, &key.role],
+        )
+        .map_err(storage)?
+        .iter()
+        .map(|row| WorkerId(row.get(0)))
+        .collect::<BTreeSet<_>>();
+    let mut commands = BTreeMap::new();
+    for row in transaction
+        .query(
+            "SELECT id, worker, status FROM commands WHERE issue = $1 AND role = $2",
+            &[&key.issue, &key.role],
+        )
+        .map_err(storage)?
+    {
+        commands.insert(
+            CommandId(unsigned(row.get(0))?),
+            Record {
+                worker: WorkerId(row.get(1)),
+                status: status(&row.get::<_, String>(2))?,
+            },
+        );
+    }
+    let next: i64 = transaction
+        .query_one("SELECT COALESCE(MAX(id), 0) + 1 FROM commands", &[])
+        .map_err(storage)?
+        .get(0);
+    Ok(Factory::restore(
+        current.map(WorkerId),
+        superseded,
+        commands,
+        CommandId(unsigned(next)?),
+    ))
+}
+
+fn save(
+    transaction: &mut Transaction<'_>,
+    key: &Key,
+    before: &Factory,
+    after: &Factory,
+    event: (i64, &str, &str),
+) -> Result<(), Error> {
+    let current: Option<String> = after.current().map(|worker| worker.0.clone());
+    transaction
+        .execute(
+            "INSERT INTO ledgers (issue, role, current) VALUES ($1, $2, $3)
+             ON CONFLICT (issue, role) DO UPDATE SET current = excluded.current",
+            &[&key.issue, &key.role, &current],
+        )
+        .map_err(storage)?;
+    for (command, record) in after.commands() {
+        if before.commands().get(command) != Some(record) {
+            transaction
+                .execute(
+                    "INSERT INTO commands (id, issue, role, worker, status) VALUES ($1, $2, $3, $4, $5)
+                     ON CONFLICT (id) DO UPDATE SET status = excluded.status",
+                    &[&signed(command.0)?, &key.issue, &key.role, &record.worker.0, &text(record.status)],
+                )
+                .map_err(storage)?;
+        }
+    }
+    for worker in after.superseded().difference(before.superseded()) {
+        transaction
+            .execute(
+                "INSERT INTO superseded (seq, issue, role, worker)
+                 SELECT COALESCE(MAX(seq), 0) + 1, $1, $2, $3 FROM superseded",
+                &[&key.issue, &key.role, &worker.0],
+            )
+            .map_err(storage)?;
+    }
+    let (at, kind, body) = event;
+    transaction
+        .execute(
+            "INSERT INTO events (seq, at, kind, body)
+             SELECT COALESCE(MAX(seq), 0) + 1, $1, $2, $3 FROM events",
+            &[&at, &kind, &body],
+        )
+        .map_err(storage)?;
+    Ok(())
+}
+
+/// A Worker is the Factory's own id for one issue and Role: it is not placed under another, whatever became of it there.
+fn reject_reuse(
+    transaction: &mut Transaction<'_>,
+    key: &Key,
+    worker: &WorkerId,
+) -> Result<(), Error> {
+    let used: bool = transaction
+        .query_one(
+            "SELECT EXISTS (SELECT 1 FROM commands WHERE worker = $1 AND NOT (issue = $2 AND role = $3))",
+            &[&worker.0, &key.issue, &key.role],
+        )
+        .map_err(storage)?
+        .get(0);
+    if used {
+        return Err(Error::Refused(Refusal::UsedElsewhere));
+    }
+    Ok(())
+}
+
+fn body(key: &Key, worker: &WorkerId, command: CommandId) -> String {
+    serde_json::json!({
+        "issue": key.issue,
+        "role": key.role,
+        "worker": worker.0,
+        "command": command.0,
+    })
+    .to_string()
+}
+
+impl Store for Postgres {
+    fn place(&self, key: &Key, worker: WorkerId, at: i64) -> Result<CommandId, Error> {
+        self.transact(|transaction| place_in(transaction, key, &worker, at))
+    }
+
+    fn adopt_issue(
+        &self,
+        issue: &Issue,
+        role: &str,
+        worker: WorkerId,
+        at: i64,
+    ) -> Result<Option<CommandId>, Error> {
+        self.transact(|transaction| {
+            let fresh = transaction
+                .execute(
+                    "INSERT INTO issues (project, number, title) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
+                    &[&issue.project, &signed(issue.number)?, &issue.title],
+                )
+                .map_err(storage)?;
+            if fresh == 0 {
+                return Ok(None);
+            }
+            let body = serde_json::json!({"project": issue.project, "number": issue.number, "title": issue.title}).to_string();
+            transaction
+                .execute(
+                    "INSERT INTO events (seq, at, kind, body)
+                     SELECT COALESCE(MAX(seq), 0) + 1, $1, $2, $3 FROM events",
+                    &[&at, &"issue_registered", &body],
+                )
+                .map_err(storage)?;
+            let key = Key {
+                issue: format!("{}#{}", issue.project, issue.number),
+                role: role.to_owned(),
+            };
+            place_in(transaction, &key, &worker, at).map(Some)
+        })
+    }
+
+    fn supersede(&self, key: &Key, worker: WorkerId, at: i64) -> Result<CommandId, Error> {
+        self.transact(|transaction| {
+            reject_reuse(transaction, key, &worker)?;
+            let before = load(transaction, key)?;
+            let mut after = before.clone();
+            let command = after.supersede(worker.clone()).map_err(Error::Refused)?;
+            save(
+                transaction,
+                key,
+                &before,
+                &after,
+                (at, "worker_superseded", &body(key, &worker, command)),
+            )?;
+            Ok(command)
+        })
+    }
+
+    fn claim(&self, command: CommandId, at: i64) -> Result<Option<Answer>, Error> {
+        self.transact(|transaction| {
+            let found = transaction
+                .query_opt(
+                    "SELECT issue, role FROM commands WHERE id = $1",
+                    &[&signed(command.0)?],
+                )
+                .map_err(storage)?;
+            let Some(found) = found else {
+                return Ok(None);
+            };
+            let key = Key {
+                issue: found.get(0),
+                role: found.get(1),
+            };
+            let before = load(transaction, &key)?;
+            let mut after = before.clone();
+            let Some(claim) = after.claim(command) else {
+                return Ok(None);
+            };
+            let kind = if claim.granted {
+                "claim_granted"
+            } else {
+                "claim_refused"
+            };
+            save(
+                transaction,
+                &key,
+                &before,
+                &after,
+                (at, kind, &body(&key, &claim.worker, command)),
+            )?;
+            let standing = after
+                .commands()
+                .get(&command)
+                .map_or(Status::Offered, |record| record.status);
+            Ok(Some(Answer {
+                standing,
+                command: Stored {
+                    id: command,
+                    key,
+                    worker: claim.worker.clone(),
+                },
+                claim,
+            }))
+        })
+    }
+
+    fn commands_after(&self, after: u64, limit: u32) -> Result<Vec<Stored>, Error> {
+        let mut client = self.lock()?;
+        client
+            .query(
+                "SELECT id, issue, role, worker FROM commands WHERE id > $1 ORDER BY id LIMIT $2",
+                &[&signed(after)?, &i64::from(limit)],
+            )
+            .map_err(storage)?
+            .iter()
+            .map(|row| {
+                Ok(Stored {
+                    id: CommandId(unsigned(row.get(0))?),
+                    key: Key {
+                        issue: row.get(1),
+                        role: row.get(2),
+                    },
+                    worker: WorkerId(row.get(3)),
+                })
+            })
+            .collect()
+    }
+
+    fn superseded_after(&self, after: u64, limit: u32) -> Result<Vec<(u64, WorkerId)>, Error> {
+        let mut client = self.lock()?;
+        client
+            .query(
+                "SELECT seq, worker FROM superseded WHERE seq > $1 ORDER BY seq LIMIT $2",
+                &[&signed(after)?, &i64::from(limit)],
+            )
+            .map_err(storage)?
+            .iter()
+            .map(|row| Ok((unsigned(row.get(0))?, WorkerId(row.get(1)))))
+            .collect()
+    }
+
+    fn accept_events(&self, outpost: &str, events: &[Event]) -> Result<u64, Error> {
+        self.transact(|transaction| {
+            let held = held(transaction, outpost)?;
+            let (Some(first), Some(last)) = (events.first(), events.last()) else {
+                return Ok(held);
+            };
+            let consecutive = events
+                .windows(2)
+                .all(|pair| matches!(pair, [a, b] if a.seq.checked_add(1) == Some(b.seq)));
+            if first.seq == 0 || !consecutive {
+                return Err(Error::Malformed(
+                    "Events are counted from 1, each one after the last".to_owned(),
+                ));
+            }
+            let mut cursor = Held::at(held);
+            if cursor.receive(Batch {
+                first: first.seq,
+                last: last.seq,
+            }) {
+                for event in events.iter().filter(|event| event.seq > held) {
+                    transaction
+                        .execute(
+                            "INSERT INTO outpost_events (outpost, seq, at, kind, body) VALUES ($1, $2, $3, $4, $5)",
+                            &[&outpost, &signed(event.seq)?, &event.at, &event.kind, &event.body],
+                        )
+                        .map_err(storage)?;
+                }
+            }
+            Ok(cursor.up_to())
+        })
+    }
+
+    fn held(&self, outpost: &str) -> Result<u64, Error> {
+        self.transact(|transaction| held(transaction, outpost))
+    }
+
+    fn events(&self, after: u64, limit: u32) -> Result<Vec<Event>, Error> {
+        let mut client = self.lock()?;
+        let rows = client
+            .query(
+                "SELECT seq, at, kind, body FROM events WHERE seq > $1 ORDER BY seq LIMIT $2",
+                &[&signed(after)?, &i64::from(limit)],
+            )
+            .map_err(storage)?;
+        events_of(&rows)
+    }
+
+    fn outpost_events(&self, outpost: &str, after: u64, limit: u32) -> Result<Vec<Event>, Error> {
+        let mut client = self.lock()?;
+        let rows = client
+            .query(
+                "SELECT seq, at, kind, body FROM outpost_events WHERE outpost = $1 AND seq > $2 ORDER BY seq LIMIT $3",
+                &[&outpost, &signed(after)?, &i64::from(limit)],
+            )
+            .map_err(storage)?;
+        events_of(&rows)
+    }
+}
+
+fn held(transaction: &mut Transaction<'_>, outpost: &str) -> Result<u64, Error> {
+    let held: i64 = transaction
+        .query_one(
+            "SELECT COALESCE(MAX(seq), 0) FROM outpost_events WHERE outpost = $1",
+            &[&outpost],
+        )
+        .map_err(storage)?
+        .get(0);
+    unsigned(held)
+}
+
+fn events_of(rows: &[postgres::Row]) -> Result<Vec<Event>, Error> {
+    rows.iter()
+        .map(|row| {
+            Ok(Event {
+                seq: unsigned(row.get(0))?,
+                at: row.get(1),
+                kind: row.get(2),
+                body: row.get(3),
+            })
+        })
+        .collect()
+}
+
+/// Place the first Worker of a record, with its Event, in the caller's transaction.
+fn place_in(
+    transaction: &mut Transaction<'_>,
+    key: &Key,
+    worker: &WorkerId,
+    at: i64,
+) -> Result<CommandId, Error> {
+    reject_reuse(transaction, key, worker)?;
+    let before = load(transaction, key)?;
+    let mut after = before.clone();
+    let command = after.place(worker.clone()).map_err(Error::Refused)?;
+    save(
+        transaction,
+        key,
+        &before,
+        &after,
+        (at, "worker_placed", &body(key, worker, command)),
+    )?;
+    Ok(command)
+}

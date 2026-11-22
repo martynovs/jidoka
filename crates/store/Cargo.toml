@@ -1,0 +1,17 @@
+[package]
+name = "jidoka-store"
+description = "The Factory's store port: its state and Events, written together."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[package.metadata.jidoka]
+layer = "services"
+
+[dependencies]
+jidoka-domain = { path = "../domain" }
+thiserror = "2"
+
+[lints]
+workspace = true
+

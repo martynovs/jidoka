@@ -1,0 +1,16 @@
+[package]
+name = "jidoka-outpost-store"
+description = "The Outpost's own store port: its Commands, Workers and Events, written together."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[package.metadata.jidoka]
+layer = "services"
+
+[dependencies]
+jidoka-domain = { path = "../domain" }
+thiserror = "2"
+
+[lints]
+workspace = true

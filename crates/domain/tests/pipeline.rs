@@ -1,0 +1,260 @@
+//! Pipelines and runs, as `docs/work.md` describes them: a development and review cycle, an optional UI review, an explicit done.
+
+#![expect(
+    clippy::unwrap_used,
+    reason = "the helpers of a test: a failed step is a failed test"
+)]
+
+use std::collections::BTreeMap;
+
+use jidoka_domain::pipeline::{
+    Invalid, Next, Outcome, Pipeline, Refusal, Run, State, Step, StepName,
+};
+
+fn name(text: &str) -> StepName {
+    StepName(text.to_owned())
+}
+
+fn outcome(text: &str) -> Outcome {
+    Outcome(text.to_owned())
+}
+
+fn step(step_name: &str, role: &str, optional: bool, routes: &[(&str, Option<&str>)]) -> Step {
+    Step {
+        name: name(step_name),
+        role: role.to_owned(),
+        optional,
+        routes: routes
+            .iter()
+            .map(|(o, next)| {
+                (
+                    outcome(o),
+                    next.map_or(Next::End, |target| Next::Step(name(target))),
+                )
+            })
+            .collect::<BTreeMap<_, _>>(),
+    }
+}
+
+/// plan, then development and review (review sends the work back), an optional UI review, then merge.
+fn dev() -> Pipeline {
+    Pipeline::new(vec![
+        step("plan", "planner", false, &[("planned", Some("develop"))]),
+        step("develop", "developer", false, &[("done", Some("review"))]),
+        step(
+            "review",
+            "reviewer",
+            false,
+            &[
+                ("approved", Some("ui")),
+                ("changes_requested", Some("develop")),
+            ],
+        ),
+        step(
+            "ui",
+            "ui_reviewer",
+            true,
+            &[
+                ("approved", Some("merge")),
+                ("changes_requested", Some("develop")),
+                ("not_run", Some("merge")),
+            ],
+        ),
+        step("merge", "merger", false, &[("merged", None)]),
+    ])
+    .unwrap()
+}
+
+#[test]
+fn a_run_follows_the_routes_of_the_outcomes_and_completes() {
+    let pipeline = dev();
+    let mut run = Run::begin(&pipeline);
+    assert_eq!(run.state(), &State::At(name("plan")));
+    run.done(&pipeline, &outcome("planned")).unwrap();
+    run.done(&pipeline, &outcome("done")).unwrap();
+    assert_eq!(run.state(), &State::At(name("review")));
+
+    // Review sends the work back, as often as needed: each visit is its own.
+    run.done(&pipeline, &outcome("changes_requested")).unwrap();
+    assert_eq!(run.state(), &State::At(name("develop")));
+    run.done(&pipeline, &outcome("done")).unwrap();
+    run.done(&pipeline, &outcome("approved")).unwrap();
+    assert_eq!(
+        run.state(),
+        &State::Deciding(name("ui")),
+        "an optional Step awaits the Coordinator"
+    );
+
+    run.decide(&pipeline, false).unwrap();
+    assert_eq!(run.state(), &State::At(name("merge")));
+    run.done(&pipeline, &outcome("merged")).unwrap();
+    assert_eq!(run.state(), &State::Completed);
+    let visited: Vec<&str> = run
+        .visits()
+        .iter()
+        .map(|(step, _)| step.0.as_str())
+        .collect();
+    assert_eq!(
+        visited,
+        [
+            "plan", "develop", "review", "develop", "review", "ui", "merge"
+        ]
+    );
+    assert_eq!(run.visits()[5].1, Outcome::not_run());
+}
+
+#[test]
+fn an_optional_step_that_runs_is_done_like_any_other() {
+    let pipeline = dev();
+    let mut run = Run::begin(&pipeline);
+    for done in ["planned", "done", "approved"] {
+        run.done(&pipeline, &outcome(done)).unwrap();
+    }
+    run.decide(&pipeline, true).unwrap();
+    assert_eq!(run.state(), &State::At(name("ui")));
+    run.done(&pipeline, &outcome("changes_requested")).unwrap();
+    assert_eq!(run.state(), &State::At(name("develop")));
+}
+
+#[test]
+fn only_an_explicit_done_with_a_known_outcome_moves_a_run() {
+    let pipeline = dev();
+    let mut run = Run::begin(&pipeline);
+    assert_eq!(
+        run.done(&pipeline, &outcome("approved")),
+        Err(Refusal::UnknownOutcome)
+    );
+    assert_eq!(
+        run.done(&pipeline, &Outcome::not_run()),
+        Err(Refusal::UnknownOutcome),
+        "only the Coordinator's decision on an optional Step is not run"
+    );
+    assert_eq!(
+        run.decide(&pipeline, true),
+        Err(Refusal::NotAwaitingDecision)
+    );
+    assert_eq!(run.state(), &State::At(name("plan")));
+    assert_eq!(run.visits().len(), 0);
+
+    for done in ["planned", "done", "approved"] {
+        run.done(&pipeline, &outcome(done)).unwrap();
+    }
+    assert_eq!(
+        run.done(&pipeline, &outcome("approved")),
+        Err(Refusal::NotAwaitingDone),
+        "the Coordinator has yet to decide"
+    );
+    run.decide(&pipeline, false).unwrap();
+    run.done(&pipeline, &outcome("merged")).unwrap();
+    assert_eq!(
+        run.done(&pipeline, &outcome("merged")),
+        Err(Refusal::NotAwaitingDone),
+        "a completed run moves no more"
+    );
+    assert_eq!(
+        run.decide(&pipeline, false),
+        Err(Refusal::NotAwaitingDecision)
+    );
+}
+
+#[test]
+fn a_pipeline_that_is_not_one_is_refused() {
+    assert_eq!(Pipeline::new(vec![]), Err(Invalid::Empty));
+    let end = |n: &str| step(n, "r", false, &[("done", None)]);
+    assert_eq!(
+        Pipeline::new(vec![end("a"), end("a")]),
+        Err(Invalid::Duplicate(name("a")))
+    );
+    assert_eq!(
+        Pipeline::new(vec![step("a", "r", false, &[])]),
+        Err(Invalid::NoRoute(name("a")))
+    );
+    assert_eq!(
+        Pipeline::new(vec![step("a", "r", false, &[("done", Some("b"))])]),
+        Err(Invalid::Dangling(name("a"), name("b")))
+    );
+    assert_eq!(
+        Pipeline::new(vec![step("a", "r", true, &[("done", None)])]),
+        Err(Invalid::NoNotRun(name("a")))
+    );
+    assert_eq!(
+        Pipeline::new(vec![step(
+            "a",
+            "r",
+            false,
+            &[("done", None), ("not_run", None)]
+        )]),
+        Err(Invalid::NotOptional(name("a")))
+    );
+    assert_eq!(
+        Pipeline::new(vec![step("a", "r", false, &[("done", Some("a"))])]),
+        Err(Invalid::Endless)
+    );
+}
+
+#[test]
+fn a_run_whose_first_step_is_optional_waits_for_the_coordinator() {
+    let pipeline = Pipeline::new(vec![step(
+        "docs",
+        "writer",
+        true,
+        &[("done", None), ("not_run", None)],
+    )])
+    .unwrap();
+    let mut run = Run::begin(&pipeline);
+    assert_eq!(run.state(), &State::Deciding(name("docs")));
+    run.decide(&pipeline, false).unwrap();
+    assert_eq!(run.state(), &State::Completed);
+}
+
+#[test]
+fn a_step_no_run_can_reach_and_an_end_no_run_can_reach_are_refused() {
+    // a and b only lead to each other: the end that c has cannot be reached.
+    assert_eq!(
+        Pipeline::new(vec![
+            step("a", "r", false, &[("done", Some("b"))]),
+            step("b", "r", false, &[("done", Some("a"))]),
+            step("c", "r", false, &[("done", None)]),
+        ]),
+        Err(Invalid::Endless)
+    );
+    // The end is reachable, but c is not.
+    assert_eq!(
+        Pipeline::new(vec![
+            step("a", "r", false, &[("done", None)]),
+            step("c", "r", false, &[("done", None)]),
+        ]),
+        Err(Invalid::Unreachable(name("c")))
+    );
+    // The Coordinator may decide to run the optional a, which then has no outcome to leave it by.
+    assert_eq!(
+        Pipeline::new(vec![step("a", "r", true, &[("not_run", None)])]),
+        Err(Invalid::NoRoute(name("a")))
+    );
+    // The end is reachable from a, but a run that goes on to b is stuck there.
+    assert_eq!(
+        Pipeline::new(vec![
+            step("a", "r", false, &[("go", Some("b")), ("end", None)]),
+            step("b", "r", false, &[("again", Some("b"))]),
+        ]),
+        Err(Invalid::NoWayOut(name("b")))
+    );
+}
+
+#[test]
+fn a_worker_cannot_say_not_run_for_a_step_the_coordinator_decided_to_run() {
+    let pipeline = Pipeline::new(vec![step(
+        "docs",
+        "writer",
+        true,
+        &[("done", None), ("not_run", None)],
+    )])
+    .unwrap();
+    let mut run = Run::begin(&pipeline);
+    run.decide(&pipeline, true).unwrap();
+    assert_eq!(
+        run.done(&pipeline, &outcome("not_run")),
+        Err(Refusal::UnknownOutcome)
+    );
+    assert_eq!(run.state(), &State::At(name("docs")));
+}

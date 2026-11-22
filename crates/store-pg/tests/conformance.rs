@@ -1,0 +1,154 @@
+//! The Factory store's conformance suite, on Postgres. It needs a database: `just itest` starts one and runs it.
+
+#![expect(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "a test: a failed step is a failed test"
+)]
+
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use jidoka_store::{Key, Store, WorkerId};
+use jidoka_store_conformance::conformance;
+use jidoka_store_pg::Postgres;
+
+static NEXT: AtomicU32 = AtomicU32::new(0);
+
+fn url() -> String {
+    std::env::var("JIDOKA_PG_URL").expect("JIDOKA_PG_URL names the database: run `just itest`")
+}
+
+fn fresh() -> Postgres {
+    let schema = format!(
+        "t{}_{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    );
+    Postgres::connect(&url(), &schema).unwrap()
+}
+
+#[test]
+#[ignore = "needs a Postgres: just itest"]
+fn postgres_conforms() {
+    conformance(fresh);
+}
+
+#[test]
+#[ignore = "needs a Postgres: just itest"]
+fn postgres_remembers_across_connections_and_numbers_commands_for_every_connection() {
+    let schema = format!(
+        "t{}_{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    );
+    let key = |issue: &str| Key {
+        issue: issue.into(),
+        role: "developer".into(),
+    };
+    let first = Postgres::connect(&url(), &schema).unwrap();
+    first.place(&key("i1"), WorkerId("w1".into()), 1).unwrap();
+    let second = Postgres::connect(&url(), &schema).unwrap();
+    assert_eq!(second.commands_after(0, 10).unwrap().len(), 1);
+    // Two Factories on one database: ids stay unique.
+    assert_eq!(
+        second
+            .place(&key("i2"), WorkerId("w2".into()), 2)
+            .unwrap()
+            .0,
+        2
+    );
+    assert_eq!(
+        first.place(&key("i3"), WorkerId("w3".into()), 3).unwrap().0,
+        3
+    );
+}
+
+#[test]
+#[ignore = "needs a Postgres: just itest"]
+fn a_name_that_is_not_a_schema_and_a_database_that_is_not_there_are_errors() {
+    assert!(matches!(
+        Postgres::connect(&url(), "x; DROP TABLE y"),
+        Err(jidoka_store::Error::Storage(_))
+    ));
+    assert!(matches!(
+        Postgres::connect("postgres://nobody@127.0.0.1:1/none", "s"),
+        Err(jidoka_store::Error::Storage(_))
+    ));
+}
+
+#[test]
+#[ignore = "needs a Postgres: just itest"]
+fn the_events_have_no_gap_even_when_a_transaction_was_undone() {
+    let schema = format!(
+        "t{}_{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    );
+    let key = Key {
+        issue: "i1".into(),
+        role: "developer".into(),
+    };
+    let store = Postgres::connect(&url(), &schema).unwrap();
+    store.place(&key, WorkerId("w1".into()), 1).unwrap();
+    store.supersede(&key, WorkerId("w2".into()), 2).unwrap();
+    // A refused step undoes its transaction: the next Event takes the number it would have had.
+    store.place(&key, WorkerId("w3".into()), 3).unwrap_err();
+    store.supersede(&key, WorkerId("w3".into()), 4).unwrap();
+    let numbers: Vec<u64> = store
+        .events(0, 10)
+        .unwrap()
+        .iter()
+        .map(|event| event.seq)
+        .collect();
+    assert_eq!(numbers, [1, 2, 3]);
+    let moved: Vec<u64> = store
+        .superseded_after(0, 10)
+        .unwrap()
+        .iter()
+        .map(|(seq, _)| *seq)
+        .collect();
+    assert_eq!(moved, [1, 2]);
+}
+
+#[test]
+#[ignore = "needs a Postgres: just itest"]
+fn two_writers_at_once_get_distinct_numbers() {
+    let schema = format!(
+        "t{}_{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    );
+    let (first, second) = (
+        Postgres::connect(&url(), &schema).unwrap(),
+        Postgres::connect(&url(), &schema).unwrap(),
+    );
+    let place = |store: &Postgres, prefix: &str| {
+        for number in 0..40 {
+            let key = Key {
+                issue: format!("{prefix}{number}"),
+                role: "developer".into(),
+            };
+            store
+                .place(&key, WorkerId(format!("{prefix}-w{number}")), 1)
+                .unwrap();
+        }
+    };
+    std::thread::scope(|scope| {
+        scope.spawn(|| place(&first, "a"));
+        scope.spawn(|| place(&second, "b"));
+    });
+    let ids: Vec<u64> = first
+        .commands_after(0, 1000)
+        .unwrap()
+        .iter()
+        .map(|stored| stored.id.0)
+        .collect();
+    assert_eq!(ids, (1..=80).collect::<Vec<u64>>());
+    let seqs: Vec<u64> = first
+        .events(0, 1000)
+        .unwrap()
+        .iter()
+        .map(|event| event.seq)
+        .collect();
+    assert_eq!(seqs, (1..=80).collect::<Vec<u64>>());
+}

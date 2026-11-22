@@ -1,0 +1,17 @@
+[package]
+name = "jidoka-domain"
+description = "The pure state machines and rules of the Factory and the Outpost."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[package.metadata.jidoka]
+layer = "domain"
+
+[dev-dependencies]
+anyhow = "1"
+quint-connect = "0.1.2"
+serde = { version = "1", features = ["derive"] }
+
+[lints]
+workspace = true

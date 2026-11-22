@@ -1,0 +1,372 @@
+//! The Factory store's tests, written once: an engine calls [`conformance`] with a way to make a fresh store, and every check runs on it.
+
+#![expect(
+    clippy::unwrap_used,
+    clippy::indexing_slicing,
+    reason = "a test suite that is a library: a failed check is a panic"
+)]
+
+use jidoka_store::{CommandId, Error, Event, Issue, Key, Refusal, Store, WorkerId};
+
+fn key(issue: &str) -> Key {
+    Key {
+        issue: issue.to_owned(),
+        role: "developer".to_owned(),
+    }
+}
+
+fn worker(name: &str) -> WorkerId {
+    WorkerId(name.to_owned())
+}
+
+fn event(seq: u64) -> Event {
+    Event {
+        seq,
+        at: 1_000 + i64::try_from(seq).unwrap_or(0),
+        kind: "working".to_owned(),
+        body: "{}".to_owned(),
+    }
+}
+
+fn kinds(store: &impl Store) -> Vec<String> {
+    store
+        .events(0, 100)
+        .unwrap()
+        .into_iter()
+        .map(|event| event.kind)
+        .collect()
+}
+
+/// Run every check on a fresh store from `make`.
+///
+/// # Panics
+/// When the store answers differently from the port's contract.
+pub fn conformance<S: Store>(make: impl Fn() -> S) {
+    placing_records_the_command_and_its_event(&make());
+    a_refused_step_writes_nothing(&make());
+    superseding_voids_and_refuses_the_old_claims(&make());
+    command_ids_are_unique_across_records(&make());
+    claims_are_granted_again_and_unknown_ones_are_none(&make());
+    commands_and_supersessions_are_read_by_cursor(&make());
+    an_outposts_events_are_held_without_a_gap(&make());
+    outposts_are_held_apart(&make());
+    a_worker_belongs_to_one_issue_and_role(&make());
+    an_issue_is_registered_once_with_its_first_worker(&make());
+    what_was_written_is_what_is_read_back(&make());
+}
+
+fn placing_records_the_command_and_its_event(store: &impl Store) {
+    let command = store.place(&key("i1"), worker("w1"), 10).unwrap();
+    assert_eq!(command, CommandId(1));
+    let stored = store.commands_after(0, 10).unwrap();
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].id, command);
+    assert_eq!(stored[0].key, key("i1"));
+    assert_eq!(stored[0].worker, worker("w1"));
+    let events = store.events(0, 10).unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!((events[0].seq, events[0].at), (1, 10));
+    assert_eq!(events[0].kind, "worker_placed");
+    assert!(events[0].body.contains("\"worker\":\"w1\""));
+}
+
+fn a_refused_step_writes_nothing(store: &impl Store) {
+    store.place(&key("i1"), worker("w1"), 10).unwrap();
+    let refused = store.place(&key("i1"), worker("w2"), 11);
+    assert!(matches!(refused, Err(Error::Refused(Refusal::HasCurrent))));
+    let refused = store.supersede(&key("i1"), worker("w1"), 12);
+    assert!(matches!(refused, Err(Error::Refused(Refusal::IsCurrent))));
+    let refused = store.supersede(&key("nothing"), worker("w9"), 13);
+    assert!(matches!(refused, Err(Error::Refused(Refusal::NoCurrent))));
+    assert_eq!(kinds(store), ["worker_placed"], "no Event for a refusal");
+    assert_eq!(store.commands_after(0, 10).unwrap().len(), 1);
+}
+
+fn superseding_voids_and_refuses_the_old_claims(store: &impl Store) {
+    let first = store.place(&key("i1"), worker("w1"), 10).unwrap();
+    let second = store.supersede(&key("i1"), worker("w2"), 11).unwrap();
+    assert_eq!(second, CommandId(2));
+    let old = store.claim(first, 12).unwrap().unwrap().claim;
+    assert!(!old.granted, "the voided Command is refused");
+    let answer = store.claim(second, 13).unwrap().unwrap();
+    assert_eq!(answer.command.key, key("i1"));
+    assert_eq!(answer.command.id, second);
+    let new = answer.claim;
+    assert!(new.granted);
+    assert_eq!(new.worker, worker("w2"));
+    assert_eq!(
+        kinds(store),
+        [
+            "worker_placed",
+            "worker_superseded",
+            "claim_refused",
+            "claim_granted"
+        ]
+    );
+    assert_eq!(
+        store.superseded_after(0, 10).unwrap(),
+        vec![(1, worker("w1"))]
+    );
+    let again = store.supersede(&key("i1"), worker("w1"), 14);
+    assert!(matches!(again, Err(Error::Refused(Refusal::WasSuperseded))));
+}
+
+fn command_ids_are_unique_across_records(store: &impl Store) {
+    let one = store.place(&key("i1"), worker("w1"), 10).unwrap();
+    let two = store.place(&key("i2"), worker("w2"), 11).unwrap();
+    assert_eq!((one, two), (CommandId(1), CommandId(2)));
+    let claim = store.claim(two, 12).unwrap().unwrap().claim;
+    assert!(
+        claim.granted,
+        "the claim is decided in the Command's own record"
+    );
+}
+
+fn claims_are_granted_again_and_unknown_ones_are_none(store: &impl Store) {
+    let command = store.place(&key("i1"), worker("w1"), 10).unwrap();
+    let first = store.claim(command, 11).unwrap().unwrap().claim;
+    let second = store.claim(command, 12).unwrap().unwrap().claim;
+    assert!(first.granted && second.granted);
+    assert_eq!(first, second);
+    assert_eq!(store.claim(CommandId(99), 13).unwrap(), None);
+}
+
+fn commands_and_supersessions_are_read_by_cursor(store: &impl Store) {
+    for (number, issue) in ["i1", "i2", "i3"].into_iter().enumerate() {
+        store
+            .place(
+                &key(issue),
+                worker(&format!("w{}", number + 10)),
+                i64::try_from(number).unwrap(),
+            )
+            .unwrap();
+    }
+    store.supersede(&key("i2"), worker("w2"), 5).unwrap();
+    let page = store.commands_after(1, 2).unwrap();
+    assert_eq!(
+        page.iter().map(|stored| stored.id).collect::<Vec<_>>(),
+        [CommandId(2), CommandId(3)]
+    );
+    let rest = store.commands_after(3, 10).unwrap();
+    assert_eq!(rest.len(), 1);
+    assert_eq!(rest[0].id, CommandId(4));
+    assert_eq!(store.commands_after(4, 10).unwrap().len(), 0);
+    assert_eq!(store.superseded_after(1, 10).unwrap().len(), 0);
+}
+
+fn an_outposts_events_are_held_without_a_gap(store: &impl Store) {
+    assert_eq!(store.held("o1").unwrap(), 0);
+    assert_eq!(
+        store.accept_events("o1", &[event(2), event(3)]).unwrap(),
+        0,
+        "a gap before it"
+    );
+    assert_eq!(store.accept_events("o1", &[event(1), event(2)]).unwrap(), 2);
+    assert_eq!(
+        store.accept_events("o1", &[event(1), event(2)]).unwrap(),
+        2,
+        "a repeat"
+    );
+    assert_eq!(
+        store
+            .accept_events("o1", &[event(2), event(3), event(4)])
+            .unwrap(),
+        4,
+        "an overlap keeps only what is new"
+    );
+    assert_eq!(store.accept_events("o1", &[]).unwrap(), 4);
+    assert_eq!(store.held("o1").unwrap(), 4);
+    let kept = store.outpost_events("o1", 1, 10).unwrap();
+    assert_eq!(
+        kept.iter().map(|event| event.seq).collect::<Vec<_>>(),
+        [2, 3, 4]
+    );
+    assert!(matches!(
+        store.accept_events("o1", &[event(5), event(7)]),
+        Err(Error::Malformed(_))
+    ));
+    assert!(matches!(
+        store.accept_events("o1", &[event(0)]),
+        Err(Error::Malformed(_))
+    ));
+    assert_eq!(
+        store.held("o1").unwrap(),
+        4,
+        "a malformed batch keeps nothing"
+    );
+}
+
+fn outposts_are_held_apart(store: &impl Store) {
+    store.accept_events("o1", &[event(1)]).unwrap();
+    assert_eq!(store.held("o2").unwrap(), 0);
+    assert_eq!(store.accept_events("o2", &[event(1), event(2)]).unwrap(), 2);
+    assert_eq!(store.held("o1").unwrap(), 1);
+    assert_eq!(store.outpost_events("o3", 0, 10).unwrap().len(), 0);
+}
+
+fn a_worker_belongs_to_one_issue_and_role(store: &impl Store) {
+    store.place(&key("i1"), worker("w1"), 1).unwrap();
+    let elsewhere = store.place(&key("i2"), worker("w1"), 2);
+    assert!(matches!(
+        elsewhere,
+        Err(Error::Refused(Refusal::UsedElsewhere))
+    ));
+    store.supersede(&key("i1"), worker("w2"), 3).unwrap();
+    let after = store.place(&key("i2"), worker("w1"), 4);
+    assert!(
+        matches!(after, Err(Error::Refused(Refusal::UsedElsewhere))),
+        "whatever became of it in the first record"
+    );
+    store.place(&key("i2"), worker("w3"), 5).unwrap();
+    let swapped = store.supersede(&key("i2"), worker("w2"), 6);
+    assert!(matches!(
+        swapped,
+        Err(Error::Refused(Refusal::UsedElsewhere))
+    ));
+    assert_eq!(
+        kinds(store),
+        ["worker_placed", "worker_superseded", "worker_placed"],
+        "a refusal writes nothing"
+    );
+}
+
+fn an_issue_is_registered_once_with_its_first_worker(store: &impl Store) {
+    let issue = Issue {
+        project: "widgets".to_owned(),
+        number: 7,
+        title: "a title".to_owned(),
+    };
+    let first = store
+        .adopt_issue(&issue, "triage", worker("triage-widgets-7"), 10)
+        .unwrap();
+    assert_eq!(first, Some(CommandId(1)));
+    let stored = store.commands_after(0, 10).unwrap();
+    assert_eq!(
+        stored[0].key,
+        Key {
+            issue: "widgets#7".to_owned(),
+            role: "triage".to_owned()
+        }
+    );
+    assert_eq!(stored[0].worker, worker("triage-widgets-7"));
+    assert_eq!(
+        kinds(store),
+        ["issue_registered", "worker_placed"],
+        "both in one transaction"
+    );
+
+    assert_eq!(
+        store
+            .adopt_issue(&issue, "triage", worker("another"), 11)
+            .unwrap(),
+        None,
+        "an issue is registered once"
+    );
+    assert_eq!(kinds(store).len(), 2, "and nothing is written for it again");
+
+    let other = Issue {
+        number: 8,
+        ..issue.clone()
+    };
+    assert_eq!(
+        store
+            .adopt_issue(&other, "triage", worker("triage-widgets-8"), 12)
+            .unwrap(),
+        Some(CommandId(2))
+    );
+    let reused = Issue { number: 9, ..issue };
+    assert!(matches!(
+        store.adopt_issue(&reused, "triage", worker("triage-widgets-8"), 13),
+        Err(Error::Refused(Refusal::UsedElsewhere))
+    ));
+    let events = kinds(store).len();
+    assert_eq!(
+        events, 4,
+        "a refusal writes nothing, the issue's registration included"
+    );
+    assert_eq!(
+        store
+            .adopt_issue(
+                &Issue {
+                    number: 9,
+                    project: "widgets".to_owned(),
+                    title: "x".to_owned()
+                },
+                "triage",
+                worker("triage-widgets-9"),
+                14
+            )
+            .unwrap(),
+        Some(CommandId(3)),
+        "the refused issue can be registered again: it was undone"
+    );
+}
+
+fn what_was_written_is_what_is_read_back(store: &impl Store) {
+    // A Worker is not placed under another Role either.
+    store.place(&key("i1"), worker("w1"), 1).unwrap();
+    let other_role = Key {
+        issue: "i1".to_owned(),
+        role: "reviewer".to_owned(),
+    };
+    assert!(matches!(
+        store.place(&other_role, worker("w1"), 2),
+        Err(Error::Refused(Refusal::UsedElsewhere))
+    ));
+
+    // An Outpost's Events keep their kind and body apart.
+    let event = Event {
+        seq: 1,
+        at: 7,
+        kind: "the_kind".to_owned(),
+        body: "{\"the\":\"body\"}".to_owned(),
+    };
+    store
+        .accept_events("o1", std::slice::from_ref(&event))
+        .unwrap();
+    assert_eq!(store.outpost_events("o1", 0, 10).unwrap(), vec![event]);
+
+    // A refused claim says where the Command stands.
+    store.supersede(&key("i1"), worker("w2"), 3).unwrap();
+    let refused = store.claim(CommandId(1), 4).unwrap().unwrap();
+    assert!(!refused.claim.granted);
+    assert_eq!(refused.standing, jidoka_store::Status::Voided);
+
+    // A registered issue keeps its title in the Event.
+    let issue = Issue {
+        project: "p".to_owned(),
+        number: 3,
+        title: "kept title".to_owned(),
+    };
+    store
+        .adopt_issue(&issue, "triage", worker("triage-p-3"), 5)
+        .unwrap();
+    let registered = store
+        .events(0, 100)
+        .unwrap()
+        .into_iter()
+        .find(|event| event.kind == "issue_registered")
+        .unwrap();
+    assert!(
+        registered.body.contains("kept title"),
+        "{}",
+        registered.body
+    );
+
+    // The largest number is not a number to add one to.
+    let extreme = |seq| Event {
+        seq,
+        at: 1,
+        kind: "k".to_owned(),
+        body: "{}".to_owned(),
+    };
+    assert!(matches!(
+        store.accept_events("o2", &[extreme(u64::MAX), extreme(0)]),
+        Err(Error::Malformed(_))
+    ));
+    assert_eq!(
+        store.held("o2").unwrap(),
+        0,
+        "and the store is still there to ask"
+    );
+}
