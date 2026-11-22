@@ -20,13 +20,22 @@ pub struct Brief {
     pub text: String,
 }
 
+/// A name between backticks; one that holds a backtick or a control character, which could end the quotation or the line, as a JSON string.
+fn quoted(name: &str) -> String {
+    if name.chars().any(|c| c == '`' || c.is_control()) {
+        serde_json::Value::String(name.to_owned()).to_string()
+    } else {
+        format!("`{name}`")
+    }
+}
+
 /// What reporting done means for a Worker: the outcomes it may name.
 fn outcomes_section(outcomes: &[String]) -> String {
     format!(
         "When the work of this Step is done, say so with the `done` tool of the `jidoka` MCP server, with `outcome` one of: {}.",
         outcomes
             .iter()
-            .map(|outcome| format!("`{outcome}`"))
+            .map(|outcome| quoted(outcome))
             .collect::<Vec<_>>()
             .join(", ")
     )
@@ -54,7 +63,8 @@ pub fn build<S: Store>(
         role = key.role,
         what = resolved.section,
     )];
-    let outcomes = if key.role == TRIAGE {
+    // Triage's done begins the Course, by naming a Pipeline; a Step of this Role in a Course is done by its outcomes like any other.
+    let outcomes = if key.role == TRIAGE && store.course(&key.issue)?.is_none() {
         pipelines::names(store, files, &key.issue)?
     } else {
         outcomes_of_step(store, &key.issue, &key.role)?

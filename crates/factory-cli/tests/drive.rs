@@ -491,7 +491,7 @@ fn a_course_that_waits_for_the_coordinator_is_stored_and_read_back() {
     }])
     .unwrap();
     let course = Course::begin(&optional);
-    let back = from_json(&jidoka_factory_cli::drive::to_json(&course)).unwrap();
+    let back = from_json(r#"{"state":{"deciding":"ui"},"visits":[]}"#).unwrap();
     assert_eq!(back, course);
     assert!(matches!(back.state(), State::Deciding(_)));
 }
@@ -541,6 +541,7 @@ fn a_step_waits_for_an_outpost_that_has_not_said_what_it_runs_and_is_reached_whe
     );
     let (skipped, failure) = world.driver.pass();
     assert_eq!(skipped.len(), 1, "it is looked at again, and waits again");
+    assert!(skipped[0].again, "for the reason it waited for before");
     assert!(failure.is_none());
     // The Outpost says what it runs: the same Event, looked at again, begins the Course.
     world
@@ -552,6 +553,19 @@ fn a_step_waits_for_an_outpost_that_has_not_said_what_it_runs_and_is_reached_whe
     assert!(failure.is_none());
     assert_eq!(world.stands(), at("plan"));
     assert_eq!(world.store.driven("o1").unwrap(), world.seq);
+    // Waiting once more, later, is news again.
+    world.store.set_kinds("o1", &[]).unwrap();
+    assert_eq!(
+        world
+            .done(
+                &jidoka_factory_cli::drive::worker_for("p#1", "planner", 0).0,
+                "planned"
+            )
+            .len(),
+        1
+    );
+    let (skipped, _) = world.driver.pass();
+    assert!(skipped[0].again);
 }
 
 #[test]

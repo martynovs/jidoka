@@ -670,7 +670,7 @@ impl Store for Sqlite {
                 let body = serde_json::json!({
                     "issue": change.issue,
                     "pipeline": change.course.pipeline,
-                    "course": change.course.state,
+                    "worker": change.next.as_ref().map(|(_, worker)| &worker.0),
                 })
                 .to_string();
                 transaction

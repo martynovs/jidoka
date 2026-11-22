@@ -310,7 +310,11 @@ pub async fn drive_once(driver: &Arc<Driver<Dynamic>>) {
     match tokio::task::spawn_blocking(move || working.pass()).await {
         Ok((skipped, failure)) => {
             for skip in &skipped {
-                tracing::warn!(outpost = %skip.outpost, seq = skip.seq, "{}", skip.why);
+                if skip.again {
+                    tracing::debug!(outpost = %skip.outpost, seq = skip.seq, "{}", skip.why);
+                } else {
+                    tracing::warn!(outpost = %skip.outpost, seq = skip.seq, "{}", skip.why);
+                }
             }
             if let Some(error) = failure {
                 tracing::warn!(%error, "a Course could not be moved");

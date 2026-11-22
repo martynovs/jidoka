@@ -5,7 +5,8 @@
 //! reports it as an `agent_done` Event, and the done of Triage names the Pipeline. Each Event is looked at once, in order, and the place
 //! looked at is moved in the same transaction as what the Event changed.
 
-use std::sync::Arc;
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::layers::{Files, LayerError, NoFiles, resolve};
 use crate::pipelines;
@@ -42,6 +43,8 @@ pub struct Skipped {
     pub seq: u64,
     /// Why it moved nothing.
     pub why: String,
+    /// Whether the pass before waited at this Event for the same reason, which is not worth saying again.
+    pub again: bool,
 }
 
 /// Moves the Courses of the issues that the Agents of some Outposts work on.
@@ -49,6 +52,8 @@ pub struct Driver<S> {
     store: Arc<S>,
     outposts: Vec<String>,
     files: Arc<dyn Files>,
+    /// Where each Outpost's stream waited at the last pass that did, and why.
+    waiting: Mutex<BTreeMap<String, (u64, String)>>,
 }
 
 impl<S: Store> Driver<S> {
@@ -59,6 +64,7 @@ impl<S: Store> Driver<S> {
             store,
             outposts,
             files: Arc::new(NoFiles),
+            waiting: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -90,6 +96,10 @@ impl<S: Store> Driver<S> {
             let after = self.store.driven(outpost)?;
             let events = self.store.outpost_events(outpost, after, PAGE)?;
             if events.is_empty() {
+                self.waiting
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .remove(outpost);
                 return Ok(());
             }
             for event in &events {
@@ -103,13 +113,20 @@ impl<S: Store> Driver<S> {
                             outpost: outpost.to_owned(),
                             seq: event.seq,
                             why,
+                            again: false,
                         });
                         None
                     }
                     Err(Reaction::Wait(why)) => {
+                        let before = self
+                            .waiting
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .insert(outpost.to_owned(), (event.seq, why.clone()));
                         skipped.push(Skipped {
                             outpost: outpost.to_owned(),
                             seq: event.seq,
+                            again: before == Some((event.seq, why.clone())),
                             why,
                         });
                         return Ok(());
@@ -165,6 +182,7 @@ impl<S: Store> Driver<S> {
                     outpost: outpost.to_owned(),
                     seq,
                     why: format!("the rules refused it: {refusal:?}"),
+                    again: false,
                 });
                 self.store.advance(outpost, seq, None, clock::now_ms())
             }
@@ -309,14 +327,7 @@ fn course_parts(course: &Course) -> (Value, Vec<Value>) {
     (state, visits)
 }
 
-/// A Course as the store keeps it, with no Pipeline of its own: it follows the Pipeline of the code of its name.
-#[must_use]
-pub fn to_json(course: &Course) -> String {
-    let (state, visits) = course_parts(course);
-    json!({"state": state, "visits": visits}).to_string()
-}
-
-/// A Course from what [`to_json`] wrote.
+/// A Course from what the store keeps of it.
 ///
 /// # Errors
 /// What is wrong with the text.
