@@ -273,6 +273,28 @@ fn carry_on(
     )))
 }
 
+/// A person's decision, or their Manager's, on the optional Step that a Course waits at: run it, which places its Worker, or go past it.
+///
+/// # Errors
+/// What is wrong: the issue has no Course, the Course is not a Pipeline's or does not wait for a decision, or the store fails.
+pub fn decide<S: Store>(store: &S, issue: &str, run: bool) -> Result<(), String> {
+    let row = store
+        .course(issue)
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| format!("{issue} has no Course"))?;
+    let pipeline = pipeline_of(&row)
+        .ok_or_else(|| format!("a Course of {:?}, which is not a Pipeline", row.pipeline))?;
+    let mut course = from_json(&row.state)?;
+    course
+        .decide(&pipeline, run)
+        .map_err(|refusal| format!("the Course of {issue} cannot be decided: {refusal:?}"))?;
+    let text = snapshot(&row.state).unwrap_or_else(|| pipelines::body(&pipeline));
+    let change = advance(issue, &row.pipeline, &pipeline, &text, &course);
+    store
+        .move_course(&change, clock::now_ms())
+        .map_err(|error| error.to_string())
+}
+
 /// The change that a Course in its new state makes: stored, and with the Worker of the Step it stands at.
 fn advance(
     issue: &str,

@@ -257,6 +257,13 @@ pub trait Store: Send + Sync {
         change: Option<&Advance>,
         at: i64,
     ) -> Result<(), Error>;
+
+    /// Apply a change that no Event of an Outpost made, such as a person's decision on an optional Step: what [`Store::advance`] writes, in one
+    /// transaction, and no place looked at is moved.
+    ///
+    /// # Errors
+    /// [`Error::Refused`] when the rules refuse the Worker, [`Error::Storage`] when the database fails.
+    fn move_course(&self, change: &Advance, at: i64) -> Result<(), Error>;
 }
 
 /// A store of any engine, chosen when the Factory starts: it passes every call to the engine it holds.
@@ -374,5 +381,9 @@ impl Store for Dynamic {
         at: i64,
     ) -> Result<(), Error> {
         self.0.advance(outpost, upto, change, at)
+    }
+
+    fn move_course(&self, change: &Advance, at: i64) -> Result<(), Error> {
+        self.0.move_course(change, at)
     }
 }

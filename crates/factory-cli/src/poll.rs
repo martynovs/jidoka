@@ -15,10 +15,15 @@ use jidoka_forge_gitlab::Gitlab;
 use serde::Deserialize;
 
 use crate::clock;
+use crate::drive::from_json;
 use crate::layers::{Files, resolve};
+use jidoka_domain::pipeline::State;
 
 /// The Role whose Job chooses the Pipeline of an issue the Factory has no record of.
 pub const TRIAGE: &str = "triage";
+
+/// The label the Factory puts on the Forge's issue when its Pipeline has completed.
+pub const COMPLETED: &str = "completed";
 
 /// A Project as the configuration names it.
 #[derive(Debug, Clone, Deserialize)]
@@ -203,7 +208,10 @@ impl<S: Store> Poller<S> {
                 let id = format!("{}#{}", project.id, issue.number);
                 match self.to_register(&id, &mut runs) {
                     Ok(true) => {}
-                    Ok(false) => continue,
+                    Ok(false) => {
+                        troubles.extend(self.finish(project, &issue, &id));
+                        continue;
+                    }
                     Err(why) => {
                         waiting.entry(why).or_default().push(issue.number);
                         continue;
@@ -235,6 +243,43 @@ impl<S: Store> Poller<S> {
             troubles.extend(self.waiting(&project.id, waiting));
         }
         (registered, troubles)
+    }
+
+    /// An issue of the Forge that the Factory has a record of, and whose Pipeline has completed, is labelled so and closed there: the Forge's own
+    /// state follows the Factory's, so that what failed to be written is written at the next poll, which lists the issue while it is open.
+    fn finish(&self, project: &Project, issue: &jidoka_forge::Issue, id: &str) -> Option<Trouble> {
+        let trouble = |what: String| Trouble {
+            project: project.id.clone(),
+            what: format!("issue {}: {what}", issue.number),
+            again: false,
+        };
+        let row = match self.store.course(id) {
+            Ok(Some(row)) => row,
+            Ok(None) => return None,
+            Err(error) => return Some(trouble(error.to_string())),
+        };
+        if from_json(&row.state).map_or(true, |course| *course.state() != State::Completed) {
+            return None;
+        }
+        let mut labels = issue.labels.clone();
+        if !labels.iter().any(|label| label == COMPLETED) {
+            labels.push(COMPLETED.to_owned());
+            if let Err(error) = project
+                .forge
+                .set_labels(&project.repo, issue.number, &labels)
+            {
+                return Some(trouble(format!(
+                    "its Pipeline completed, and it cannot be labelled: {error}"
+                )));
+            }
+        }
+        if let Err(error) = project.forge.close(&project.repo, issue.number) {
+            return Some(trouble(format!(
+                "its Pipeline completed, and it cannot be closed: {error}"
+            )));
+        }
+        tracing::info!(project = %project.id, issue = issue.number, "an issue whose Pipeline completed was closed");
+        None
     }
 
     /// One Trouble for the issues of a Project that wait for the same reason, which it says as often as it is new.

@@ -53,6 +53,7 @@ pub fn conformance<S: Store>(make: impl Fn() -> S) {
     a_layer_holds_pipelines_by_name(&make());
     an_issue_is_found_by_the_id_the_factory_gave_it(&make());
     a_course_is_advanced_with_its_next_worker_and_the_place_looked_at(&make());
+    a_course_is_moved_without_an_event_looked_at(&make());
     reads_by_cursor_come_in_order_a_page_at_a_time(&make());
 }
 
@@ -520,6 +521,38 @@ fn a_course_is_advanced_with_its_next_worker_and_the_place_looked_at(store: &imp
     assert_eq!(store.course("i1").unwrap().unwrap().state, "s2");
     assert_eq!(store.driven("o1").unwrap(), 9);
     assert_eq!(kinds(store).len(), 5);
+}
+
+fn a_course_is_moved_without_an_event_looked_at(store: &impl Store) {
+    let step = |state: &str, next: Option<(&str, &str)>| Advance {
+        issue: "i1".to_owned(),
+        course: CourseRow {
+            pipeline: "dev".to_owned(),
+            state: state.to_owned(),
+        },
+        next: next.map(|(role, name)| (role.to_owned(), worker(name))),
+    };
+    store
+        .move_course(&step("s1", Some(("ui_reviewer", "w1"))), 10)
+        .unwrap();
+    assert_eq!(store.course("i1").unwrap().unwrap().state, "s1");
+    assert_eq!(
+        store.worker_standing(&worker("w1")).unwrap().map(|s| s.1),
+        Some(true)
+    );
+    assert_eq!(kinds(store), ["course_advanced", "worker_placed"]);
+    assert_eq!(store.driven("o1").unwrap(), 0, "no place was looked at");
+    // A refused move writes nothing.
+    let taken = Advance {
+        issue: "i2".to_owned(),
+        ..step("s2", Some(("ui_reviewer", "w1")))
+    };
+    assert!(matches!(
+        store.move_course(&taken, 11),
+        Err(Error::Refused(Refusal::UsedElsewhere))
+    ));
+    assert_eq!(store.course("i2").unwrap(), None);
+    assert_eq!(kinds(store).len(), 2);
 }
 
 fn what_an_outpost_can_run_is_what_it_last_said(store: &impl Store) {

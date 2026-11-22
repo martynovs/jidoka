@@ -665,3 +665,162 @@ fn an_issue_waits_when_what_the_layers_say_of_triage_cannot_be_read() {
         "{troubles:?}"
     );
 }
+
+/// A stand-in Forgejo for the issues of `acme/widgets`: their listing with their labels, and what closes and labels one.
+fn forgejo_that_writes(model: &mut Model, request: &Request) -> Reply {
+    let ok = |body: Value| Reply { status: 200, body };
+    let path = request.path.split('?').next().unwrap();
+    let base = "/api/v1/repos/acme/widgets";
+    match (request.method.as_str(), path.strip_prefix(base).unwrap()) {
+        ("GET", "/issues") => {
+            let open: Vec<Value> = model
+                .issues
+                .iter()
+                .filter(|(_, issue)| issue.open)
+                .map(|(number, issue)| json!({"number": number, "title": issue.title, "body": "", "state": "open", "labels": issue.labels.iter().map(|name| json!({"name": name})).collect::<Vec<_>>()}))
+                .collect();
+            let page: usize = request.path.split("page=").nth(1).unwrap().parse().unwrap();
+            ok(Value::Array(if page == 1 { open } else { vec![] }))
+        }
+        ("GET", "/labels") => ok(json!([])),
+        ("POST", "/labels") => ok(json!({})),
+        ("PUT", labels) => {
+            let number: u64 = labels.split('/').nth(2).unwrap().parse().unwrap();
+            model.issues.get_mut(&number).unwrap().labels = request
+                .body
+                .get("labels")
+                .and_then(Value::as_array)
+                .unwrap()
+                .iter()
+                .map(|name| name.as_str().unwrap().to_owned())
+                .collect();
+            ok(json!([]))
+        }
+        ("PATCH", issue) => {
+            let number: u64 = issue.rsplit('/').next().unwrap().parse().unwrap();
+            model.issues.get_mut(&number).unwrap().open = false;
+            ok(json!({}))
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn an_issue_whose_pipeline_completed_is_labelled_and_closed_on_the_forge() {
+    use jidoka_factory_store::{Advance, CourseRow};
+
+    let dir = Dir::new("completed");
+    let stub = Stub::start(forgejo_that_writes);
+    {
+        let mut model = stub.model();
+        model.add(issue("running", true));
+        model.add(issue("done", true));
+    }
+    let store = Arc::new(Sqlite::memory().unwrap());
+    let list = json!([config(
+        &dir,
+        "forgejo",
+        stub.url(),
+        "acme/widgets",
+        "widgets"
+    )])
+    .to_string();
+    let poller = Poller::new(Arc::clone(&store), projects(&list).unwrap());
+    assert_eq!(poller.poll().0.len(), 2);
+    let course = |issue: &str, state: &str| Advance {
+        issue: issue.to_owned(),
+        course: CourseRow {
+            pipeline: "dev".to_owned(),
+            state: state.to_owned(),
+        },
+        next: None,
+    };
+    store
+        .move_course(
+            &course("widgets#1", r#"{"state":{"at":"plan"},"visits":[]}"#),
+            1,
+        )
+        .unwrap();
+    store
+        .move_course(
+            &course("widgets#2", r#"{"state":"completed","visits":[]}"#),
+            2,
+        )
+        .unwrap();
+
+    let (registered, troubles) = poller.poll();
+    assert_eq!((registered.len(), troubles.len()), (0, 0), "{troubles:?}");
+    let model = stub.model();
+    assert!(model.issues[&1].open, "a Course under way leaves its issue");
+    assert_eq!(model.issues[&1].labels, Vec::<String>::new());
+    assert!(!model.issues[&2].open);
+    assert_eq!(model.issues[&2].labels, ["completed"]);
+}
+
+#[test]
+fn what_could_not_be_written_to_the_forge_is_written_at_the_next_poll() {
+    use jidoka_factory_store::{Advance, CourseRow};
+
+    let dir = Dir::new("closing");
+    // The Forge answers writes with a failure while it is told to, and closing alone while it is told that.
+    let closing_fails = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let fails = Arc::clone(&closing_fails);
+    let stub = Stub::start(move |model, request| {
+        let close_fails =
+            request.method == "PATCH" && fails.load(std::sync::atomic::Ordering::SeqCst);
+        if (model.reject && request.method != "GET") || close_fails {
+            return Reply {
+                status: 500,
+                body: json!({}),
+            };
+        }
+        forgejo_that_writes(model, request)
+    });
+    stub.model().add(issue("done", true));
+    let store = Arc::new(Sqlite::memory().unwrap());
+    let list = json!([config(
+        &dir,
+        "forgejo",
+        stub.url(),
+        "acme/widgets",
+        "widgets"
+    )])
+    .to_string();
+    let poller = Poller::new(Arc::clone(&store), projects(&list).unwrap());
+    poller.poll();
+    store
+        .move_course(
+            &Advance {
+                issue: "widgets#1".to_owned(),
+                course: CourseRow {
+                    pipeline: "dev".to_owned(),
+                    state: r#"{"state":"completed","visits":[]}"#.to_owned(),
+                },
+                next: None,
+            },
+            1,
+        )
+        .unwrap();
+    stub.model().reject = true;
+    let (_, troubles) = poller.poll();
+    assert_eq!(troubles.len(), 1);
+    assert!(
+        troubles[0].what.contains("cannot be labelled"),
+        "{troubles:?}"
+    );
+    assert!(stub.model().issues[&1].open);
+
+    // The label is written, and the close is what fails.
+    stub.model().reject = false;
+    closing_fails.store(true, std::sync::atomic::Ordering::SeqCst);
+    let (_, troubles) = poller.poll();
+    assert!(
+        troubles[0].what.contains("cannot be closed"),
+        "{troubles:?}"
+    );
+    assert_eq!(stub.model().issues[&1].labels, ["completed"]);
+
+    closing_fails.store(false, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(poller.poll().1.len(), 0);
+    assert!(!stub.model().issues[&1].open);
+}

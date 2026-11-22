@@ -357,6 +357,9 @@ impl Store for Panicking {
     fn advance(&self, _: &str, _: u64, _: Option<&Advance>, _: i64) -> Result<(), StoreError> {
         panic!("advance")
     }
+    fn move_course(&self, _: &Advance, _: i64) -> Result<(), StoreError> {
+        panic!("move_course")
+    }
 
     fn set_kinds(&self, _: &str, _: &[String]) -> Result<(), jidoka_factory_store::Error> {
         panic!("set_kinds")
@@ -782,5 +785,140 @@ fn a_store_that_cannot_give_the_layers_stops_the_pass_and_the_event_waits() {
     assert_eq!(skipped, vec![]);
     assert!(failure.is_some());
     assert_eq!(store.driven("o1").unwrap(), 0);
+    drop(std::fs::remove_dir_all(dir));
+}
+
+/// A Pipeline of the Project whose second Step is optional: a UI review the Coordinator, or a person, decides on.
+fn with_an_optional_step(world: &World) {
+    world
+        .store
+        .set_pipeline(
+            &jidoka_factory_store::project_scope("p"),
+            "ui",
+            Some(
+                r#"{"steps": [
+                    {"name": "write", "role": "writer", "routes": {"written": "look"}},
+                    {"name": "look", "role": "ui_reviewer", "optional": true,
+                     "routes": {"approved": null, "not_run": null}}
+                ]}"#,
+            ),
+        )
+        .unwrap();
+}
+
+#[test]
+fn a_course_that_reaches_an_optional_step_waits_for_a_decision_to_run_it() {
+    let mut world = world();
+    with_an_optional_step(&world);
+    world.done("triage-p-1", "ui");
+    let writer = world.latest("writer");
+    assert_eq!(world.done(&writer, "written"), Vec::<String>::new());
+    assert!(matches!(
+        from_json(&world.store.course("p#1").unwrap().unwrap().state)
+            .unwrap()
+            .state(),
+        State::Deciding(_)
+    ));
+    let before = world.store.commands_after(0, 100).unwrap().len();
+
+    jidoka_factory_cli::drive::decide(&*world.store, "p#1", true).unwrap();
+    assert_eq!(world.stands(), at("look"));
+    assert_eq!(
+        world.store.commands_after(0, 100).unwrap().len(),
+        before + 1,
+        "the Worker of the Step is placed"
+    );
+    let reviewer = world.latest("ui_reviewer");
+    world.done(&reviewer, "approved");
+    assert_eq!(world.stands(), State::Completed);
+    assert_eq!(
+        jidoka_factory_cli::drive::decide(&*world.store, "p#1", true).unwrap_err(),
+        "the Course of p#1 cannot be decided: NotAwaitingDecision"
+    );
+}
+
+#[test]
+fn a_decision_to_go_past_an_optional_step_places_no_worker_and_completes_the_course() {
+    let mut world = world();
+    with_an_optional_step(&world);
+    world.done("triage-p-1", "ui");
+    let writer = world.latest("writer");
+    world.done(&writer, "written");
+    let before = world.store.commands_after(0, 100).unwrap().len();
+    jidoka_factory_cli::drive::decide(&*world.store, "p#1", false).unwrap();
+    assert_eq!(world.stands(), State::Completed);
+    assert_eq!(world.store.commands_after(0, 100).unwrap().len(), before);
+}
+
+#[test]
+fn a_decision_needs_a_course_that_is_a_pipelines_and_waits_for_one() {
+    let world = world();
+    let decide = |issue: &str| jidoka_factory_cli::drive::decide(&*world.store, issue, true);
+    assert_eq!(decide("p#1").unwrap_err(), "p#1 has no Course");
+    let course = |pipeline: &str, state: &str| Advance {
+        issue: "p#1".to_owned(),
+        course: CourseRow {
+            pipeline: pipeline.to_owned(),
+            state: state.to_owned(),
+        },
+        next: None,
+    };
+    world
+        .store
+        .move_course(
+            &course("nowhere", r#"{"state":{"deciding":"x"},"visits":[]}"#),
+            1,
+        )
+        .unwrap();
+    assert!(decide("p#1").unwrap_err().contains("not a Pipeline"));
+    world
+        .store
+        .move_course(&course("dev", "garbage"), 2)
+        .unwrap();
+    assert!(decide("p#1").unwrap_err().contains("not JSON"));
+    world
+        .store
+        .move_course(&course("dev", r#"{"state":{"at":"plan"},"visits":[]}"#), 3)
+        .unwrap();
+    assert_eq!(
+        decide("p#1").unwrap_err(),
+        "the Course of p#1 cannot be decided: NotAwaitingDecision"
+    );
+}
+
+#[test]
+fn a_decision_the_store_cannot_take_is_refused_with_the_reason() {
+    let mut world = world();
+    with_an_optional_step(&world);
+    world.done("triage-p-1", "ui");
+    let writer = world.latest("writer");
+    world.done(&writer, "written");
+    // The Worker the Step would get is another issue's already.
+    world
+        .store
+        .adopt_issue(
+            &Issue {
+                project: "p".into(),
+                number: 2,
+                title: "t".into(),
+            },
+            "ui_reviewer",
+            jidoka_factory_cli::drive::worker_for("p#1", "ui_reviewer", 1),
+            2,
+        )
+        .unwrap();
+    let why = jidoka_factory_cli::drive::decide(&*world.store, "p#1", true).unwrap_err();
+    assert!(why.contains("UsedElsewhere"), "{why}");
+
+    // A store that cannot be read is said so.
+    let dir = std::env::temp_dir().join(format!("jidoka-decide-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("factory.db");
+    let broken = Sqlite::open(&file).unwrap();
+    rusqlite::Connection::open(&file)
+        .unwrap()
+        .execute("DROP TABLE courses", [])
+        .unwrap();
+    assert!(jidoka_factory_cli::drive::decide(&broken, "p#1", true).is_err());
     drop(std::fs::remove_dir_all(dir));
 }

@@ -660,32 +660,7 @@ impl Store for Sqlite {
     ) -> Result<(), Error> {
         self.transact(|transaction| {
             if let Some(change) = change {
-                transaction
-                    .execute(
-                        "INSERT INTO courses (issue, pipeline, state) VALUES (?1, ?2, ?3)
-                         ON CONFLICT (issue) DO UPDATE SET pipeline = excluded.pipeline, state = excluded.state",
-                        params![change.issue, change.course.pipeline, change.course.state],
-                    )
-                    .map_err(storage)?;
-                let body = serde_json::json!({
-                    "issue": change.issue,
-                    "pipeline": change.course.pipeline,
-                    "worker": change.next.as_ref().map(|(_, worker)| &worker.0),
-                })
-                .to_string();
-                transaction
-                    .execute(
-                        "INSERT INTO events (at, kind, body) VALUES (?1, ?2, ?3)",
-                        params![at, "course_advanced", body],
-                    )
-                    .map_err(storage)?;
-                if let Some((role, worker)) = &change.next {
-                    let key = Key {
-                        issue: change.issue.clone(),
-                        role: role.clone(),
-                    };
-                    make_current(transaction, &key, worker, at)?;
-                }
+                write_course(transaction, change, at)?;
             }
             transaction
                 .execute(
@@ -697,6 +672,41 @@ impl Store for Sqlite {
             Ok(())
         })
     }
+
+    fn move_course(&self, change: &Advance, at: i64) -> Result<(), Error> {
+        self.transact(|transaction| write_course(transaction, change, at))
+    }
+}
+
+/// Write a Course and its Event, and make the Worker of the Step it stands at current, in the caller's transaction.
+fn write_course(transaction: &Transaction<'_>, change: &Advance, at: i64) -> Result<(), Error> {
+    transaction
+        .execute(
+            "INSERT INTO courses (issue, pipeline, state) VALUES (?1, ?2, ?3)
+             ON CONFLICT (issue) DO UPDATE SET pipeline = excluded.pipeline, state = excluded.state",
+            params![change.issue, change.course.pipeline, change.course.state],
+        )
+        .map_err(storage)?;
+    let body = serde_json::json!({
+        "issue": change.issue,
+        "pipeline": change.course.pipeline,
+        "worker": change.next.as_ref().map(|(_, worker)| &worker.0),
+    })
+    .to_string();
+    transaction
+        .execute(
+            "INSERT INTO events (at, kind, body) VALUES (?1, ?2, ?3)",
+            params![at, "course_advanced", body],
+        )
+        .map_err(storage)?;
+    if let Some((role, worker)) = &change.next {
+        let key = Key {
+            issue: change.issue.clone(),
+            role: role.clone(),
+        };
+        make_current(transaction, &key, worker, at)?;
+    }
+    Ok(())
 }
 
 fn held(connection: &Connection, outpost: &str) -> Result<u64, Error> {
