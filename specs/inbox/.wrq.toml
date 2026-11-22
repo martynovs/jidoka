@@ -4,5 +4,5 @@ model = "inbox.qnt"
 module = "inbox"
 init = "init"
 step = "step"
-invariants = ["EscalationGoesWithItsRequest", "InformationIsNeverOpen", "OnlyTheFirstReplyCloses", "CoordinatorAnswersOnlyUnescalatedRequests", "AnAgentIsAnswered"]
+invariants = ["EscalationGoesWithItsRequest", "InformationIsNeverOpen", "OnlyTheFirstReplyCloses", "CoordinatorAnswersOnlyUnescalatedRequests", "AnAgentIsAnswered", "HiddenWhenItsFailureIsResolved"]
 size = "small"

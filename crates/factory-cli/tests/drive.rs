@@ -892,7 +892,7 @@ impl jidoka_factory_store::Messages for Panicking {
     }
     fn inbox(
         &self,
-        _: &str,
+        _: Option<&str>,
         _: &jidoka_factory_store::Inbox,
         _: bool,
         _: jidoka_factory_store::MessageId,
@@ -905,5 +905,46 @@ impl jidoka_factory_store::Messages for Panicking {
         StoreError,
     > {
         panic!("inbox")
+    }
+}
+
+impl jidoka_factory_store::Failures for Panicking {
+    fn report_failure(
+        &self,
+        _: &str,
+        _: &jidoka_factory_store::Subject,
+        _: &[String],
+        _: &str,
+        _: i64,
+    ) -> Result<jidoka_factory_store::Reported, StoreError> {
+        panic!("report_failure")
+    }
+    fn resolve_failure(
+        &self,
+        _: jidoka_factory_store::FailureId,
+        _: jidoka_factory_store::Resolution,
+        _: i64,
+    ) -> Result<(), StoreError> {
+        panic!("resolve_failure")
+    }
+    fn failure(
+        &self,
+        _: jidoka_factory_store::FailureId,
+    ) -> Result<Option<jidoka_factory_store::Failure>, StoreError> {
+        panic!("failure")
+    }
+    fn failures(
+        &self,
+        _: bool,
+        _: jidoka_factory_store::FailureId,
+        _: u32,
+    ) -> Result<
+        Vec<(
+            jidoka_factory_store::FailureId,
+            jidoka_factory_store::Failure,
+        )>,
+        StoreError,
+    > {
+        panic!("failures")
     }
 }

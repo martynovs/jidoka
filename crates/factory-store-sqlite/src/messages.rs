@@ -11,9 +11,9 @@ use rusqlite::{Connection, Transaction, params};
 
 use crate::engine::{Sqlite, signed, storage, unsigned};
 
-const COLUMNS: &str = "id, kind, project, inbox, inbox_issue, inbox_role, sender, sender_issue, sender_role, refers, body, open, replier, reply";
+pub(crate) const COLUMNS: &str = "id, kind, project, inbox, inbox_issue, inbox_role, sender, sender_issue, sender_role, refers, failure, hidden, body, open, replier, reply";
 
-fn message_of(row: &rusqlite::Row<'_>) -> rusqlite::Result<(i64, Row)> {
+pub(crate) fn message_of(row: &rusqlite::Row<'_>) -> rusqlite::Result<(i64, Row)> {
     Ok((
         row.get(0)?,
         Row {
@@ -28,15 +28,19 @@ fn message_of(row: &rusqlite::Row<'_>) -> rusqlite::Result<(i64, Row)> {
             refers: row
                 .get::<_, Option<i64>>(9)?
                 .map(|refers| u64::try_from(refers).unwrap_or_default()),
-            body: row.get(10)?,
-            open: row.get(11)?,
-            by: row.get(12)?,
-            reply: row.get(13)?,
+            failure: row
+                .get::<_, Option<i64>>(10)?
+                .map(|failure| u64::try_from(failure).unwrap_or_default()),
+            hidden: row.get(11)?,
+            body: row.get(12)?,
+            open: row.get(13)?,
+            by: row.get(14)?,
+            reply: row.get(15)?,
         },
     ))
 }
 
-fn decode(rows: Vec<(i64, Row)>) -> Result<BTreeMap<MessageId, Message>, Error> {
+pub(crate) fn decode(rows: Vec<(i64, Row)>) -> Result<BTreeMap<MessageId, Message>, Error> {
     rows.into_iter()
         .map(|(id, row)| {
             Ok((
@@ -47,7 +51,7 @@ fn decode(rows: Vec<(i64, Row)>) -> Result<BTreeMap<MessageId, Message>, Error> 
         .collect()
 }
 
-fn next_id(connection: &Connection) -> Result<MessageId, Error> {
+pub(crate) fn next_id(connection: &Connection) -> Result<MessageId, Error> {
     let next: i64 = connection
         .query_row("SELECT COALESCE(MAX(id), 0) + 1 FROM messages", [], |row| {
             row.get(0)
@@ -57,7 +61,7 @@ fn next_id(connection: &Connection) -> Result<MessageId, Error> {
 }
 
 /// The Messages the rules look at when they act on `id`: it, what it refers to, and what refers to either.
-fn book_around(connection: &Connection, id: Option<MessageId>) -> Result<Book, Error> {
+pub(crate) fn book_around(connection: &Connection, id: Option<MessageId>) -> Result<Book, Error> {
     let next = next_id(connection)?;
     let Some(id) = id else {
         return Ok(Book::restore(BTreeMap::new(), next));
@@ -78,7 +82,11 @@ fn book_around(connection: &Connection, id: Option<MessageId>) -> Result<Book, E
     Ok(Book::restore(decode(rows)?, next))
 }
 
-fn save(transaction: &Transaction<'_>, before: &Book, after: &Book) -> Result<(), Error> {
+pub(crate) fn save(
+    transaction: &Transaction<'_>,
+    before: &Book,
+    after: &Book,
+) -> Result<(), Error> {
     for (id, message) in after.messages() {
         if before.messages().get(id) == Some(message) {
             continue;
@@ -87,8 +95,8 @@ fn save(transaction: &Transaction<'_>, before: &Book, after: &Book) -> Result<()
         transaction
             .execute(
                 &format!(
-                    "INSERT INTO messages ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
-                     ON CONFLICT (id) DO UPDATE SET open = excluded.open, replier = excluded.replier, reply = excluded.reply"
+                    "INSERT INTO messages ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+                     ON CONFLICT (id) DO UPDATE SET open = excluded.open, replier = excluded.replier, reply = excluded.reply, hidden = excluded.hidden"
                 ),
                 params![
                     signed(id.0)?,
@@ -101,6 +109,8 @@ fn save(transaction: &Transaction<'_>, before: &Book, after: &Book) -> Result<()
                     row.from_issue,
                     row.from_role,
                     row.refers.map(signed).transpose()?,
+                    row.failure.map(signed).transpose()?,
+                    row.hidden,
                     row.body,
                     row.open,
                     row.by,
@@ -216,7 +226,7 @@ impl Messages for Sqlite {
 
     fn inbox(
         &self,
-        project: &str,
+        project: Option<&str>,
         inbox: &Inbox,
         awaiting_only: bool,
         after: MessageId,
@@ -225,14 +235,15 @@ impl Messages for Sqlite {
         let (name, issue, role) = match inbox {
             Inbox::Coordinator => ("coordinator", None, None),
             Inbox::Human => ("human", None, None),
+            Inbox::Outpost(name) => ("outpost", Some(name.as_str()), None),
             Inbox::Agent { issue, role } => ("agent", Some(issue.as_str()), Some(role.as_str())),
         };
         let connection = self.lock()?;
         let mut statement = connection
             .prepare(&format!(
                 "SELECT {COLUMNS} FROM messages
-                 WHERE project = ?1 AND inbox = ?2 AND inbox_issue IS ?3 AND inbox_role IS ?4
-                   AND id > ?5 AND (?6 = 0 OR open = 1)
+                 WHERE project IS ?1 AND inbox = ?2 AND inbox_issue IS ?3 AND inbox_role IS ?4
+                   AND id > ?5 AND (?6 = 0 OR open = 1) AND hidden = 0
                  ORDER BY id LIMIT ?7"
             ))
             .map_err(storage)?;

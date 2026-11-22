@@ -1,7 +1,7 @@
 //! The Factory's Messages and Inboxes, kept by the same store as the rest of its state: each change is written with its Event in one
 //! transaction, and the rules that decide it are those of [`jidoka_domain::message`].
 
-use crate::{Error, Inbox, Kind, Message, MessageId, Replied, Replier, Sender, State};
+use crate::{Error, FailureId, Inbox, Kind, Message, MessageId, Replied, Replier, Sender, State};
 
 /// The Messages of the Projects.
 pub trait Messages: Send + Sync {
@@ -47,13 +47,14 @@ pub trait Messages: Send + Sync {
     /// [`Error::Storage`] when the database fails.
     fn message(&self, id: MessageId) -> Result<Option<Message>, Error>;
 
-    /// The Messages of an Inbox of a Project after a number, in order, up to `limit`: those that await a reply only, or all of them.
+    /// The Messages of an Inbox of a Project (none for an Outpost's) after a number, in order, up to `limit`: those that await a reply only, or
+    /// all of them. An Alert that is hidden is not in an Inbox.
     ///
     /// # Errors
     /// [`Error::Storage`] when the database fails.
     fn inbox(
         &self,
-        project: &str,
+        project: Option<&str>,
         inbox: &Inbox,
         awaiting_only: bool,
         after: MessageId,
@@ -64,13 +65,13 @@ pub trait Messages: Send + Sync {
 /// A Message as a table keeps it: only text, numbers and flags.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Row {
-    /// `request`, `escalation`, `handoff`, `notice` or `reply`.
+    /// `request`, `escalation`, `handoff`, `notice`, `reply` or `alert`.
     pub kind: String,
-    /// The Project.
-    pub project: String,
-    /// `coordinator`, `human` or `agent`.
+    /// The Project, none for what belongs to no Project.
+    pub project: Option<String>,
+    /// `coordinator`, `human`, `agent` or `outpost`.
     pub inbox: String,
-    /// The issue of an Agent's Inbox.
+    /// The issue of an Agent's Inbox, or the name of an Outpost's.
     pub inbox_issue: Option<String>,
     /// The Role of an Agent's Inbox.
     pub inbox_role: Option<String>,
@@ -82,6 +83,10 @@ pub struct Row {
     pub from_role: Option<String>,
     /// The Message it is about.
     pub refers: Option<u64>,
+    /// The Failure an Alert is about.
+    pub failure: Option<u64>,
+    /// Whether it is hidden.
+    pub hidden: bool,
     /// What it says.
     pub body: String,
     /// Whether it awaits a reply.
@@ -100,10 +105,12 @@ impl From<&Message> for Row {
             Kind::Handoff => "handoff",
             Kind::Notice => "notice",
             Kind::Reply => "reply",
+            Kind::Alert => "alert",
         };
         let (inbox, inbox_issue, inbox_role) = match &message.inbox {
             Inbox::Coordinator => ("coordinator", None, None),
             Inbox::Human => ("human", None, None),
+            Inbox::Outpost(name) => ("outpost", Some(name.clone()), None),
             Inbox::Agent { issue, role } => ("agent", Some(issue.clone()), Some(role.clone())),
         };
         let (from, from_issue, from_role) = match &message.from {
@@ -135,6 +142,8 @@ impl From<&Message> for Row {
             from_issue,
             from_role,
             refers: message.refers.map(|refers| refers.0),
+            failure: message.failure.map(|failure| failure.0),
+            hidden: message.hidden,
             body: message.body.clone(),
             open,
             by: by.map(str::to_owned),
@@ -143,47 +152,67 @@ impl From<&Message> for Row {
     }
 }
 
+fn kind_of(name: &str) -> Result<Kind, String> {
+    match name {
+        "request" => Ok(Kind::DecisionRequest),
+        "escalation" => Ok(Kind::Escalation),
+        "handoff" => Ok(Kind::Handoff),
+        "notice" => Ok(Kind::Notice),
+        "reply" => Ok(Kind::Reply),
+        "alert" => Ok(Kind::Alert),
+        other => Err(format!("a Message of kind {other:?}")),
+    }
+}
+
+fn inbox_of(name: &str, issue: Option<String>, role: Option<String>) -> Result<Inbox, String> {
+    match (name, issue, role) {
+        ("coordinator", None, None) => Ok(Inbox::Coordinator),
+        ("human", None, None) => Ok(Inbox::Human),
+        ("outpost", Some(name), None) => Ok(Inbox::Outpost(name)),
+        ("agent", Some(issue), Some(role)) => Ok(Inbox::Agent { issue, role }),
+        (other, _, _) => Err(format!("a Message in the Inbox {other:?}")),
+    }
+}
+
+fn sender_of(
+    name: Option<&str>,
+    issue: Option<String>,
+    role: Option<String>,
+) -> Result<Option<Sender>, String> {
+    match (name, issue, role) {
+        (None, None, None) => Ok(None),
+        (Some("machine"), None, None) => Ok(Some(Sender::Machine)),
+        (Some("agent"), Some(issue), Some(role)) => Ok(Some(Sender::Agent { issue, role })),
+        (other, _, _) => Err(format!("a Message from {other:?}")),
+    }
+}
+
+fn state_of(open: bool, by: Option<&str>, reply: Option<String>) -> Result<State, String> {
+    match (open, by, reply) {
+        (true, None, None) => Ok(State::Open),
+        (false, None, None) => Ok(State::Closed(None)),
+        (false, Some("coordinator"), Some(text)) => {
+            Ok(State::Closed(Some((Replier::Coordinator, text))))
+        }
+        (false, Some("person"), Some(text)) => Ok(State::Closed(Some((Replier::Person, text)))),
+        _ => Err("a Message in a state that is not one".to_owned()),
+    }
+}
+
 impl TryFrom<Row> for Message {
     type Error = String;
 
     fn try_from(row: Row) -> Result<Self, String> {
-        let kind = match row.kind.as_str() {
-            "request" => Kind::DecisionRequest,
-            "escalation" => Kind::Escalation,
-            "handoff" => Kind::Handoff,
-            "notice" => Kind::Notice,
-            "reply" => Kind::Reply,
-            other => return Err(format!("a Message of kind {other:?}")),
-        };
-        let inbox = match (row.inbox.as_str(), row.inbox_issue, row.inbox_role) {
-            ("coordinator", None, None) => Inbox::Coordinator,
-            ("human", None, None) => Inbox::Human,
-            ("agent", Some(issue), Some(role)) => Inbox::Agent { issue, role },
-            (other, _, _) => return Err(format!("a Message in the Inbox {other:?}")),
-        };
-        let from = match (row.from.as_deref(), row.from_issue, row.from_role) {
-            (None, None, None) => None,
-            (Some("machine"), None, None) => Some(Sender::Machine),
-            (Some("agent"), Some(issue), Some(role)) => Some(Sender::Agent { issue, role }),
-            (other, _, _) => return Err(format!("a Message from {other:?}")),
-        };
-        let state = match (row.open, row.by.as_deref(), row.reply) {
-            (true, None, None) => State::Open,
-            (false, None, None) => State::Closed(None),
-            (false, Some("coordinator"), Some(text)) => {
-                State::Closed(Some((Replier::Coordinator, text)))
-            }
-            (false, Some("person"), Some(text)) => State::Closed(Some((Replier::Person, text))),
-            _ => return Err("a Message in a state that is not one".to_owned()),
-        };
         Ok(Self {
-            kind,
+            kind: kind_of(&row.kind)?,
             project: row.project,
-            inbox,
-            from,
+            inbox: inbox_of(&row.inbox, row.inbox_issue, row.inbox_role)?,
+            from: sender_of(row.from.as_deref(), row.from_issue, row.from_role)?,
             refers: row.refers.map(MessageId),
+            failure: row.failure.map(FailureId),
+            hidden: row.hidden,
             body: row.body,
-            state,
+            state: state_of(row.open, row.by.as_deref(), row.reply)?,
         })
     }
 }

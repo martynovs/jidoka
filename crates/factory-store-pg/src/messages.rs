@@ -11,7 +11,7 @@ use postgres::{GenericClient, Transaction};
 
 use crate::engine::{Postgres, signed, storage, unsigned};
 
-const COLUMNS: &str = "id, kind, project, inbox, inbox_issue, inbox_role, sender, sender_issue, sender_role, refers, body, open, replier, reply";
+pub(crate) const COLUMNS: &str = "id, kind, project, inbox, inbox_issue, inbox_role, sender, sender_issue, sender_role, refers, failure, hidden, body, open, replier, reply";
 
 fn message_of(row: &postgres::Row) -> (i64, Row) {
     (
@@ -28,15 +28,19 @@ fn message_of(row: &postgres::Row) -> (i64, Row) {
             refers: row
                 .get::<_, Option<i64>>(9)
                 .map(|refers| u64::try_from(refers).unwrap_or_default()),
-            body: row.get(10),
-            open: row.get(11),
-            by: row.get(12),
-            reply: row.get(13),
+            failure: row
+                .get::<_, Option<i64>>(10)
+                .map(|failure| u64::try_from(failure).unwrap_or_default()),
+            hidden: row.get(11),
+            body: row.get(12),
+            open: row.get(13),
+            by: row.get(14),
+            reply: row.get(15),
         },
     )
 }
 
-fn decode(rows: &[postgres::Row]) -> Result<BTreeMap<MessageId, Message>, Error> {
+pub(crate) fn decode(rows: &[postgres::Row]) -> Result<BTreeMap<MessageId, Message>, Error> {
     rows.iter()
         .map(message_of)
         .map(|(id, row)| {
@@ -48,7 +52,7 @@ fn decode(rows: &[postgres::Row]) -> Result<BTreeMap<MessageId, Message>, Error>
         .collect()
 }
 
-fn next_id(client: &mut impl GenericClient) -> Result<MessageId, Error> {
+pub(crate) fn next_id(client: &mut impl GenericClient) -> Result<MessageId, Error> {
     let next: i64 = client
         .query_one("SELECT COALESCE(MAX(id), 0) + 1 FROM messages", &[])
         .map_err(storage)?
@@ -57,7 +61,10 @@ fn next_id(client: &mut impl GenericClient) -> Result<MessageId, Error> {
 }
 
 /// The Messages the rules look at when they act on `id`: it, what it refers to, and what refers to either.
-fn book_around(transaction: &mut Transaction<'_>, id: Option<MessageId>) -> Result<Book, Error> {
+pub(crate) fn book_around(
+    transaction: &mut Transaction<'_>,
+    id: Option<MessageId>,
+) -> Result<Book, Error> {
     let next = next_id(transaction)?;
     let Some(id) = id else {
         return Ok(Book::restore(BTreeMap::new(), next));
@@ -76,18 +83,23 @@ fn book_around(transaction: &mut Transaction<'_>, id: Option<MessageId>) -> Resu
     Ok(Book::restore(decode(&rows)?, next))
 }
 
-fn save(transaction: &mut Transaction<'_>, before: &Book, after: &Book) -> Result<(), Error> {
+pub(crate) fn save(
+    transaction: &mut Transaction<'_>,
+    before: &Book,
+    after: &Book,
+) -> Result<(), Error> {
     for (id, message) in after.messages() {
         if before.messages().get(id) == Some(message) {
             continue;
         }
         let row = Row::from(message);
         let refers = row.refers.map(signed).transpose()?;
+        let failure = row.failure.map(signed).transpose()?;
         transaction
             .execute(
                 &format!(
-                    "INSERT INTO messages ({COLUMNS}) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
-                     ON CONFLICT (id) DO UPDATE SET open = excluded.open, replier = excluded.replier, reply = excluded.reply"
+                    "INSERT INTO messages ({COLUMNS}) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+                     ON CONFLICT (id) DO UPDATE SET open = excluded.open, replier = excluded.replier, reply = excluded.reply, hidden = excluded.hidden"
                 ),
                 &[
                     &signed(id.0)?,
@@ -100,6 +112,8 @@ fn save(transaction: &mut Transaction<'_>, before: &Book, after: &Book) -> Resul
                     &row.from_issue,
                     &row.from_role,
                     &refers,
+                    &failure,
+                    &row.hidden,
                     &row.body,
                     &row.open,
                     &row.by,
@@ -215,7 +229,7 @@ impl Messages for Postgres {
 
     fn inbox(
         &self,
-        project: &str,
+        project: Option<&str>,
         inbox: &Inbox,
         awaiting_only: bool,
         after: MessageId,
@@ -224,6 +238,7 @@ impl Messages for Postgres {
         let (name, issue, role) = match inbox {
             Inbox::Coordinator => ("coordinator", None, None),
             Inbox::Human => ("human", None, None),
+            Inbox::Outpost(name) => ("outpost", Some(name.as_str()), None),
             Inbox::Agent { issue, role } => ("agent", Some(issue.as_str()), Some(role.as_str())),
         };
         let rows = self
@@ -231,8 +246,8 @@ impl Messages for Postgres {
             .query(
                 &format!(
                     "SELECT {COLUMNS} FROM messages
-                     WHERE project = $1 AND inbox = $2 AND inbox_issue IS NOT DISTINCT FROM $3
-                       AND inbox_role IS NOT DISTINCT FROM $4 AND id > $5 AND (NOT $6 OR open)
+                     WHERE project IS NOT DISTINCT FROM $1 AND inbox = $2 AND inbox_issue IS NOT DISTINCT FROM $3
+                       AND inbox_role IS NOT DISTINCT FROM $4 AND id > $5 AND (NOT $6 OR open) AND NOT hidden
                      ORDER BY id LIMIT $7"
                 ),
                 &[

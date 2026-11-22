@@ -1,0 +1,8 @@
+[jobs.failure]
+kind = "quint"
+model = "failure.qnt"
+module = "failure"
+init = "init"
+step = "step"
+invariants = ["OneOpenFailurePerFault", "EveryFailureHasItsEventsAndItsOutcome", "InfrastructureOnlyClears"]
+size = "small"

@@ -1,9 +1,10 @@
 //! The replay of `specs/inbox`: executions of the Quint model run against `jidoka_domain::message`, the state compared after each step.
 //! `just quint` runs it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-use anyhow::{Result, bail};
+use anyhow::{Result, bail, ensure};
+use jidoka_domain::failure::FailureId;
 use jidoka_domain::message::{Book, Inbox, Kind, MessageId, Replier, Sender, State as Standing};
 use quint_connect::{Config, Driver, State, Step, quint_run, switch};
 use serde::Deserialize;
@@ -14,6 +15,8 @@ struct Msg {
     inbox: String,
     from: String,
     refers: u64,
+    failure: u64,
+    hidden: bool,
     open: bool,
     by: String,
 }
@@ -23,6 +26,7 @@ struct Msg {
 struct Observed {
     msgs: BTreeMap<u64, Msg>,
     next_id: u64,
+    resolved: BTreeSet<u64>,
 }
 
 impl State<Replay> for Observed {
@@ -39,11 +43,13 @@ impl State<Replay> for Observed {
                         Kind::Handoff => "handoff",
                         Kind::Notice => "notice",
                         Kind::Reply => "reply",
+                        Kind::Alert => "alert",
                     };
                     let inbox = match message.inbox {
                         Inbox::Coordinator => "coord",
                         Inbox::Human => "human",
                         Inbox::Agent { .. } => "agent",
+                        Inbox::Outpost(_) => "outpost",
                     };
                     let from = match message.from {
                         Some(Sender::Agent { .. }) => "agent",
@@ -62,6 +68,8 @@ impl State<Replay> for Observed {
                             inbox: inbox.to_owned(),
                             from: from.to_owned(),
                             refers: message.refers.map_or(0, |refers| refers.0),
+                            failure: message.failure.map_or(0, |failure| failure.0),
+                            hidden: message.hidden,
                             open: message.state == Standing::Open,
                             by: by.to_owned(),
                         },
@@ -69,6 +77,7 @@ impl State<Replay> for Observed {
                 })
                 .collect(),
             next_id: driver.book.next_id().0,
+            resolved: driver.resolved.clone(),
         })
     }
 }
@@ -76,6 +85,8 @@ impl State<Replay> for Observed {
 #[derive(Default)]
 struct Replay {
     book: Book,
+    /// The Failures that are over, which the Book is not told of except by hiding their Alerts.
+    resolved: BTreeSet<u64>,
 }
 
 impl Driver for Replay {
@@ -91,6 +102,7 @@ impl Driver for Replay {
     fn step(&mut self, step: &Step) -> quint_connect::Result {
         switch!(step {
             init => *self = Self::default(),
+            stop => {},
             sendRequest(from: String) => {
                 let from = if from == "agent" {
                     Sender::Agent { issue: "p#1".to_owned(), role: "developer".to_owned() }
@@ -109,6 +121,19 @@ impl Driver for Replay {
                 if let Err(refusal) = self.book.escalate(MessageId(id), "an escalation") {
                     bail!("the model escalated what the code refuses: {refusal:?}");
                 }
+            },
+            alert(f: u64, inbox: String) => {
+                ensure!(!self.resolved.contains(&f), "the model sent an Alert about a Failure that is over");
+                let inbox = match inbox.as_str() {
+                    "coord" => Inbox::Coordinator,
+                    "human" => Inbox::Human,
+                    _ => Inbox::Outpost("o1".to_owned()),
+                };
+                self.book.alert(Some("p"), inbox, FailureId(f), "an alert");
+            },
+            resolveFailure(f: u64) => {
+                ensure!(self.resolved.insert(f), "the model resolved a Failure that is over");
+                self.book.hide_alerts(FailureId(f));
             },
             reply(id: u64, by: String) => {
                 let by = if by == "coord" { Replier::Coordinator } else { Replier::Person };

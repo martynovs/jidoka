@@ -28,10 +28,15 @@ CREATE TABLE IF NOT EXISTS events (
     seq INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, kind TEXT NOT NULL, body TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS messages (
-    id INTEGER PRIMARY KEY, kind TEXT NOT NULL, project TEXT NOT NULL,
+    id INTEGER PRIMARY KEY, kind TEXT NOT NULL, project TEXT,
     inbox TEXT NOT NULL, inbox_issue TEXT, inbox_role TEXT,
     sender TEXT, sender_issue TEXT, sender_role TEXT,
-    refers INTEGER, body TEXT NOT NULL, open INTEGER NOT NULL, replier TEXT, reply TEXT
+    refers INTEGER, failure INTEGER, hidden INTEGER NOT NULL,
+    body TEXT NOT NULL, open INTEGER NOT NULL, replier TEXT, reply TEXT
+);
+CREATE TABLE IF NOT EXISTS failures (
+    id INTEGER PRIMARY KEY, kind TEXT NOT NULL, thing TEXT NOT NULL, name TEXT NOT NULL, outpost TEXT, seen_by TEXT,
+    events INTEGER NOT NULL, standing TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS courses (
     issue TEXT PRIMARY KEY, pipeline TEXT NOT NULL, state TEXT NOT NULL

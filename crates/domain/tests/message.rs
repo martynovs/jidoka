@@ -154,3 +154,37 @@ fn a_book_that_was_stored_goes_on_where_it_stood() {
     let mut restored = restored;
     assert_eq!(restored.hand_off("p", "h"), MessageId(2));
 }
+
+#[test]
+fn an_alert_needs_no_answer_and_hides_with_its_failure() {
+    use jidoka_domain::failure::FailureId;
+
+    let mut book = Book::default();
+    let outpost = book.alert(
+        None,
+        Inbox::Outpost("o1".to_owned()),
+        FailureId(1),
+        "o1 is out of disk",
+    );
+    let coordinator = book.alert(Some("p"), Inbox::Coordinator, FailureId(1), "informs");
+    let other = book.alert(Some("p"), Inbox::Human, FailureId(2), "another fault");
+    let message = &book.messages()[&outpost];
+    assert_eq!(
+        (message.kind, message.project.as_deref()),
+        (Kind::Alert, None)
+    );
+    assert_eq!(message.state, State::Closed(None));
+    assert!(!message.hidden);
+    assert_eq!(
+        book.reply(coordinator, Replier::Person, "ok"),
+        Err(Refusal::NotOpen)
+    );
+
+    assert_eq!(book.hide_alerts(FailureId(1)), [outpost, coordinator]);
+    assert!(book.messages()[&outpost].hidden && book.messages()[&coordinator].hidden);
+    assert!(
+        !book.messages()[&other].hidden,
+        "another Failure's Alert stays"
+    );
+    assert_eq!(book.hide_alerts(FailureId(1)), [], "hidden once");
+}

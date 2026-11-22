@@ -1,9 +1,10 @@
 pub use jidoka_domain::command::{Claim, CommandId, Refusal, Status, WorkerId};
+pub use jidoka_domain::failure::{Failure, FailureId, Resolution, Standing, Subject, Thing};
 pub use jidoka_domain::message::{
     Inbox, Kind, Message, MessageId, Refusal as MessageRefusal, Replied, Replier, Sender, State,
 };
 
-use crate::Messages;
+use crate::{Failures, Messages};
 
 /// The issue and Role that one record of Commands is for.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -110,6 +111,9 @@ pub enum Error {
     /// The rules of Messages refused the change.
     #[error("refused: {0:?}")]
     Message(jidoka_domain::message::Refusal),
+    /// The rules of Failures refused the change.
+    #[error("refused: {0:?}")]
+    Failure(jidoka_domain::failure::Refusal),
     /// A batch of Events that is not one stretch of a stream, each Event one after the last.
     #[error("malformed: {0}")]
     Malformed(String),
@@ -273,16 +277,46 @@ pub trait Store: Send + Sync {
 /// A store of any engine, chosen when the Factory starts: it passes every call to the engine it holds.
 pub struct Dynamic(Box<dyn Engine>);
 
-/// What an engine is: a [`Store`] that also keeps the [`Messages`].
-trait Engine: Store + Messages {}
+/// What an engine is: a [`Store`] that also keeps the [`Messages`] and the [`Failures`].
+trait Engine: Store + Messages + Failures {}
 
-impl<T: Store + Messages> Engine for T {}
+impl<T: Store + Messages + Failures> Engine for T {}
 
 impl Dynamic {
     /// A store that is `engine`.
     #[must_use]
-    pub fn new(engine: impl Store + Messages + 'static) -> Self {
+    pub fn new(engine: impl Store + Messages + Failures + 'static) -> Self {
         Self(Box::new(engine))
+    }
+}
+
+impl Failures for Dynamic {
+    fn report_failure(
+        &self,
+        kind: &str,
+        subject: &Subject,
+        projects: &[String],
+        body: &str,
+        at: i64,
+    ) -> Result<jidoka_domain::failure::Reported, Error> {
+        self.0.report_failure(kind, subject, projects, body, at)
+    }
+
+    fn resolve_failure(&self, id: FailureId, how: Resolution, at: i64) -> Result<(), Error> {
+        self.0.resolve_failure(id, how, at)
+    }
+
+    fn failure(&self, id: FailureId) -> Result<Option<Failure>, Error> {
+        self.0.failure(id)
+    }
+
+    fn failures(
+        &self,
+        open_only: bool,
+        after: FailureId,
+        limit: u32,
+    ) -> Result<Vec<(FailureId, Failure)>, Error> {
+        self.0.failures(open_only, after, limit)
     }
 }
 
@@ -319,7 +353,7 @@ impl Messages for Dynamic {
 
     fn inbox(
         &self,
-        project: &str,
+        project: Option<&str>,
         inbox: &Inbox,
         awaiting_only: bool,
         after: MessageId,

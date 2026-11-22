@@ -1,6 +1,7 @@
 use jidoka_factory_store::{
-    Advance, CommandId, CourseRow, Error, Event, Inbox, Issue, Key, Kind, MessageId,
-    MessageRefusal, Messages, Refusal, Replier, RoleSetting, Sender, State, Store, WorkerId,
+    Advance, CommandId, CourseRow, Error, Event, FailureId, FailureRefusal, Failures, Inbox, Issue,
+    Key, Kind, MessageId, MessageRefusal, Messages, Refusal, Replier, Resolution, RoleSetting,
+    Sender, Standing, State, Store, Subject, Thing, WorkerId,
 };
 
 fn key(issue: &str) -> Key {
@@ -36,7 +37,7 @@ fn kinds(store: &impl Store) -> Vec<String> {
 ///
 /// # Panics
 /// When the store answers differently from the port's contract.
-pub fn conformance<S: Store + Messages>(make: impl Fn() -> S) {
+pub fn conformance<S: Store + Messages + Failures>(make: impl Fn() -> S) {
     placing_records_the_command_and_its_event(&make());
     a_refused_step_writes_nothing(&make());
     superseding_voids_and_refuses_the_old_claims(&make());
@@ -57,6 +58,8 @@ pub fn conformance<S: Store + Messages>(make: impl Fn() -> S) {
     the_end_of_a_course_closes_the_workers_of_its_issue(&make());
     reads_by_cursor_come_in_order_a_page_at_a_time(&make());
     messages_are_delivered_to_an_inbox_and_read_in_order(&make());
+    a_failure_is_one_record_whose_alerts_hide_when_it_is_resolved(&make());
+    hosts_of_one_name_on_two_outposts_are_two_failures(&make());
     the_first_reply_closes_a_message_and_an_escalation_goes_with_its_request(&make());
 }
 
@@ -752,7 +755,11 @@ fn messages_are_delivered_to_an_inbox_and_read_in_order(store: &(impl Store + Me
 
     let message = store.message(request).unwrap().unwrap();
     assert_eq!(
-        (message.kind, message.project.as_str(), &message.inbox),
+        (
+            message.kind,
+            message.project.as_deref().unwrap(),
+            &message.inbox
+        ),
         (Kind::DecisionRequest, "p", &Inbox::Coordinator)
     );
     assert_eq!(message.state, State::Open);
@@ -763,45 +770,45 @@ fn messages_are_delivered_to_an_inbox_and_read_in_order(store: &(impl Store + Me
     };
     assert_eq!(
         ids(store
-            .inbox("p", &Inbox::Coordinator, false, MessageId(0), 10)
+            .inbox(Some("p"), &Inbox::Coordinator, false, MessageId(0), 10)
             .unwrap()),
         [1]
     );
     assert_eq!(
         ids(store
-            .inbox("p", &Inbox::Human, false, MessageId(0), 10)
+            .inbox(Some("p"), &Inbox::Human, false, MessageId(0), 10)
             .unwrap()),
         [2, 3]
     );
     assert_eq!(
         ids(store
-            .inbox("p", &Inbox::Human, true, MessageId(0), 10)
+            .inbox(Some("p"), &Inbox::Human, true, MessageId(0), 10)
             .unwrap()),
         [2],
         "a Notice awaits no reply"
     );
     assert_eq!(
         ids(store
-            .inbox("p", &Inbox::Human, false, MessageId(2), 10)
+            .inbox(Some("p"), &Inbox::Human, false, MessageId(2), 10)
             .unwrap()),
         [3]
     );
     assert_eq!(
         ids(store
-            .inbox("p", &Inbox::Human, false, MessageId(0), 1)
+            .inbox(Some("p"), &Inbox::Human, false, MessageId(0), 1)
             .unwrap()),
         [2]
     );
     assert_eq!(
         ids(store
-            .inbox("q", &Inbox::Coordinator, false, MessageId(0), 10)
+            .inbox(Some("q"), &Inbox::Coordinator, false, MessageId(0), 10)
             .unwrap()),
         [4]
     );
     assert_eq!(
         ids(store
             .inbox(
-                "p",
+                Some("p"),
                 &Inbox::Agent {
                     issue: "p#1".to_owned(),
                     role: "developer".to_owned()
@@ -864,7 +871,7 @@ fn the_first_reply_closes_a_message_and_an_escalation_goes_with_its_request(
     );
     let inbox = store
         .inbox(
-            "p",
+            Some("p"),
             &Inbox::Agent {
                 issue: "p#1".to_owned(),
                 role: "developer".to_owned(),
@@ -897,4 +904,141 @@ fn the_first_reply_closes_a_message_and_an_escalation_goes_with_its_request(
         .reply(machine, Replier::Coordinator, "run", 18)
         .unwrap();
     assert_eq!((replied.closed, replied.delivered), (vec![machine], None));
+}
+
+fn a_failure_is_one_record_whose_alerts_hide_when_it_is_resolved(
+    store: &(impl Store + Messages + Failures),
+) {
+    let host = Subject {
+        thing: Thing::Host,
+        name: "h1".to_owned(),
+        outpost: Some("o1".to_owned()),
+        seen_by: None,
+    };
+    let projects = ["a".to_owned(), "b".to_owned()];
+    let first = store
+        .report_failure("disk_full", &host, &projects, "h1 is out of disk", 10)
+        .unwrap();
+    assert_eq!((first.id, first.opened), (FailureId(1), true));
+    // More Events join it, and send nothing more.
+    let again = store
+        .report_failure("disk_full", &host, &projects, "still", 11)
+        .unwrap();
+    assert_eq!((again.id, again.opened), (FailureId(1), false));
+    assert_eq!(store.failure(FailureId(1)).unwrap().unwrap().events, 2);
+    assert_eq!(store.failure(FailureId(9)).unwrap(), None);
+
+    let alerts = |inbox: &Inbox, project: Option<&str>| -> Vec<u64> {
+        store
+            .inbox(project, inbox, false, MessageId(0), 10)
+            .unwrap()
+            .into_iter()
+            .map(|(id, message)| {
+                assert_eq!(message.kind, Kind::Alert);
+                assert_eq!(
+                    message.state,
+                    State::Closed(None),
+                    "an Alert awaits no reply"
+                );
+                id.0
+            })
+            .collect()
+    };
+    assert_eq!(alerts(&Inbox::Outpost("o1".to_owned()), None), [1]);
+    assert_eq!(alerts(&Inbox::Coordinator, Some("a")), [2]);
+    assert_eq!(alerts(&Inbox::Coordinator, Some("b")), [3]);
+    assert_eq!(
+        alerts(&Inbox::Human, Some("a")),
+        Vec::<u64>::new(),
+        "a Host's Failure only informs the Coordinators"
+    );
+    assert_eq!(kinds(store), ["failure_reported", "failure_reported"]);
+
+    // Another Failure of another kind on the same subject is another record, with Alerts of its own.
+    let other = store
+        .report_failure("network_lost", &host, &projects, "no network", 12)
+        .unwrap();
+    assert_eq!((other.id, other.opened), (FailureId(2), true));
+    assert_eq!(alerts(&Inbox::Outpost("o1".to_owned()), None), [1, 4]);
+
+    // A Host is resolved by the cause clearing, and its Alerts hide, read or not; the other Failure's stay.
+    assert!(matches!(
+        store.resolve_failure(FailureId(1), Resolution::Closed, 13),
+        Err(Error::Failure(FailureRefusal::OnlyCleared))
+    ));
+    let settled = kinds(store).len();
+    store
+        .resolve_failure(FailureId(1), Resolution::Cleared, 14)
+        .unwrap();
+    assert_eq!(
+        store.failure(FailureId(1)).unwrap().unwrap().standing,
+        Standing::Resolved(Resolution::Cleared)
+    );
+    assert_eq!(alerts(&Inbox::Outpost("o1".to_owned()), None), [4]);
+    assert_eq!(alerts(&Inbox::Coordinator, Some("a")), [5]);
+    assert_eq!(kinds(store)[settled..], ["failure_resolved"]);
+    assert!(matches!(
+        store.resolve_failure(FailureId(1), Resolution::Cleared, 15),
+        Err(Error::Failure(FailureRefusal::NotOpen))
+    ));
+    assert!(matches!(
+        store.resolve_failure(FailureId(9), Resolution::Cleared, 15),
+        Err(Error::Failure(FailureRefusal::NoSuchFailure))
+    ));
+    assert_eq!(
+        kinds(store).len(),
+        settled + 1,
+        "a refused change writes nothing"
+    );
+
+    // A later Event of the first kind starts another Failure.
+    let later = store
+        .report_failure("disk_full", &host, &projects, "again", 16)
+        .unwrap();
+    assert_eq!((later.id, later.opened), (FailureId(3), true));
+    let open: Vec<u64> = store
+        .failures(true, FailureId(0), 10)
+        .unwrap()
+        .into_iter()
+        .map(|(id, _)| id.0)
+        .collect();
+    assert_eq!(open, [2, 3]);
+    assert_eq!(store.failures(false, FailureId(1), 1).unwrap().len(), 1);
+    assert_eq!(store.failures(false, FailureId(0), 10).unwrap().len(), 3);
+}
+
+fn hosts_of_one_name_on_two_outposts_are_two_failures(store: &(impl Store + Messages + Failures)) {
+    let host = |outpost: &str| Subject {
+        thing: Thing::Host,
+        name: "h1".to_owned(),
+        outpost: Some(outpost.to_owned()),
+        seen_by: None,
+    };
+    let first = store
+        .report_failure("disk_full", &host("o1"), &[], "o1's h1", 10)
+        .unwrap();
+    let second = store
+        .report_failure("disk_full", &host("o2"), &[], "o2's h1", 11)
+        .unwrap();
+    assert_eq!((first.id, first.opened), (FailureId(1), true));
+    assert_eq!((second.id, second.opened), (FailureId(2), true));
+    for outpost in ["o1", "o2"] {
+        let told = store
+            .inbox(
+                None,
+                &Inbox::Outpost(outpost.to_owned()),
+                false,
+                MessageId(0),
+                10,
+            )
+            .unwrap();
+        assert_eq!(told.len(), 1, "{outpost} is told of its own Host");
+    }
+    store
+        .resolve_failure(FailureId(2), Resolution::Cleared, 12)
+        .unwrap();
+    assert_eq!(
+        store.failure(FailureId(1)).unwrap().unwrap().standing,
+        Standing::Open
+    );
 }

@@ -7,12 +7,14 @@
     "InformationIsNeverOpen",
     "OnlyTheFirstReplyCloses",
     "CoordinatorAnswersOnlyUnescalatedRequests",
-    "AnAgentIsAnswered"
+    "AnAgentIsAnswered",
+    "HiddenWhenItsFailureIsResolved"
   ],
   "witnesses": [
     "NeverEscalated",
     "NeverDelivered",
-    "NeverAPersonClosedAnEscalated"
+    "NeverAPersonClosedAnEscalated",
+    "NeverHidden"
   ],
   "mutants": [
     {
@@ -29,6 +31,11 @@
       "knob": "DELIVERS",
       "to": "false",
       "violates": "AnAgentIsAnswered"
+    },
+    {
+      "knob": "HIDES",
+      "to": "false",
+      "violates": "HiddenWhenItsFailureIsResolved"
     }
   ],
   "crate": "jidoka-domain",

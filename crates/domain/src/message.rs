@@ -3,6 +3,8 @@
 
 use std::collections::BTreeMap;
 
+use crate::failure::FailureId;
+
 /// A Message's number in its [`Book`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct MessageId(pub u64);
@@ -20,6 +22,8 @@ pub enum Kind {
     Notice,
     /// The answer to the Decision request of an Agent, delivered to the Agent's Inbox: it needs no answer.
     Reply,
+    /// The Factory tells an Inbox about a Failure: it needs no answer, and it hides when the Failure is resolved, read or not.
+    Alert,
 }
 
 /// Where a Message is delivered.
@@ -29,6 +33,8 @@ pub enum Inbox {
     Coordinator,
     /// A Project's people.
     Human,
+    /// An Outpost's owner and the Factory's admins, for the faults of its Hosts and of itself.
+    Outpost(String),
     /// An Agent, by the issue and Role it works on.
     Agent {
         /// The Factory's id of the issue.
@@ -75,14 +81,18 @@ pub enum State {
 pub struct Message {
     /// Its type.
     pub kind: Kind,
-    /// The Project it belongs to, for the one who reads an Inbox.
-    pub project: String,
+    /// The Project it belongs to, for the one who reads an Inbox; none for what belongs to no Project, as an Outpost's Inbox.
+    pub project: Option<String>,
     /// Where it is delivered.
     pub inbox: Inbox,
     /// Who sent a Decision request.
     pub from: Option<Sender>,
     /// The Message it is about: an Escalation's Decision request, a Reply's.
     pub refers: Option<MessageId>,
+    /// The Failure an Alert is about.
+    pub failure: Option<FailureId>,
+    /// Whether it is hidden: an Alert of a Failure that is resolved is.
+    pub hidden: bool,
     /// What it says.
     pub body: String,
     /// Whether it awaits a reply.
@@ -155,10 +165,12 @@ impl Book {
     pub fn request(&mut self, project: &str, from: Sender, body: &str) -> MessageId {
         self.add(Message {
             kind: Kind::DecisionRequest,
-            project: project.to_owned(),
+            project: Some(project.to_owned()),
             inbox: Inbox::Coordinator,
             from: Some(from),
             refers: None,
+            failure: None,
+            hidden: false,
             body: body.to_owned(),
             state: State::Open,
         })
@@ -168,10 +180,12 @@ impl Book {
     pub fn hand_off(&mut self, project: &str, body: &str) -> MessageId {
         self.add(Message {
             kind: Kind::Handoff,
-            project: project.to_owned(),
+            project: Some(project.to_owned()),
             inbox: Inbox::Human,
             from: None,
             refers: None,
+            failure: None,
+            hidden: false,
             body: body.to_owned(),
             state: State::Open,
         })
@@ -181,13 +195,48 @@ impl Book {
     pub fn notice(&mut self, project: &str, body: &str) -> MessageId {
         self.add(Message {
             kind: Kind::Notice,
-            project: project.to_owned(),
+            project: Some(project.to_owned()),
             inbox: Inbox::Human,
             from: None,
             refers: None,
+            failure: None,
+            hidden: false,
             body: body.to_owned(),
             state: State::Closed(None),
         })
+    }
+
+    /// An Alert of a Failure, delivered to an Inbox: nothing awaits a reply to it.
+    pub fn alert(
+        &mut self,
+        project: Option<&str>,
+        inbox: Inbox,
+        failure: FailureId,
+        body: &str,
+    ) -> MessageId {
+        self.add(Message {
+            kind: Kind::Alert,
+            project: project.map(str::to_owned),
+            inbox,
+            from: None,
+            refers: None,
+            failure: Some(failure),
+            hidden: false,
+            body: body.to_owned(),
+            state: State::Closed(None),
+        })
+    }
+
+    /// The Failure is resolved: its Alerts hide, read or not. Returns those that were not hidden already.
+    pub fn hide_alerts(&mut self, failure: FailureId) -> Vec<MessageId> {
+        let mut hidden = Vec::new();
+        for (id, message) in &mut self.messages {
+            if message.failure == Some(failure) && !message.hidden {
+                message.hidden = true;
+                hidden.push(*id);
+            }
+        }
+        hidden
     }
 
     /// The Coordinator passes a Decision request it cannot resolve to the human Inbox, with the request attached.
@@ -212,6 +261,8 @@ impl Book {
             inbox: Inbox::Human,
             from: None,
             refers: Some(id),
+            failure: None,
+            hidden: false,
             body: body.to_owned(),
             state: State::Open,
         }))
@@ -231,7 +282,7 @@ impl Book {
             Kind::DecisionRequest => (Some(id), self.escalation_of(id)),
             Kind::Escalation => (message.refers, Some(id)),
             Kind::Handoff => (None, None),
-            Kind::Notice | Kind::Reply => return Err(Refusal::NotOpen),
+            Kind::Notice | Kind::Reply | Kind::Alert => return Err(Refusal::NotOpen),
         };
         let coordinator_may = message.kind == Kind::DecisionRequest && escalation.is_none();
         if by == Replier::Coordinator && !coordinator_may {
@@ -275,6 +326,8 @@ impl Book {
             inbox: Inbox::Agent { issue, role },
             from: None,
             refers: Some(request),
+            failure: None,
+            hidden: false,
             body: body.to_owned(),
             state: State::Closed(None),
         }))

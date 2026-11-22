@@ -1,0 +1,28 @@
+{
+  "spec": "failure.qnt",
+  "max_steps": 30,
+  "samples": 20000,
+  "invariants": [
+    "OneOpenFailurePerFault",
+    "EveryFailureHasItsEventsAndItsOutcome",
+    "InfrastructureOnlyClears"
+  ],
+  "witnesses": [
+    "NeverJoined",
+    "NeverReopened"
+  ],
+  "mutants": [
+    {
+      "knob": "JOINS",
+      "to": "false",
+      "violates": "OneOpenFailurePerFault"
+    },
+    {
+      "knob": "INFRA_CLEARED_ONLY",
+      "to": "false",
+      "violates": "InfrastructureOnlyClears"
+    }
+  ],
+  "crate": "jidoka-domain",
+  "replay": "failure_replay"
+}
