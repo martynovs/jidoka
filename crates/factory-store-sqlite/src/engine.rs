@@ -4,7 +4,7 @@ use std::sync::{Mutex, MutexGuard};
 
 use jidoka_domain::command::{CommandId, Factory, Record, Refusal, Status, WorkerId};
 use jidoka_domain::cursor::{Batch, Held};
-use jidoka_factory_store::{Answer, Error, Event, Issue, Key, Store, Stored};
+use jidoka_factory_store::{Advance, Answer, CourseRow, Error, Event, Issue, Key, Store, Stored};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
 const SCHEMA: &str = "
@@ -24,6 +24,12 @@ CREATE TABLE IF NOT EXISTS issues (
 );
 CREATE TABLE IF NOT EXISTS events (
     seq INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, kind TEXT NOT NULL, body TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS courses (
+    issue TEXT PRIMARY KEY, pipeline TEXT NOT NULL, state TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS driven (
+    outpost TEXT PRIMARY KEY, seq INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS outpost_events (
     outpost TEXT NOT NULL, seq INTEGER NOT NULL, at INTEGER NOT NULL, kind TEXT NOT NULL, body TEXT NOT NULL,
@@ -290,20 +296,7 @@ impl Store for Sqlite {
     }
 
     fn supersede(&self, key: &Key, worker: WorkerId, at: i64) -> Result<CommandId, Error> {
-        self.transact(|transaction| {
-            reject_reuse(transaction, key, &worker)?;
-            let before = load(transaction, key)?;
-            let mut after = before.clone();
-            let command = after.supersede(worker.clone()).map_err(Error::Refused)?;
-            save(
-                transaction,
-                key,
-                &before,
-                &after,
-                (at, "worker_superseded", &body(key, &worker, command)),
-            )?;
-            Ok(command)
-        })
+        self.transact(|transaction| supersede_in(transaction, key, &worker, at))
     }
 
     fn claim(&self, command: CommandId, at: i64) -> Result<Option<Answer>, Error> {
@@ -457,6 +450,103 @@ impl Store for Sqlite {
             .map_err(storage)?;
         events_of(&mut statement, params![outpost, signed(after)?, limit])
     }
+
+    fn course(&self, issue: &str) -> Result<Option<CourseRow>, Error> {
+        self.lock()?
+            .query_row(
+                "SELECT pipeline, state FROM courses WHERE issue = ?1",
+                params![issue],
+                |row| {
+                    Ok(CourseRow {
+                        pipeline: row.get(0)?,
+                        state: row.get(1)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(storage)
+    }
+
+    fn worker_standing(&self, worker: &WorkerId) -> Result<Option<(Key, bool)>, Error> {
+        self.lock()?
+            .query_row(
+                "SELECT commands.issue, commands.role, ledgers.current = ?1 FROM commands
+                 LEFT JOIN ledgers ON ledgers.issue = commands.issue AND ledgers.role = commands.role
+                 WHERE commands.worker = ?1 LIMIT 1",
+                params![worker.0],
+                |row| {
+                    Ok((
+                        Key {
+                            issue: row.get(0)?,
+                            role: row.get(1)?,
+                        },
+                        row.get::<_, Option<bool>>(2)?.unwrap_or(false),
+                    ))
+                },
+            )
+            .optional()
+            .map_err(storage)
+    }
+
+    fn driven(&self, outpost: &str) -> Result<u64, Error> {
+        let seq: Option<i64> = self
+            .lock()?
+            .query_row(
+                "SELECT seq FROM driven WHERE outpost = ?1",
+                params![outpost],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(storage)?;
+        seq.map_or(Ok(0), unsigned)
+    }
+
+    fn advance(
+        &self,
+        outpost: &str,
+        upto: u64,
+        change: Option<&Advance>,
+        at: i64,
+    ) -> Result<(), Error> {
+        self.transact(|transaction| {
+            if let Some(change) = change {
+                transaction
+                    .execute(
+                        "INSERT INTO courses (issue, pipeline, state) VALUES (?1, ?2, ?3)
+                         ON CONFLICT (issue) DO UPDATE SET pipeline = excluded.pipeline, state = excluded.state",
+                        params![change.issue, change.course.pipeline, change.course.state],
+                    )
+                    .map_err(storage)?;
+                let body = serde_json::json!({
+                    "issue": change.issue,
+                    "pipeline": change.course.pipeline,
+                    "course": change.course.state,
+                })
+                .to_string();
+                transaction
+                    .execute(
+                        "INSERT INTO events (at, kind, body) VALUES (?1, ?2, ?3)",
+                        params![at, "course_advanced", body],
+                    )
+                    .map_err(storage)?;
+                if let Some((role, worker)) = &change.next {
+                    let key = Key {
+                        issue: change.issue.clone(),
+                        role: role.clone(),
+                    };
+                    make_current(transaction, &key, worker, at)?;
+                }
+            }
+            transaction
+                .execute(
+                    "INSERT INTO driven (outpost, seq) VALUES (?1, ?2)
+                     ON CONFLICT (outpost) DO UPDATE SET seq = MAX(driven.seq, excluded.seq)",
+                    params![outpost, signed(upto)?],
+                )
+                .map_err(storage)?;
+            Ok(())
+        })
+    }
 }
 
 fn held(connection: &Connection, outpost: &str) -> Result<u64, Error> {
@@ -518,6 +608,39 @@ fn place_in(
     Ok(command)
 }
 
+fn supersede_in(
+    transaction: &Transaction<'_>,
+    key: &Key,
+    worker: &WorkerId,
+    at: i64,
+) -> Result<CommandId, Error> {
+    reject_reuse(transaction, key, worker)?;
+    let before = load(transaction, key)?;
+    let mut after = before.clone();
+    let command = after.supersede(worker.clone()).map_err(Error::Refused)?;
+    save(
+        transaction,
+        key,
+        &before,
+        &after,
+        (at, "worker_superseded", &body(key, worker, command)),
+    )?;
+    Ok(command)
+}
+
+/// The next Step's Worker is the current one of its Role on the issue: placed, or superseding the one before it.
+fn make_current(
+    transaction: &Transaction<'_>,
+    key: &Key,
+    worker: &WorkerId,
+    at: i64,
+) -> Result<CommandId, Error> {
+    if load(transaction, key)?.current().is_some() {
+        supersede_in(transaction, key, worker, at)
+    } else {
+        place_in(transaction, key, worker, at)
+    }
+}
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;

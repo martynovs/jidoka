@@ -262,3 +262,54 @@ fn a_worker_cannot_say_not_run_for_a_step_the_coordinator_decided_to_run() {
     );
     assert_eq!(course.state(), &State::At(name("docs")));
 }
+
+#[test]
+fn a_course_that_was_stored_goes_on_where_it_stood() {
+    let pipeline = dev();
+    let mut course = Course::begin(&pipeline);
+    course.done(&pipeline, &outcome("planned")).unwrap();
+    let mut restored = Course::restore(course.state().clone(), course.visits().to_vec());
+    assert_eq!(restored, course);
+    restored.done(&pipeline, &outcome("done")).unwrap();
+    assert_eq!(restored.state(), &State::At(name("review")));
+    assert_eq!(pipeline.first_step(), &name("plan"));
+    assert_eq!(pipeline.role_of(&name("review")), Some("reviewer"));
+    assert_eq!(pipeline.role_of(&name("nowhere")), None);
+}
+
+#[test]
+fn the_default_pipeline_is_a_pipeline_and_goes_plan_then_development_and_review_then_merge() {
+    let pipeline = jidoka_domain::pipeline::dev();
+    // What it is built of is what `Pipeline::new` accepts: the same Steps, checked.
+    assert_eq!(
+        Pipeline::new(vec![
+            step("plan", "planner", false, &[("planned", Some("develop"))]),
+            step("develop", "developer", false, &[("done", Some("review"))]),
+            step(
+                "review",
+                "reviewer",
+                false,
+                &[
+                    ("approved", Some("merge")),
+                    ("changes_requested", Some("develop")),
+                ],
+            ),
+            step("merge", "merger", false, &[("merged", None)]),
+        ])
+        .unwrap(),
+        pipeline
+    );
+    let mut course = Course::begin(&pipeline);
+    for (said, now) in [
+        ("planned", "develop"),
+        ("done", "review"),
+        ("changes_requested", "develop"),
+        ("done", "review"),
+        ("approved", "merge"),
+    ] {
+        course.done(&pipeline, &outcome(said)).unwrap();
+        assert_eq!(course.state(), &State::At(name(now)));
+    }
+    course.done(&pipeline, &outcome("merged")).unwrap();
+    assert_eq!(course.state(), &State::Completed);
+}

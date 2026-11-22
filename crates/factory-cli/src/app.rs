@@ -11,6 +11,7 @@ use clap::{Args, Parser, Subcommand};
 use jidoka_factory_store::{Dynamic, Key, Store, WorkerId};
 use jidoka_transport::{ALPN, Config, EndpointId, bind, load_or_create_key};
 
+use crate::drive::Driver;
 use crate::{clock, engine, poll, service, ui};
 
 /// The Factory.
@@ -189,9 +190,10 @@ async fn serve(
         }
     };
     tokio::select! {
-        () = service::serve(endpoint.clone(), store, registered) => {}
+        () = service::serve(endpoint.clone(), Arc::clone(&store), registered.clone()) => {}
         () = http_serving => {}
         () = polling => {}
+        () = driving(Arc::clone(&store), &registered) => {}
         () = shutdown => {}
     }
     endpoint.close().await;
@@ -273,4 +275,33 @@ fn say_where(out: &mut (dyn Write + Send), endpoint: &jidoka_transport::Endpoint
         writeln!(out, "direct address {address}")?;
     }
     Ok(())
+}
+
+/// Move the Courses of the issues that the Agents of the registered Outposts work on, as their Events come in.
+async fn driving(store: Arc<Dynamic>, registered: &BTreeSet<EndpointId>) {
+    let driver = Arc::new(Driver::new(
+        store,
+        registered.iter().map(ToString::to_string).collect(),
+    ));
+    let mut ticks = tokio::time::interval(std::time::Duration::from_secs(1));
+    loop {
+        ticks.tick().await;
+        drive_once(&driver).await;
+    }
+}
+
+/// One pass of the driver, on a thread of its own, with what it went past and what failed logged.
+pub async fn drive_once(driver: &Arc<Driver<Dynamic>>) {
+    let working = Arc::clone(driver);
+    match tokio::task::spawn_blocking(move || working.pass()).await {
+        Ok((skipped, failure)) => {
+            for skip in &skipped {
+                tracing::warn!(outpost = %skip.outpost, seq = skip.seq, "{}", skip.why);
+            }
+            if let Some(error) = failure {
+                tracing::warn!(%error, "a Course could not be moved");
+            }
+        }
+        Err(error) => tracing::warn!(%error, "a pass of the driver did not finish"),
+    }
 }

@@ -1,4 +1,6 @@
-use jidoka_factory_store::{CommandId, Error, Event, Issue, Key, Refusal, Store, WorkerId};
+use jidoka_factory_store::{
+    Advance, CommandId, CourseRow, Error, Event, Issue, Key, Refusal, Store, WorkerId,
+};
 
 fn key(issue: &str) -> Key {
     Key {
@@ -46,6 +48,7 @@ pub fn conformance<S: Store>(make: impl Fn() -> S) {
     an_issue_is_registered_once_with_its_first_worker(&make());
     what_was_written_is_what_is_read_back(&make());
     roles_of_one_issue_are_kept_apart(&make());
+    a_course_is_advanced_with_its_next_worker_and_the_place_looked_at(&make());
     reads_by_cursor_come_in_order_a_page_at_a_time(&make());
 }
 
@@ -435,4 +438,82 @@ fn reads_by_cursor_come_in_order_a_page_at_a_time(store: &impl Store) {
         seqs.extend(page.into_iter().map(|event| event.seq));
     }
     assert_eq!(seqs, [1, 2, 3, 4, 5]);
+}
+
+fn a_course_is_advanced_with_its_next_worker_and_the_place_looked_at(store: &impl Store) {
+    assert_eq!(store.course("i1").unwrap(), None);
+    assert_eq!(store.worker_standing(&worker("w1")).unwrap(), None);
+    assert_eq!(store.driven("o1").unwrap(), 0);
+    let triage = Key {
+        issue: "i1".to_owned(),
+        role: "triage".to_owned(),
+    };
+    store.place(&triage, worker("w1"), 1).unwrap();
+    assert_eq!(
+        store.worker_standing(&worker("w1")).unwrap(),
+        Some((triage.clone(), true))
+    );
+
+    let step = |state: &str, next: Option<(&str, &str)>| Advance {
+        issue: "i1".to_owned(),
+        course: CourseRow {
+            pipeline: "dev".to_owned(),
+            state: state.to_owned(),
+        },
+        next: next.map(|(role, name)| (role.to_owned(), worker(name))),
+    };
+    store
+        .advance("o1", 3, Some(&step("s1", Some(("planner", "w2")))), 10)
+        .unwrap();
+    assert_eq!(store.course("i1").unwrap().unwrap().state, "s1");
+    assert_eq!(store.driven("o1").unwrap(), 3);
+    let planner = Key {
+        issue: "i1".to_owned(),
+        role: "planner".to_owned(),
+    };
+    assert_eq!(
+        store.worker_standing(&worker("w2")).unwrap(),
+        Some((planner.clone(), true))
+    );
+
+    // A later visit of the Role replaces its Worker, as a supersession does.
+    store
+        .advance("o1", 4, Some(&step("s2", Some(("planner", "w3")))), 11)
+        .unwrap();
+    assert_eq!(
+        store.worker_standing(&worker("w2")).unwrap(),
+        Some((planner.clone(), false))
+    );
+    assert_eq!(
+        store.worker_standing(&worker("w3")).unwrap(),
+        Some((planner, true))
+    );
+    assert_eq!(store.course("i1").unwrap().unwrap().state, "s2");
+    assert_eq!(
+        kinds(store),
+        [
+            "worker_placed",
+            "course_advanced",
+            "worker_placed",
+            "course_advanced",
+            "worker_superseded"
+        ]
+    );
+
+    // Looking at Events that changed nothing only moves the place, and never back.
+    store.advance("o1", 9, None, 12).unwrap();
+    assert_eq!(store.driven("o1").unwrap(), 9);
+    store.advance("o1", 5, None, 13).unwrap();
+    assert_eq!(store.driven("o1").unwrap(), 9);
+    assert_eq!(store.driven("o2").unwrap(), 0, "each Outpost has its own");
+
+    // A refused step writes nothing: not the Course, not the Events, not the place.
+    let refused = store.advance("o1", 20, Some(&step("s3", Some(("planner", "w1")))), 14);
+    assert!(matches!(
+        refused,
+        Err(Error::Refused(Refusal::UsedElsewhere))
+    ));
+    assert_eq!(store.course("i1").unwrap().unwrap().state, "s2");
+    assert_eq!(store.driven("o1").unwrap(), 9);
+    assert_eq!(kinds(store).len(), 5);
 }

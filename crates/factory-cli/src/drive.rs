@@ -1,0 +1,281 @@
+//! Moving Courses: the Factory reads what the Agents of an Outpost said was done, and moves the issue's Course along its Pipeline, which
+//! places the Worker of the next Step ([work](../../../docs/work.md#moving-a-pipeline-forward)).
+//!
+//! Only an explicit done moves a Course ([ADR 0004](../../../docs/adr/0004-only-an-explicit-done-advances-a-pipeline.md)): an Outpost
+//! reports it as an `agent_done` Event, and the done of Triage names the Pipeline. Each Event is looked at once, in order, and the place
+//! looked at is moved in the same transaction as what the Event changed.
+
+use std::sync::Arc;
+
+use jidoka_domain::pipeline::{Course, Outcome, Pipeline, State, StepName};
+use jidoka_factory_store::{Advance, CourseRow, Event, Store, WorkerId};
+use serde_json::{Value, json};
+
+use crate::clock;
+use crate::poll::TRIAGE;
+
+const PAGE: u32 = 100;
+
+/// The Pipeline a name stands for.
+#[must_use]
+pub fn pipeline_named(name: &str) -> Option<Pipeline> {
+    (name == "dev").then(jidoka_domain::pipeline::dev)
+}
+
+/// What a pass found wrong with an Event that it then went past.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Skipped {
+    /// The Outpost that reported it.
+    pub outpost: String,
+    /// Its place in that Outpost's stream.
+    pub seq: u64,
+    /// Why it moved nothing.
+    pub why: String,
+}
+
+/// Moves the Courses of the issues that the Agents of some Outposts work on.
+pub struct Driver<S> {
+    store: Arc<S>,
+    outposts: Vec<String>,
+}
+
+impl<S: Store> Driver<S> {
+    /// A driver of the Courses that the Agents of `outposts` move.
+    #[must_use]
+    pub fn new(store: Arc<S>, outposts: Vec<String>) -> Self {
+        Self { store, outposts }
+    }
+
+    /// Look at every Event of every Outpost that has not been looked at, and move what they move. Returns the Events that moved nothing,
+    /// with the reason, and the first failure of the store: the next pass goes on from where this one stopped.
+    pub fn pass(&self) -> (Vec<Skipped>, Option<jidoka_factory_store::Error>) {
+        let mut skipped = Vec::new();
+        for outpost in &self.outposts {
+            if let Err(error) = self.drive(outpost, &mut skipped) {
+                return (skipped, Some(error));
+            }
+        }
+        (skipped, None)
+    }
+
+    fn drive(
+        &self,
+        outpost: &str,
+        skipped: &mut Vec<Skipped>,
+    ) -> Result<(), jidoka_factory_store::Error> {
+        loop {
+            let after = self.store.driven(outpost)?;
+            let events = self.store.outpost_events(outpost, after, PAGE)?;
+            if events.is_empty() {
+                return Ok(());
+            }
+            for event in &events {
+                let change = match self.react(event) {
+                    Ok(change) => change,
+                    Err(Reaction::Nothing(why)) => {
+                        skipped.push(Skipped {
+                            outpost: outpost.to_owned(),
+                            seq: event.seq,
+                            why,
+                        });
+                        None
+                    }
+                    Err(Reaction::Store(error)) => return Err(error),
+                };
+                self.apply(outpost, event.seq, change.as_ref(), skipped)?;
+            }
+        }
+    }
+
+    /// Write what an Event changed. The rules refusing it (a Worker id that belongs to another issue) is a reason to go past the Event, not
+    /// to look at it for ever.
+    fn apply(
+        &self,
+        outpost: &str,
+        seq: u64,
+        change: Option<&Advance>,
+        skipped: &mut Vec<Skipped>,
+    ) -> Result<(), jidoka_factory_store::Error> {
+        match self.store.advance(outpost, seq, change, clock::now_ms()) {
+            Err(jidoka_factory_store::Error::Refused(refusal)) => {
+                skipped.push(Skipped {
+                    outpost: outpost.to_owned(),
+                    seq,
+                    why: format!("the rules refused it: {refusal:?}"),
+                });
+                self.store.advance(outpost, seq, None, clock::now_ms())
+            }
+            other => other,
+        }
+    }
+
+    /// What one Event changes: nothing for an Event that is not a done, or a done that moves no Course.
+    fn react(&self, event: &Event) -> Result<Option<Advance>, Reaction> {
+        if event.kind != "agent_done" {
+            return Ok(None);
+        }
+        let body: Value = serde_json::from_str(&event.body)
+            .map_err(|error| Reaction::nothing(format!("a done that is not JSON: {error}")))?;
+        let (Some(worker), Some(outcome)) = (
+            body.get("worker").and_then(Value::as_str),
+            body.get("outcome").and_then(Value::as_str),
+        ) else {
+            return Err(Reaction::nothing("a done without a Worker and an outcome"));
+        };
+        let worker = WorkerId(worker.to_owned());
+        let Some((key, true)) = self.store.worker_standing(&worker)? else {
+            return Err(Reaction::nothing(format!(
+                "the done of {}, which is not the current Worker of a Role",
+                worker.0
+            )));
+        };
+        let existing = self.store.course(&key.issue)?;
+        match existing {
+            None if key.role == TRIAGE => begin(&key.issue, outcome),
+            None => Err(Reaction::nothing(format!(
+                "the done of {} on an issue with no Course",
+                worker.0
+            ))),
+            Some(row) => carry_on(&key.issue, &key.role, &row, outcome),
+        }
+    }
+}
+
+/// Triage said which Pipeline an issue goes through: the Course begins at its first Step.
+fn begin(issue: &str, outcome: &str) -> Result<Option<Advance>, Reaction> {
+    let Some(pipeline) = pipeline_named(outcome) else {
+        return Err(Reaction::nothing(format!(
+            "Triage named {outcome:?}, which is not a Pipeline"
+        )));
+    };
+    let course = Course::begin(&pipeline);
+    Ok(Some(advance(issue, outcome, &pipeline, &course)))
+}
+
+/// A Worker of the Step a Course is at said it is done, with an outcome.
+fn carry_on(
+    issue: &str,
+    role: &str,
+    row: &CourseRow,
+    outcome: &str,
+) -> Result<Option<Advance>, Reaction> {
+    let pipeline = pipeline_named(&row.pipeline).ok_or_else(|| {
+        Reaction::nothing(format!(
+            "a Course of {:?}, which is not a Pipeline",
+            row.pipeline
+        ))
+    })?;
+    let mut course = from_json(&row.state).map_err(Reaction::nothing)?;
+    if let State::At(step) = course.state()
+        && pipeline.role_of(step) != Some(role)
+    {
+        return Err(Reaction::nothing(format!(
+            "the done of the {role} Role on a Course at {}",
+            step.0
+        )));
+    }
+    course
+        .done(&pipeline, &Outcome(outcome.to_owned()))
+        .map_err(|refusal| Reaction::nothing(format!("{refusal:?}: {outcome:?}")))?;
+    Ok(Some(advance(issue, &row.pipeline, &pipeline, &course)))
+}
+
+/// The change that a Course in its new state makes: stored, and with the Worker of the Step it stands at.
+fn advance(issue: &str, pipeline_name: &str, pipeline: &Pipeline, course: &Course) -> Advance {
+    let next = match course.state() {
+        State::At(step) => pipeline.role_of(step).map(|role| {
+            (
+                role.to_owned(),
+                worker_for(issue, role, course.visits().len()),
+            )
+        }),
+        // Nothing decides an optional Step yet, and a completed Course has no Step: neither places a Worker.
+        State::Deciding(_) | State::Completed => None,
+    };
+    Advance {
+        issue: issue.to_owned(),
+        course: CourseRow {
+            pipeline: pipeline_name.to_owned(),
+            state: to_json(course),
+        },
+        next,
+    }
+}
+
+/// The Worker of the visit of a Step that a Course has reached: its id is the Factory's own, and each visit's is another.
+pub fn worker_for(issue: &str, role: &str, visits: usize) -> WorkerId {
+    WorkerId(format!("{role}-{visits}-{:016x}", fnv(issue)))
+}
+
+fn fnv(text: &str) -> u64 {
+    text.bytes().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+    })
+}
+
+/// A Course as the store keeps it.
+#[must_use]
+pub fn to_json(course: &Course) -> String {
+    let state = match course.state() {
+        State::At(step) => json!({"at": step.0}),
+        State::Deciding(step) => json!({"deciding": step.0}),
+        State::Completed => json!("completed"),
+    };
+    let visits: Vec<Value> = course
+        .visits()
+        .iter()
+        .map(|(step, outcome)| json!([step.0, outcome.0]))
+        .collect();
+    json!({"state": state, "visits": visits}).to_string()
+}
+
+/// A Course from what [`to_json`] wrote.
+///
+/// # Errors
+/// What is wrong with the text.
+pub fn from_json(text: &str) -> Result<Course, String> {
+    let value: Value = serde_json::from_str(text)
+        .map_err(|error| format!("a Course that is not JSON: {error}"))?;
+    let state = match value.get("state") {
+        Some(Value::String(done)) if done == "completed" => State::Completed,
+        Some(state) => match (state.get("at"), state.get("deciding")) {
+            (Some(Value::String(step)), None) => State::At(StepName(step.clone())),
+            (None, Some(Value::String(step))) => State::Deciding(StepName(step.clone())),
+            _ => return Err(format!("a Course in a state that is not one: {state}")),
+        },
+        None => return Err("a Course without a state".to_owned()),
+    };
+    let visits = value
+        .get("visits")
+        .and_then(Value::as_array)
+        .ok_or("a Course without visits")?
+        .iter()
+        .map(|visit| match visit.as_array().map(Vec::as_slice) {
+            Some([Value::String(step), Value::String(outcome)]) => {
+                Ok((StepName(step.clone()), Outcome(outcome.clone())))
+            }
+            _ => Err(format!(
+                "a visit that is not a Step and an outcome: {visit}"
+            )),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(Course::restore(state, visits))
+}
+
+/// Why an Event moves nothing, or why it could not be looked at.
+enum Reaction {
+    Nothing(String),
+    Store(jidoka_factory_store::Error),
+}
+
+impl Reaction {
+    fn nothing(why: impl Into<String>) -> Self {
+        Self::Nothing(why.into())
+    }
+}
+
+impl From<jidoka_factory_store::Error> for Reaction {
+    fn from(error: jidoka_factory_store::Error) -> Self {
+        Self::Store(error)
+    }
+}

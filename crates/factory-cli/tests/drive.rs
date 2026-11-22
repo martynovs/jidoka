@@ -1,0 +1,481 @@
+//! Moving Courses from what Agents said was done: a Course follows its Pipeline, each Step's Worker is placed as it is reached, and
+//! what moves nothing is gone past, not stuck on.
+
+#![expect(
+    clippy::unwrap_used,
+    clippy::panic,
+    clippy::panic_in_result_fn,
+    reason = "the helpers of a test: a failed step is a failed test"
+)]
+
+use std::sync::Arc;
+
+use jidoka_domain::pipeline::State;
+use jidoka_factory_cli::app::drive_once;
+use jidoka_factory_cli::drive::{Driver, from_json};
+use jidoka_factory_store::{
+    Advance, Answer, CommandId, CourseRow, Dynamic, Error as StoreError, Event, Issue, Key, Store,
+    Stored, WorkerId,
+};
+use jidoka_factory_store_sqlite::Sqlite;
+
+struct World {
+    store: Arc<Sqlite>,
+    driver: Driver<Sqlite>,
+    seq: u64,
+}
+
+fn world() -> World {
+    let store = Arc::new(Sqlite::memory().unwrap());
+    store
+        .adopt_issue(
+            &Issue {
+                project: "p".into(),
+                number: 1,
+                title: "t".into(),
+            },
+            "triage",
+            WorkerId("triage-p-1".into()),
+            1,
+        )
+        .unwrap();
+    World {
+        driver: Driver::new(Arc::clone(&store), vec!["o1".to_owned()]),
+        store,
+        seq: 0,
+    }
+}
+
+impl World {
+    /// The Outpost reports an Event, and the Factory looks at it.
+    fn report(&mut self, kind: &str, body: &str) -> Vec<String> {
+        self.seq += 1;
+        self.store
+            .accept_events(
+                "o1",
+                &[Event {
+                    seq: self.seq,
+                    at: 1,
+                    kind: kind.to_owned(),
+                    body: body.to_owned(),
+                }],
+            )
+            .unwrap();
+        let (skipped, failure) = self.driver.pass();
+        assert!(failure.is_none(), "{failure:?}");
+        skipped.into_iter().map(|skip| skip.why).collect()
+    }
+
+    /// An Agent says its work is done.
+    fn done(&mut self, worker: &str, outcome: &str) -> Vec<String> {
+        self.report(
+            "agent_done",
+            &serde_json::json!({"worker": worker, "outcome": outcome}).to_string(),
+        )
+    }
+
+    /// The Worker that was placed last for a Role.
+    fn latest(&self, role: &str) -> String {
+        self.store
+            .commands_after(0, 100)
+            .unwrap()
+            .into_iter()
+            .rfind(|command| command.key.role == role)
+            .unwrap()
+            .worker
+            .0
+    }
+
+    fn stands(&self) -> State {
+        from_json(&self.store.course("p#1").unwrap().unwrap().state)
+            .unwrap()
+            .state()
+            .clone()
+    }
+}
+
+fn at(step: &str) -> State {
+    State::At(jidoka_domain::pipeline::StepName(step.to_owned()))
+}
+
+#[test]
+fn a_course_follows_its_pipeline_and_places_the_worker_of_each_step() {
+    let mut world = world();
+    assert_eq!(world.done("triage-p-1", "dev"), Vec::<String>::new());
+    assert_eq!(world.store.course("p#1").unwrap().unwrap().pipeline, "dev");
+    assert_eq!(world.stands(), at("plan"));
+
+    let planner = world.latest("planner");
+    assert_eq!(world.done(&planner, "planned"), Vec::<String>::new());
+    assert_eq!(world.stands(), at("develop"));
+    let first_developer = world.latest("developer");
+    world.done(&first_developer, "done");
+    assert_eq!(world.stands(), at("review"));
+    let reviewer = world.latest("reviewer");
+    world.done(&reviewer, "changes_requested");
+    assert_eq!(world.stands(), at("develop"));
+
+    // The second visit of the development Step is another Worker, which replaces the first.
+    let second_developer = world.latest("developer");
+    assert_ne!(second_developer, first_developer);
+    let (_, current) = world
+        .store
+        .worker_standing(&WorkerId(first_developer.clone()))
+        .unwrap()
+        .unwrap();
+    assert!(!current);
+    assert_eq!(
+        world.done(&first_developer, "done"),
+        ["the done of ".to_owned()
+            + &first_developer
+            + ", which is not the current Worker of a Role"],
+        "the old Worker's done moves nothing"
+    );
+    world.done(&second_developer, "done");
+    let reviewer = world.latest("reviewer");
+    world.done(&reviewer, "approved");
+    assert_eq!(world.stands(), at("merge"));
+    let merger = world.latest("merger");
+    let commands = world.store.commands_after(0, 100).unwrap().len();
+    world.done(&merger, "merged");
+    assert_eq!(world.stands(), State::Completed);
+    assert_eq!(
+        world.store.commands_after(0, 100).unwrap().len(),
+        commands,
+        "a completed Course places no Worker"
+    );
+}
+
+#[test]
+fn what_moves_nothing_is_gone_past_with_its_reason() {
+    let mut world = world();
+    assert_eq!(
+        world.report("worker_started", "{}"),
+        Vec::<String>::new(),
+        "an Event that is not a done is not looked at"
+    );
+    assert_eq!(world.report("agent_done", "not json").len(), 1);
+    assert_eq!(
+        world.report("agent_done", r#"{"worker": "x"}"#),
+        ["a done without a Worker and an outcome"]
+    );
+    assert_eq!(
+        world.done("nobody", "dev").len(),
+        1,
+        "a Worker that was never placed"
+    );
+    assert_eq!(
+        world.done("triage-p-1", "nonsense"),
+        ["Triage named \"nonsense\", which is not a Pipeline"]
+    );
+    assert!(world.store.course("p#1").unwrap().is_none());
+
+    world.done("triage-p-1", "dev");
+    let planner = world.latest("planner");
+    assert_eq!(
+        world.done(&planner, "approved").len(),
+        1,
+        "an outcome the Step does not have"
+    );
+    assert_eq!(
+        world.stands(),
+        at("plan"),
+        "and the Course stays where it was"
+    );
+    assert_eq!(
+        world.done("triage-p-1", "dev").len(),
+        1,
+        "Triage is not heard again on an issue that has a Course"
+    );
+    assert_eq!(world.stands(), at("plan"));
+    assert_eq!(
+        world.store.driven("o1").unwrap(),
+        world.seq,
+        "every Event is gone past"
+    );
+    let (skipped, failure) = world.driver.pass();
+    assert_eq!(skipped, vec![], "nothing is looked at twice");
+    assert!(failure.is_none());
+}
+
+#[test]
+fn a_course_that_cannot_be_read_back_is_refused_with_what_is_wrong_with_it() {
+    for text in [
+        "not json",
+        r#"{"visits": []}"#,
+        r#"{"state": {"nowhere": "x"}, "visits": []}"#,
+        r#"{"state": {"at": "plan", "deciding": "plan"}, "visits": []}"#,
+        r#"{"state": "completed"}"#,
+        r#"{"state": "completed", "visits": [["plan"]]}"#,
+    ] {
+        assert!(from_json(text).is_err(), "{text}");
+    }
+    let course =
+        from_json(r#"{"state": {"deciding": "ui"}, "visits": [["plan", "planned"]]}"#).unwrap();
+    assert_eq!(
+        course.state(),
+        &State::Deciding(jidoka_domain::pipeline::StepName("ui".to_owned()))
+    );
+    assert_eq!(course.visits().len(), 1);
+}
+
+#[test]
+fn a_course_that_stands_where_no_done_moves_it_goes_past_the_done() {
+    let mut world = world();
+    world.done("triage-p-1", "dev");
+    let planner = world.latest("planner");
+    let stored = |pipeline: &str, state: &str| jidoka_factory_store::Advance {
+        issue: "p#1".to_owned(),
+        course: jidoka_factory_store::CourseRow {
+            pipeline: pipeline.to_owned(),
+            state: state.to_owned(),
+        },
+        next: None,
+    };
+    let say = |world: &mut World, row: &jidoka_factory_store::Advance| {
+        world.store.advance("o1", world.seq, Some(row), 1).unwrap();
+        world.done(&planner, "planned")
+    };
+    assert_eq!(
+        say(
+            &mut world,
+            &stored("nowhere", r#"{"state":{"at":"plan"},"visits":[]}"#)
+        ),
+        ["a Course of \"nowhere\", which is not a Pipeline"]
+    );
+    assert_eq!(
+        say(
+            &mut world,
+            &stored("dev", r#"{"state":"completed","visits":[]}"#)
+        ),
+        ["NotAwaitingDone: \"planned\""]
+    );
+    assert_eq!(
+        say(&mut world, &stored("dev", "garbage")).len(),
+        1,
+        "a Course that cannot be read is gone past"
+    );
+    // The Course is at the development Step, and the planner, still the current Worker of its Role, says done again.
+    assert_eq!(
+        say(
+            &mut world,
+            &stored(
+                "dev",
+                r#"{"state":{"at":"develop"},"visits":[["plan","planned"]]}"#
+            )
+        ),
+        ["the done of the planner Role on a Course at develop"]
+    );
+}
+
+#[test]
+fn a_store_that_fails_is_reported_and_the_events_wait_for_the_next_pass() {
+    let dir = std::env::temp_dir().join(format!("jidoka-drive-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("factory.db");
+    let store = Arc::new(Sqlite::open(&file).unwrap());
+    let driver = Driver::new(Arc::clone(&store), vec!["o1".to_owned()]);
+    store
+        .accept_events(
+            "o1",
+            &[Event {
+                seq: 1,
+                at: 1,
+                kind: "agent_done".to_owned(),
+                body: r#"{"worker":"w","outcome":"dev"}"#.to_owned(),
+            }],
+        )
+        .unwrap();
+    rusqlite::Connection::open(&file)
+        .unwrap()
+        .execute_batch("DROP TABLE commands; DROP TABLE ledgers;")
+        .unwrap();
+    let (skipped, failure) = driver.pass();
+    assert_eq!(skipped, vec![]);
+    assert!(
+        failure.is_some(),
+        "the store could not say who the Worker is"
+    );
+    assert_eq!(
+        store.driven("o1").unwrap(),
+        0,
+        "so the Event is looked at again"
+    );
+    drop(std::fs::remove_dir_all(dir));
+}
+
+/// A store that panics when it is asked anything, as a bug in an engine would.
+struct Panicking;
+
+impl Store for Panicking {
+    fn place(&self, _: &Key, _: WorkerId, _: i64) -> Result<CommandId, StoreError> {
+        panic!("place")
+    }
+    fn supersede(&self, _: &Key, _: WorkerId, _: i64) -> Result<CommandId, StoreError> {
+        panic!("supersede")
+    }
+    fn claim(&self, _: CommandId, _: i64) -> Result<Option<Answer>, StoreError> {
+        panic!("claim")
+    }
+    fn adopt_issue(
+        &self,
+        _: &Issue,
+        _: &str,
+        _: WorkerId,
+        _: i64,
+    ) -> Result<Option<CommandId>, StoreError> {
+        panic!("adopt_issue")
+    }
+    fn commands_after(&self, _: u64, _: u32) -> Result<Vec<Stored>, StoreError> {
+        panic!("commands_after")
+    }
+    fn superseded_after(&self, _: u64, _: u32) -> Result<Vec<(u64, WorkerId)>, StoreError> {
+        panic!("superseded_after")
+    }
+    fn accept_events(&self, _: &str, _: &[Event]) -> Result<u64, StoreError> {
+        panic!("accept_events")
+    }
+    fn held(&self, _: &str) -> Result<u64, StoreError> {
+        panic!("held")
+    }
+    fn events(&self, _: u64, _: u32) -> Result<Vec<Event>, StoreError> {
+        panic!("events")
+    }
+    fn outpost_events(&self, _: &str, _: u64, _: u32) -> Result<Vec<Event>, StoreError> {
+        panic!("outpost_events")
+    }
+    fn course(&self, _: &str) -> Result<Option<CourseRow>, StoreError> {
+        panic!("course")
+    }
+    fn worker_standing(&self, _: &WorkerId) -> Result<Option<(Key, bool)>, StoreError> {
+        panic!("worker_standing")
+    }
+    fn driven(&self, _: &str) -> Result<u64, StoreError> {
+        panic!("driven")
+    }
+    fn advance(&self, _: &str, _: u64, _: Option<&Advance>, _: i64) -> Result<(), StoreError> {
+        panic!("advance")
+    }
+}
+
+#[tokio::test]
+async fn a_pass_of_the_driver_goes_on_whatever_happens_in_it() {
+    let event = |body: &str| Event {
+        seq: 1,
+        at: 1,
+        kind: "agent_done".to_owned(),
+        body: body.to_owned(),
+    };
+    // An Event that moves nothing is logged and gone past.
+    let moving = Arc::new(Dynamic::new(Sqlite::memory().unwrap()));
+    moving.accept_events("o1", &[event("not json")]).unwrap();
+    drive_once(&Arc::new(Driver::new(
+        Arc::clone(&moving),
+        vec!["o1".to_owned()],
+    )))
+    .await;
+    assert_eq!(moving.driven("o1").unwrap(), 1);
+
+    // A store that fails is logged, and the Event waits for the next pass.
+    let dir = std::env::temp_dir().join(format!("jidoka-drive-once-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("factory.db");
+    let failing = Arc::new(Dynamic::new(Sqlite::open(&file).unwrap()));
+    failing
+        .accept_events("o1", &[event(r#"{"worker":"w","outcome":"dev"}"#)])
+        .unwrap();
+    rusqlite::Connection::open(&file)
+        .unwrap()
+        .execute_batch("DROP TABLE commands; DROP TABLE ledgers;")
+        .unwrap();
+    drive_once(&Arc::new(Driver::new(
+        Arc::clone(&failing),
+        vec!["o1".to_owned()],
+    )))
+    .await;
+    assert_eq!(failing.driven("o1").unwrap(), 0);
+    drop(std::fs::remove_dir_all(dir));
+
+    // A store that panics is not the end of the Factory.
+    drive_once(&Arc::new(Driver::new(
+        Arc::new(Dynamic::new(Panicking)),
+        vec!["o1".to_owned()],
+    )))
+    .await;
+}
+
+#[test]
+fn a_done_that_names_no_outcome_a_step_can_have_or_comes_before_any_course_moves_nothing() {
+    let mut world = world();
+    // A Worker of another issue, whose issue has no Course and is not in Triage.
+    world
+        .store
+        .place(
+            &jidoka_factory_store::Key {
+                issue: "p#2".to_owned(),
+                role: "developer".to_owned(),
+            },
+            WorkerId("lone".to_owned()),
+            1,
+        )
+        .unwrap();
+    assert_eq!(
+        world.done("lone", "done"),
+        ["the done of lone on an issue with no Course"]
+    );
+    world.done("triage-p-1", "dev");
+    let planner = world.latest("planner");
+    assert_eq!(
+        world.done(&planner, "not_run"),
+        ["UnknownOutcome: \"not_run\""],
+        "only the Coordinator's decision on an optional Step is not run"
+    );
+    assert_eq!(world.stands(), at("plan"));
+}
+
+#[test]
+fn a_course_that_waits_for_the_coordinator_is_stored_and_read_back() {
+    use jidoka_domain::pipeline::{Course, Next, Outcome, Pipeline, Step, StepName};
+    let optional = Pipeline::new(vec![Step {
+        name: StepName("ui".to_owned()),
+        role: "ui_reviewer".to_owned(),
+        optional: true,
+        routes: [
+            (Outcome("approved".to_owned()), Next::End),
+            (Outcome::not_run(), Next::End),
+        ]
+        .into(),
+    }])
+    .unwrap();
+    let course = Course::begin(&optional);
+    let back = from_json(&jidoka_factory_cli::drive::to_json(&course)).unwrap();
+    assert_eq!(back, course);
+    assert!(matches!(back.state(), State::Deciding(_)));
+}
+
+#[test]
+fn a_change_the_rules_refuse_is_gone_past_and_not_tried_for_ever() {
+    let mut world = world();
+    // The id of the planner's Worker, taken by another issue.
+    let key = |issue: &str, role: &str| jidoka_factory_store::Key {
+        issue: issue.to_owned(),
+        role: role.to_owned(),
+    };
+    world
+        .store
+        .place(&key("p#9", "other"), WorkerId("triage-p-9".to_owned()), 1)
+        .unwrap();
+    let id = jidoka_factory_cli::drive::worker_for("p#1", "planner", 0);
+    world.store.place(&key("p#9", "planner"), id, 1).unwrap();
+    let skipped = world.done("triage-p-1", "dev");
+    assert_eq!(skipped.len(), 1);
+    assert!(
+        skipped[0].starts_with("the rules refused it"),
+        "{skipped:?}"
+    );
+    assert!(
+        world.store.course("p#1").unwrap().is_none(),
+        "nothing was written"
+    );
+    assert_eq!(world.store.driven("o1").unwrap(), world.seq);
+}

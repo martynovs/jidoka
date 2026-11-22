@@ -55,6 +55,26 @@ pub struct Event {
     pub body: String,
 }
 
+/// How an issue's Course stands, as the store keeps it: the name of its Pipeline and its state as JSON text, which the store does not read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CourseRow {
+    /// The Pipeline's name.
+    pub pipeline: String,
+    /// Where the Course stands and the visits so far, as JSON.
+    pub state: String,
+}
+
+/// What one done changes: the Course, and the Worker of the Step it moves to, if that Step has one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Advance {
+    /// The Factory's id of the issue.
+    pub issue: String,
+    /// The Course after the change.
+    pub course: CourseRow,
+    /// The Role and the new Worker of the next Step: made the current Worker of that Role on the issue, replacing the one before it.
+    pub next: Option<(String, WorkerId)>,
+}
+
 /// Why a call failed.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -137,6 +157,38 @@ pub trait Store: Send + Sync {
     /// # Errors
     /// [`Error::Storage`] when the database fails.
     fn outpost_events(&self, outpost: &str, after: u64, limit: u32) -> Result<Vec<Event>, Error>;
+
+    /// How an issue's Course stands; `None` when it has none.
+    ///
+    /// # Errors
+    /// [`Error::Storage`] when the database fails.
+    fn course(&self, issue: &str) -> Result<Option<CourseRow>, Error>;
+
+    /// The issue and Role a Worker was placed for, and whether it is the current Worker there; `None` for a Worker never placed.
+    ///
+    /// # Errors
+    /// [`Error::Storage`] when the database fails.
+    fn worker_standing(&self, worker: &WorkerId) -> Result<Option<(Key, bool)>, Error>;
+
+    /// How far the Events of an Outpost have been looked at to move Courses: the place of the last one, 0 before any.
+    ///
+    /// # Errors
+    /// [`Error::Storage`] when the database fails.
+    fn driven(&self, outpost: &str) -> Result<u64, Error>;
+
+    /// Look at the Events of an Outpost up to `upto`, and apply what they changed (`None` when they changed nothing), all in one
+    /// transaction: the Course is written, the next Step's Worker is made current (placed, or superseding the Role's Worker before it) and
+    /// the place looked at is moved on, so a crash repeats nothing and loses nothing.
+    ///
+    /// # Errors
+    /// [`Error::Refused`] when the rules refuse the Worker, [`Error::Storage`] when the database fails.
+    fn advance(
+        &self,
+        outpost: &str,
+        upto: u64,
+        change: Option<&Advance>,
+        at: i64,
+    ) -> Result<(), Error>;
 }
 
 /// A store of any engine, chosen when the Factory starts: it passes every call to the engine it holds.
@@ -195,5 +247,27 @@ impl Store for Dynamic {
 
     fn outpost_events(&self, outpost: &str, after: u64, limit: u32) -> Result<Vec<Event>, Error> {
         self.0.outpost_events(outpost, after, limit)
+    }
+
+    fn course(&self, issue: &str) -> Result<Option<CourseRow>, Error> {
+        self.0.course(issue)
+    }
+
+    fn worker_standing(&self, worker: &WorkerId) -> Result<Option<(Key, bool)>, Error> {
+        self.0.worker_standing(worker)
+    }
+
+    fn driven(&self, outpost: &str) -> Result<u64, Error> {
+        self.0.driven(outpost)
+    }
+
+    fn advance(
+        &self,
+        outpost: &str,
+        upto: u64,
+        change: Option<&Advance>,
+        at: i64,
+    ) -> Result<(), Error> {
+        self.0.advance(outpost, upto, change, at)
     }
 }

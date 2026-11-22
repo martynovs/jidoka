@@ -385,6 +385,31 @@ impl Store for Broken {
     ) -> Result<Vec<Event>, jidoka_factory_store::Error> {
         Err(storage())
     }
+
+    fn course(
+        &self,
+        _: &str,
+    ) -> Result<Option<jidoka_factory_store::CourseRow>, jidoka_factory_store::Error> {
+        Err(storage())
+    }
+    fn worker_standing(
+        &self,
+        _: &WorkerId,
+    ) -> Result<Option<(Key, bool)>, jidoka_factory_store::Error> {
+        Err(storage())
+    }
+    fn driven(&self, _: &str) -> Result<u64, jidoka_factory_store::Error> {
+        Err(storage())
+    }
+    fn advance(
+        &self,
+        _: &str,
+        _: u64,
+        _: Option<&jidoka_factory_store::Advance>,
+        _: i64,
+    ) -> Result<(), jidoka_factory_store::Error> {
+        Err(storage())
+    }
 }
 
 fn is_server_error<T, R: std::fmt::Debug>(result: &Result<T, Error<R>>) -> bool {
@@ -489,6 +514,31 @@ impl Store for Huge {
         _: u32,
     ) -> Result<Vec<Event>, jidoka_factory_store::Error> {
         Ok(Vec::new())
+    }
+
+    fn course(
+        &self,
+        _: &str,
+    ) -> Result<Option<jidoka_factory_store::CourseRow>, jidoka_factory_store::Error> {
+        Ok(None)
+    }
+    fn worker_standing(
+        &self,
+        _: &WorkerId,
+    ) -> Result<Option<(Key, bool)>, jidoka_factory_store::Error> {
+        Ok(None)
+    }
+    fn driven(&self, _: &str) -> Result<u64, jidoka_factory_store::Error> {
+        Ok(Default::default())
+    }
+    fn advance(
+        &self,
+        _: &str,
+        _: u64,
+        _: Option<&jidoka_factory_store::Advance>,
+        _: i64,
+    ) -> Result<(), jidoka_factory_store::Error> {
+        Ok(())
     }
 }
 

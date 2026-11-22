@@ -3,7 +3,7 @@ use std::sync::{Mutex, MutexGuard};
 
 use jidoka_domain::command::{CommandId, Factory, Record, Refusal, Status, WorkerId};
 use jidoka_domain::cursor::{Batch, Held};
-use jidoka_factory_store::{Answer, Error, Event, Issue, Key, Store, Stored};
+use jidoka_factory_store::{Advance, Answer, CourseRow, Error, Event, Issue, Key, Store, Stored};
 use postgres::{Client, NoTls, Transaction};
 
 const TABLES: &str = "
@@ -23,6 +23,12 @@ CREATE TABLE IF NOT EXISTS issues (
 );
 CREATE TABLE IF NOT EXISTS events (
     seq BIGINT PRIMARY KEY, at BIGINT NOT NULL, kind TEXT NOT NULL, body TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS courses (
+    issue TEXT PRIMARY KEY, pipeline TEXT NOT NULL, state TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS driven (
+    outpost TEXT PRIMARY KEY, seq BIGINT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS outpost_events (
     outpost TEXT NOT NULL, seq BIGINT NOT NULL, at BIGINT NOT NULL, kind TEXT NOT NULL, body TEXT NOT NULL,
@@ -279,20 +285,7 @@ impl Store for Postgres {
     }
 
     fn supersede(&self, key: &Key, worker: WorkerId, at: i64) -> Result<CommandId, Error> {
-        self.transact(|transaction| {
-            reject_reuse(transaction, key, &worker)?;
-            let before = load(transaction, key)?;
-            let mut after = before.clone();
-            let command = after.supersede(worker.clone()).map_err(Error::Refused)?;
-            save(
-                transaction,
-                key,
-                &before,
-                &after,
-                (at, "worker_superseded", &body(key, &worker, command)),
-            )?;
-            Ok(command)
-        })
+        self.transact(|transaction| supersede_in(transaction, key, &worker, at))
     }
 
     fn claim(&self, command: CommandId, at: i64) -> Result<Option<Answer>, Error> {
@@ -435,6 +428,97 @@ impl Store for Postgres {
             .map_err(storage)?;
         events_of(&rows)
     }
+
+    fn course(&self, issue: &str) -> Result<Option<CourseRow>, Error> {
+        let mut client = self.lock()?;
+        let row = client
+            .query_opt(
+                "SELECT pipeline, state FROM courses WHERE issue = $1",
+                &[&issue],
+            )
+            .map_err(storage)?;
+        Ok(row.map(|row| CourseRow {
+            pipeline: row.get(0),
+            state: row.get(1),
+        }))
+    }
+
+    fn worker_standing(&self, worker: &WorkerId) -> Result<Option<(Key, bool)>, Error> {
+        let mut client = self.lock()?;
+        let row = client
+            .query_opt(
+                "SELECT commands.issue, commands.role, COALESCE(ledgers.current = $1, FALSE) FROM commands
+                 LEFT JOIN ledgers ON ledgers.issue = commands.issue AND ledgers.role = commands.role
+                 WHERE commands.worker = $1 LIMIT 1",
+                &[&worker.0],
+            )
+            .map_err(storage)?;
+        Ok(row.map(|row| {
+            (
+                Key {
+                    issue: row.get(0),
+                    role: row.get(1),
+                },
+                row.get(2),
+            )
+        }))
+    }
+
+    fn driven(&self, outpost: &str) -> Result<u64, Error> {
+        let mut client = self.lock()?;
+        let row = client
+            .query_opt("SELECT seq FROM driven WHERE outpost = $1", &[&outpost])
+            .map_err(storage)?;
+        row.map_or(Ok(0), |row| unsigned(row.get(0)))
+    }
+
+    fn advance(
+        &self,
+        outpost: &str,
+        upto: u64,
+        change: Option<&Advance>,
+        at: i64,
+    ) -> Result<(), Error> {
+        self.transact(|transaction| {
+            if let Some(change) = change {
+                transaction
+                    .execute(
+                        "INSERT INTO courses (issue, pipeline, state) VALUES ($1, $2, $3)
+                         ON CONFLICT (issue) DO UPDATE SET pipeline = excluded.pipeline, state = excluded.state",
+                        &[&change.issue, &change.course.pipeline, &change.course.state],
+                    )
+                    .map_err(storage)?;
+                let body = serde_json::json!({
+                    "issue": change.issue,
+                    "pipeline": change.course.pipeline,
+                    "course": change.course.state,
+                })
+                .to_string();
+                transaction
+                    .execute(
+                        "INSERT INTO events (seq, at, kind, body)
+                         SELECT COALESCE(MAX(seq), 0) + 1, $1, $2, $3 FROM events",
+                        &[&at, &"course_advanced", &body],
+                    )
+                    .map_err(storage)?;
+                if let Some((role, worker)) = &change.next {
+                    let key = Key {
+                        issue: change.issue.clone(),
+                        role: role.clone(),
+                    };
+                    make_current(transaction, &key, worker, at)?;
+                }
+            }
+            transaction
+                .execute(
+                    "INSERT INTO driven (outpost, seq) VALUES ($1, $2)
+                     ON CONFLICT (outpost) DO UPDATE SET seq = GREATEST(driven.seq, excluded.seq)",
+                    &[&outpost, &signed(upto)?],
+                )
+                .map_err(storage)?;
+            Ok(())
+        })
+    }
 }
 
 fn held(transaction: &mut Transaction<'_>, outpost: &str) -> Result<u64, Error> {
@@ -491,4 +575,38 @@ fn open(url: &str, schema: &str) -> Result<Client, Error> {
         ))
         .map_err(storage)?;
     Ok(client)
+}
+
+fn supersede_in(
+    transaction: &mut Transaction<'_>,
+    key: &Key,
+    worker: &WorkerId,
+    at: i64,
+) -> Result<CommandId, Error> {
+    reject_reuse(transaction, key, worker)?;
+    let before = load(transaction, key)?;
+    let mut after = before.clone();
+    let command = after.supersede(worker.clone()).map_err(Error::Refused)?;
+    save(
+        transaction,
+        key,
+        &before,
+        &after,
+        (at, "worker_superseded", &body(key, worker, command)),
+    )?;
+    Ok(command)
+}
+
+/// The next Step's Worker is the current one of its Role on the issue: placed, or superseding the one before it.
+fn make_current(
+    transaction: &mut Transaction<'_>,
+    key: &Key,
+    worker: &WorkerId,
+    at: i64,
+) -> Result<CommandId, Error> {
+    if load(transaction, key)?.current().is_some() {
+        supersede_in(transaction, key, worker, at)
+    } else {
+        place_in(transaction, key, worker, at)
+    }
 }

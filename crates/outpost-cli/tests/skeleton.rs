@@ -1128,3 +1128,56 @@ async fn an_agent_that_ended_and_was_superseded_since_the_last_pass_is_recorded_
         "ended once, and not stopped as well"
     );
 }
+
+#[tokio::test]
+async fn a_done_through_the_outpost_moves_the_course_and_starts_the_next_steps_agent() {
+    use jidoka_factory_cli::drive::Driver;
+
+    let world = world(true).await;
+    let outpost = world.outpost();
+    let triage = Key {
+        issue: "p#1".to_owned(),
+        role: "triage".to_owned(),
+    };
+    world
+        .factory
+        .place(&triage, worker("triage-p-1"), 1)
+        .unwrap();
+    pass(&outpost).await.unwrap();
+    assert_eq!(world.driver.started(), 1);
+
+    // The Agent says, through the Outpost's MCP endpoint, which Pipeline the issue goes through: the endpoint records this Event.
+    world
+        .outpost_store
+        .record_event(
+            "agent_done",
+            r#"{"worker":"triage-p-1","outcome":"dev"}"#,
+            5,
+        )
+        .unwrap();
+    pass(&outpost).await.unwrap();
+    let factory = Driver::new(
+        Arc::clone(&world.factory),
+        vec![world.outpost_endpoint.id().to_string()],
+    );
+    let (skipped, failure) = factory.pass();
+    assert_eq!(skipped, vec![]);
+    assert!(failure.is_none());
+
+    pass(&outpost).await.unwrap();
+    let planner = world
+        .factory
+        .commands_after(0, 10)
+        .unwrap()
+        .into_iter()
+        .find(|command| command.key.role == "planner")
+        .unwrap()
+        .worker;
+    assert_eq!(world.driver.started(), 2);
+    assert!(
+        world
+            .terminals()
+            .contains(&terminal_name(&jidoka_domain::command::WorkerId(planner.0))),
+        "the Agent of the Plan Step runs"
+    );
+}

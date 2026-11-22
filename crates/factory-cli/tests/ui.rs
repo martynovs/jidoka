@@ -219,6 +219,31 @@ impl Store for Unwell {
     ) -> Result<Vec<Event>, jidoka_factory_store::Error> {
         Err(sick())
     }
+
+    fn course(
+        &self,
+        _: &str,
+    ) -> Result<Option<jidoka_factory_store::CourseRow>, jidoka_factory_store::Error> {
+        Err(sick())
+    }
+    fn worker_standing(
+        &self,
+        _: &WorkerId,
+    ) -> Result<Option<(Key, bool)>, jidoka_factory_store::Error> {
+        Err(sick())
+    }
+    fn driven(&self, _: &str) -> Result<u64, jidoka_factory_store::Error> {
+        Err(sick())
+    }
+    fn advance(
+        &self,
+        _: &str,
+        _: u64,
+        _: Option<&jidoka_factory_store::Advance>,
+        _: i64,
+    ) -> Result<(), jidoka_factory_store::Error> {
+        Err(sick())
+    }
 }
 
 #[tokio::test]

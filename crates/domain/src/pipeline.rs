@@ -148,6 +148,18 @@ impl Pipeline {
         std::iter::once(&self.first).chain(&self.others)
     }
 
+    /// The Role that performs a Step, if the Pipeline has it.
+    #[must_use]
+    pub fn role_of(&self, step: &StepName) -> Option<&str> {
+        self.step(step).map(|step| step.role.as_str())
+    }
+
+    /// The Step where a Course begins.
+    #[must_use]
+    pub fn first_step(&self) -> &StepName {
+        &self.first.name
+    }
+
     fn step(&self, name: &StepName) -> Option<&Step> {
         self.steps().find(|step| &step.name == name)
     }
@@ -187,6 +199,12 @@ pub struct Course {
 }
 
 impl Course {
+    /// A Course as it was stored: where it stood and the visits marked done.
+    #[must_use]
+    pub fn restore(state: State, visits: Vec<(StepName, Outcome)>) -> Self {
+        Self { state, visits }
+    }
+
     /// A Course that has just reached the first Step.
     #[must_use]
     pub fn begin(pipeline: &Pipeline) -> Self {
@@ -213,13 +231,14 @@ impl Course {
     /// # Errors
     /// [`Refusal`] when no visit awaits a done, or the Step has no such outcome.
     pub fn done(&mut self, pipeline: &Pipeline, outcome: &Outcome) -> Result<(), Refusal> {
-        let State::At(name) = &self.state else {
-            return Err(Refusal::NotAwaitingDone);
+        let name = match &self.state {
+            State::At(name) => name.clone(),
+            State::Deciding(_) | State::Completed => return Err(Refusal::NotAwaitingDone),
         };
         if *outcome == Outcome::not_run() {
             return Err(Refusal::UnknownOutcome);
         }
-        self.follow(pipeline, &name.clone(), outcome)
+        self.follow(pipeline, &name, outcome)
     }
 
     /// The Coordinator's decision on an optional Step: run it, or not, which is the Step's `not_run` outcome.
@@ -252,6 +271,43 @@ impl Course {
             Next::Step(target) => pipeline.step(target).map_or(State::Completed, enter),
         };
         Ok(())
+    }
+}
+
+/// The default Pipeline, `dev`: plan, then development and review as often as review sends the work back, then merge.
+///
+/// # Panics
+/// Never: the Steps are fixed and a test holds them to [`Pipeline::new`].
+#[must_use]
+pub fn dev() -> Pipeline {
+    let step = |name: &str, role: &str, routes: &[(&str, Option<&str>)]| Step {
+        name: StepName(name.to_owned()),
+        role: role.to_owned(),
+        optional: false,
+        routes: routes
+            .iter()
+            .map(|(outcome, next)| {
+                (
+                    Outcome((*outcome).to_owned()),
+                    next.map_or(Next::End, |next| Next::Step(StepName(next.to_owned()))),
+                )
+            })
+            .collect(),
+    };
+    Pipeline {
+        first: step("plan", "planner", &[("planned", Some("develop"))]),
+        others: vec![
+            step("develop", "developer", &[("done", Some("review"))]),
+            step(
+                "review",
+                "reviewer",
+                &[
+                    ("approved", Some("merge")),
+                    ("changes_requested", Some("develop")),
+                ],
+            ),
+            step("merge", "merger", &[("merged", None)]),
+        ],
     }
 }
 

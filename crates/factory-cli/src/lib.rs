@@ -2,6 +2,7 @@
 
 pub mod app;
 pub mod clock;
+pub mod drive;
 pub mod engine;
 pub mod poll;
 pub mod service;
