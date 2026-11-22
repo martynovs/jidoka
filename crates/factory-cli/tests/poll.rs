@@ -339,6 +339,13 @@ impl jidoka_forge::Forge for Panicking {
     fn close(&self, _: &jidoka_forge::Repo, _: u64) -> Result<(), jidoka_forge::Error> {
         unreachable!()
     }
+    fn read_file(
+        &self,
+        _: &jidoka_forge::Repo,
+        _: &str,
+    ) -> Result<Option<String>, jidoka_forge::Error> {
+        panic!("read_file")
+    }
 }
 
 #[tokio::test]
@@ -402,5 +409,64 @@ fn two_projects_cannot_share_an_id_or_a_repository() {
             .unwrap_err()
             .to_string()
             .contains("repository")
+    );
+}
+
+#[test]
+fn the_repository_of_a_project_is_read_through_its_forge_and_what_cannot_be_read_is_not_there() {
+    use jidoka_factory_cli::layers::Files;
+
+    let dir = Dir::new("files");
+    let stub = Stub::start(|model, request| {
+        if model.reject {
+            return Reply {
+                status: 401,
+                body: json!({}),
+            };
+        }
+        if request
+            .path
+            .starts_with("/api/v1/repos/acme/widgets/contents/")
+        {
+            return jidoka_forge_conformance::file_reply(
+                model,
+                request
+                    .path
+                    .trim_start_matches("/api/v1/repos/acme/widgets/contents/"),
+            );
+        }
+        forgejo(model, request)
+    });
+    stub.model()
+        .files
+        .insert(".jidoka/roles.json".to_owned(), "{}".to_owned());
+    let list = json!([config(
+        &dir,
+        "forgejo",
+        stub.url(),
+        "acme/widgets",
+        "widgets"
+    )])
+    .to_string();
+    let poller = Poller::new(
+        Arc::new(Sqlite::memory().unwrap()),
+        projects(&list).unwrap(),
+    );
+    let files = poller.projects();
+    assert_eq!(
+        files.read("widgets", ".jidoka/roles.json").as_deref(),
+        Some("{}")
+    );
+    assert_eq!(files.read("widgets", "other.json"), None, "no such file");
+    assert_eq!(
+        files.read("gadgets", ".jidoka/roles.json"),
+        None,
+        "no such Project"
+    );
+    stub.model().reject = true;
+    assert_eq!(
+        files.read("widgets", ".jidoka/roles.json"),
+        None,
+        "a Forge that refuses is no file, and is logged"
     );
 }

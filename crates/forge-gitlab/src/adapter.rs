@@ -130,4 +130,19 @@ impl Forge for Gitlab {
             )
             .map(drop)
     }
+
+    fn read_file(&self, repo: &Repo, file: &str) -> Result<Option<String>, Error> {
+        let what = format!("{}/{}: {file}", repo.owner, repo.name);
+        // GitLab names a file by its whole path as one segment, and a branch by a ref: HEAD is the default branch.
+        let encoded = jidoka_forge::path_segments(file).replace('/', "%2F");
+        match self.client.call(
+            "GET",
+            &format!("{}/repository/files/{encoded}?ref=HEAD", project(repo)),
+            None,
+        ) {
+            Ok(answer) => jidoka_forge::file_of(&answer, &what),
+            Err(Error::NotFound(_)) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
 }

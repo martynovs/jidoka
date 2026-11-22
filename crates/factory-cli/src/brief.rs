@@ -2,11 +2,12 @@
 //! it from what the Factory holds of the issue and its Course. The fixed sections are the Factory's (the issue, where the work stands, how
 //! to report it done); the section on what the Role does is the default for the Role, until a Project configures it.
 
-use jidoka_domain::agent::{AgentKind, default_kind};
+use jidoka_domain::agent::AgentKind;
 use jidoka_domain::pipeline::State;
 use jidoka_factory_store::{Error, Store, WorkerId};
 
 use crate::drive::{from_json, pipeline_named};
+use crate::layers::{Files, resolve};
 use crate::poll::TRIAGE;
 
 /// What an Outpost needs to start the Agent of a Worker.
@@ -16,26 +17,6 @@ pub struct Brief {
     pub kind: AgentKind,
     /// The Brief as text.
     pub text: String,
-}
-
-/// What a Role does, as a Brief says it until a Project configures its own.
-fn role_section(role: &str) -> &'static str {
-    match role {
-        TRIAGE => "Read the issue and decide how the work goes: name the Pipeline it goes through.",
-        "planner" => {
-            "Plan the work: read the issue and the code it touches, and write a plan that a developer can follow."
-        }
-        "developer" => {
-            "Do the work in your Worktree, following the plan: change the code, add or update tests, commit and push."
-        }
-        "reviewer" => {
-            "Review the work: read the change against the plan and the issue, run what checks it, and approve it or ask for changes."
-        }
-        "merger" => {
-            "Merge the approved change into the Project's main branch, and say when it is merged."
-        }
-        _ => "Do the work of your Role on this issue.",
-    }
 }
 
 /// What reporting done means for a Worker: the outcomes it may name.
@@ -50,14 +31,19 @@ fn outcomes_section(outcomes: &[String]) -> String {
     )
 }
 
-/// The Brief of a Worker; `None` when the Factory has no such Worker.
+/// The Brief of a Worker, with the Role configured by the layers; `None` when the Factory has no such Worker.
 ///
 /// # Errors
 /// [`Error`] when the store fails.
-pub fn build<S: Store>(store: &S, worker: &WorkerId) -> Result<Option<Brief>, Error> {
+pub fn build<S: Store>(
+    store: &S,
+    files: &dyn Files,
+    worker: &WorkerId,
+) -> Result<Option<Brief>, Error> {
     let Some((key, _)) = store.worker_standing(worker)? else {
         return Ok(None);
     };
+    let resolved = resolve(store, files, &key.issue, &key.role)?;
     let issue = store.issue(&key.issue)?.map_or_else(
         || key.issue.clone(),
         |issue| format!("{} (#{} of {})", issue.title, issue.number, issue.project),
@@ -65,7 +51,7 @@ pub fn build<S: Store>(store: &S, worker: &WorkerId) -> Result<Option<Brief>, Er
     let mut sections = vec![format!(
         "# Your Role: {role}\n\nYou are the {role} Worker on the issue {issue}.\n\n## What to do\n\n{what}\n",
         role = key.role,
-        what = role_section(&key.role),
+        what = resolved.section,
     )];
     let outcomes = if key.role == TRIAGE {
         vec!["dev".to_owned()]
@@ -76,7 +62,7 @@ pub fn build<S: Store>(store: &S, worker: &WorkerId) -> Result<Option<Brief>, Er
         sections.push(format!("## Reporting\n\n{}\n", outcomes_section(&outcomes)));
     }
     Ok(Some(Brief {
-        kind: default_kind(&key.role),
+        kind: resolved.kind,
         text: sections.join("\n"),
     }))
 }

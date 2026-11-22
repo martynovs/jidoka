@@ -258,6 +258,22 @@ impl Store for Unwell {
     ) -> Result<Option<jidoka_factory_store::Issue>, jidoka_factory_store::Error> {
         Err(sick())
     }
+
+    fn set_role_setting(
+        &self,
+        _: &str,
+        _: &str,
+        _: &jidoka_factory_store::RoleSetting,
+    ) -> Result<(), jidoka_factory_store::Error> {
+        Err(sick())
+    }
+    fn role_setting(
+        &self,
+        _: &str,
+        _: &str,
+    ) -> Result<Option<jidoka_factory_store::RoleSetting>, jidoka_factory_store::Error> {
+        Err(sick())
+    }
 }
 
 #[tokio::test]

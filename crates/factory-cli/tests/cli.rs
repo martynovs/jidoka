@@ -255,3 +255,134 @@ async fn a_second_outpost_is_refused_because_every_command_goes_to_one() {
     );
     drop(std::fs::remove_dir_all(dir));
 }
+
+#[tokio::test]
+async fn what_a_layer_says_of_a_role_is_set_and_cleared_from_the_command_line() {
+    use jidoka_factory_store::{GLOBAL, RoleSetting, project_scope};
+
+    let dir = dir("roles");
+    let db = dir.join("factory.db").display().to_string();
+    let section_file = dir.join("section.md");
+    std::fs::write(&section_file, "From a file.\n").unwrap();
+    let read = |scope: &str| {
+        Sqlite::open(&dir.join("factory.db"))
+            .unwrap()
+            .role_setting(scope, "developer")
+            .unwrap()
+    };
+
+    let (done, said) = factory(&[
+        "set-role",
+        "--db",
+        &db,
+        "--role",
+        "developer",
+        "--section",
+        "Global words.",
+        "--kind",
+        "codex",
+    ])
+    .await;
+    done.unwrap();
+    assert_eq!(said.trim(), "developer set in global");
+    assert_eq!(
+        read(GLOBAL),
+        Some(RoleSetting {
+            section: Some("Global words.".to_owned()),
+            kind: Some("codex".to_owned())
+        })
+    );
+    let file = section_file.display().to_string();
+    let (done, said) = factory(&[
+        "set-role",
+        "--db",
+        &db,
+        "--role",
+        "developer",
+        "--project",
+        "widgets",
+        "--section-file",
+        &file,
+    ])
+    .await;
+    done.unwrap();
+    assert_eq!(said.trim(), "developer set in project/widgets");
+    assert_eq!(
+        read(&project_scope("widgets")).unwrap().section.as_deref(),
+        Some("From a file.\n")
+    );
+    let (done, said) = factory(&[
+        "clear-role",
+        "--db",
+        &db,
+        "--role",
+        "developer",
+        "--project",
+        "widgets",
+    ])
+    .await;
+    done.unwrap();
+    assert_eq!(said.trim(), "developer cleared in project/widgets");
+    assert_eq!(read(&project_scope("widgets")), None);
+    assert!(read(GLOBAL).is_some(), "the other layer is as it was");
+}
+
+#[tokio::test]
+async fn what_cannot_be_set_for_a_role_is_refused_and_nothing_is_written() {
+    let dir = dir("roles-refused");
+    let db = dir.join("factory.db").display().to_string();
+    let file = dir.join("section.md").display().to_string();
+    std::fs::write(&file, "x").unwrap();
+    for arguments in [
+        vec!["set-role", "--db", &db, "--role", "developer"],
+        vec![
+            "set-role",
+            "--db",
+            &db,
+            "--role",
+            "developer",
+            "--section",
+            " ",
+        ],
+        vec![
+            "set-role",
+            "--db",
+            &db,
+            "--role",
+            "developer",
+            "--kind",
+            "gemini",
+        ],
+        vec![
+            "set-role",
+            "--db",
+            &db,
+            "--role",
+            "developer",
+            "--section",
+            "a",
+            "--section-file",
+            &file,
+        ],
+        vec![
+            "set-role",
+            "--db",
+            &db,
+            "--role",
+            "developer",
+            "--section-file",
+            "/nonexistent/s.md",
+        ],
+    ] {
+        assert!(factory(&arguments).await.0.is_err(), "{arguments:?}");
+    }
+    assert!(
+        !dir.join("factory.db").exists()
+            || Sqlite::open(&dir.join("factory.db"))
+                .unwrap()
+                .role_setting("global", "developer")
+                .unwrap()
+                .is_none()
+    );
+    drop(std::fs::remove_dir_all(dir));
+}

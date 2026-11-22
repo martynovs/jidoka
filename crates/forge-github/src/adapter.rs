@@ -132,4 +132,21 @@ impl Forge for Github {
             )
             .map(drop)
     }
+
+    fn read_file(&self, repo: &Repo, file: &str) -> Result<Option<String>, Error> {
+        let what = format!("{}/{}: {file}", repo.owner, repo.name);
+        match self.client.call(
+            "GET",
+            &format!(
+                "{}/contents/{}",
+                path(repo),
+                jidoka_forge::path_segments(file)
+            ),
+            None,
+        ) {
+            Ok(answer) => jidoka_forge::file_of(&answer, &what),
+            Err(Error::NotFound(_)) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
 }

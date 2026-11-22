@@ -75,6 +75,24 @@ pub struct Advance {
     pub next: Option<(String, WorkerId)>,
 }
 
+/// What a layer of the configuration says of a Role: the text of its Brief section and the kind of its Agent, each absent unless set.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RoleSetting {
+    /// The section of the Brief that says what the Role does.
+    pub section: Option<String>,
+    /// The name of the kind of Agent the Role's Workers are.
+    pub kind: Option<String>,
+}
+
+/// The layer that holds the defaults for every Project.
+pub const GLOBAL: &str = "global";
+
+/// The layer of a Project's own settings in the database, which win over what its repository says.
+#[must_use]
+pub fn project_scope(project: &str) -> String {
+    format!("project/{project}")
+}
+
 /// Why a call failed.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -175,6 +193,19 @@ pub trait Store: Send + Sync {
     /// # Errors
     /// [`Error::Storage`] when the database fails.
     fn driven(&self, outpost: &str) -> Result<u64, Error>;
+
+    /// What a layer of the configuration says of a Role, replacing what it said; a setting with nothing set removes the layer's say.
+    ///
+    /// # Errors
+    /// [`Error::Storage`] when the database fails.
+    fn set_role_setting(&self, scope: &str, role: &str, setting: &RoleSetting)
+    -> Result<(), Error>;
+
+    /// What a layer of the configuration says of a Role; `None` when it says nothing.
+    ///
+    /// # Errors
+    /// [`Error::Storage`] when the database fails.
+    fn role_setting(&self, scope: &str, role: &str) -> Result<Option<RoleSetting>, Error>;
 
     /// The issue the Factory has recorded under its own id (`project#number`); `None` when it has none.
     ///
@@ -277,6 +308,19 @@ impl Store for Dynamic {
 
     fn driven(&self, outpost: &str) -> Result<u64, Error> {
         self.0.driven(outpost)
+    }
+
+    fn set_role_setting(
+        &self,
+        scope: &str,
+        role: &str,
+        setting: &RoleSetting,
+    ) -> Result<(), Error> {
+        self.0.set_role_setting(scope, role, setting)
+    }
+
+    fn role_setting(&self, scope: &str, role: &str) -> Result<Option<RoleSetting>, Error> {
+        self.0.role_setting(scope, role)
     }
 
     fn issue(&self, id: &str) -> Result<Option<Issue>, Error> {

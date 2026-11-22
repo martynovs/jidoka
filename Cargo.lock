@@ -1885,6 +1885,7 @@ dependencies = [
 name = "jidoka-forge"
 version = "0.0.0"
 dependencies = [
+ "base64 0.22.1",
  "serde_json",
  "thiserror 2.0.21",
  "ureq",
@@ -1894,6 +1895,7 @@ dependencies = [
 name = "jidoka-forge-conformance"
 version = "0.0.0"
 dependencies = [
+ "base64 0.22.1",
  "jidoka-forge",
  "serde_json",
  "tiny_http",

@@ -7,7 +7,7 @@
 )]
 
 use jidoka_forge::{Error, Forge, Repo};
-use jidoka_forge_conformance::{Model, ModelIssue, Reply, Request, Stub, conformance};
+use jidoka_forge_conformance::{Model, ModelIssue, Reply, Request, Stub, conformance, file_reply};
 use jidoka_forge_gitlab::Gitlab;
 use serde_json::{Value, json};
 
@@ -38,6 +38,10 @@ fn api(model: &mut Model, request: &Request) -> Reply {
         };
     }
     let (path, query) = request.path.split_once('?').unwrap_or((&request.path, ""));
+    if let Some(file) = path.strip_prefix("/api/v4/projects/acme%2Fwidgets/repository/files/") {
+        assert_eq!(query, "ref=HEAD");
+        return file_reply(model, file);
+    }
     let Some(rest) = path.strip_prefix(PROJECT) else {
         return missing();
     };

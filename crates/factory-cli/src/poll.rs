@@ -14,6 +14,7 @@ use jidoka_forge_gitlab::Gitlab;
 use serde::Deserialize;
 
 use crate::clock;
+use crate::layers::Files;
 
 /// The Role whose Job chooses the Pipeline of an issue the Factory has no record of.
 pub const TRIAGE: &str = "triage";
@@ -120,20 +121,23 @@ pub struct Trouble {
 /// The Factory's tracking of its Projects' Forges.
 pub struct Poller<S> {
     store: Arc<S>,
-    projects: Vec<Project>,
+    projects: Arc<Projects>,
 }
 
 impl<S: Store> Poller<S> {
     /// A poller of `projects`, registering what it finds in `store`.
     #[must_use]
     pub fn new(store: Arc<S>, projects: Vec<Project>) -> Self {
-        Self { store, projects }
+        Self {
+            store,
+            projects: Arc::new(Projects(projects)),
+        }
     }
 
     /// Read each Project's open issues and register those the Factory has no record of. Blocking: the ports are.
     pub fn poll(&self) -> (Vec<Registered>, Vec<Trouble>) {
         let (mut registered, mut troubles) = (Vec::new(), Vec::new());
-        for project in &self.projects {
+        for project in &self.projects.0 {
             let issues = match project.forge.open_issues(&project.repo) {
                 Ok(issues) => issues,
                 Err(error) => {
@@ -178,5 +182,29 @@ impl std::fmt::Debug for Project {
             .field("id", &self.id)
             .field("repo", &format!("{}/{}", self.repo.owner, self.repo.name))
             .finish_non_exhaustive()
+    }
+}
+
+/// The Projects the Factory tracks, shared by what polls their Forges and what reads their repositories.
+pub struct Projects(Vec<Project>);
+
+impl Files for Projects {
+    fn read(&self, project: &str, path: &str) -> Option<String> {
+        let found = self.0.iter().find(|candidate| candidate.id == project)?;
+        match found.forge.read_file(&found.repo, path) {
+            Ok(text) => text,
+            Err(error) => {
+                tracing::warn!(project, path, %error, "a file of the repository could not be read");
+                None
+            }
+        }
+    }
+}
+
+impl<S> Poller<S> {
+    /// The Projects it polls, to read their repositories with.
+    #[must_use]
+    pub fn projects(&self) -> Arc<Projects> {
+        Arc::clone(&self.projects)
     }
 }

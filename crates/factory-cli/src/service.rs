@@ -1,6 +1,7 @@
 //! The Factory's side of the link: the contract's operations, answered from the store and for one registered Outpost.
 
 use std::collections::BTreeSet;
+use std::future::Future;
 use std::sync::Arc;
 
 use jidoka_domain::agent::AgentKind;
@@ -14,6 +15,7 @@ use jidoka_protocol::irpc::jidoka_link::{Protocol, handler};
 use jidoka_protocol::types as wire;
 use jidoka_transport::{Endpoint, EndpointId};
 
+use crate::layers::{Files, NoFiles};
 use crate::{brief, clock};
 
 const DEFAULT_PAGE: u32 = 100;
@@ -23,13 +25,25 @@ const MAX_PAGE: u32 = 1000;
 pub struct Service<S> {
     store: Arc<S>,
     outpost: String,
+    files: Arc<dyn Files>,
 }
 
 impl<S: Store + 'static> Service<S> {
     /// The service for the Outpost with endpoint id `outpost`.
     #[must_use]
     pub fn new(store: Arc<S>, outpost: String) -> Self {
-        Self { store, outpost }
+        Self {
+            store,
+            outpost,
+            files: Arc::new(NoFiles),
+        }
+    }
+
+    /// The service, with the repositories of the Projects it can read the configuration of a Role from.
+    #[must_use]
+    pub fn with_files(mut self, files: Arc<dyn Files>) -> Self {
+        self.files = files;
+        self
     }
 
     /// Run a store call off the async threads: the port is blocking.
@@ -191,8 +205,9 @@ impl<S: Store + 'static> Api for Service<S> {
         request: read_brief::Request,
     ) -> Result<read_brief::Answer, read_brief::Error> {
         let worker = WorkerId(request.id);
+        let files = Arc::clone(&self.files);
         let built = self
-            .call(move |store| brief::build(store, &worker))
+            .call(move |store| brief::build(store, &*files, &worker))
             .await
             .map_err(|message| internal(&message))?;
         built
@@ -264,15 +279,27 @@ impl<S: Store + 'static> Api for Service<S> {
 }
 
 /// Serve the link on `endpoint` to the registered Outposts, each with its own service over the one store.
-pub async fn serve<S: Store + 'static>(
+pub fn serve<S: Store + 'static>(
     endpoint: Endpoint,
     store: Arc<S>,
     registered: BTreeSet<EndpointId>,
+) -> impl Future<Output = ()> {
+    serve_with(endpoint, store, registered, Arc::new(NoFiles))
+}
+
+/// [`serve`], with the repositories of the Projects, for the configuration of a Role that a Project keeps in its own.
+pub async fn serve_with<S: Store + 'static>(
+    endpoint: Endpoint,
+    store: Arc<S>,
+    registered: BTreeSet<EndpointId>,
+    files: Arc<dyn Files>,
 ) {
     jidoka_transport::serve::<Protocol>(endpoint, move |peer| {
-        registered
-            .contains(&peer)
-            .then(|| handler(Arc::new(Service::new(Arc::clone(&store), peer.to_string()))))
+        registered.contains(&peer).then(|| {
+            handler(Arc::new(
+                Service::new(Arc::clone(&store), peer.to_string()).with_files(Arc::clone(&files)),
+            ))
+        })
     })
     .await;
 }

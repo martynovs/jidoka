@@ -30,6 +30,8 @@ pub struct Model {
     pub next: u64,
     /// The labels the repository has, for a Forge that does not create a label by being given its name.
     pub known_labels: std::collections::BTreeSet<String>,
+    /// The files of the repository by path.
+    pub files: BTreeMap<String, String>,
     /// Whether the token is refused.
     pub reject: bool,
 }
@@ -160,6 +162,7 @@ pub fn conformance(stub: &Stub, forge: &dyn Forge) {
     let repo = repo();
     reads_the_open_issues_and_not_the_merge_requests(stub, forge, &repo);
     creates_comments_labels_and_closes(stub, forge, &repo);
+    reads_a_file_and_not_a_file_that_is_not_there(stub, forge, &repo);
     reports_what_went_wrong(stub, forge, &repo);
 }
 
@@ -258,4 +261,87 @@ fn reports_what_went_wrong(stub: &Stub, forge: &dyn Forge, repo: &Repo) {
         Err(Error::Denied(_))
     ));
     stub.model().reject = false;
+}
+
+/// What a Forge answers to a request for a file: its text as base64 in lines of 60, with the encoding named, as all three of them do.
+///
+/// # Panics
+/// Never: base64 is ASCII.
+#[must_use]
+pub fn content_answer(text: &str) -> serde_json::Value {
+    use base64::Engine as _;
+    let packed = base64::engine::general_purpose::STANDARD.encode(text);
+    let lines: Vec<&str> = packed
+        .as_bytes()
+        .chunks(60)
+        .map(|chunk| std::str::from_utf8(chunk).unwrap())
+        .collect();
+    serde_json::json!({"type": "file", "encoding": "base64", "content": lines.join("\n")})
+}
+
+fn reads_a_file_and_not_a_file_that_is_not_there(stub: &Stub, forge: &dyn Forge, repo: &Repo) {
+    assert_eq!(forge.read_file(repo, ".jidoka/roles.json").unwrap(), None);
+    let long = format!(
+        "{{\"developer\": {{\"section\": \"{}\"}}}}\n",
+        "ü ".repeat(80)
+    );
+    stub.model()
+        .files
+        .insert(".jidoka/roles.json".to_owned(), long.clone());
+    stub.model()
+        .files
+        .insert("dir with space/file name.md".to_owned(), "x".to_owned());
+    assert_eq!(
+        forge.read_file(repo, ".jidoka/roles.json").unwrap(),
+        Some(long),
+        "a long text with more than one line of base64, and not only ASCII"
+    );
+    assert_eq!(
+        forge
+            .read_file(repo, "dir with space/file name.md")
+            .unwrap(),
+        Some("x".to_owned()),
+        "a path with a space"
+    );
+    assert_eq!(forge.read_file(repo, "other.json").unwrap(), None);
+    stub.model().files.clear();
+}
+
+/// A path as a stand-in Forge receives it, percent-decoded.
+///
+/// # Panics
+/// When what is decoded is not UTF-8, which a stand-in is never sent.
+#[must_use]
+pub fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut decoded = Vec::new();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%'
+            && let Some(hex) = text.get(index + 1..index + 3)
+            && let Ok(byte) = u8::from_str_radix(hex, 16)
+        {
+            decoded.push(byte);
+            index += 3;
+        } else {
+            decoded.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8(decoded).unwrap()
+}
+
+/// What a stand-in Forge answers to a request for the file at `path`: its content, or not found.
+#[must_use]
+pub fn file_reply(model: &Model, path: &str) -> Reply {
+    model.files.get(&percent_decode(path)).map_or_else(
+        || Reply {
+            status: 404,
+            body: serde_json::json!({"message": "not found"}),
+        },
+        |text| Reply {
+            status: 200,
+            body: content_answer(text),
+        },
+    )
 }

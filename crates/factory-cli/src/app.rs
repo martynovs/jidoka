@@ -12,7 +12,8 @@ use jidoka_factory_store::{Dynamic, Key, Store, WorkerId};
 use jidoka_transport::{ALPN, Config, EndpointId, bind, load_or_create_key};
 
 use crate::drive::Driver;
-use crate::{clock, engine, poll, service, ui};
+use crate::layers::{Files, NoFiles};
+use crate::{clock, engine, poll, roles, service, ui};
 
 /// The Factory.
 #[derive(Debug, Parser)]
@@ -88,6 +89,10 @@ pub enum Command {
     Serve(Serve),
     /// Make a Worker the first current Worker of an issue and Role and record its start.
     Place(Target),
+    /// Say what the global default or a Project's override is for a Role: the section of its Brief and the kind of its Agent.
+    SetRole(roles::SetRole),
+    /// Make the global default or a Project's override say nothing of a Role.
+    ClearRole(roles::RoleTarget),
     /// Make a Worker the current Worker of an issue and Role, replacing the one before it.
     Supersede(Target),
 }
@@ -112,6 +117,8 @@ pub async fn run_to(
     match cli.command {
         Command::Id { key_file } => writeln!(out, "{}", load_or_create_key(&key_file)?.public())?,
         Command::Serve(args) => serve(args, out, shutdown).await?,
+        Command::SetRole(args) => roles::set(args, out).await?,
+        Command::ClearRole(target) => roles::clear(target, out).await?,
         Command::Place(target) => {
             let command = decide(&target, |store, key, worker, at| {
                 store.place(key, worker, at)
@@ -166,6 +173,8 @@ async fn serve(
         }
         None => None,
     };
+    // The repositories of the Projects, which the configuration of a Role may be read from.
+    let files = files_of(poller.as_ref());
     let seconds = args.poll_secs.max(1);
     let polling = async {
         match poller {
@@ -190,10 +199,10 @@ async fn serve(
         }
     };
     tokio::select! {
-        () = service::serve(endpoint.clone(), Arc::clone(&store), registered.clone()) => {}
+        () = service::serve_with(endpoint.clone(), Arc::clone(&store), registered.clone(), Arc::clone(&files)) => {}
         () = http_serving => {}
         () = polling => {}
-        () = driving(Arc::clone(&store), &registered) => {}
+        () = driving(Arc::clone(&store), &registered, files) => {}
         () = shutdown => {}
     }
     endpoint.close().await;
@@ -278,11 +287,10 @@ fn say_where(out: &mut (dyn Write + Send), endpoint: &jidoka_transport::Endpoint
 }
 
 /// Move the Courses of the issues that the Agents of the registered Outposts work on, as their Events come in.
-async fn driving(store: Arc<Dynamic>, registered: &BTreeSet<EndpointId>) {
-    let driver = Arc::new(Driver::new(
-        store,
-        registered.iter().map(ToString::to_string).collect(),
-    ));
+async fn driving(store: Arc<Dynamic>, registered: &BTreeSet<EndpointId>, files: Arc<dyn Files>) {
+    let driver = Arc::new(
+        Driver::new(store, registered.iter().map(ToString::to_string).collect()).with_files(files),
+    );
     let mut ticks = tokio::time::interval(std::time::Duration::from_secs(1));
     loop {
         ticks.tick().await;
@@ -304,4 +312,12 @@ pub async fn drive_once(driver: &Arc<Driver<Dynamic>>) {
         }
         Err(error) => tracing::warn!(%error, "a pass of the driver did not finish"),
     }
+}
+
+/// The repositories of the Projects the poller tracks, none when there is no poller.
+fn files_of(poller: Option<&Arc<poll::Poller<Dynamic>>>) -> Arc<dyn Files> {
+    poller.map_or_else(
+        || Arc::new(NoFiles) as Arc<dyn Files>,
+        |poller| poller.projects() as Arc<dyn Files>,
+    )
 }

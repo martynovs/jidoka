@@ -3,7 +3,9 @@ use std::sync::{Mutex, MutexGuard};
 
 use jidoka_domain::command::{CommandId, Factory, Record, Refusal, Status, WorkerId};
 use jidoka_domain::cursor::{Batch, Held};
-use jidoka_factory_store::{Advance, Answer, CourseRow, Error, Event, Issue, Key, Store, Stored};
+use jidoka_factory_store::{
+    Advance, Answer, CourseRow, Error, Event, Issue, Key, RoleSetting, Store, Stored,
+};
 use postgres::{Client, NoTls, Transaction};
 
 const TABLES: &str = "
@@ -26,6 +28,10 @@ CREATE TABLE IF NOT EXISTS events (
 );
 CREATE TABLE IF NOT EXISTS courses (
     issue TEXT PRIMARY KEY, pipeline TEXT NOT NULL, state TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS role_settings (
+    scope TEXT NOT NULL, role TEXT NOT NULL, section TEXT, kind TEXT,
+    PRIMARY KEY (scope, role)
 );
 CREATE TABLE IF NOT EXISTS kinds (
     outpost TEXT PRIMARY KEY, names TEXT NOT NULL
@@ -519,6 +525,46 @@ impl Store for Postgres {
             project: project.to_owned(),
             number,
             title: row.get(0),
+        }))
+    }
+
+    fn set_role_setting(
+        &self,
+        scope: &str,
+        role: &str,
+        setting: &RoleSetting,
+    ) -> Result<(), Error> {
+        let mut client = self.lock()?;
+        if setting == &RoleSetting::default() {
+            client
+                .execute(
+                    "DELETE FROM role_settings WHERE scope = $1 AND role = $2",
+                    &[&scope, &role],
+                )
+                .map_err(storage)?;
+        } else {
+            client
+                .execute(
+                    "INSERT INTO role_settings (scope, role, section, kind) VALUES ($1, $2, $3, $4)
+                     ON CONFLICT (scope, role) DO UPDATE SET section = excluded.section, kind = excluded.kind",
+                    &[&scope, &role, &setting.section, &setting.kind],
+                )
+                .map_err(storage)?;
+        }
+        Ok(())
+    }
+
+    fn role_setting(&self, scope: &str, role: &str) -> Result<Option<RoleSetting>, Error> {
+        let mut client = self.lock()?;
+        let row = client
+            .query_opt(
+                "SELECT section, kind FROM role_settings WHERE scope = $1 AND role = $2",
+                &[&scope, &role],
+            )
+            .map_err(storage)?;
+        Ok(row.map(|row| RoleSetting {
+            section: row.get(0),
+            kind: row.get(1),
         }))
     }
 

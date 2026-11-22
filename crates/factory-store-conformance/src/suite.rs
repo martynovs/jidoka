@@ -1,5 +1,5 @@
 use jidoka_factory_store::{
-    Advance, CommandId, CourseRow, Error, Event, Issue, Key, Refusal, Store, WorkerId,
+    Advance, CommandId, CourseRow, Error, Event, Issue, Key, Refusal, RoleSetting, Store, WorkerId,
 };
 
 fn key(issue: &str) -> Key {
@@ -49,6 +49,7 @@ pub fn conformance<S: Store>(make: impl Fn() -> S) {
     what_was_written_is_what_is_read_back(&make());
     roles_of_one_issue_are_kept_apart(&make());
     what_an_outpost_can_run_is_what_it_last_said(&make());
+    a_layer_says_of_a_role_what_it_was_last_told(&make());
     an_issue_is_found_by_the_id_the_factory_gave_it(&make());
     a_course_is_advanced_with_its_next_worker_and_the_place_looked_at(&make());
     reads_by_cursor_come_in_order_a_page_at_a_time(&make());
@@ -562,4 +563,56 @@ fn an_issue_is_found_by_the_id_the_factory_gave_it(store: &impl Store) {
     assert_eq!(store.issue("p#4").unwrap(), None);
     assert_eq!(store.issue("not an id").unwrap(), None);
     assert_eq!(store.issue("p#x").unwrap(), None);
+}
+
+fn a_layer_says_of_a_role_what_it_was_last_told(store: &impl Store) {
+    assert_eq!(store.role_setting("global", "developer").unwrap(), None);
+    let told = RoleSetting {
+        section: Some("Build it.".to_owned()),
+        kind: None,
+    };
+    store
+        .set_role_setting("global", "developer", &told)
+        .unwrap();
+    assert_eq!(
+        store.role_setting("global", "developer").unwrap(),
+        Some(told)
+    );
+    let both = RoleSetting {
+        section: None,
+        kind: Some("codex".to_owned()),
+    };
+    store
+        .set_role_setting("global", "developer", &both)
+        .unwrap();
+    assert_eq!(
+        store.role_setting("global", "developer").unwrap(),
+        Some(both.clone()),
+        "what it is told now replaces what it was told"
+    );
+    assert_eq!(
+        store.role_setting("project/p", "developer").unwrap(),
+        None,
+        "each layer has its own"
+    );
+    assert_eq!(
+        store.role_setting("global", "reviewer").unwrap(),
+        None,
+        "and each Role"
+    );
+    store
+        .set_role_setting("project/p", "developer", &both)
+        .unwrap();
+    store
+        .set_role_setting("global", "developer", &RoleSetting::default())
+        .unwrap();
+    assert_eq!(
+        store.role_setting("global", "developer").unwrap(),
+        None,
+        "a layer told nothing says nothing"
+    );
+    assert_eq!(
+        store.role_setting("project/p", "developer").unwrap(),
+        Some(both)
+    );
 }

@@ -7,7 +7,7 @@
 )]
 
 use jidoka_forge::{Error, Forge, Repo};
-use jidoka_forge_conformance::{Model, ModelIssue, Reply, Request, Stub, conformance};
+use jidoka_forge_conformance::{Model, ModelIssue, Reply, Request, Stub, conformance, file_reply};
 use jidoka_forge_forgejo::Forgejo;
 use serde_json::{Value, json};
 
@@ -48,6 +48,9 @@ fn api(model: &mut Model, request: &Request) -> Reply {
         };
     }
     let (path, query) = request.path.split_once('?').unwrap_or((&request.path, ""));
+    if let Some(file) = path.strip_prefix("/api/v1/repos/acme/widgets/contents/") {
+        return file_reply(model, file);
+    }
     if path == "/api/v1/repos/acme/widgets/labels" {
         return labels(model, request, query);
     }

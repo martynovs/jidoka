@@ -1,0 +1,115 @@
+//! The layers of the configuration of a Role ([work](../../../docs/work.md#configuration-and-briefs)): what its Brief says it does and which
+//! kind of Agent its Workers are. From the lowest layer to the highest: the default in the code, the Factory's global default in the
+//! database, the Project's own file in its repository (`.jidoka/roles.json`) and the Project's override in the database. Each setting is
+//! the highest layer's that says anything: a layer need not say all of them.
+
+use jidoka_domain::agent::{AgentKind, default_kind};
+use jidoka_factory_store::{Error, GLOBAL, RoleSetting, Store, project_scope};
+use serde_json::Value;
+
+use crate::poll::TRIAGE;
+
+/// The files of a Project's repository, as the Factory can read them.
+pub trait Files: Send + Sync {
+    /// The text of the file at `path` of the Project's repository; `None` when there is none, or it cannot be read.
+    fn read(&self, project: &str, path: &str) -> Option<String>;
+}
+
+/// No repository can be read: the Factory knows none.
+pub struct NoFiles;
+
+impl Files for NoFiles {
+    fn read(&self, _: &str, _: &str) -> Option<String> {
+        None
+    }
+}
+
+/// Where a Project's repository says how its Roles are configured: an object by Role, each with an optional `section` and `kind`.
+pub const ROLES_FILE: &str = ".jidoka/roles.json";
+
+/// What a Role is, once the layers are laid over each other.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Resolved {
+    /// The section of the Brief that says what the Role does.
+    pub section: String,
+    /// The kind of Agent its Workers are.
+    pub kind: AgentKind,
+}
+
+/// The Project an issue is of, by the Factory's id of the issue (`project#number`).
+#[must_use]
+pub fn project_of(issue: &str) -> Option<&str> {
+    issue.rsplit_once('#').map(|(project, _)| project)
+}
+
+/// What the default in the code says of a Role.
+fn built_in(role: &str) -> &'static str {
+    match role {
+        TRIAGE => "Read the issue and decide how the work goes: name the Pipeline it goes through.",
+        "planner" => {
+            "Plan the work: read the issue and the code it touches, and write a plan that a developer can follow."
+        }
+        "developer" => {
+            "Do the work in your Worktree, following the plan: change the code, add or update tests, commit and push."
+        }
+        "reviewer" => {
+            "Review the work: read the change against the plan and the issue, run what checks it, and approve it or ask for changes."
+        }
+        "merger" => {
+            "Merge the approved change into the Project's main branch, and say when it is merged."
+        }
+        _ => "Do the work of your Role on this issue.",
+    }
+}
+
+/// What a Project's repository says of a Role: nothing when there is no file, or it is not what it should be.
+fn from_file(text: &str, role: &str) -> RoleSetting {
+    let Ok(Value::Object(roles)) = serde_json::from_str::<Value>(text) else {
+        return RoleSetting::default();
+    };
+    let said = |name: &str| {
+        roles
+            .get(role)
+            .and_then(|setting| setting.get(name))
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    };
+    RoleSetting {
+        section: said("section"),
+        kind: said("kind"),
+    }
+}
+
+/// The configuration of a Role on an issue: each setting from the highest layer that says it.
+///
+/// # Errors
+/// [`Error`] when the store fails.
+pub fn resolve<S: Store>(
+    store: &S,
+    files: &dyn Files,
+    issue: &str,
+    role: &str,
+) -> Result<Resolved, Error> {
+    let project = project_of(issue);
+    let mut layers = Vec::new();
+    if let Some(project) = project {
+        layers.extend(store.role_setting(&project_scope(project), role)?);
+        layers.push(
+            files
+                .read(project, ROLES_FILE)
+                .map_or_else(RoleSetting::default, |text| from_file(&text, role)),
+        );
+    }
+    layers.extend(store.role_setting(GLOBAL, role)?);
+    // A kind a layer names that the Factory does not know is no kind at all: the next layer down says.
+    let kind = layers
+        .iter()
+        .filter_map(|layer| layer.kind.as_deref())
+        .find_map(AgentKind::from_name)
+        .unwrap_or_else(|| default_kind(role));
+    let section = layers
+        .into_iter()
+        .find_map(|layer| layer.section.filter(|text| !text.trim().is_empty()))
+        .unwrap_or_else(|| built_in(role).to_owned());
+    Ok(Resolved { section, kind })
+}

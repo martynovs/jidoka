@@ -7,7 +7,7 @@
 
 use std::sync::Arc;
 
-use jidoka_domain::agent::default_kind;
+use crate::layers::{Files, NoFiles, resolve};
 use jidoka_domain::pipeline::{Course, Outcome, Pipeline, State, StepName};
 use jidoka_factory_store::{Advance, CourseRow, Event, Store, WorkerId};
 use serde_json::{Value, json};
@@ -38,13 +38,25 @@ pub struct Skipped {
 pub struct Driver<S> {
     store: Arc<S>,
     outposts: Vec<String>,
+    files: Arc<dyn Files>,
 }
 
 impl<S: Store> Driver<S> {
     /// A driver of the Courses that the Agents of `outposts` move.
     #[must_use]
     pub fn new(store: Arc<S>, outposts: Vec<String>) -> Self {
-        Self { store, outposts }
+        Self {
+            store,
+            outposts,
+            files: Arc::new(NoFiles),
+        }
+    }
+
+    /// The driver, reading the configuration of a Role that a Project keeps in its repository from `files`.
+    #[must_use]
+    pub fn with_files(mut self, files: Arc<dyn Files>) -> Self {
+        self.files = files;
+        self
     }
 
     /// Look at every Event of every Outpost that has not been looked at, and move what they move. Returns the Events that moved nothing,
@@ -99,8 +111,8 @@ impl<S: Store> Driver<S> {
         }
     }
 
-    /// A change that places the Worker of a Step only when the Outpost says it can run the kind of Agent of the Step's Role; until it does, the
-    /// Event waits, and every Event after it with it: an Outpost that runs nothing moves nothing.
+    /// A change that places the Worker of a Step only when the Outpost says it can run the kind of Agent of the Step's Role. An Outpost that has
+    /// said nothing is waited for, with the Events after the one that needs it; one that says what it runs, and not this kind, is not.
     fn runnable(
         &self,
         outpost: &str,
@@ -109,13 +121,23 @@ impl<S: Store> Driver<S> {
         let Some((role, _)) = change.as_ref().and_then(|change| change.next.as_ref()) else {
             return Ok(change);
         };
-        let kind = default_kind(role).name();
-        if self.store.kinds(outpost)?.iter().any(|said| said == kind) {
+        let issue = change.as_ref().map_or("", |change| change.issue.as_str());
+        let kind = resolve(&*self.store, &*self.files, issue, role)?
+            .kind
+            .name();
+        let said = self.store.kinds(outpost)?;
+        if said.iter().any(|said| said == kind) {
             return Ok(change);
         }
-        Err(Reaction::Wait(format!(
-            "the Outpost does not advertise {kind}, the kind of Agent of the {role} Role"
-        )))
+        let why =
+            format!("the Outpost does not advertise {kind}, the kind of Agent of the {role} Role");
+        // An Outpost that has said nothing is not up yet: the Event waits for it. One that says what it runs, and not this, is not going to
+        // run it: that is the configuration of a Role, and one Project's must not stop the Events of the others, so the Event is gone past.
+        Err(if said.is_empty() {
+            Reaction::Wait(why)
+        } else {
+            Reaction::nothing(why)
+        })
     }
 
     /// Write what an Event changed. The rules refusing it (a Worker id that belongs to another issue) is a reason to go past the Event, not

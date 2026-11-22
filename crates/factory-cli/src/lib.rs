@@ -5,6 +5,8 @@ pub mod brief;
 pub mod clock;
 pub mod drive;
 pub mod engine;
+pub mod layers;
 pub mod poll;
+pub mod roles;
 pub mod service;
 pub mod ui;

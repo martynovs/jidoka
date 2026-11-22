@@ -8,6 +8,7 @@
 use jidoka_domain::agent::AgentKind;
 use jidoka_factory_cli::brief::build;
 use jidoka_factory_cli::drive::{Driver, worker_for};
+use jidoka_factory_cli::layers::NoFiles;
 use jidoka_factory_store::{Event, Issue, Store, WorkerId};
 use jidoka_factory_store_sqlite::Sqlite;
 use std::sync::Arc;
@@ -32,12 +33,15 @@ fn store() -> Arc<Sqlite> {
 
 #[test]
 fn a_worker_the_factory_never_placed_has_no_brief() {
-    assert_eq!(build(&*store(), &WorkerId("nobody".into())).unwrap(), None);
+    assert_eq!(
+        build(&*store(), &NoFiles, &WorkerId("nobody".into())).unwrap(),
+        None
+    );
 }
 
 #[test]
 fn triage_is_told_the_issue_and_to_name_the_pipeline() {
-    let brief = build(&*store(), &WorkerId("triage-widgets-12".into()))
+    let brief = build(&*store(), &NoFiles, &WorkerId("triage-widgets-12".into()))
         .unwrap()
         .unwrap();
     assert_eq!(brief.kind, AgentKind::ClaudeCode);
@@ -80,14 +84,14 @@ fn a_worker_of_a_step_is_told_the_outcomes_of_that_step_only() {
     };
     done(1, "triage-widgets-12", "dev");
     let planner = worker_for("widgets#12", "planner", 0);
-    let brief = build(&*store, &planner).unwrap().unwrap();
+    let brief = build(&*store, &NoFiles, &planner).unwrap().unwrap();
     assert!(brief.text.contains("Your Role: planner"), "{}", brief.text);
     assert!(brief.text.contains("`planned`"), "{}", brief.text);
     assert!(!brief.text.contains("`approved`"));
 
     done(2, &planner.0, "planned");
     done(3, &worker_for("widgets#12", "developer", 1).0, "done");
-    let reviewer = build(&*store, &worker_for("widgets#12", "reviewer", 2))
+    let reviewer = build(&*store, &NoFiles, &worker_for("widgets#12", "reviewer", 2))
         .unwrap()
         .unwrap();
     assert!(
@@ -96,7 +100,7 @@ fn a_worker_of_a_step_is_told_the_outcomes_of_that_step_only() {
         reviewer.text
     );
     // The planner's Step is over: its Worker, still current, is told no outcome to report.
-    let old = build(&*store, &planner).unwrap().unwrap();
+    let old = build(&*store, &NoFiles, &planner).unwrap().unwrap();
     assert!(!old.text.contains("Reporting"), "{}", old.text);
 }
 
@@ -113,7 +117,7 @@ fn a_role_the_factory_has_no_words_for_is_told_to_do_its_role() {
             1,
         )
         .unwrap();
-    let brief = build(&*store, &WorkerId("ui-1".to_owned()))
+    let brief = build(&*store, &NoFiles, &WorkerId("ui-1".to_owned()))
         .unwrap()
         .unwrap();
     assert!(
@@ -138,7 +142,7 @@ fn a_role_the_factory_has_no_words_for_is_told_to_do_its_role() {
                 1,
             )
             .unwrap();
-        let brief = build(&*store, &WorkerId(id)).unwrap().unwrap();
+        let brief = build(&*store, &NoFiles, &WorkerId(id)).unwrap().unwrap();
         assert!(brief.text.contains(word), "{role}: {}", brief.text);
     }
 }
@@ -176,7 +180,7 @@ fn a_course_that_stands_nowhere_a_done_could_move_it_says_nothing_to_report() {
                 1,
             )
             .unwrap();
-        let brief = build(&*store, &WorkerId("planner-x".to_owned()))
+        let brief = build(&*store, &NoFiles, &WorkerId("planner-x".to_owned()))
             .unwrap()
             .unwrap();
         assert!(
@@ -185,4 +189,50 @@ fn a_course_that_stands_nowhere_a_done_could_move_it_says_nothing_to_report() {
             brief.text
         );
     }
+}
+
+#[test]
+fn the_brief_says_what_the_layers_say_of_the_role_and_the_worker_is_of_the_kind_they_name() {
+    use jidoka_factory_cli::layers::{Files, ROLES_FILE};
+    use jidoka_factory_store::{RoleSetting, project_scope};
+
+    struct Repo;
+    impl Files for Repo {
+        fn read(&self, project: &str, path: &str) -> Option<String> {
+            (project == "widgets" && path == ROLES_FILE).then(|| {
+                r#"{"triage": {"section": "The repository's words.", "kind": "codex"}}"#.to_owned()
+            })
+        }
+    }
+    let store = store();
+    let triage = WorkerId("triage-widgets-12".into());
+    let brief = build(&*store, &Repo, &triage).unwrap().unwrap();
+    assert_eq!(brief.kind, AgentKind::Codex);
+    assert!(
+        brief.text.contains("The repository's words."),
+        "{}",
+        brief.text
+    );
+    store
+        .set_role_setting(
+            &project_scope("widgets"),
+            "triage",
+            &RoleSetting {
+                section: Some("The override's words.".to_owned()),
+                kind: None,
+            },
+        )
+        .unwrap();
+    let brief = build(&*store, &Repo, &triage).unwrap().unwrap();
+    assert!(
+        brief.text.contains("The override's words."),
+        "{}",
+        brief.text
+    );
+    assert!(!brief.text.contains("The repository's words."));
+    assert_eq!(
+        brief.kind,
+        AgentKind::Codex,
+        "the kind is still the repository's"
+    );
 }

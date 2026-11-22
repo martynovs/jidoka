@@ -9,6 +9,7 @@ license.workspace = true
 layer = "tooling"
 
 [dependencies]
+base64 = "0.22"
 jidoka-forge = { path = "../forge" }
 serde_json = "1"
 tiny_http = "0.12"

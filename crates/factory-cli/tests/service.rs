@@ -424,6 +424,22 @@ impl Store for Broken {
     ) -> Result<Option<jidoka_factory_store::Issue>, jidoka_factory_store::Error> {
         Err(storage())
     }
+
+    fn set_role_setting(
+        &self,
+        _: &str,
+        _: &str,
+        _: &jidoka_factory_store::RoleSetting,
+    ) -> Result<(), jidoka_factory_store::Error> {
+        Err(storage())
+    }
+    fn role_setting(
+        &self,
+        _: &str,
+        _: &str,
+    ) -> Result<Option<jidoka_factory_store::RoleSetting>, jidoka_factory_store::Error> {
+        Err(storage())
+    }
 }
 
 fn is_server_error<T, R: std::fmt::Debug>(result: &Result<T, Error<R>>) -> bool {
@@ -582,6 +598,22 @@ impl Store for Huge {
         &self,
         _: &str,
     ) -> Result<Option<jidoka_factory_store::Issue>, jidoka_factory_store::Error> {
+        Ok(None)
+    }
+
+    fn set_role_setting(
+        &self,
+        _: &str,
+        _: &str,
+        _: &jidoka_factory_store::RoleSetting,
+    ) -> Result<(), jidoka_factory_store::Error> {
+        Ok(())
+    }
+    fn role_setting(
+        &self,
+        _: &str,
+        _: &str,
+    ) -> Result<Option<jidoka_factory_store::RoleSetting>, jidoka_factory_store::Error> {
         Ok(None)
     }
 }

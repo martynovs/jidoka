@@ -368,6 +368,22 @@ impl Store for Panicking {
     fn issue(&self, _: &str) -> Result<Option<Issue>, jidoka_factory_store::Error> {
         panic!("issue")
     }
+
+    fn set_role_setting(
+        &self,
+        _: &str,
+        _: &str,
+        _: &jidoka_factory_store::RoleSetting,
+    ) -> Result<(), jidoka_factory_store::Error> {
+        panic!("set_role_setting")
+    }
+    fn role_setting(
+        &self,
+        _: &str,
+        _: &str,
+    ) -> Result<Option<jidoka_factory_store::RoleSetting>, jidoka_factory_store::Error> {
+        panic!("role_setting")
+    }
 }
 
 #[tokio::test]
@@ -493,10 +509,9 @@ fn a_change_the_rules_refuse_is_gone_past_and_not_tried_for_ever() {
 }
 
 #[test]
-fn a_step_waits_for_an_outpost_that_can_run_the_agent_of_its_role_and_is_reached_when_it_can() {
+fn a_step_waits_for_an_outpost_that_has_not_said_what_it_runs_and_is_reached_when_it_has() {
     let mut world = world();
-    // The Outpost says it runs only Codex, and the Roles' Workers are Claude Code's.
-    world.store.set_kinds("o1", &["codex".to_owned()]).unwrap();
+    world.store.set_kinds("o1", &[]).unwrap();
     let expected =
         ["the Outpost does not advertise claude-code, the kind of Agent of the planner Role"];
     assert_eq!(world.done("triage-p-1", "dev"), expected);
@@ -509,12 +524,10 @@ fn a_step_waits_for_an_outpost_that_can_run_the_agent_of_its_role_and_is_reached
         0,
         "and the Event is not gone past"
     );
-    // An Outpost that has said nothing runs nothing.
-    world.store.set_kinds("o1", &[]).unwrap();
     let (skipped, failure) = world.driver.pass();
-    assert_eq!(skipped.len(), 1);
+    assert_eq!(skipped.len(), 1, "it is looked at again, and waits again");
     assert!(failure.is_none());
-    // The Outpost says it runs Claude Code: the same Event, looked at again, begins the Course.
+    // The Outpost says what it runs: the same Event, looked at again, begins the Course.
     world
         .store
         .set_kinds("o1", &["claude-code".to_owned()])
@@ -524,4 +537,82 @@ fn a_step_waits_for_an_outpost_that_can_run_the_agent_of_its_role_and_is_reached
     assert!(failure.is_none());
     assert_eq!(world.stands(), at("plan"));
     assert_eq!(world.store.driven("o1").unwrap(), world.seq);
+}
+
+#[test]
+fn a_kind_no_outpost_runs_is_gone_past_and_stops_no_other_issue() {
+    let mut world = world();
+    // The Project says its planners are Pi's, which this Outpost, that says it runs Claude Code and Codex, does not run.
+    world
+        .store
+        .set_kinds("o1", &["claude-code".to_owned(), "codex".to_owned()])
+        .unwrap();
+    world
+        .store
+        .set_role_setting(
+            &jidoka_factory_store::project_scope("p"),
+            "planner",
+            &jidoka_factory_store::RoleSetting {
+                section: None,
+                kind: Some("pi".to_owned()),
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        world.done("triage-p-1", "dev"),
+        ["the Outpost does not advertise pi, the kind of Agent of the planner Role"]
+    );
+    assert!(world.store.course("p#1").unwrap().is_none());
+    assert_eq!(
+        world.store.driven("o1").unwrap(),
+        world.seq,
+        "the Event is gone past"
+    );
+    // Another Project's issue, on the same Outpost, goes on.
+    world
+        .store
+        .adopt_issue(
+            &Issue {
+                project: "q".into(),
+                number: 1,
+                title: "t".into(),
+            },
+            "triage",
+            WorkerId("triage-q-1".into()),
+            1,
+        )
+        .unwrap();
+    assert_eq!(world.done("triage-q-1", "dev"), Vec::<String>::new());
+    assert!(world.store.course("q#1").unwrap().is_some());
+}
+
+#[test]
+fn the_kind_a_project_configures_for_a_role_is_the_one_the_outpost_must_run() {
+    let mut world = world();
+    world.done("triage-p-1", "dev");
+    world
+        .store
+        .set_role_setting(
+            &jidoka_factory_store::project_scope("p"),
+            "developer",
+            &jidoka_factory_store::RoleSetting {
+                section: None,
+                kind: Some("codex".to_owned()),
+            },
+        )
+        .unwrap();
+    let planner = world.latest("planner");
+    // The Outpost runs Claude Code only, and the next Step's Role is now Codex's.
+    assert_eq!(
+        world.done(&planner, "planned"),
+        ["the Outpost does not advertise codex, the kind of Agent of the developer Role"]
+    );
+    assert_eq!(world.stands(), at("plan"), "the Course stays where it was");
+    // The Outpost now runs Codex too, and the planner says done again.
+    world
+        .store
+        .set_kinds("o1", &["claude-code".to_owned(), "codex".to_owned()])
+        .unwrap();
+    assert_eq!(world.done(&planner, "planned"), Vec::<String>::new());
+    assert_eq!(world.stands(), at("develop"));
 }

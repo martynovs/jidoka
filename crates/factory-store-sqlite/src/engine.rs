@@ -4,7 +4,9 @@ use std::sync::{Mutex, MutexGuard};
 
 use jidoka_domain::command::{CommandId, Factory, Record, Refusal, Status, WorkerId};
 use jidoka_domain::cursor::{Batch, Held};
-use jidoka_factory_store::{Advance, Answer, CourseRow, Error, Event, Issue, Key, Store, Stored};
+use jidoka_factory_store::{
+    Advance, Answer, CourseRow, Error, Event, Issue, Key, RoleSetting, Store, Stored,
+};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
 const SCHEMA: &str = "
@@ -27,6 +29,10 @@ CREATE TABLE IF NOT EXISTS events (
 );
 CREATE TABLE IF NOT EXISTS courses (
     issue TEXT PRIMARY KEY, pipeline TEXT NOT NULL, state TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS role_settings (
+    scope TEXT NOT NULL, role TEXT NOT NULL, section TEXT, kind TEXT,
+    PRIMARY KEY (scope, role)
 );
 CREATE TABLE IF NOT EXISTS kinds (
     outpost TEXT PRIMARY KEY, names TEXT NOT NULL
@@ -557,6 +563,48 @@ impl Store for Sqlite {
                     title,
                 })
             })
+    }
+
+    fn set_role_setting(
+        &self,
+        scope: &str,
+        role: &str,
+        setting: &RoleSetting,
+    ) -> Result<(), Error> {
+        let connection = self.lock()?;
+        if setting == &RoleSetting::default() {
+            connection
+                .execute(
+                    "DELETE FROM role_settings WHERE scope = ?1 AND role = ?2",
+                    params![scope, role],
+                )
+                .map_err(storage)?;
+        } else {
+            connection
+                .execute(
+                    "INSERT INTO role_settings (scope, role, section, kind) VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT (scope, role) DO UPDATE SET section = excluded.section, kind = excluded.kind",
+                    params![scope, role, setting.section, setting.kind],
+                )
+                .map_err(storage)?;
+        }
+        Ok(())
+    }
+
+    fn role_setting(&self, scope: &str, role: &str) -> Result<Option<RoleSetting>, Error> {
+        self.lock()?
+            .query_row(
+                "SELECT section, kind FROM role_settings WHERE scope = ?1 AND role = ?2",
+                params![scope, role],
+                |row| {
+                    Ok(RoleSetting {
+                        section: row.get(0)?,
+                        kind: row.get(1)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(storage)
     }
 
     fn advance(
