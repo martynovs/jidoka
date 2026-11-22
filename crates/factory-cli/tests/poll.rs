@@ -588,6 +588,7 @@ fn an_issue_is_registered_once_an_outpost_says_it_can_run_the_kind_of_triage() {
         }
     });
     stub.model().add(issue("first", true));
+    stub.model().add(issue("second", true));
     let store = Arc::new(Sqlite::memory().unwrap());
     let list = json!([config(
         &dir,
@@ -603,8 +604,15 @@ fn an_issue_is_registered_once_an_outpost_says_it_can_run_the_kind_of_triage() {
     // An Outpost that has said nothing is not up yet.
     let (registered, troubles) = poller.poll();
     assert_eq!(registered.len(), 0);
-    assert_eq!(troubles.len(), 1);
+    assert_eq!(
+        troubles.len(),
+        1,
+        "one for the Project, not one for each issue"
+    );
     assert!(troubles[0].what.contains("claude-code"), "{troubles:?}");
+    assert!(troubles[0].what.contains("[1, 2]"), "{troubles:?}");
+    assert!(!troubles[0].again);
+    assert!(poller.poll().1[0].again, "the same again is not news");
     assert_eq!(store.commands_after(0, 10).unwrap().len(), 0);
 
     // One that runs only Codex does not run Triage's Claude Code, which is what the Project's layers say until they say otherwise.
@@ -621,8 +629,8 @@ fn an_issue_is_registered_once_an_outpost_says_it_can_run_the_kind_of_triage() {
         )
         .unwrap();
     let (registered, troubles) = poller.poll();
-    assert_eq!((registered.len(), troubles.len()), (1, 0));
-    assert_eq!(store.commands_after(0, 10).unwrap().len(), 1);
+    assert_eq!((registered.len(), troubles.len()), (2, 0));
+    assert_eq!(store.commands_after(0, 10).unwrap().len(), 2);
 }
 
 #[test]

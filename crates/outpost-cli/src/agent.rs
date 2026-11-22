@@ -86,7 +86,7 @@ pub fn command(
 }
 
 /// The files whose `mcp_servers` Codex merges with the `-c` settings of a run started in `cwd`: the `.codex/config.toml` of the directory and
-/// of each directory above it (a trusted project's), the user's (`CODEX_HOME`, else `~/.codex`) and the system's.
+/// of each directory above it (a trusted project's), the user's (`CODEX_HOME`, else `~/.codex`) and the system's, and its managed one.
 #[must_use]
 pub fn codex_config_files(cwd: &Path) -> Vec<PathBuf> {
     let mut files: Vec<PathBuf> = cwd
@@ -98,6 +98,7 @@ pub fn codex_config_files(cwd: &Path) -> Vec<PathBuf> {
         .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".codex")));
     files.extend(user.map(|dir| dir.join("config.toml")));
     files.push(PathBuf::from("/etc/codex/config.toml"));
+    files.push(PathBuf::from("/etc/codex/managed_config.toml"));
     files
 }
 

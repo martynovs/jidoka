@@ -2,8 +2,9 @@
 //! adopted Project's Forge and registers an issue it has no record of, which goes through a Job in the Triage Role
 //! ([work](../../../docs/work.md#from-an-issue-to-jobs)): in one transaction the issue is recorded and a Triage Worker placed for it.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use anyhow::{Context as _, Result, bail};
 use jidoka_factory_store::{Issue, Store, WorkerId};
@@ -116,6 +117,8 @@ pub struct Trouble {
     pub project: String,
     /// What happened.
     pub what: String,
+    /// Whether the poll before found the same of this Project, which is not worth saying again.
+    pub again: bool,
 }
 
 /// The Factory's tracking of its Projects' Forges.
@@ -123,6 +126,8 @@ pub struct Poller<S> {
     store: Arc<S>,
     projects: Arc<Projects>,
     outposts: Vec<String>,
+    /// What each Project's issues waited for at the last poll that found them waiting.
+    waiting: Mutex<BTreeMap<String, String>>,
 }
 
 impl<S: Store> Poller<S> {
@@ -133,6 +138,7 @@ impl<S: Store> Poller<S> {
             store,
             projects: Arc::new(Projects(projects)),
             outposts: Vec::new(),
+            waiting: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -185,22 +191,21 @@ impl<S: Store> Poller<S> {
                     troubles.push(Trouble {
                         project: project.id.clone(),
                         what: error.to_string(),
+                        again: false,
                     });
                     continue;
                 }
             };
             // What the layers say of the Triage Role is the Project's, so it is asked once, for the first issue the Factory has no record of.
             let mut runs: Option<Result<(), String>> = None;
+            let mut waiting: BTreeMap<String, Vec<u64>> = BTreeMap::new();
             for issue in issues {
                 let id = format!("{}#{}", project.id, issue.number);
                 match self.to_register(&id, &mut runs) {
                     Ok(true) => {}
                     Ok(false) => continue,
                     Err(why) => {
-                        troubles.push(Trouble {
-                            project: project.id.clone(),
-                            what: format!("issue {}: {why}", issue.number),
-                        });
+                        waiting.entry(why).or_default().push(issue.number);
                         continue;
                     }
                 }
@@ -223,11 +228,41 @@ impl<S: Store> Poller<S> {
                     Err(error) => troubles.push(Trouble {
                         project: project.id.clone(),
                         what: format!("issue {}: {error}", issue.number),
+                        again: false,
                     }),
                 }
             }
+            troubles.extend(self.waiting(&project.id, waiting));
         }
         (registered, troubles)
+    }
+
+    /// One Trouble for the issues of a Project that wait for the same reason, which it says as often as it is new.
+    fn waiting(&self, project: &str, waiting: BTreeMap<String, Vec<u64>>) -> Vec<Trouble> {
+        let troubles: Vec<Trouble> = waiting
+            .into_iter()
+            .map(|(why, numbers)| Trouble {
+                project: project.to_owned(),
+                what: format!("issues {numbers:?}: {why}"),
+                again: false,
+            })
+            .collect();
+        let said = troubles
+            .iter()
+            .map(|trouble| trouble.what.as_str())
+            .collect::<Vec<_>>()
+            .join("; ");
+        let mut before = self.waiting.lock().unwrap_or_else(PoisonError::into_inner);
+        let again = before.get(project) == Some(&said);
+        if said.is_empty() {
+            before.remove(project);
+        } else {
+            before.insert(project.to_owned(), said);
+        }
+        troubles
+            .into_iter()
+            .map(|trouble| Trouble { again, ..trouble })
+            .collect()
     }
 }
 

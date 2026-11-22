@@ -276,7 +276,11 @@ pub async fn poll_once(poller: &Arc<poll::Poller<Dynamic>>) {
                 tracing::info!(project = %found.project, issue = found.number, command = found.command, "an issue was registered");
             }
             for trouble in &troubles {
-                tracing::warn!(project = %trouble.project, "{}", trouble.what);
+                if trouble.again {
+                    tracing::debug!(project = %trouble.project, "{}", trouble.what);
+                } else {
+                    tracing::warn!(project = %trouble.project, "{}", trouble.what);
+                }
             }
         }
         Err(error) => tracing::warn!(%error, "a poll did not finish"),
