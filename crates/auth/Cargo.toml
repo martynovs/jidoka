@@ -1,0 +1,12 @@
+[package]
+name = "jidoka-auth"
+description = "Who a User is and what they may do: invitations, passkeys and Access."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[package.metadata.jidoka]
+layer = "services"
+
+[lints]
+workspace = true

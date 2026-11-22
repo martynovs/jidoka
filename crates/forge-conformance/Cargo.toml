@@ -1,0 +1,17 @@
+[package]
+name = "jidoka-forge-conformance"
+description = "The Forge port's tests, written once and run on every Forge."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[package.metadata.jidoka]
+layer = "tooling"
+
+[dependencies]
+jidoka-forge = { path = "../forge" }
+serde_json = "1"
+tiny_http = "0.12"
+
+[lints]
+workspace = true
