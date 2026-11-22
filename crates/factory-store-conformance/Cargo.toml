@@ -1,5 +1,5 @@
 [package]
-name = "jidoka-store-conformance"
+name = "jidoka-factory-store-conformance"
 description = "The Factory store's tests, written once and run on every engine."
 version.workspace = true
 edition.workspace = true
@@ -9,7 +9,7 @@ license.workspace = true
 layer = "tooling"
 
 [dependencies]
-jidoka-store = { path = "../store" }
+jidoka-factory-store = { path = "../factory-store" }
 
 [lints]
 workspace = true

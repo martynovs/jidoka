@@ -6,11 +6,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::{Context as _, Result, bail};
+use jidoka_factory_store::{Issue, Store, WorkerId};
 use jidoka_forge::{Forge, Repo};
 use jidoka_forge_forgejo::Forgejo;
 use jidoka_forge_github::Github;
 use jidoka_forge_gitlab::Gitlab;
-use jidoka_store::{Issue, Store, WorkerId};
 use serde::Deserialize;
 
 use crate::clock;

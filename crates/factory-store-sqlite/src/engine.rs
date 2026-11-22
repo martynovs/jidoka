@@ -1,12 +1,10 @@
-//! The Factory's store on SQLite: a change of state and its Events are written in one transaction.
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 
 use jidoka_domain::command::{CommandId, Factory, Record, Refusal, Status, WorkerId};
 use jidoka_domain::cursor::{Batch, Held};
-use jidoka_store::{Answer, Error, Event, Issue, Key, Store, Stored};
+use jidoka_factory_store::{Answer, Error, Event, Issue, Key, Store, Stored};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
 const SCHEMA: &str = "

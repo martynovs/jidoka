@@ -1,5 +1,5 @@
 [package]
-name = "jidoka-store"
+name = "jidoka-factory-store"
 description = "The Factory's store port: its state and Events, written together."
 version.workspace = true
 edition.workspace = true

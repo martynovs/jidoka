@@ -12,9 +12,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use jidoka_factory_cli::poll::{Poller, projects};
+use jidoka_factory_store::Store;
+use jidoka_factory_store_sqlite::Sqlite;
 use jidoka_forge_conformance::{Model, ModelIssue, Reply, Request, Stub};
-use jidoka_store::Store;
-use jidoka_store_sqlite::Sqlite;
 use serde_json::{Value, json};
 
 /// A stand-in Forgejo that lists the open issues of `acme/widgets` and nothing else.
@@ -181,11 +181,11 @@ fn a_project_whose_worker_id_is_taken_is_trouble_not_a_panic() {
     // The Worker id of this issue's Triage is already another record's.
     store
         .place(
-            &jidoka_store::Key {
+            &jidoka_factory_store::Key {
                 issue: "elsewhere".into(),
                 role: "developer".into(),
             },
-            jidoka_store::WorkerId("triage-widgets-1".into()),
+            jidoka_factory_store::WorkerId("triage-widgets-1".into()),
             1,
         )
         .unwrap();
@@ -352,7 +352,9 @@ async fn a_poll_that_panics_is_logged_and_the_next_one_still_runs() {
     };
     let project = Project::new("widgets", repo, Box::new(Panicking));
     assert!(format!("{project:?}").contains("acme/widgets"));
-    let store = Arc::new(jidoka_store::Dynamic::new(Sqlite::memory().unwrap()));
+    let store = Arc::new(jidoka_factory_store::Dynamic::new(
+        Sqlite::memory().unwrap(),
+    ));
     let poller = Arc::new(Poller::new(store, vec![project]));
     // A poll that panics is logged, not carried: the next one runs.
     poll_once(&poller).await;
@@ -373,7 +375,9 @@ async fn a_poll_logs_what_it_registered_and_what_went_wrong() {
         config(&dir, "forgejo", stub.url(), "acme/widgets", "widgets"),
     ])
     .to_string();
-    let store = Arc::new(jidoka_store::Dynamic::new(Sqlite::memory().unwrap()));
+    let store = Arc::new(jidoka_factory_store::Dynamic::new(
+        Sqlite::memory().unwrap(),
+    ));
     let poller = Arc::new(Poller::new(Arc::clone(&store), projects(&list).unwrap()));
     poll_once(&poller).await;
     assert_eq!(store.commands_after(0, 10).unwrap().len(), 1);

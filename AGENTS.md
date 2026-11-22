@@ -101,3 +101,4 @@ Tools the recipes call: `cargo-nextest` (0.9.99 or newer), `cargo-llvm-cov`, `ca
 - Tee operation logs into `./tmp/`: `set -o pipefail; <cmd> 2>&1 | tee ./tmp/<name>.log | tail -50`.
 - JSON through `jq`. Search with `rg -n`, spelling uncertain flags long.
 - Commit and push only when asked.
+- `lib.rs` and `mod.rs` are imports only: crate attributes and docs, `mod` and `pub mod`, `use` and `pub use`. Code lives in a named module (`port.rs`, `engine.rs`, `suite.rs`), which `lib.rs` re-exports.

@@ -18,4 +18,4 @@ itest-run:
     port="$(docker port "$name" 5432/tcp | head -n1 | sed 's/.*://')"
     echo "[progress] postgres is up on port $port"
     JIDOKA_PG_URL="postgres://postgres:jidoka@127.0.0.1:$port/postgres" \
-        cargo nextest run --profile itest -p jidoka-store-pg -p jidoka-outpost-store-pg -p jidoka-factory-cli -p jidoka-outpost-cli -p jidoka-outpost-driver --run-ignored only --no-tests=fail
+        cargo nextest run --profile itest -p jidoka-factory-store-pg -p jidoka-outpost-store-pg -p jidoka-factory-cli -p jidoka-outpost-cli -p jidoka-outpost-driver --run-ignored only --no-tests=fail

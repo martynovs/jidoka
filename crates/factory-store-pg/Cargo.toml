@@ -1,5 +1,5 @@
 [package]
-name = "jidoka-store-pg"
+name = "jidoka-factory-store-pg"
 description = "The Factory's store on Postgres."
 version.workspace = true
 edition.workspace = true
@@ -10,12 +10,12 @@ layer = "services"
 
 [dependencies]
 jidoka-domain = { path = "../domain" }
-jidoka-store = { path = "../store" }
+jidoka-factory-store = { path = "../factory-store" }
 postgres = "0.19"
 serde_json = "1"
 
 [dev-dependencies]
-jidoka-store-conformance = { path = "../store-conformance" }
+jidoka-factory-store-conformance = { path = "../factory-store-conformance" }
 
 [lints]
 workspace = true

@@ -26,7 +26,7 @@ The terms are in [`CONTEXT.md`](../CONTEXT.md). This is the shape of the code; e
 | `protocol` | `jidoka-protocol` | protocol | The Factory–Outpost irpc service and message types, written in TypeSpec and emitted as irpc by `@martynovs/typespec-rust-api` (the emitter written for this project; its `irpc.rs` has the `Protocol`, a `Remote` client and a `handler` for the listener, and the messages cross as JSON, so both sides are regenerated together) |
 | `contract` | `jidoka-contract` | protocol | The UI API contract |
 | `transport` | `jidoka-transport` | transport | iroh: the connection between the Factory and an Outpost, carrying the irpc service that `protocol` defines; it knows nothing of the messages |
-| `store`, `store-sqlite`, `store-pg` | `jidoka-store*` | services | The Factory's store port, and its SQLite and Postgres engines |
+| `factory-store`, `factory-store-sqlite`, `factory-store-pg` | `jidoka-factory-store*` | services | The Factory's store port, and its SQLite and Postgres engines |
 | `forge`, `forge-github`, `forge-gitlab`, `forge-forgejo` | `jidoka-forge*` | services | The Forge port: read issues and merge requests, create an issue, comment, labels, dependencies, close, merge, Forge events; one adapter per Forge, Forgejo and Gitea sharing one |
 | `auth` | `jidoka-auth` | services | The first sign-in by a Forge (OIDC, or GitHub's OAuth) and the passkeys that follow it, for the UI API, and the Access check for the UI API and for calls that arrive over an Outpost's link |
 | `outpost-store`, `outpost-store-sqlite`, `outpost-store-pg` | `jidoka-outpost-store*` | services | The Outpost's own store port and engines: its Workers, Worktrees, Sessions and Events |
@@ -34,7 +34,7 @@ The terms are in [`CONTEXT.md`](../CONTEXT.md). This is the shape of the code; e
 | `outpost-agentkind` | `jidoka-outpost-agentkind` | services | How each kind of Agent is started and pointed at the Outpost's MCP endpoint (nothing calls it yet; the Outpost starts the program named after `--`) |
 | `factory-cli` | `jidoka-factory-cli` | process | The Factory: UI API, scheduling, wiring |
 | `outpost-cli` | `jidoka-outpost-cli` | process | The Outpost: the link, the MCP endpoint, the SSH reverse forwards, drivers, git work |
-| `testkit`, `store-conformance`, `outpost-store-conformance`, `forge-conformance` | `jidoka-testkit`, `jidoka-store-conformance`, `jidoka-outpost-store-conformance`, `jidoka-forge-conformance` | tooling | Fakes, and each port's tests written once and run on every engine or Forge |
+| `testkit`, `factory-store-conformance`, `outpost-store-conformance`, `forge-conformance` | `jidoka-testkit`, `jidoka-factory-store-conformance`, `jidoka-outpost-store-conformance`, `jidoka-forge-conformance` | tooling | Fakes, and each port's tests written once and run on every engine or Forge |
 
 Both sides are meant to use the `forge` port: the Factory with the adopter's token to track and label, and the Outpost, which does not depend on it yet, with its own credentials for git and a mechanical merge. The polling and the diff of two snapshots into Events are the Factory's alone.
 

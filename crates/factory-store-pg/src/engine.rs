@@ -1,12 +1,9 @@
-//! The Factory's store on Postgres: a change of state and its Events are written in one transaction, as on SQLite. Each write transaction
-//! takes one advisory lock, so Command ids, which count from the store's highest, stay unique when two Factories share a database.
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Mutex, MutexGuard};
 
 use jidoka_domain::command::{CommandId, Factory, Record, Refusal, Status, WorkerId};
 use jidoka_domain::cursor::{Batch, Held};
-use jidoka_store::{Answer, Error, Event, Issue, Key, Store, Stored};
+use jidoka_factory_store::{Answer, Error, Event, Issue, Key, Store, Stored};
 use postgres::{Client, NoTls, Transaction};
 
 const TABLES: &str = "

@@ -4,13 +4,13 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use jidoka_domain::command::CommandId;
+use jidoka_factory_store::{Answer, Event, Status, Store, Stored};
 use jidoka_protocol::client::Error;
 use jidoka_protocol::client::jidoka_link::{
     Api, claim, read_commands, read_held, read_superseded, report_events,
 };
 use jidoka_protocol::irpc::jidoka_link::{Protocol, handler};
 use jidoka_protocol::types as wire;
-use jidoka_store::{Answer, Event, Status, Store, Stored};
 use jidoka_transport::{Endpoint, EndpointId};
 
 use crate::clock;
@@ -34,7 +34,7 @@ impl<S: Store + 'static> Service<S> {
     /// Run a store call off the async threads: the port is blocking.
     async fn call<T: Send + 'static>(
         &self,
-        body: impl FnOnce(&S) -> Result<T, jidoka_store::Error> + Send + 'static,
+        body: impl FnOnce(&S) -> Result<T, jidoka_factory_store::Error> + Send + 'static,
     ) -> Result<T, String> {
         let store = Arc::clone(&self.store);
         tokio::task::spawn_blocking(move || body(&store))

@@ -1,12 +1,4 @@
-//! The Factory store's tests, written once: an engine calls [`conformance`] with a way to make a fresh store, and every check runs on it.
-
-#![expect(
-    clippy::unwrap_used,
-    clippy::indexing_slicing,
-    reason = "a test suite that is a library: a failed check is a panic"
-)]
-
-use jidoka_store::{CommandId, Error, Event, Issue, Key, Refusal, Store, WorkerId};
+use jidoka_factory_store::{CommandId, Error, Event, Issue, Key, Refusal, Store, WorkerId};
 
 fn key(issue: &str) -> Key {
     Key {
@@ -332,7 +324,7 @@ fn what_was_written_is_what_is_read_back(store: &impl Store) {
     store.supersede(&key("i1"), worker("w2"), 3).unwrap();
     let refused = store.claim(CommandId(1), 4).unwrap().unwrap();
     assert!(!refused.claim.granted);
-    assert_eq!(refused.standing, jidoka_store::Status::Voided);
+    assert_eq!(refused.standing, jidoka_factory_store::Status::Voided);
 
     // A registered issue keeps its title in the Event.
     let issue = Issue {

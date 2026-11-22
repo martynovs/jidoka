@@ -14,13 +14,13 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use jidoka_factory_cli::service::serve;
+use jidoka_factory_store::{Key, Store};
+use jidoka_factory_store_sqlite::Sqlite as FactoryDb;
 use jidoka_outpost_cli::sync::{Error, Outpost, Report, Settings, terminal_name};
 use jidoka_outpost_driver::{Driver, Exit};
 use jidoka_outpost_store::{OutpostStore, WorkerId};
 use jidoka_outpost_store_sqlite::Sqlite as OutpostDb;
 use jidoka_protocol::irpc::jidoka_link::{Protocol, Remote};
-use jidoka_store::{Key, Store};
-use jidoka_store_sqlite::Sqlite as FactoryDb;
 use jidoka_testkit::FakeDriver;
 use jidoka_transport::{ALPN, Config, Endpoint, EndpointId, bind, client};
 
@@ -57,8 +57,8 @@ fn key() -> Key {
     }
 }
 
-fn worker(name: &str) -> jidoka_store::WorkerId {
-    jidoka_store::WorkerId(name.to_owned())
+fn worker(name: &str) -> jidoka_factory_store::WorkerId {
+    jidoka_factory_store::WorkerId(name.to_owned())
 }
 
 /// A Factory serving `registered`, and the Outpost's side of the world.

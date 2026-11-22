@@ -9,8 +9,8 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use jidoka_factory_cli::ui::Ui;
-use jidoka_store::{Event, Key, Store, WorkerId};
-use jidoka_store_sqlite::Sqlite;
+use jidoka_factory_store::{Event, Key, Store, WorkerId};
+use jidoka_factory_store_sqlite::Sqlite;
 use serde_json::{Value, json};
 
 struct Served {
@@ -143,8 +143,8 @@ async fn an_unknown_outpost_a_bad_cursor_and_a_failing_store_are_answered_as_suc
 /// A store that fails every call, and one whose numbers do not fit the contract's.
 struct Unwell(bool);
 
-fn sick() -> jidoka_store::Error {
-    jidoka_store::Error::Storage("the disk is gone".to_owned())
+fn sick() -> jidoka_factory_store::Error {
+    jidoka_factory_store::Error::Storage("the disk is gone".to_owned())
 }
 
 impl Store for Unwell {
@@ -153,7 +153,7 @@ impl Store for Unwell {
         _: &Key,
         _: WorkerId,
         _: i64,
-    ) -> Result<jidoka_store::CommandId, jidoka_store::Error> {
+    ) -> Result<jidoka_factory_store::CommandId, jidoka_factory_store::Error> {
         Err(sick())
     }
     fn supersede(
@@ -161,33 +161,33 @@ impl Store for Unwell {
         _: &Key,
         _: WorkerId,
         _: i64,
-    ) -> Result<jidoka_store::CommandId, jidoka_store::Error> {
+    ) -> Result<jidoka_factory_store::CommandId, jidoka_factory_store::Error> {
         Err(sick())
     }
     fn claim(
         &self,
-        _: jidoka_store::CommandId,
+        _: jidoka_factory_store::CommandId,
         _: i64,
-    ) -> Result<Option<jidoka_store::Answer>, jidoka_store::Error> {
+    ) -> Result<Option<jidoka_factory_store::Answer>, jidoka_factory_store::Error> {
         Err(sick())
     }
     fn adopt_issue(
         &self,
-        _: &jidoka_store::Issue,
+        _: &jidoka_factory_store::Issue,
         _: &str,
         _: WorkerId,
         _: i64,
-    ) -> Result<Option<jidoka_store::CommandId>, jidoka_store::Error> {
+    ) -> Result<Option<jidoka_factory_store::CommandId>, jidoka_factory_store::Error> {
         Err(sick())
     }
     fn commands_after(
         &self,
         _: u64,
         _: u32,
-    ) -> Result<Vec<jidoka_store::Stored>, jidoka_store::Error> {
+    ) -> Result<Vec<jidoka_factory_store::Stored>, jidoka_factory_store::Error> {
         if self.0 {
-            Ok(vec![jidoka_store::Stored {
-                id: jidoka_store::CommandId(u64::MAX),
+            Ok(vec![jidoka_factory_store::Stored {
+                id: jidoka_factory_store::CommandId(u64::MAX),
                 key: key("i1"),
                 worker: WorkerId("w".into()),
             }])
@@ -199,19 +199,24 @@ impl Store for Unwell {
         &self,
         _: u64,
         _: u32,
-    ) -> Result<Vec<(u64, WorkerId)>, jidoka_store::Error> {
+    ) -> Result<Vec<(u64, WorkerId)>, jidoka_factory_store::Error> {
         Err(sick())
     }
-    fn accept_events(&self, _: &str, _: &[Event]) -> Result<u64, jidoka_store::Error> {
+    fn accept_events(&self, _: &str, _: &[Event]) -> Result<u64, jidoka_factory_store::Error> {
         Err(sick())
     }
-    fn held(&self, _: &str) -> Result<u64, jidoka_store::Error> {
+    fn held(&self, _: &str) -> Result<u64, jidoka_factory_store::Error> {
         Err(sick())
     }
-    fn events(&self, _: u64, _: u32) -> Result<Vec<Event>, jidoka_store::Error> {
+    fn events(&self, _: u64, _: u32) -> Result<Vec<Event>, jidoka_factory_store::Error> {
         Err(sick())
     }
-    fn outpost_events(&self, _: &str, _: u64, _: u32) -> Result<Vec<Event>, jidoka_store::Error> {
+    fn outpost_events(
+        &self,
+        _: &str,
+        _: u64,
+        _: u32,
+    ) -> Result<Vec<Event>, jidoka_factory_store::Error> {
         Err(sick())
     }
 }

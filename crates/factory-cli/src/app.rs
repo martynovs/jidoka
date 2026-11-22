@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use anyhow::{Context as _, Result};
 use clap::{Args, Parser, Subcommand};
-use jidoka_store::{Dynamic, Key, Store, WorkerId};
+use jidoka_factory_store::{Dynamic, Key, Store, WorkerId};
 use jidoka_transport::{ALPN, Config, EndpointId, bind, load_or_create_key};
 
 use crate::{clock, engine, poll, service, ui};
@@ -208,7 +208,7 @@ async fn decide(
         &Key,
         WorkerId,
         i64,
-    ) -> Result<jidoka_store::CommandId, jidoka_store::Error>
+    ) -> Result<jidoka_factory_store::CommandId, jidoka_factory_store::Error>
     + Send
     + 'static,
 ) -> Result<u64> {

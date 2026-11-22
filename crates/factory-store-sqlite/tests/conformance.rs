@@ -1,8 +1,8 @@
 //! The Factory store's conformance suite, on SQLite.
 
-use jidoka_store::{Key, Store, WorkerId};
-use jidoka_store_conformance::conformance;
-use jidoka_store_sqlite::Sqlite;
+use jidoka_factory_store::{Key, Store, WorkerId};
+use jidoka_factory_store_conformance::conformance;
+use jidoka_factory_store_sqlite::Sqlite;
 
 #[test]
 fn sqlite_in_memory_conforms() {
@@ -11,7 +11,7 @@ fn sqlite_in_memory_conforms() {
 
 #[test]
 fn sqlite_in_a_file_conforms_and_remembers_across_a_restart() {
-    let dir = std::env::temp_dir().join(format!("jidoka-store-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("jidoka-factory-store-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let counter = std::cell::Cell::new(0);
     conformance(|| {
@@ -31,7 +31,7 @@ fn sqlite_in_a_file_conforms_and_remembers_across_a_restart() {
     assert_eq!(reopened.commands_after(0, 10).unwrap().len(), 1);
     assert_eq!(
         reopened.supersede(&key, WorkerId("w2".into()), 2).unwrap(),
-        jidoka_store::CommandId(2)
+        jidoka_factory_store::CommandId(2)
     );
     drop(std::fs::remove_dir_all(&dir));
 }
@@ -46,18 +46,18 @@ fn a_file_that_is_not_a_database_is_a_storage_error() {
     .unwrap();
     assert!(matches!(
         Sqlite::open(&path),
-        Err(jidoka_store::Error::Storage(_))
+        Err(jidoka_factory_store::Error::Storage(_))
     ));
     assert!(matches!(
         Sqlite::open(&std::env::temp_dir()),
-        Err(jidoka_store::Error::Storage(_))
+        Err(jidoka_factory_store::Error::Storage(_))
     ));
     drop(std::fs::remove_file(&path));
 }
 
 #[test]
 fn a_store_of_any_engine_passes_what_the_engine_passes() {
-    conformance(|| jidoka_store::Dynamic::new(Sqlite::memory().unwrap()));
+    conformance(|| jidoka_factory_store::Dynamic::new(Sqlite::memory().unwrap()));
 }
 
 #[test]

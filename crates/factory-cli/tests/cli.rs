@@ -8,8 +8,8 @@
 use std::path::PathBuf;
 use std::process::{Command, Output};
 
-use jidoka_store::Store;
-use jidoka_store_sqlite::Sqlite;
+use jidoka_factory_store::Store;
+use jidoka_factory_store_sqlite::Sqlite;
 
 fn factory(arguments: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_jidoka-factory"))

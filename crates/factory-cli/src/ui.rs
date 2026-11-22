@@ -13,7 +13,7 @@ use axum::http::StatusCode;
 use axum::response::IntoResponse as _;
 use jidoka_contract::api::{Refused, jidoka_api};
 use jidoka_contract::types as wire;
-use jidoka_store::Store;
+use jidoka_factory_store::Store;
 
 const PAGE: u32 = 1000;
 
@@ -62,7 +62,7 @@ fn number(value: u64) -> Result<wire::Seq, Refused> {
 /// Run a store call off the async threads, as every shell of a blocking port does.
 async fn blocking<S: Store + 'static, T: Send + 'static>(
     store: &Arc<S>,
-    call: impl FnOnce(&S) -> Result<T, jidoka_store::Error> + Send + 'static,
+    call: impl FnOnce(&S) -> Result<T, jidoka_factory_store::Error> + Send + 'static,
 ) -> Result<T, Refused> {
     let store = Arc::clone(store);
     tokio::task::spawn_blocking(move || call(&store))

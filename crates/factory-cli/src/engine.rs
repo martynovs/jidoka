@@ -4,9 +4,9 @@
 use std::path::Path;
 
 use anyhow::{Result, bail};
-use jidoka_store::Dynamic;
-use jidoka_store_pg::Postgres;
-use jidoka_store_sqlite::Sqlite;
+use jidoka_factory_store::Dynamic;
+use jidoka_factory_store_pg::Postgres;
+use jidoka_factory_store_sqlite::Sqlite;
 
 /// The schema the Factory's tables are in on Postgres.
 const SCHEMA: &str = "jidoka";

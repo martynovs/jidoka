@@ -2,8 +2,8 @@
 
 use std::process::Command;
 
-use jidoka_store::Store;
-use jidoka_store_pg::Postgres;
+use jidoka_factory_store::Store;
+use jidoka_factory_store_pg::Postgres;
 
 #[test]
 #[ignore = "needs a Postgres: just itest"]

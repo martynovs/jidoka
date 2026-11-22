@@ -8,9 +8,9 @@
 
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use jidoka_store::{Key, Store, WorkerId};
-use jidoka_store_conformance::conformance;
-use jidoka_store_pg::Postgres;
+use jidoka_factory_store::{Key, Store, WorkerId};
+use jidoka_factory_store_conformance::conformance;
+use jidoka_factory_store_pg::Postgres;
 
 static NEXT: AtomicU32 = AtomicU32::new(0);
 
@@ -68,11 +68,11 @@ fn postgres_remembers_across_connections_and_numbers_commands_for_every_connecti
 fn a_name_that_is_not_a_schema_and_a_database_that_is_not_there_are_errors() {
     assert!(matches!(
         Postgres::connect(&url(), "x; DROP TABLE y"),
-        Err(jidoka_store::Error::Storage(_))
+        Err(jidoka_factory_store::Error::Storage(_))
     ));
     assert!(matches!(
         Postgres::connect("postgres://nobody@127.0.0.1:1/none", "s"),
-        Err(jidoka_store::Error::Storage(_))
+        Err(jidoka_factory_store::Error::Storage(_))
     ));
 }
 

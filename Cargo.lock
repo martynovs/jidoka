@@ -1823,15 +1823,15 @@ dependencies = [
  "http",
  "jidoka-contract",
  "jidoka-domain",
+ "jidoka-factory-store",
+ "jidoka-factory-store-pg",
+ "jidoka-factory-store-sqlite",
  "jidoka-forge",
  "jidoka-forge-conformance",
  "jidoka-forge-forgejo",
  "jidoka-forge-github",
  "jidoka-forge-gitlab",
  "jidoka-protocol",
- "jidoka-store",
- "jidoka-store-pg",
- "jidoka-store-sqlite",
  "jidoka-transport",
  "serde",
  "serde_json",
@@ -1840,6 +1840,43 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "ureq",
+]
+
+[[package]]
+name = "jidoka-factory-store"
+version = "0.0.0"
+dependencies = [
+ "jidoka-domain",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "jidoka-factory-store-conformance"
+version = "0.0.0"
+dependencies = [
+ "jidoka-factory-store",
+]
+
+[[package]]
+name = "jidoka-factory-store-pg"
+version = "0.0.0"
+dependencies = [
+ "jidoka-domain",
+ "jidoka-factory-store",
+ "jidoka-factory-store-conformance",
+ "postgres",
+ "serde_json",
+]
+
+[[package]]
+name = "jidoka-factory-store-sqlite"
+version = "0.0.0"
+dependencies = [
+ "jidoka-domain",
+ "jidoka-factory-store",
+ "jidoka-factory-store-conformance",
+ "rusqlite",
+ "serde_json",
 ]
 
 [[package]]
@@ -1907,13 +1944,13 @@ dependencies = [
  "getrandom 0.4.3",
  "jidoka-domain",
  "jidoka-factory-cli",
+ "jidoka-factory-store",
+ "jidoka-factory-store-sqlite",
  "jidoka-outpost-driver",
  "jidoka-outpost-store",
  "jidoka-outpost-store-pg",
  "jidoka-outpost-store-sqlite",
  "jidoka-protocol",
- "jidoka-store",
- "jidoka-store-sqlite",
  "jidoka-testkit",
  "jidoka-transport",
  "serde_json",
@@ -1984,43 +2021,6 @@ dependencies = [
  "serde_json",
  "tokio",
  "tokio-stream",
-]
-
-[[package]]
-name = "jidoka-store"
-version = "0.0.0"
-dependencies = [
- "jidoka-domain",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "jidoka-store-conformance"
-version = "0.0.0"
-dependencies = [
- "jidoka-store",
-]
-
-[[package]]
-name = "jidoka-store-pg"
-version = "0.0.0"
-dependencies = [
- "jidoka-domain",
- "jidoka-store",
- "jidoka-store-conformance",
- "postgres",
- "serde_json",
-]
-
-[[package]]
-name = "jidoka-store-sqlite"
-version = "0.0.0"
-dependencies = [
- "jidoka-domain",
- "jidoka-store",
- "jidoka-store-conformance",
- "rusqlite",
- "serde_json",
 ]
 
 [[package]]

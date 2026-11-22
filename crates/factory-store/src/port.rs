@@ -1,8 +1,3 @@
-//! The Factory's store port: its state and its Events, written in one transaction by the code that applies a step
-//! ([ADR 0007](../../../docs/adr/0007-state-and-events-are-written-together-and-reconciled-by-cursors.md)).
-//!
-//! The port is blocking: an engine is a database, and a shell that is asynchronous runs a call on a thread of its own.
-
 pub use jidoka_domain::command::{Claim, CommandId, Refusal, Status, WorkerId};
 
 /// The issue and Role that one record of Commands is for.

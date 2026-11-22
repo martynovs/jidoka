@@ -9,13 +9,13 @@
 use std::sync::Arc;
 
 use jidoka_factory_cli::service::Service;
+use jidoka_factory_store::{Answer, CommandId, Event, Key, Store, Stored, WorkerId};
+use jidoka_factory_store_sqlite::Sqlite;
 use jidoka_protocol::client::Error;
 use jidoka_protocol::client::jidoka_link::{
     Api, claim, read_commands, read_held, read_superseded, report_events,
 };
 use jidoka_protocol::types as wire;
-use jidoka_store::{Answer, CommandId, Event, Key, Store, Stored, WorkerId};
-use jidoka_store_sqlite::Sqlite;
 
 fn key(issue: &str) -> Key {
     Key {
@@ -325,49 +325,64 @@ async fn supersessions_are_read_by_cursor() {
 /// A store that fails every call.
 struct Broken;
 
-fn storage() -> jidoka_store::Error {
-    jidoka_store::Error::Storage("the disk is gone".to_owned())
+fn storage() -> jidoka_factory_store::Error {
+    jidoka_factory_store::Error::Storage("the disk is gone".to_owned())
 }
 
 impl Store for Broken {
-    fn place(&self, _: &Key, _: WorkerId, _: i64) -> Result<CommandId, jidoka_store::Error> {
+    fn place(
+        &self,
+        _: &Key,
+        _: WorkerId,
+        _: i64,
+    ) -> Result<CommandId, jidoka_factory_store::Error> {
         Err(storage())
     }
-    fn supersede(&self, _: &Key, _: WorkerId, _: i64) -> Result<CommandId, jidoka_store::Error> {
+    fn supersede(
+        &self,
+        _: &Key,
+        _: WorkerId,
+        _: i64,
+    ) -> Result<CommandId, jidoka_factory_store::Error> {
         Err(storage())
     }
-    fn claim(&self, _: CommandId, _: i64) -> Result<Option<Answer>, jidoka_store::Error> {
+    fn claim(&self, _: CommandId, _: i64) -> Result<Option<Answer>, jidoka_factory_store::Error> {
         Err(storage())
     }
     fn adopt_issue(
         &self,
-        _: &jidoka_store::Issue,
+        _: &jidoka_factory_store::Issue,
         _: &str,
         _: WorkerId,
         _: i64,
-    ) -> Result<Option<CommandId>, jidoka_store::Error> {
+    ) -> Result<Option<CommandId>, jidoka_factory_store::Error> {
         Err(storage())
     }
-    fn commands_after(&self, _: u64, _: u32) -> Result<Vec<Stored>, jidoka_store::Error> {
+    fn commands_after(&self, _: u64, _: u32) -> Result<Vec<Stored>, jidoka_factory_store::Error> {
         Err(storage())
     }
     fn superseded_after(
         &self,
         _: u64,
         _: u32,
-    ) -> Result<Vec<(u64, WorkerId)>, jidoka_store::Error> {
+    ) -> Result<Vec<(u64, WorkerId)>, jidoka_factory_store::Error> {
         Err(storage())
     }
-    fn accept_events(&self, _: &str, _: &[Event]) -> Result<u64, jidoka_store::Error> {
+    fn accept_events(&self, _: &str, _: &[Event]) -> Result<u64, jidoka_factory_store::Error> {
         Err(storage())
     }
-    fn held(&self, _: &str) -> Result<u64, jidoka_store::Error> {
+    fn held(&self, _: &str) -> Result<u64, jidoka_factory_store::Error> {
         Err(storage())
     }
-    fn events(&self, _: u64, _: u32) -> Result<Vec<Event>, jidoka_store::Error> {
+    fn events(&self, _: u64, _: u32) -> Result<Vec<Event>, jidoka_factory_store::Error> {
         Err(storage())
     }
-    fn outpost_events(&self, _: &str, _: u64, _: u32) -> Result<Vec<Event>, jidoka_store::Error> {
+    fn outpost_events(
+        &self,
+        _: &str,
+        _: u64,
+        _: u32,
+    ) -> Result<Vec<Event>, jidoka_factory_store::Error> {
         Err(storage())
     }
 }
@@ -416,25 +431,35 @@ async fn a_store_that_fails_is_a_server_error_on_every_operation() {
 struct Huge;
 
 impl Store for Huge {
-    fn place(&self, _: &Key, _: WorkerId, _: i64) -> Result<CommandId, jidoka_store::Error> {
+    fn place(
+        &self,
+        _: &Key,
+        _: WorkerId,
+        _: i64,
+    ) -> Result<CommandId, jidoka_factory_store::Error> {
         Err(storage())
     }
-    fn supersede(&self, _: &Key, _: WorkerId, _: i64) -> Result<CommandId, jidoka_store::Error> {
+    fn supersede(
+        &self,
+        _: &Key,
+        _: WorkerId,
+        _: i64,
+    ) -> Result<CommandId, jidoka_factory_store::Error> {
         Err(storage())
     }
-    fn claim(&self, _: CommandId, _: i64) -> Result<Option<Answer>, jidoka_store::Error> {
+    fn claim(&self, _: CommandId, _: i64) -> Result<Option<Answer>, jidoka_factory_store::Error> {
         Err(storage())
     }
     fn adopt_issue(
         &self,
-        _: &jidoka_store::Issue,
+        _: &jidoka_factory_store::Issue,
         _: &str,
         _: WorkerId,
         _: i64,
-    ) -> Result<Option<CommandId>, jidoka_store::Error> {
+    ) -> Result<Option<CommandId>, jidoka_factory_store::Error> {
         Err(storage())
     }
-    fn commands_after(&self, _: u64, _: u32) -> Result<Vec<Stored>, jidoka_store::Error> {
+    fn commands_after(&self, _: u64, _: u32) -> Result<Vec<Stored>, jidoka_factory_store::Error> {
         Ok(vec![Stored {
             id: CommandId(u64::MAX),
             key: key("i1"),
@@ -445,19 +470,24 @@ impl Store for Huge {
         &self,
         _: u64,
         _: u32,
-    ) -> Result<Vec<(u64, WorkerId)>, jidoka_store::Error> {
+    ) -> Result<Vec<(u64, WorkerId)>, jidoka_factory_store::Error> {
         Ok(vec![(u64::MAX, worker("w1"))])
     }
-    fn accept_events(&self, _: &str, _: &[Event]) -> Result<u64, jidoka_store::Error> {
+    fn accept_events(&self, _: &str, _: &[Event]) -> Result<u64, jidoka_factory_store::Error> {
         Ok(u64::MAX)
     }
-    fn held(&self, _: &str) -> Result<u64, jidoka_store::Error> {
+    fn held(&self, _: &str) -> Result<u64, jidoka_factory_store::Error> {
         Ok(u64::MAX)
     }
-    fn events(&self, _: u64, _: u32) -> Result<Vec<Event>, jidoka_store::Error> {
+    fn events(&self, _: u64, _: u32) -> Result<Vec<Event>, jidoka_factory_store::Error> {
         Ok(Vec::new())
     }
-    fn outpost_events(&self, _: &str, _: u64, _: u32) -> Result<Vec<Event>, jidoka_store::Error> {
+    fn outpost_events(
+        &self,
+        _: &str,
+        _: u64,
+        _: u32,
+    ) -> Result<Vec<Event>, jidoka_factory_store::Error> {
         Ok(Vec::new())
     }
 }
