@@ -835,3 +835,53 @@ fn what_could_not_be_written_to_the_forge_is_written_at_the_next_poll() {
     assert_eq!(poller.poll().1.len(), 0);
     assert!(!stub.model().issues[&1].open);
 }
+
+#[test]
+fn a_project_that_closes_no_issue_has_its_completed_issues_labelled_and_left_open() {
+    use jidoka_factory_store::{Advance, CourseRow};
+
+    let dir = Dir::new("keeps-open");
+    let writes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = Arc::clone(&writes);
+    let stub = Stub::start(move |model, request| {
+        if request.method != "GET" {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        forgejo_that_writes(model, request)
+    });
+    stub.model().add(issue("done", true));
+    let store = Arc::new(Sqlite::memory().unwrap());
+    let mut configured = config(&dir, "forgejo", stub.url(), "acme/widgets", "widgets");
+    configured["close_on_completion"] = json!(false);
+    let poller = Poller::new(
+        Arc::clone(&store),
+        projects(&json!([configured]).to_string()).unwrap(),
+    );
+    poller.poll();
+    store
+        .advance(
+            "o1",
+            0,
+            Some(&Advance {
+                issue: "widgets#1".to_owned(),
+                course: CourseRow {
+                    pipeline: "dev".to_owned(),
+                    state: r#"{"state":"completed","visits":[]}"#.to_owned(),
+                },
+                next: None,
+                close: false,
+            }),
+            1,
+        )
+        .unwrap();
+    assert_eq!(poller.poll().1.len(), 0);
+    assert_eq!(stub.model().issues[&1].labels, ["completed"]);
+    assert!(stub.model().issues[&1].open, "the Project closes it itself");
+    let written = writes.load(std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(poller.poll().1.len(), 0);
+    assert_eq!(
+        writes.load(std::sync::atomic::Ordering::SeqCst),
+        written,
+        "labelled once, not at every poll"
+    );
+}

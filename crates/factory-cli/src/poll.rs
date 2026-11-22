@@ -38,6 +38,14 @@ pub struct ProjectConfig {
     pub repo: String,
     /// The file that holds the token the Factory works with on this repository.
     pub token_file: PathBuf,
+    /// Whether the Factory closes an issue on the Forge when its Pipeline completes; a Project whose Pipelines end with a Step that closes it
+    /// says `false`. The issue is labelled either way.
+    #[serde(default = "close_by_default")]
+    pub close_on_completion: bool,
+}
+
+fn close_by_default() -> bool {
+    true
 }
 
 /// A Project the Factory tracks.
@@ -45,6 +53,7 @@ pub struct Project {
     id: String,
     repo: Repo,
     forge: Box<dyn Forge>,
+    close_on_completion: bool,
 }
 
 impl Project {
@@ -55,6 +64,7 @@ impl Project {
             id: id.to_owned(),
             repo,
             forge,
+            close_on_completion: true,
         }
     }
 }
@@ -100,6 +110,7 @@ fn project(config: &ProjectConfig) -> Result<Project> {
             name: name.to_owned(),
         },
         forge,
+        close_on_completion: config.close_on_completion,
     })
 }
 
@@ -245,7 +256,7 @@ impl<S: Store> Poller<S> {
         (registered, troubles)
     }
 
-    /// An issue of the Forge that the Factory has a record of, and whose Pipeline has completed, is labelled so and closed there: the Forge's own
+    /// An issue of the Forge that the Factory has a record of, and whose Pipeline has completed, is labelled so and, unless its Project says otherwise, closed there: the Forge's own
     /// state follows the Factory's, so that what failed to be written is written at the next poll, which lists the issue while it is open.
     fn finish(&self, project: &Project, issue: &jidoka_forge::Issue, id: &str) -> Option<Trouble> {
         let trouble = |what: String| Trouble {
@@ -272,6 +283,9 @@ impl<S: Store> Poller<S> {
                     "its Pipeline completed, and it cannot be labelled: {error}"
                 )));
             }
+        }
+        if !project.close_on_completion {
+            return None;
         }
         if let Err(error) = project.forge.close(&project.repo, issue.number) {
             return Some(trouble(format!(
