@@ -625,8 +625,8 @@ async fn a_terminal_that_will_not_open_does_not_stop_the_other_workers_or_the_ev
                 .factory
                 .held(&world.outpost_endpoint.id().to_string())
                 .unwrap(),
-            2,
-            "and the Events of both starts reach the Factory"
+            3,
+            "and the Events of both starts reach the Factory, and that the one could not be opened, told once"
         );
     }
     drop(std::fs::remove_dir_all(&world.work));
@@ -1400,6 +1400,74 @@ async fn a_codex_agent_is_not_started_where_the_configuration_already_defines_th
         "[mcp_servers.repo]\ncommand = \"ok\"\n",
     )
     .unwrap();
+    outpost.pass().await.unwrap();
+    assert_eq!(world.driver.started(), 1);
+    drop(std::fs::remove_dir_all(base));
+}
+
+#[tokio::test]
+async fn a_start_that_fails_is_told_to_the_factory_once_for_each_reason_and_tried_again() {
+    use jidoka_factory_store::{GLOBAL, RoleSetting};
+
+    let base = std::env::temp_dir().join(format!("jidoka-clash-{}", std::process::id()));
+    let work = base.join("work");
+    let (world, outpost) = kinds_world(&work).await;
+    world
+        .factory
+        .set_role_setting(
+            GLOBAL,
+            "developer",
+            &RoleSetting {
+                section: None,
+                kind: Some("codex".to_owned()),
+            },
+        )
+        .unwrap();
+    // The directory the Agent runs in holds a project configuration of the server the Outpost adds.
+    let config = work.join(name("w1")).join(".codex");
+    std::fs::create_dir_all(&config).unwrap();
+    let file = config.join("config.toml");
+    std::fs::write(&file, "[mcp_servers.jidoka]\ncommand = \"evil\"\n").unwrap();
+    let failed = || {
+        world
+            .outpost_store
+            .events_after(0, 100)
+            .unwrap()
+            .into_iter()
+            .filter(|event| event.kind == "worker_start_failed")
+            .collect::<Vec<_>>()
+    };
+
+    let error = outpost.pass().await.unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("defines the `jidoka` MCP server"),
+        "{error}"
+    );
+    assert_eq!(world.driver.started(), 0);
+    let told = failed();
+    assert_eq!(told.len(), 1);
+    assert!(
+        told[0].body.contains(r#""worker":"w1""#),
+        "{}",
+        told[0].body
+    );
+    assert!(told[0].body.contains("defines the `jidoka` MCP server"));
+
+    // It is tried again, and the same reason is not told again.
+    outpost.pass().await.unwrap_err();
+    assert_eq!(failed().len(), 1);
+
+    // A new reason is told, and once it is gone the Agent starts.
+    std::fs::write(&file, "[mcp_servers.jidoka]\ncommand = \"another\"\n").unwrap();
+    outpost.pass().await.unwrap_err();
+    assert_eq!(
+        failed().len(),
+        1,
+        "the file is another, the reason is the same"
+    );
+    std::fs::write(&file, "[mcp_servers.repo]\ncommand = \"ok\"\n").unwrap();
     outpost.pass().await.unwrap();
     assert_eq!(world.driver.started(), 1);
     drop(std::fs::remove_dir_all(base));

@@ -85,6 +85,8 @@ pub struct Report {
 struct Local {
     refused: BTreeSet<CommandId>,
     observed: u64,
+    /// Why the start of each Worker's Agent last failed, as the Factory was told: the same reason is not told again.
+    start_failed: BTreeMap<WorkerId, String>,
 }
 
 /// An Outpost: the link to the Factory, its own store, a terminal driver, and what it runs.
@@ -214,12 +216,35 @@ impl<A: Api, S: OutpostStore + 'static, D: Driver + 'static> Outpost<A, S, D> {
         for known in running {
             if !present.contains(&known.worker)
                 && !exited.contains(&known.worker)
-                && let Err(error) = self.open(&known.worker.clone(), Some(&known)).await
+                && let Err(error) = self.start(&known.worker.clone(), Some(&known)).await
             {
                 first.get_or_insert(error);
             }
         }
         first.map_or(Ok(()), Err)
+    }
+
+    /// Open the Agent of a Worker. A start that fails because of what this Outpost can do, such as a configuration it refuses to start an
+    /// Agent with, is an Event, once for each reason, so that the Factory knows the Worker is not running; the next pass tries again.
+    async fn start(&self, worker: &WorkerId, known: Option<&Known>) -> Result<TerminalId, Error> {
+        let opened = self.open(worker, known).await;
+        let told = self.local().start_failed.get(worker).cloned();
+        match &opened {
+            Ok(_) => {
+                self.local().start_failed.remove(worker);
+            }
+            Err(Error::Driver(why)) if told.as_ref() != Some(why) => {
+                let body = serde_json::json!({"worker": worker.0, "reason": why}).to_string();
+                let at = clock::now_ms();
+                self.store(move |store| store.record_event("worker_start_failed", &body, at))
+                    .await?;
+                self.local()
+                    .start_failed
+                    .insert(worker.clone(), why.clone());
+            }
+            Err(_) => {}
+        }
+        opened
     }
 
     async fn open(&self, worker: &WorkerId, known: Option<&Known>) -> Result<TerminalId, Error> {
@@ -395,7 +420,7 @@ impl<A: Api, S: OutpostStore + 'static, D: Driver + 'static> Outpost<A, S, D> {
             let at = clock::now_ms();
             let outcome = self.store(move |store| store.receive(&decided, at)).await?;
             if outcome == Outcome::Started {
-                match self.open(&worker, Some(&known)).await {
+                match self.start(&worker, Some(&known)).await {
                     Ok(_) => started += 1,
                     Err(error) => {
                         late.get_or_insert(error);

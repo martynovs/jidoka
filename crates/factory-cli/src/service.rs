@@ -102,6 +102,7 @@ fn command<R>(stored: &Stored) -> Result<wire::Command, Error<R>> {
 fn kind(body: &wire::EventBody) -> &'static str {
     match body {
         wire::EventBody::WorkerStarted(_) => "worker_started",
+        wire::EventBody::WorkerStartFailed(_) => "worker_start_failed",
         wire::EventBody::WorkerExited(_) => "worker_exited",
         wire::EventBody::WorkerStopped(_) => "worker_stopped",
         wire::EventBody::GrantDropped(_) => "grant_dropped",

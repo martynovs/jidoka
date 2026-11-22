@@ -122,6 +122,13 @@ model WorkerStarted {
   command: CommandId;
 }
 
+/** The Outpost could not start the Agent of a Worker it holds a granted Command for. It tries again, and says so once for each reason. */
+model WorkerStartFailed {
+  kind: "worker_start_failed";
+  worker: WorkerId;
+  reason: string;
+}
+
 /** An Agent ended. */
 model WorkerExited {
   kind: "worker_exited";
@@ -152,6 +159,7 @@ model AgentDone {
 /** What happened. */
 union EventBody {
   worker_started: WorkerStarted,
+  worker_start_failed: WorkerStartFailed,
   worker_exited: WorkerExited,
   worker_stopped: WorkerStopped,
   grant_dropped: GrantDropped,

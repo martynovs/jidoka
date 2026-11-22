@@ -345,6 +345,7 @@ impl Event {
 #[serde(untagged)]
 pub enum EventBody {
     WorkerStarted(WorkerStarted),
+    WorkerStartFailed(WorkerStartFailed),
     WorkerExited(WorkerExited),
     WorkerStopped(WorkerStopped),
     GrantDropped(GrantDropped),
@@ -373,6 +374,27 @@ fn literal_workerstarted_kind<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<String, D::Error> {
     one_of(deserializer, &["worker_started"])
+}
+
+/// The Outpost could not start the Agent of a Worker it holds a granted Command for. It tries again, and says so once for each reason.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WorkerStartFailed {
+    #[serde(rename = "kind", deserialize_with = "literal_workerstartfailed_kind")]
+    pub kind: String,
+    #[serde(rename = "worker")]
+    pub worker: WorkerId,
+    #[serde(rename = "reason")]
+    pub reason: String,
+}
+
+impl WorkerStartFailed {
+    pub const DESCRIPTION: &'static str = r#"The Outpost could not start the Agent of a Worker it holds a granted Command for. It tries again, and says so once for each reason."#;
+}
+
+fn literal_workerstartfailed_kind<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<String, D::Error> {
+    one_of(deserializer, &["worker_start_failed"])
 }
 
 /// An Agent ended.

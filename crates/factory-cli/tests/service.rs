@@ -226,18 +226,27 @@ async fn events_are_kept_by_cursor_whatever_their_kind() {
             command: wire::CommandId("1".to_owned()),
         }),
     };
+    let failed = wire::Event {
+        seq: wire::Cursor(5),
+        at: "2026-11-22T00:00:04Z".to_owned(),
+        body: wire::EventBody::WorkerStartFailed(wire::WorkerStartFailed {
+            kind: "worker_start_failed".to_owned(),
+            worker: wire::WorkerId("w2".to_owned()),
+            reason: "no Agent of that kind".to_owned(),
+        }),
+    };
     assert_eq!(
         service.read_held(read_held::Request {}).await.unwrap().held,
         wire::Cursor(0)
     );
     let held = service
-        .report_events(batch(vec![started(1), exited, stopped, dropped]))
+        .report_events(batch(vec![started(1), exited, stopped, dropped, failed]))
         .await
         .unwrap();
-    assert_eq!(held.held, wire::Cursor(4));
+    assert_eq!(held.held, wire::Cursor(5));
     assert_eq!(
         service.read_held(read_held::Request {}).await.unwrap().held,
-        wire::Cursor(4)
+        wire::Cursor(5)
     );
     let kinds: Vec<String> = store
         .outpost_events("o1", 0, 10)
@@ -251,7 +260,8 @@ async fn events_are_kept_by_cursor_whatever_their_kind() {
             "worker_started",
             "worker_exited",
             "worker_stopped",
-            "grant_dropped"
+            "grant_dropped",
+            "worker_start_failed"
         ]
     );
     let stored = store.outpost_events("o1", 0, 1).unwrap();
@@ -262,7 +272,7 @@ async fn events_are_kept_by_cursor_whatever_their_kind() {
         .report_events(batch(vec![started(9)]))
         .await
         .unwrap();
-    assert_eq!(gap.held, wire::Cursor(4), "a batch after a gap is not kept");
+    assert_eq!(gap.held, wire::Cursor(5), "a batch after a gap is not kept");
 }
 
 #[tokio::test]
