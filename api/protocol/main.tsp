@@ -130,11 +130,27 @@ model WorkerStopped {
   worker: WorkerId;
 }
 
+/** The Outpost did not apply a grant, because it had recorded the Command's Worker as superseded. */
+model GrantDropped {
+  kind: "grant_dropped";
+  worker: WorkerId;
+  command: CommandId;
+}
+
+/** An Agent said, through the Outpost's MCP endpoint, that the work of its Step is done, with the outcome it named. */
+model AgentDone {
+  kind: "agent_done";
+  worker: WorkerId;
+  outcome: string;
+}
+
 /** What happened. */
 union EventBody {
   worker_started: WorkerStarted,
   worker_exited: WorkerExited,
   worker_stopped: WorkerStopped,
+  grant_dropped: GrantDropped,
+  agent_done: AgentDone,
 }
 
 /** A recorded change the Outpost observed, with the time it happened on the Host. */

@@ -347,6 +347,8 @@ pub enum EventBody {
     WorkerStarted(WorkerStarted),
     WorkerExited(WorkerExited),
     WorkerStopped(WorkerStopped),
+    GrantDropped(GrantDropped),
+    AgentDone(AgentDone),
 }
 impl EventBody {
     pub const DESCRIPTION: &'static str = r#"What happened."#;
@@ -424,4 +426,46 @@ fn literal_workerstopped_kind<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<String, D::Error> {
     one_of(deserializer, &["worker_stopped"])
+}
+
+/// The Outpost did not apply a grant, because it had recorded the Command's Worker as superseded.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GrantDropped {
+    #[serde(rename = "kind", deserialize_with = "literal_grantdropped_kind")]
+    pub kind: String,
+    #[serde(rename = "worker")]
+    pub worker: WorkerId,
+    #[serde(rename = "command")]
+    pub command: CommandId,
+}
+
+impl GrantDropped {
+    pub const DESCRIPTION: &'static str = r#"The Outpost did not apply a grant, because it had recorded the Command's Worker as superseded."#;
+}
+
+fn literal_grantdropped_kind<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<String, D::Error> {
+    one_of(deserializer, &["grant_dropped"])
+}
+
+/// An Agent said, through the Outpost's MCP endpoint, that the work of its Step is done, with the outcome it named.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AgentDone {
+    #[serde(rename = "kind", deserialize_with = "literal_agentdone_kind")]
+    pub kind: String,
+    #[serde(rename = "worker")]
+    pub worker: WorkerId,
+    #[serde(rename = "outcome")]
+    pub outcome: String,
+}
+
+impl AgentDone {
+    pub const DESCRIPTION: &'static str = r#"An Agent said, through the Outpost's MCP endpoint, that the work of its Step is done, with the outcome it named."#;
+}
+
+fn literal_agentdone_kind<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<String, D::Error> {
+    one_of(deserializer, &["agent_done"])
 }

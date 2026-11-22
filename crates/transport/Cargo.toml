@@ -1,0 +1,24 @@
+[package]
+name = "jidoka-transport"
+description = "The iroh connection between the Factory and an Outpost, carrying an irpc service it knows nothing of."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[package.metadata.jidoka]
+layer = "transport"
+
+[dependencies]
+iroh = "1"
+irpc = { version = "1", default-features = false, features = ["rpc", "iroh"] }
+thiserror = "2"
+tokio = { version = "1", features = ["rt", "macros", "sync"] }
+tracing = "0.1"
+
+[dev-dependencies]
+irpc = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
+
+[lints]
+workspace = true

@@ -1,0 +1,9 @@
+emit:
+  - "@martynovs/typespec-rust-api"
+options:
+  "@martynovs/typespec-rust-api":
+    emitter-output-dir: "{project-root}/../../crates/contract/src/generated"
+    server: true
+    client: true
+    irpc: false
+    document: derived

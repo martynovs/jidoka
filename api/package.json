@@ -3,7 +3,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "check": "tsp compile protocol --no-emit"
+    "check": "tsp compile protocol --no-emit && tsp compile contract --no-emit"
   },
   "dependencies": {
     "@martynovs/typespec-rust-api": "0.2.1",
