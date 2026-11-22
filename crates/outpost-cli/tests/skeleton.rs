@@ -1111,3 +1111,20 @@ async fn an_outpost_whose_database_was_lost_does_nothing_until_a_person_decides(
     );
     drop(std::fs::remove_dir_all(&world.work));
 }
+
+#[tokio::test]
+async fn an_agent_that_ended_and_was_superseded_since_the_last_pass_is_recorded_as_ended() {
+    let world = world(true).await;
+    let outpost = world.outpost();
+    world.factory.place(&key(), worker("w1"), 1).unwrap();
+    pass(&outpost).await.unwrap();
+    let terminal = world.driver.list().unwrap().remove(0).id;
+    world.driver.exit(&terminal, Exit::Code(0));
+    world.factory.supersede(&key(), worker("w2"), 2).unwrap();
+    pass(&outpost).await.unwrap();
+    assert_eq!(
+        world.outpost_kinds(),
+        ["worker_started", "worker_exited", "worker_started"],
+        "ended once, and not stopped as well"
+    );
+}

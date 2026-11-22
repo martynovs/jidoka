@@ -626,7 +626,7 @@ async fn an_agent_that_ends_while_the_link_is_down_is_recorded_when_it_is_seen()
     driver.exit(&terminal, jidoka_outpost_driver::Exit::Code(1));
     let store = Arc::new(Sqlite::memory().unwrap());
     let mut link = silent();
-    link.read_superseded = || Err(LinkError::Request("down".to_owned()));
+    link.read_held = || Err(LinkError::Request("down".to_owned()));
     let outpost = Outpost::new(link, Arc::clone(&store), driver, settings());
     assert!(matches!(outpost.pass().await, Err(Error::Link(_))));
     let kinds: Vec<String> = store

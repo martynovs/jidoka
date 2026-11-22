@@ -158,7 +158,7 @@ impl<A: Api, S: OutpostStore + 'static, D: Driver + 'static> Outpost<A, S, D> {
             .map_err(|error| Error::Driver(error.to_string()))
     }
 
-    /// One pass: learn the supersessions and stop those Agents, adopt, read, claim and apply, watch, report. Reconciling comes first, so
+    /// One pass: learn the supersessions, record the Agents that ended, stop the superseded ones, adopt, read, claim and apply, report. Reconciling comes first, so
     /// a Worker that was superseded is never reopened and a grant for it is not applied.
     ///
     /// # Errors
@@ -178,6 +178,9 @@ impl<A: Api, S: OutpostStore + 'static, D: Driver + 'static> Outpost<A, S, D> {
 
     async fn steps(&self, report: &mut Report, late: &mut Option<Error>) -> Result<(), Error> {
         self.check_continuity().await?;
+        // Before the supersessions are learned and any terminal is closed: an Agent that ended and was superseded since the last pass is
+        // recorded as ended, and not stopped as well.
+        keep(late, self.watch().await)?;
         self.reconcile().await?;
         report.stopped = keep(late, self.stop_superseded().await)?.unwrap_or(0);
         keep(late, self.adopt().await)?;
@@ -186,7 +189,6 @@ impl<A: Api, S: OutpostStore + 'static, D: Driver + 'static> Outpost<A, S, D> {
         let (started, refused) = self.apply(late).await?;
         report.started = started;
         report.refused = refused;
-        keep(late, self.watch().await)?;
         report.held = self.report().await?;
         Ok(())
     }

@@ -102,3 +102,42 @@ fn hc_observes_what_a_program_says_about_itself() {
         })
     );
 }
+
+#[test]
+#[ignore = "needs an hc server on this machine, and starts terminals in it"]
+fn hc_types_an_answer_to_a_program_that_is_blocked() {
+    use jidoka_outpost_driver::{Input, Open};
+    use std::collections::BTreeMap;
+
+    let hc = Hc::new("hc", &format!("{}-answer", owner()));
+    let terminal = hc
+        .open(&Open {
+            name: format!("jidoka-test-answer-{}", std::process::id()),
+            // The program says it is blocked on a question, reads a line and shows it.
+            argv: vec![
+                "sh".into(),
+                "-c".into(),
+                r"printf '\033]7501;state=blocked:kind=question:app=probe:msg=aGk=\033\\'; read line; echo got:$line; sleep 30".into(),
+            ],
+            cwd: std::env::temp_dir(),
+            env: BTreeMap::new(),
+            labels: BTreeMap::new(),
+        })
+        .unwrap();
+    // It is blocked once its status shows: ask until it does, with no sleeping.
+    for _ in 0..2000 {
+        if !hc.observe(0).unwrap().is_empty() {
+            break;
+        }
+    }
+    hc.send(&terminal, &Input::Text("yes".to_owned())).unwrap();
+    let mut screen = String::new();
+    for _ in 0..2000 {
+        screen = hc.read(&terminal, 20).unwrap();
+        if screen.contains("got:yes") {
+            break;
+        }
+    }
+    hc.close(&terminal).unwrap();
+    assert!(screen.contains("got:yes"), "{screen}");
+}

@@ -285,7 +285,11 @@ async fn an_outpost_serves_its_mcp_endpoint_and_a_bad_address_stops_it() {
                 &dir,
                 &factory_id,
                 served.port,
-                &["--once", "--mcp-bind", "127.0.0.1:0"],
+                &[
+                    "--once",
+                    "--mcp-bind",
+                    &format!("127.0.0.1:{}", free_port()),
+                ],
             ),
             std::future::pending(),
             move |_owner| given,
@@ -315,6 +319,19 @@ async fn an_outpost_serves_its_mcp_endpoint_and_a_bad_address_stops_it() {
     )
     .await;
     assert!(bad.unwrap_err().to_string().contains("the MCP address"));
+
+    let unfixed = run_with(
+        outpost_cli(
+            &dir,
+            &factory_id,
+            served.port,
+            &["--once", "--mcp-bind", "127.0.0.1:0"],
+        ),
+        std::future::pending(),
+        |_owner| Arc::new(FakeDriver::default()),
+    )
+    .await;
+    assert!(unfixed.unwrap_err().to_string().contains("fixed port"));
 
     served.stop.send(()).unwrap();
     served.task.await.unwrap();

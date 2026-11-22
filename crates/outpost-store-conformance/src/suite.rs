@@ -190,10 +190,16 @@ fn what_runs_and_what_ended_is_remembered(store: &impl OutpostStore) {
         store.exited().unwrap(),
         BTreeSet::from([worker("w1"), worker("w2")])
     );
-    store.reconcile(&[(1, worker("w1"))], 5).unwrap();
     assert_eq!(
-        store.running().unwrap().len(),
-        1,
-        "a stopped Agent is not running"
+        store.running().unwrap(),
+        vec![],
+        "an Agent that ended is not running"
     );
+    let before = kinds(store);
+    assert_eq!(
+        store.reconcile(&[(1, worker("w1"))], 5).unwrap(),
+        BTreeSet::new(),
+        "a supersession after the ending stops nothing"
+    );
+    assert_eq!(kinds(store), before, "and records no stop");
 }

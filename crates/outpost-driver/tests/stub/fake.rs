@@ -20,6 +20,7 @@ struct Inner {
     sent: BTreeMap<String, String>,
     count: u64,
     mode: String,
+    gets: usize,
 }
 
 /// The stand-in.
@@ -92,6 +93,11 @@ impl Fake {
         }
     }
 
+    /// How many times `hc get` was called.
+    pub fn gets(&self) -> usize {
+        self.guard().gets
+    }
+
     /// The host restarts and counts addresses from the start again.
     pub fn restart_counting(&self) {
         self.guard().count = 0;
@@ -114,12 +120,15 @@ impl Cli for Fake {
             "--version" => answer("hc 0.0.0-stub\n"),
             "run" => start(&mut inner, rest),
             "ls" => list(&inner, rest),
-            "get" => with_terminal(&inner, rest, |record| answer(&format!("{record}\n"))),
+            "get" => {
+                inner.gets += 1;
+                with_terminal(&inner, rest, |record| answer(&format!("{record}\n")))
+            }
             "send" => send(&mut inner, rest),
             "keys" => {
                 let address = rest.first().copied().unwrap_or_default();
-                if !inner.terminals.contains_key(address) {
-                    return missing(address);
+                if let Some(refused) = refuse_input(&inner, address, false) {
+                    return refused;
                 }
                 let key = rest.get(1).copied().unwrap_or_default();
                 inner
@@ -271,17 +280,50 @@ fn start(inner: &mut Inner, rest: &[&str]) -> Result<Output, String> {
     answer(&printed)
 }
 
+/// Why real `hc` would not type into a terminal: it is not there, its program has ended, or it is blocked on a question and `--force`
+/// was not given.
+fn refuse_input(inner: &Inner, address: &str, force: bool) -> Option<Result<Output, String>> {
+    let Some(record) = inner.terminals.get(address) else {
+        return Some(missing(address));
+    };
+    let kind = if record["state"] == "finished" {
+        "finished"
+    } else if record["status"]["state"] == "blocked" && !force {
+        "blocked"
+    } else {
+        return None;
+    };
+    Some(fail(
+        &format!(
+            "{}\n",
+            json!({"error": {"kind": kind, "message": format!("{address} does not take input: {kind}")}})
+        ),
+        "",
+    ))
+}
+
 fn send(inner: &mut Inner, rest: &[&str]) -> Result<Output, String> {
     let address = rest.first().copied().unwrap_or_default();
+    let (mut force, mut text) = (false, None);
     let mut tail = rest[1.min(rest.len())..].iter().copied();
-    let mut text = tail.next();
-    if text == Some("--") {
-        text = tail.next();
-    } else if let Some(flag) = text.filter(|text| text.starts_with('-')) {
-        return fail("", &format!("error: unexpected argument '{flag}' found\n"));
+    while let Some(argument) = tail.next() {
+        match argument {
+            "--force" => force = true,
+            "--" => {
+                text = tail.next();
+                break;
+            }
+            flag if flag.starts_with('-') => {
+                return fail("", &format!("error: unexpected argument '{flag}' found\n"));
+            }
+            plain => {
+                text = Some(plain);
+                break;
+            }
+        }
     }
-    if !inner.terminals.contains_key(address) {
-        return missing(address);
+    if let Some(refused) = refuse_input(inner, address, force) {
+        return refused;
     }
     inner
         .sent

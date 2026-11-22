@@ -305,6 +305,10 @@ impl OutpostStore for Sqlite {
             if fresh == 0 {
                 return Ok(false);
             }
+            // The Agent has ended: a supersession after this stops nothing.
+            transaction
+                .execute("DELETE FROM agents WHERE worker = ?1", params![worker.0])
+                .map_err(storage)?;
             event(transaction, at, "worker_exited", body)?;
             Ok(true)
         })

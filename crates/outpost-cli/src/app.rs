@@ -1,6 +1,7 @@
 //! The Outpost's commands: print its endpoint id, which a User registers, and run.
 
 use std::future::Future;
+use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -57,7 +58,7 @@ pub struct Run {
     /// Milliseconds between passes.
     #[arg(long, default_value_t = 2000)]
     pub interval_ms: u64,
-    /// The address to serve the Outpost's MCP endpoint on, `ip:port`; none means no endpoint.
+    /// The address to serve the Outpost's MCP endpoint on, `ip:port` with a fixed port; none means no endpoint.
     #[arg(long)]
     pub mcp_bind: Option<String>,
     /// Make one pass and exit.
@@ -98,15 +99,29 @@ pub async fn run_with<D: Driver + 'static>(
     shutdown: impl Future<Output = ()> + Send,
     driver: impl FnOnce(&str) -> Arc<D> + Send,
 ) -> Result<()> {
+    run_to(cli, &mut std::io::stdout(), shutdown, driver).await
+}
+
+/// [`run_with`], saying what it says to `out`.
+///
+/// # Errors
+/// What went wrong, with its context.
+pub async fn run_to<D: Driver + 'static>(
+    cli: Cli,
+    out: &mut (dyn Write + Send),
+    shutdown: impl Future<Output = ()> + Send,
+    driver: impl FnOnce(&str) -> Arc<D> + Send,
+) -> Result<()> {
     match cli.command {
-        Command::Id { key_file } => println!("{}", load_or_create_key(&key_file)?.public()),
-        Command::Run(args) => run_agents(*args, shutdown, driver).await?,
+        Command::Id { key_file } => writeln!(out, "{}", load_or_create_key(&key_file)?.public())?,
+        Command::Run(args) => run_agents(*args, out, shutdown, driver).await?,
     }
     Ok(())
 }
 
 async fn run_agents<D: Driver + 'static>(
     args: Run,
+    out: &mut (dyn Write + Send),
     shutdown: impl Future<Output = ()> + Send,
     driver: impl FnOnce(&str) -> Arc<D> + Send,
 ) -> Result<()> {
@@ -138,7 +153,7 @@ async fn run_agents<D: Driver + 'static>(
         .with_context(|| args.work_dir.display().to_string())?;
     let (mcp, endpoint_task) = match &args.mcp_bind {
         Some(address) => {
-            let (mcp, task) = serve_mcp(address, &store).await?;
+            let (mcp, task) = serve_mcp(address, &store, out).await?;
             (Some(mcp), Some(task))
         }
         None => (None, None),
@@ -166,13 +181,20 @@ async fn run_agents<D: Driver + 'static>(
 async fn serve_mcp(
     address: &str,
     store: &Arc<Dynamic>,
+    out: &mut (dyn Write + Send),
 ) -> Result<(Mcp, tokio::task::JoinHandle<()>)> {
+    // An Agent keeps the URL it was started with, and runs on through an Outpost restart: a port chosen anew would leave it with a dead one.
+    let named = tokio::net::lookup_host(address).await;
+    anyhow::ensure!(
+        !named.is_ok_and(|mut found| found.any(|found| found.port() == 0)),
+        "the MCP address {address} needs a fixed port, not 0"
+    );
     let tokens = Arc::new(Tokens::default());
     let listener = tokio::net::TcpListener::bind(address)
         .await
         .with_context(|| format!("the MCP address {address}"))?;
     let url = format!("http://{}/mcp", listener.local_addr()?);
-    println!("mcp address {url}");
+    writeln!(out, "mcp address {url}")?;
     let router = mcp::router(Arc::clone(&tokens), Arc::clone(store));
     let task = tokio::spawn(async move { drop(axum::serve(listener, router).await) });
     Ok((

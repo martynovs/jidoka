@@ -2,6 +2,7 @@
 
 use std::collections::BTreeSet;
 use std::future::Future;
+use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -95,28 +96,44 @@ pub enum Command {
 /// # Errors
 /// What went wrong, with its context.
 pub async fn run(cli: Cli, shutdown: impl Future<Output = ()> + Send) -> Result<()> {
+    run_to(cli, &mut std::io::stdout(), shutdown).await
+}
+
+/// [`run`], saying what it says to `out`.
+///
+/// # Errors
+/// What went wrong, with its context.
+pub async fn run_to(
+    cli: Cli,
+    out: &mut (dyn Write + Send),
+    shutdown: impl Future<Output = ()> + Send,
+) -> Result<()> {
     match cli.command {
-        Command::Id { key_file } => println!("{}", load_or_create_key(&key_file)?.public()),
-        Command::Serve(args) => serve(args, shutdown).await?,
+        Command::Id { key_file } => writeln!(out, "{}", load_or_create_key(&key_file)?.public())?,
+        Command::Serve(args) => serve(args, out, shutdown).await?,
         Command::Place(target) => {
             let command = decide(&target, |store, key, worker, at| {
                 store.place(key, worker, at)
             })
             .await?;
-            println!("command {command}");
+            writeln!(out, "command {command}")?;
         }
         Command::Supersede(target) => {
             let command = decide(&target, |store, key, worker, at| {
                 store.supersede(key, worker, at)
             })
             .await?;
-            println!("command {command}");
+            writeln!(out, "command {command}")?;
         }
     }
     Ok(())
 }
 
-async fn serve(args: Serve, shutdown: impl Future<Output = ()> + Send) -> Result<()> {
+async fn serve(
+    args: Serve,
+    out: &mut (dyn Write + Send),
+    shutdown: impl Future<Output = ()> + Send,
+) -> Result<()> {
     anyhow::ensure!(
         args.outpost.len() <= 1,
         "one Outpost per Factory for now: every Command goes to the one that is registered"
@@ -137,10 +154,7 @@ async fn serve(args: Serve, shutdown: impl Future<Output = ()> + Send) -> Result
         bind: args.bind,
     })
     .await?;
-    println!("endpoint id {}", endpoint.id());
-    for address in endpoint.addr().ip_addrs() {
-        println!("direct address {address}");
-    }
+    say_where(out, &endpoint)?;
     let poller = match &args.projects {
         Some(file) => {
             let text = std::fs::read_to_string(file).with_context(|| file.display().to_string())?;
@@ -165,7 +179,7 @@ async fn serve(args: Serve, shutdown: impl Future<Output = ()> + Send) -> Result
         }
     };
     let api = match &args.http {
-        Some(address) => Some(http(address, &store, &registered).await?),
+        Some(address) => Some(http(address, &store, &registered, out).await?),
         None => None,
     };
     let http_serving = async {
@@ -189,11 +203,12 @@ async fn http(
     address: &str,
     store: &Arc<Dynamic>,
     outposts: &BTreeSet<EndpointId>,
+    out: &mut (dyn Write + Send),
 ) -> Result<(tokio::net::TcpListener, axum::Router)> {
     let listener = tokio::net::TcpListener::bind(address)
         .await
         .with_context(|| format!("the UI API address {address}"))?;
-    println!("http address {}", listener.local_addr()?);
+    writeln!(out, "http address {}", listener.local_addr()?)?;
     // The Events are kept under the id as the link spells it, whatever spelling the command line used.
     let outposts = outposts.iter().map(ToString::to_string).collect();
     let router = ui::Ui::new(Arc::clone(store), outposts).router();
@@ -249,4 +264,13 @@ pub async fn poll_once(poller: &Arc<poll::Poller<Dynamic>>) {
         }
         Err(error) => tracing::warn!(%error, "a poll did not finish"),
     }
+}
+
+/// Say which endpoint the Factory is, and where it can be reached directly.
+fn say_where(out: &mut (dyn Write + Send), endpoint: &jidoka_transport::Endpoint) -> Result<()> {
+    writeln!(out, "endpoint id {}", endpoint.id())?;
+    for address in endpoint.addr().ip_addrs() {
+        writeln!(out, "direct address {address}")?;
+    }
+    Ok(())
 }

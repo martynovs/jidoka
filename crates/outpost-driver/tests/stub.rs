@@ -278,3 +278,65 @@ fn what_a_program_says_about_itself_is_observed_when_it_changes() {
     stub.finish("t1", &json!({"state": "finished", "exit_code": 0}));
     assert_eq!(hc.observe(2).unwrap().len(), 1, "and then it ends");
 }
+
+#[test]
+fn a_terminal_that_ended_is_asked_about_once_however_often_the_list_is_read() {
+    let stub = Stub::new();
+    let hc = stub.driver("outpost-a");
+    for name in ["w-a", "w-b", "w-c"] {
+        hc.open(&open(name)).unwrap();
+    }
+    stub.finish("t1", &json!({"state": "finished", "exit_code": 0}));
+    stub.finish("t2", &json!({"state": "finished", "exit_code": 1}));
+    let first = hc.list().unwrap();
+    assert_eq!(stub.gets(), 3, "each is asked about the first time");
+    let again = hc.list().unwrap();
+    assert_eq!(first, again);
+    assert_eq!(
+        stub.gets(),
+        4,
+        "only the one that still runs is asked about again"
+    );
+    // Once removed, an address may be given to another terminal, which is asked about afresh.
+    hc.close(&first[0].id).unwrap();
+    hc.list().unwrap();
+    stub.restart_counting();
+    let reborn = hc.open(&open("w-d")).unwrap();
+    assert_eq!(reborn, first[0].id);
+    stub.finish("t1", &json!({"state": "finished", "exit_code": 7}));
+    let relisted = hc.list().unwrap();
+    assert_eq!(
+        relisted
+            .iter()
+            .find(|terminal| terminal.id == reborn)
+            .unwrap()
+            .name,
+        "w-d"
+    );
+}
+
+#[test]
+fn a_blocked_agent_is_answered_by_typing_and_a_finished_terminal_takes_no_input() {
+    let stub = Stub::new();
+    let hc = stub.driver("outpost-a");
+    let terminal = hc.open(&open("w-w1")).unwrap();
+    stub.finish(
+        "t1",
+        &json!({"status": {"app": "agent", "kind": "question", "state": "blocked", "msg": "may I?"}}),
+    );
+    hc.send(&terminal, &Input::Text("yes".to_owned())).unwrap();
+    assert_eq!(
+        stub.sent("t1"),
+        "send yes\n",
+        "typed although the program is blocked"
+    );
+    stub.finish("t1", &json!({"state": "finished", "exit_code": 0}));
+    assert!(matches!(
+        hc.send(&terminal, &Input::Text("more".to_owned())),
+        Err(Error::NoTerminal(_))
+    ));
+    assert!(matches!(
+        hc.send(&terminal, &Input::Key(Key::Enter)),
+        Err(Error::NoTerminal(_))
+    ));
+}

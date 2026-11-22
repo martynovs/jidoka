@@ -64,6 +64,8 @@ struct Observed {
     /// The status each live terminal last reported: its state and its message.
     statuses: BTreeMap<String, (String, String)>,
     log: Vec<Observation>,
+    /// A terminal whose program ended does not change again: what `hc get` said of it, so that listing asks only about the others.
+    ended: BTreeMap<String, Terminal>,
 }
 
 impl Observed {
@@ -140,6 +142,17 @@ impl Hc {
             .get("address")
             .and_then(Value::as_str)
             .ok_or_else(|| driver("a terminal without an address"))?;
+        let finished = summary.get("state").and_then(Value::as_str) == Some("finished");
+        let name = summary
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if finished
+            && let Some(known) = self.observed.lock().map_err(driver)?.ended.get(address)
+            && known.name == name
+        {
+            return Ok(known.clone());
+        }
         let detail = self.json(&["get", address, "--json"])?;
         let labels =
             detail
@@ -152,7 +165,7 @@ impl Hc {
                         .filter_map(|(key, value)| Some((key.clone(), value.as_str()?.to_owned())))
                         .collect()
                 });
-        Ok(Terminal {
+        let terminal = Terminal {
             id: TerminalId(address.to_owned()),
             name: summary
                 .get("name")
@@ -167,7 +180,15 @@ impl Hc {
                     .unwrap_or_default(),
             ),
             state: state_of(&detail),
-        })
+        };
+        if matches!(terminal.state, State::Exited(_)) {
+            self.observed
+                .lock()
+                .map_err(driver)?
+                .ended
+                .insert(address.to_owned(), terminal.clone());
+        }
+        Ok(terminal)
     }
 }
 
@@ -258,7 +279,17 @@ impl Driver for Hc {
     }
 
     fn list(&self) -> Result<Vec<Terminal>, Error> {
-        self.terminals()?
+        let summaries = self.terminals()?;
+        let present: Vec<&str> = summaries
+            .iter()
+            .filter_map(|summary| summary.get("address").and_then(Value::as_str))
+            .collect();
+        self.observed
+            .lock()
+            .map_err(driver)?
+            .ended
+            .retain(|address, _| present.contains(&address.as_str()));
+        summaries
             .iter()
             .map(|summary| self.terminal(summary))
             .collect()
@@ -266,7 +297,8 @@ impl Driver for Hc {
 
     fn send(&self, terminal: &TerminalId, input: &Input) -> Result<(), Error> {
         let result = match input {
-            Input::Text(text) => self.run(&["send", &terminal.0, "--", text]),
+            // `--force`: a Worker that is blocked on a question is answered by typing, which hc refuses without it.
+            Input::Text(text) => self.run(&["send", &terminal.0, "--force", "--", text]),
             Input::Key(key) => {
                 let name = match key {
                     Key::Enter => "enter",
@@ -355,7 +387,9 @@ impl Driver for Hc {
 fn missing(terminal: &TerminalId, error: Error) -> Error {
     match error {
         Error::Driver(message)
-            if message.contains("not_found") || message.contains("no terminal") =>
+            if message.contains("not_found")
+                || message.contains("no terminal")
+                || message.contains(r#""kind":"finished""#) =>
         {
             Error::NoTerminal(terminal.0.clone())
         }
