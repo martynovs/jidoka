@@ -293,8 +293,12 @@ pub mod jidoka_api {
     pub enum Operation {
         ListCommands(super::Route),
         Health(super::Route),
+        ReplyToMessage(super::Route),
         ListOutposts(super::Route),
         ListOutpostEvents(super::Route),
+        ListOutpostInbox(super::Route),
+        ListFailures(super::Route),
+        ListInbox(super::Route),
     }
 
     impl Operation {
@@ -308,6 +312,11 @@ pub mod jidoka_api {
             path: "/api/health",
             extensions: &[],
         });
+        pub const REPLY_TO_MESSAGE: Operation = Operation::ReplyToMessage(super::Route {
+            method: AxMethod::POST,
+            path: "/api/messages/{id}/reply",
+            extensions: &[],
+        });
         pub const LIST_OUTPOSTS: Operation = Operation::ListOutposts(super::Route {
             method: AxMethod::GET,
             path: "/api/outposts",
@@ -318,12 +327,31 @@ pub mod jidoka_api {
             path: "/api/outposts/{id}/events",
             extensions: &[],
         });
+        pub const LIST_OUTPOST_INBOX: Operation = Operation::ListOutpostInbox(super::Route {
+            method: AxMethod::GET,
+            path: "/api/outposts/{id}/inbox/messages",
+            extensions: &[],
+        });
+        pub const LIST_FAILURES: Operation = Operation::ListFailures(super::Route {
+            method: AxMethod::GET,
+            path: "/api/projects/{project}/failures",
+            extensions: &[],
+        });
+        pub const LIST_INBOX: Operation = Operation::ListInbox(super::Route {
+            method: AxMethod::GET,
+            path: "/api/projects/{project}/inboxes/{inbox}/messages",
+            extensions: &[],
+        });
 
-        pub const ALL: [Operation; 4] = [
+        pub const ALL: [Operation; 8] = [
             Self::LIST_COMMANDS,
             Self::HEALTH,
+            Self::REPLY_TO_MESSAGE,
             Self::LIST_OUTPOSTS,
             Self::LIST_OUTPOST_EVENTS,
+            Self::LIST_OUTPOST_INBOX,
+            Self::LIST_FAILURES,
+            Self::LIST_INBOX,
         ];
     }
 
@@ -332,8 +360,12 @@ pub mod jidoka_api {
             match self {
                 Self::ListCommands(route)
                 | Self::Health(route)
+                | Self::ReplyToMessage(route)
                 | Self::ListOutposts(route)
-                | Self::ListOutpostEvents(route) => route,
+                | Self::ListOutpostEvents(route)
+                | Self::ListOutpostInbox(route)
+                | Self::ListFailures(route)
+                | Self::ListInbox(route) => route,
             }
         }
     }
@@ -529,6 +561,158 @@ pub mod jidoka_api {
             let unknown =
                 form_urlencoded::parse(parts.uri.query().unwrap_or("").as_bytes()).count();
             let input = Input { unknown };
+            match call(parts, input).await {
+                Ok(answer) => respond(answer),
+                Err(refused) => refused.into_response(),
+            }
+        }
+    }
+
+    pub trait ReplyToMessage: Send + Sync {
+        /// The handler of this operation, or `None` when this node cannot serve it, so the router does not mount the route. The handler
+        /// takes only what it needs from the node (`reply_to_message::call` boxes a function of the request).
+        fn reply_to_message_handler(&self) -> Option<reply_to_message::Call>;
+    }
+
+    pub mod reply_to_message {
+        use super::*;
+        use axum::extract::FromRequest as _;
+        use axum::response::IntoResponse as _;
+
+        /// Where `id` sits in `/api/messages/{id}/reply`: its index among the path's `/`-separated texts, the empty text before the first `/` being 0.
+        const ID_SEGMENT: usize = 3;
+        pub const DESCRIPTION: &'static str = r#"A person replies to a Message: the first reply closes it. For a User with write Access to the Message's Project."#;
+
+        #[derive(Debug)]
+        pub struct Input {
+            /// How many query pairs name a parameter this operation does not list.
+            pub unknown: usize,
+            pub id: String,
+            pub body: crate::types::Reply,
+        }
+
+        pub type Answer = crate::types::Replied;
+
+        fn respond(answer: Answer) -> AxResponse {
+            let mut response = AxJson(answer).into_response();
+            *response.status_mut() = AxStatusCode::from_u16(200).expect("contract status");
+            response
+        }
+
+        pub type Call = std::sync::Arc<
+            dyn std::ops::Fn(
+                    AxParts,
+                    Input,
+                ) -> std::pin::Pin<
+                    std::boxed::Box<
+                        dyn std::future::Future<Output = Result<Answer, super::super::Refused>>
+                            + Send,
+                    >,
+                > + Send
+                + Sync,
+        >;
+
+        /// A handler made of a function of the request: boxes the function's future.
+        pub fn call<F, Fut>(handler: F) -> Call
+        where
+            F: Fn(AxParts, Input) -> Fut + Send + Sync + 'static,
+            Fut: std::future::Future<Output = Result<Answer, super::super::Refused>>
+                + Send
+                + 'static,
+        {
+            std::sync::Arc::new(move |parts, input| std::boxed::Box::pin(handler(parts, input)))
+        }
+
+        /// A handler made of a function of a state and the request, such as `State::reply_to_message` for an `async fn reply_to_message(self: Arc<Self>, ..)`:
+        /// each request gets a clone of the `Arc`.
+        pub fn call_with_state<T, F, Fut>(state: std::sync::Arc<T>, handler: F) -> Call
+        where
+            T: Send + Sync + 'static,
+            F: Fn(std::sync::Arc<T>, AxParts, Input) -> Fut + Send + Sync + 'static,
+            Fut: std::future::Future<Output = Result<Answer, super::super::Refused>>
+                + Send
+                + 'static,
+        {
+            std::sync::Arc::new(move |parts, input| {
+                std::boxed::Box::pin(handler(state.clone(), parts, input))
+            })
+        }
+
+        /// Mounts this operation's route on `router` when the node has a handler for it, and leaves `router` as it is when not.
+        pub fn mount<S: ReplyToMessage>(router: AxRouter, api: &S) -> AxRouter {
+            match api.reply_to_message_handler() {
+                Some(call) => router.route(
+                    Operation::REPLY_TO_MESSAGE.as_ref().path,
+                    axum::routing::post(run).with_state(call),
+                ),
+                None => router,
+            }
+        }
+
+        #[utoipa::path(
+            post,
+            path = "/api/messages/{id}/reply",
+            operation_id = "replyToMessage",
+            description = "A person replies to a Message: the first reply closes it. For a User with write Access to the Message's Project.",
+            params(("id" = crate::types::Seq, Path)),
+            request_body(content = crate::types::Reply, content_type = "application/json"),
+            responses((status = 200, description = "The request has succeeded.", body = crate::types::Replied, content_type = "application/json"), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon8, content_type = "application/json"), (status = 403, description = "The signed-in User has not the Access that this needs.", body = crate::types::Anon9, content_type = "application/json"), (status = 404, description = "There is no such Message.", body = crate::types::Anon10, content_type = "application/json"), (status = 409, description = "The Message cannot be replied to by this: it awaits no reply, or it is not the User's to answer.", body = crate::types::Anon11, content_type = "application/json")),
+        )]
+        pub(crate) async fn run(AxState(call): AxState<Call>, request: AxRequest) -> AxResponse {
+            let (mut parts, body) = request.into_parts();
+            if let Err(message) = query_within_bounds(&parts.uri) {
+                return reject(AxStatusCode::UNAUTHORIZED, message);
+            }
+            let mut path_param0: Option<String> = None;
+            for (index, segment) in parts.uri.path().split('/').enumerate() {
+                match index {
+                    ID_SEGMENT => {
+                        path_param0 = Some(match decode_segment(segment) {
+                            Ok(text) => text,
+                            Err(message) => return reject(AxStatusCode::UNAUTHORIZED, message),
+                        })
+                    }
+                    _ => {}
+                }
+            }
+            let Some(path_param0) = path_param0 else {
+                return missing_segment();
+            };
+            let unknown =
+                form_urlencoded::parse(parts.uri.query().unwrap_or("").as_bytes()).count();
+            let mut body_request = AxRequest::new(body);
+            *body_request.extensions_mut() = parts.extensions.clone();
+            let bytes = match AxBytes::from_request(body_request, &()).await {
+                Ok(bytes) => bytes,
+                // A body that cannot be read (too large, say) is axum's own answer, whatever the application refuses with.
+                Err(error) => return error.into_response(),
+            };
+            if !json_depth_within(&bytes, MAX_JSON_DEPTH) {
+                return reject(
+                    AxStatusCode::UNAUTHORIZED,
+                    "the request body nests deeper than this API accepts",
+                );
+            }
+            if !json_content_type(&parts.headers) {
+                return reject(
+                    AxStatusCode::UNSUPPORTED_MEDIA_TYPE,
+                    "the request body must be JSON",
+                );
+            }
+            let AxJson(body) = match AxJson::<crate::types::Reply>::from_bytes(&bytes) {
+                Ok(body) => body,
+                Err(error) => {
+                    return reject(
+                        AxStatusCode::UNAUTHORIZED,
+                        "the request body does not match the API contract",
+                    );
+                }
+            };
+            let input = Input {
+                unknown,
+                id: path_param0,
+                body,
+            };
             match call(parts, input).await {
                 Ok(answer) => respond(answer),
                 Err(refused) => refused.into_response(),
@@ -768,15 +952,446 @@ pub mod jidoka_api {
         }
     }
 
+    pub trait ListOutpostInbox: Send + Sync {
+        /// The handler of this operation, or `None` when this node cannot serve it, so the router does not mount the route. The handler
+        /// takes only what it needs from the node (`list_outpost_inbox::call` boxes a function of the request).
+        fn list_outpost_inbox_handler(&self) -> Option<list_outpost_inbox::Call>;
+    }
+
+    pub mod list_outpost_inbox {
+        use super::*;
+        use axum::extract::FromRequest as _;
+        use axum::response::IntoResponse as _;
+
+        /// Where `id` sits in `/api/outposts/{id}/inbox/messages`: its index among the path's `/`-separated texts, the empty text before the first `/` being 0.
+        const ID_SEGMENT: usize = 3;
+        pub const DESCRIPTION: &'static str = r#"The Messages of an Outpost's Inbox, after a cursor; for its owner and the Factory admins."#;
+
+        #[derive(Debug)]
+        pub struct Input {
+            /// How many query pairs name a parameter this operation does not list.
+            pub unknown: usize,
+            pub id: String,
+            pub after: Option<String>,
+        }
+
+        pub type Answer = Vec<crate::types::MessageView>;
+
+        fn respond(answer: Answer) -> AxResponse {
+            let mut response = AxJson(answer).into_response();
+            *response.status_mut() = AxStatusCode::from_u16(200).expect("contract status");
+            response
+        }
+
+        pub type Call = std::sync::Arc<
+            dyn std::ops::Fn(
+                    AxParts,
+                    Input,
+                ) -> std::pin::Pin<
+                    std::boxed::Box<
+                        dyn std::future::Future<Output = Result<Answer, super::super::Refused>>
+                            + Send,
+                    >,
+                > + Send
+                + Sync,
+        >;
+
+        /// A handler made of a function of the request: boxes the function's future.
+        pub fn call<F, Fut>(handler: F) -> Call
+        where
+            F: Fn(AxParts, Input) -> Fut + Send + Sync + 'static,
+            Fut: std::future::Future<Output = Result<Answer, super::super::Refused>>
+                + Send
+                + 'static,
+        {
+            std::sync::Arc::new(move |parts, input| std::boxed::Box::pin(handler(parts, input)))
+        }
+
+        /// A handler made of a function of a state and the request, such as `State::list_outpost_inbox` for an `async fn list_outpost_inbox(self: Arc<Self>, ..)`:
+        /// each request gets a clone of the `Arc`.
+        pub fn call_with_state<T, F, Fut>(state: std::sync::Arc<T>, handler: F) -> Call
+        where
+            T: Send + Sync + 'static,
+            F: Fn(std::sync::Arc<T>, AxParts, Input) -> Fut + Send + Sync + 'static,
+            Fut: std::future::Future<Output = Result<Answer, super::super::Refused>>
+                + Send
+                + 'static,
+        {
+            std::sync::Arc::new(move |parts, input| {
+                std::boxed::Box::pin(handler(state.clone(), parts, input))
+            })
+        }
+
+        /// Mounts this operation's route on `router` when the node has a handler for it, and leaves `router` as it is when not.
+        pub fn mount<S: ListOutpostInbox>(router: AxRouter, api: &S) -> AxRouter {
+            match api.list_outpost_inbox_handler() {
+                Some(call) => router.route(
+                    Operation::LIST_OUTPOST_INBOX.as_ref().path,
+                    axum::routing::get(run).with_state(call),
+                ),
+                None => router,
+            }
+        }
+
+        #[utoipa::path(
+            get,
+            path = "/api/outposts/{id}/inbox/messages",
+            operation_id = "listOutpostInbox",
+            description = "The Messages of an Outpost's Inbox, after a cursor; for its owner and the Factory admins.",
+            params(("id" = crate::types::OutpostId, Path), ("after" = Option<crate::types::Seq>, Query)),
+            responses((status = 200, description = "The request has succeeded.", body = inline(Vec<crate::types::MessageView>), content_type = "application/json"), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon4, content_type = "application/json"), (status = 403, description = "The signed-in User has not the Access that this needs.", body = crate::types::Anon5, content_type = "application/json")),
+        )]
+        pub(crate) async fn run(AxState(call): AxState<Call>, request: AxRequest) -> AxResponse {
+            let (mut parts, body) = request.into_parts();
+            if let Err(message) = query_within_bounds(&parts.uri) {
+                return reject(AxStatusCode::UNAUTHORIZED, message);
+            }
+            let mut path_param0: Option<String> = None;
+            for (index, segment) in parts.uri.path().split('/').enumerate() {
+                match index {
+                    ID_SEGMENT => {
+                        path_param0 = Some(match decode_segment(segment) {
+                            Ok(text) => text,
+                            Err(message) => return reject(AxStatusCode::UNAUTHORIZED, message),
+                        })
+                    }
+                    _ => {}
+                }
+            }
+            let Some(path_param0) = path_param0 else {
+                return missing_segment();
+            };
+            let mut unknown = 0_usize;
+            let mut param0: Option<String> = None;
+            for pair in parts.uri.query().unwrap_or("").split('&') {
+                let Some((key, value)) = form_urlencoded::parse(pair.as_bytes()).next() else {
+                    continue;
+                };
+                match &*key {
+                    "after" => param0 = Some(value.into_owned()),
+                    _ => unknown += 1,
+                }
+            }
+            let input = Input {
+                unknown,
+                id: path_param0,
+                after: param0,
+            };
+            match call(parts, input).await {
+                Ok(answer) => respond(answer),
+                Err(refused) => refused.into_response(),
+            }
+        }
+    }
+
+    pub trait ListFailures: Send + Sync {
+        /// The handler of this operation, or `None` when this node cannot serve it, so the router does not mount the route. The handler
+        /// takes only what it needs from the node (`list_failures::call` boxes a function of the request).
+        fn list_failures_handler(&self) -> Option<list_failures::Call>;
+    }
+
+    pub mod list_failures {
+        use super::*;
+        use axum::extract::FromRequest as _;
+        use axum::response::IntoResponse as _;
+
+        /// Where `project` sits in `/api/projects/{project}/failures`: its index among the path's `/`-separated texts, the empty text before the first `/` being 0.
+        const PROJECT_SEGMENT: usize = 3;
+        pub const DESCRIPTION: &'static str = r#"The Failures that a Project's Inboxes were told of, after a cursor; for a User with read Access to the Project."#;
+
+        #[derive(Debug)]
+        pub struct Input {
+            /// How many query pairs name a parameter this operation does not list.
+            pub unknown: usize,
+            pub project: String,
+            pub after: Option<String>,
+            pub open: Option<String>,
+        }
+
+        pub type Answer = Vec<crate::types::FailureView>;
+
+        fn respond(answer: Answer) -> AxResponse {
+            let mut response = AxJson(answer).into_response();
+            *response.status_mut() = AxStatusCode::from_u16(200).expect("contract status");
+            response
+        }
+
+        pub type Call = std::sync::Arc<
+            dyn std::ops::Fn(
+                    AxParts,
+                    Input,
+                ) -> std::pin::Pin<
+                    std::boxed::Box<
+                        dyn std::future::Future<Output = Result<Answer, super::super::Refused>>
+                            + Send,
+                    >,
+                > + Send
+                + Sync,
+        >;
+
+        /// A handler made of a function of the request: boxes the function's future.
+        pub fn call<F, Fut>(handler: F) -> Call
+        where
+            F: Fn(AxParts, Input) -> Fut + Send + Sync + 'static,
+            Fut: std::future::Future<Output = Result<Answer, super::super::Refused>>
+                + Send
+                + 'static,
+        {
+            std::sync::Arc::new(move |parts, input| std::boxed::Box::pin(handler(parts, input)))
+        }
+
+        /// A handler made of a function of a state and the request, such as `State::list_failures` for an `async fn list_failures(self: Arc<Self>, ..)`:
+        /// each request gets a clone of the `Arc`.
+        pub fn call_with_state<T, F, Fut>(state: std::sync::Arc<T>, handler: F) -> Call
+        where
+            T: Send + Sync + 'static,
+            F: Fn(std::sync::Arc<T>, AxParts, Input) -> Fut + Send + Sync + 'static,
+            Fut: std::future::Future<Output = Result<Answer, super::super::Refused>>
+                + Send
+                + 'static,
+        {
+            std::sync::Arc::new(move |parts, input| {
+                std::boxed::Box::pin(handler(state.clone(), parts, input))
+            })
+        }
+
+        /// Mounts this operation's route on `router` when the node has a handler for it, and leaves `router` as it is when not.
+        pub fn mount<S: ListFailures>(router: AxRouter, api: &S) -> AxRouter {
+            match api.list_failures_handler() {
+                Some(call) => router.route(
+                    Operation::LIST_FAILURES.as_ref().path,
+                    axum::routing::get(run).with_state(call),
+                ),
+                None => router,
+            }
+        }
+
+        #[utoipa::path(
+            get,
+            path = "/api/projects/{project}/failures",
+            operation_id = "listFailures",
+            description = "The Failures that a Project's Inboxes were told of, after a cursor; for a User with read Access to the Project.",
+            params(("project" = String, Path), ("after" = Option<crate::types::Seq>, Query), ("open" = Option<bool>, Query)),
+            responses((status = 200, description = "The request has succeeded.", body = inline(Vec<crate::types::FailureView>), content_type = "application/json"), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon6, content_type = "application/json"), (status = 403, description = "The signed-in User has not the Access that this needs.", body = crate::types::Anon7, content_type = "application/json")),
+        )]
+        pub(crate) async fn run(AxState(call): AxState<Call>, request: AxRequest) -> AxResponse {
+            let (mut parts, body) = request.into_parts();
+            if let Err(message) = query_within_bounds(&parts.uri) {
+                return reject(AxStatusCode::UNAUTHORIZED, message);
+            }
+            let mut path_param0: Option<String> = None;
+            for (index, segment) in parts.uri.path().split('/').enumerate() {
+                match index {
+                    PROJECT_SEGMENT => {
+                        path_param0 = Some(match decode_segment(segment) {
+                            Ok(text) => text,
+                            Err(message) => return reject(AxStatusCode::UNAUTHORIZED, message),
+                        })
+                    }
+                    _ => {}
+                }
+            }
+            let Some(path_param0) = path_param0 else {
+                return missing_segment();
+            };
+            let mut unknown = 0_usize;
+            let mut param0: Option<String> = None;
+            let mut param1: Option<String> = None;
+            for pair in parts.uri.query().unwrap_or("").split('&') {
+                let Some((key, value)) = form_urlencoded::parse(pair.as_bytes()).next() else {
+                    continue;
+                };
+                match &*key {
+                    "after" => param0 = Some(value.into_owned()),
+                    "open" => param1 = Some(value.into_owned()),
+                    _ => unknown += 1,
+                }
+            }
+            let input = Input {
+                unknown,
+                project: path_param0,
+                after: param0,
+                open: param1,
+            };
+            match call(parts, input).await {
+                Ok(answer) => respond(answer),
+                Err(refused) => refused.into_response(),
+            }
+        }
+    }
+
+    pub trait ListInbox: Send + Sync {
+        /// The handler of this operation, or `None` when this node cannot serve it, so the router does not mount the route. The handler
+        /// takes only what it needs from the node (`list_inbox::call` boxes a function of the request).
+        fn list_inbox_handler(&self) -> Option<list_inbox::Call>;
+    }
+
+    pub mod list_inbox {
+        use super::*;
+        use axum::extract::FromRequest as _;
+        use axum::response::IntoResponse as _;
+
+        /// Where `project` sits in `/api/projects/{project}/inboxes/{inbox}/messages`: its index among the path's `/`-separated texts, the empty text before the first `/` being 0.
+        const PROJECT_SEGMENT: usize = 3;
+
+        /// Where `inbox` sits in `/api/projects/{project}/inboxes/{inbox}/messages`: its index among the path's `/`-separated texts, the empty text before the first `/` being 0.
+        const INBOX_SEGMENT: usize = 5;
+        pub const DESCRIPTION: &'static str = r#"The Messages of a Project's `human` or `coordinator` Inbox, after a cursor; for a User with read Access to the Project."#;
+
+        #[derive(Debug)]
+        pub struct Input {
+            /// How many query pairs name a parameter this operation does not list.
+            pub unknown: usize,
+            pub project: String,
+            pub inbox: String,
+            pub after: Option<String>,
+            pub open: Option<String>,
+        }
+
+        pub type Answer = Vec<crate::types::MessageView>;
+
+        fn respond(answer: Answer) -> AxResponse {
+            let mut response = AxJson(answer).into_response();
+            *response.status_mut() = AxStatusCode::from_u16(200).expect("contract status");
+            response
+        }
+
+        pub type Call = std::sync::Arc<
+            dyn std::ops::Fn(
+                    AxParts,
+                    Input,
+                ) -> std::pin::Pin<
+                    std::boxed::Box<
+                        dyn std::future::Future<Output = Result<Answer, super::super::Refused>>
+                            + Send,
+                    >,
+                > + Send
+                + Sync,
+        >;
+
+        /// A handler made of a function of the request: boxes the function's future.
+        pub fn call<F, Fut>(handler: F) -> Call
+        where
+            F: Fn(AxParts, Input) -> Fut + Send + Sync + 'static,
+            Fut: std::future::Future<Output = Result<Answer, super::super::Refused>>
+                + Send
+                + 'static,
+        {
+            std::sync::Arc::new(move |parts, input| std::boxed::Box::pin(handler(parts, input)))
+        }
+
+        /// A handler made of a function of a state and the request, such as `State::list_inbox` for an `async fn list_inbox(self: Arc<Self>, ..)`:
+        /// each request gets a clone of the `Arc`.
+        pub fn call_with_state<T, F, Fut>(state: std::sync::Arc<T>, handler: F) -> Call
+        where
+            T: Send + Sync + 'static,
+            F: Fn(std::sync::Arc<T>, AxParts, Input) -> Fut + Send + Sync + 'static,
+            Fut: std::future::Future<Output = Result<Answer, super::super::Refused>>
+                + Send
+                + 'static,
+        {
+            std::sync::Arc::new(move |parts, input| {
+                std::boxed::Box::pin(handler(state.clone(), parts, input))
+            })
+        }
+
+        /// Mounts this operation's route on `router` when the node has a handler for it, and leaves `router` as it is when not.
+        pub fn mount<S: ListInbox>(router: AxRouter, api: &S) -> AxRouter {
+            match api.list_inbox_handler() {
+                Some(call) => router.route(
+                    Operation::LIST_INBOX.as_ref().path,
+                    axum::routing::get(run).with_state(call),
+                ),
+                None => router,
+            }
+        }
+
+        #[utoipa::path(
+            get,
+            path = "/api/projects/{project}/inboxes/{inbox}/messages",
+            operation_id = "listInbox",
+            description = "The Messages of a Project's `human` or `coordinator` Inbox, after a cursor; for a User with read Access to the Project.",
+            params(("project" = String, Path), ("inbox" = String, Path), ("after" = Option<crate::types::Seq>, Query), ("open" = Option<bool>, Query)),
+            responses((status = 200, description = "The request has succeeded.", body = inline(Vec<crate::types::MessageView>), content_type = "application/json"), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon2, content_type = "application/json"), (status = 403, description = "The signed-in User has not the Access that this needs.", body = crate::types::Anon3, content_type = "application/json")),
+        )]
+        pub(crate) async fn run(AxState(call): AxState<Call>, request: AxRequest) -> AxResponse {
+            let (mut parts, body) = request.into_parts();
+            if let Err(message) = query_within_bounds(&parts.uri) {
+                return reject(AxStatusCode::UNAUTHORIZED, message);
+            }
+            let mut path_param0: Option<String> = None;
+            let mut path_param1: Option<String> = None;
+            for (index, segment) in parts.uri.path().split('/').enumerate() {
+                match index {
+                    PROJECT_SEGMENT => {
+                        path_param0 = Some(match decode_segment(segment) {
+                            Ok(text) => text,
+                            Err(message) => return reject(AxStatusCode::UNAUTHORIZED, message),
+                        })
+                    }
+                    INBOX_SEGMENT => {
+                        path_param1 = Some(match decode_segment(segment) {
+                            Ok(text) => text,
+                            Err(message) => return reject(AxStatusCode::UNAUTHORIZED, message),
+                        })
+                    }
+                    _ => {}
+                }
+            }
+            let Some(path_param0) = path_param0 else {
+                return missing_segment();
+            };
+            let Some(path_param1) = path_param1 else {
+                return missing_segment();
+            };
+            let mut unknown = 0_usize;
+            let mut param0: Option<String> = None;
+            let mut param1: Option<String> = None;
+            for pair in parts.uri.query().unwrap_or("").split('&') {
+                let Some((key, value)) = form_urlencoded::parse(pair.as_bytes()).next() else {
+                    continue;
+                };
+                match &*key {
+                    "after" => param0 = Some(value.into_owned()),
+                    "open" => param1 = Some(value.into_owned()),
+                    _ => unknown += 1,
+                }
+            }
+            let input = Input {
+                unknown,
+                project: path_param0,
+                inbox: path_param1,
+                after: param0,
+                open: param1,
+            };
+            match call(parts, input).await {
+                Ok(answer) => respond(answer),
+                Err(refused) => refused.into_response(),
+            }
+        }
+    }
+
     /// Mounts every route of this contract that `api` can serve on `router`, which the caller starts as it likes.
     pub fn mount<S>(router: AxRouter, api: &S) -> AxRouter
     where
-        S: Sized + ListCommands + Health + ListOutposts + ListOutpostEvents,
+        S: Sized
+            + ListCommands
+            + Health
+            + ReplyToMessage
+            + ListOutposts
+            + ListOutpostEvents
+            + ListOutpostInbox
+            + ListFailures
+            + ListInbox,
     {
         let router = list_commands::mount(router, api);
         let router = health::mount(router, api);
+        let router = reply_to_message::mount(router, api);
         let router = list_outposts::mount(router, api);
         let router = list_outpost_events::mount(router, api);
+        let router = list_outpost_inbox::mount(router, api);
+        let router = list_failures::mount(router, api);
+        let router = list_inbox::mount(router, api);
         router
     }
 
@@ -790,17 +1405,35 @@ pub mod jidoka_api {
         paths(
             list_commands::run,
             health::run,
+            reply_to_message::run,
             list_outposts::run,
-            list_outpost_events::run
+            list_outpost_events::run,
+            list_outpost_inbox::run,
+            list_failures::run,
+            list_inbox::run
         ),
         components(schemas(
             crate::types::Health,
             crate::types::Outpost,
             crate::types::CommandView,
             crate::types::EventView,
+            crate::types::MessageView,
+            crate::types::FailureView,
+            crate::types::Reply,
+            crate::types::Replied,
             crate::types::OutpostId,
             crate::types::Seq,
-            crate::types::Anon1
+            crate::types::Anon8,
+            crate::types::Anon9,
+            crate::types::Anon10,
+            crate::types::Anon11,
+            crate::types::Anon1,
+            crate::types::Anon4,
+            crate::types::Anon5,
+            crate::types::Anon6,
+            crate::types::Anon7,
+            crate::types::Anon2,
+            crate::types::Anon3
         ))
     )]
     pub struct ApiDoc;
@@ -815,8 +1448,12 @@ pub mod jidoka_api {
             &[
                 ("listCommands", &[], false, None),
                 ("health", &[], false, None),
+                ("replyToMessage", &[], false, Some(true)),
                 ("listOutposts", &[], false, None),
                 ("listOutpostEvents", &[], false, None),
+                ("listOutpostInbox", &[], false, None),
+                ("listFailures", &[], false, None),
+                ("listInbox", &[], false, None),
             ],
         );
         document

@@ -339,6 +339,16 @@ impl Failures for Dynamic {
     ) -> Result<Vec<(FailureId, Failure)>, Error> {
         self.0.failures(kind, open_only, after, limit)
     }
+
+    fn project_failures(
+        &self,
+        project: &str,
+        open_only: bool,
+        after: FailureId,
+        limit: u32,
+    ) -> Result<Vec<(FailureId, Failure)>, Error> {
+        self.0.project_failures(project, open_only, after, limit)
+    }
 }
 
 impl Messages for Dynamic {

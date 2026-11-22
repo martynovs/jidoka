@@ -61,6 +61,7 @@ pub fn conformance<S: Store + Messages + Failures + People>(make: impl Fn() -> S
     messages_are_delivered_to_an_inbox_and_read_in_order(&make());
     a_failure_is_one_record_whose_alerts_hide_when_it_is_resolved(&make());
     hosts_of_one_name_on_two_outposts_are_two_failures(&make());
+    a_project_reads_the_failures_it_was_told_of(&make());
     the_directory_is_kept_whole(&make());
     the_rules_hold_on_a_directory_that_was_kept_and_a_refused_change_keeps_nothing(&make());
     the_first_reply_closes_a_message_and_an_escalation_goes_with_its_request(&make());
@@ -1191,4 +1192,45 @@ fn the_rules_hold_on_a_directory_that_was_kept_and_a_refused_change_keeps_nothin
     assert_eq!(store.directory(&admins).unwrap().snapshot(), before);
     assert_eq!(kinds(store).len(), events);
     assert!(kinds(store).iter().all(|kind| kind == "access_changed"));
+}
+
+fn a_project_reads_the_failures_it_was_told_of(store: &(impl Store + Messages + Failures)) {
+    let subject = |name: &str| Subject {
+        thing: Thing::Worker,
+        name: name.to_owned(),
+        outpost: None,
+        seen_by: None,
+    };
+    let first = store
+        .report_failure("crash", &subject("w1"), &["a".to_owned()], "w1", 10)
+        .unwrap();
+    store
+        .report_failure(
+            "crash",
+            &subject("w2"),
+            &["a".to_owned(), "b".to_owned()],
+            "w2",
+            11,
+        )
+        .unwrap();
+    store
+        .report_failure("crash", &subject("w3"), &["b".to_owned()], "w3", 12)
+        .unwrap();
+    store
+        .resolve_failure(first.id, Resolution::Closed, 13)
+        .unwrap();
+    // What a Project was told of: the Failures that have an Alert in its Inboxes, hidden or not.
+    let told = |project: &str, open_only: bool, after: u64| -> Vec<u64> {
+        store
+            .project_failures(project, open_only, FailureId(after), 10)
+            .unwrap()
+            .into_iter()
+            .map(|(id, _)| id.0)
+            .collect()
+    };
+    assert_eq!(told("a", false, 0), [1, 2]);
+    assert_eq!(told("a", true, 0), [2]);
+    assert_eq!(told("a", false, 1), [2]);
+    assert_eq!(told("b", true, 0), [2, 3]);
+    assert_eq!(told("nowhere", false, 0), Vec::<u64>::new());
 }

@@ -9,6 +9,7 @@ module inbox {
   // Mutation knobs: turn one off and the invariants must fail.
   pure val ESCALATION_CLOSES_REQUEST = true
   pure val COORDINATOR_RESTRICTED = true
+  pure val PERSON_AFTER_ESCALATION = true
   pure val DELIVERS = true
   pure val HIDES = true
 
@@ -54,7 +55,7 @@ module inbox {
     s' = add(s, { kind: "escalation", inbox: "human", from: "none", refers: id, failure: 0, hidden: false, open: true, by: "none" }),
   }
 
-  // The Coordinator answers a request it has not escalated; a person answers anything that awaits a reply. The reply closes the Message, and
+  // The Coordinator answers a request it has not escalated; a person answers a Handoff, an Escalation, and a request only once it is escalated. The reply closes the Message, and
   // with it the Escalation or the request that goes with it; an Agent's request is answered by a Reply in the Agent's Inbox.
   action reply(id: int, by: str): bool = all {
     s.msgs.keys().contains(id),
@@ -64,7 +65,7 @@ module inbox {
     val escalations = if (m.kind == "escalation") Set(id) else if (m.kind == "request") escalationsOf(s, id) else Set()
     val coordinatorMay = m.kind == "request" and escalations.size() == 0
     all {
-      by == "person" or not(COORDINATOR_RESTRICTED) or coordinatorMay,
+      if (by == "person") (not(PERSON_AFTER_ESCALATION) or m.kind != "request" or escalations.size() > 0) else (not(COORDINATOR_RESTRICTED) or coordinatorMay),
       val closing = Set(id).union(if (request != 0) Set(request) else Set()).union(escalations)
       val closed = if (ESCALATION_CLOSES_REQUEST) closing else Set(id)
       val replied = closed.fold(s.msgs, (acc, c) => acc.put(c, { ...acc.get(c), open: false, by: by }))
@@ -132,6 +133,10 @@ module inbox {
     val m = s.msgs.get(i)
     if (information(m)) true
     else (m.open and m.by == "none") or (not(m.open) and m.by != "none"))
+
+  // A person closes a request only once it was escalated.
+  val APersonAnswersARequestOnlyOnceEscalated = s.msgs.keys().forall(i =>
+    s.msgs.get(i).kind != "request" or s.msgs.get(i).by != "person" or escalationsOf(s, i).size() > 0)
 
   // The Coordinator closes only a request that it had not escalated.
   val CoordinatorAnswersOnlyUnescalatedRequests = s.msgs.keys().forall(i =>

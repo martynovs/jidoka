@@ -1,0 +1,552 @@
+//! The UI API's Inboxes and Failures: what a User may read and answer is their Access, whoever the request says it is from.
+
+#![expect(
+    clippy::unwrap_used,
+    reason = "the helpers of a test: a failed step is a failed test"
+)]
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+use jidoka_auth::{Access, Account, ProjectId, UserId};
+use jidoka_factory_cli::ui::{Callers, Ui};
+use jidoka_factory_store::{Failures, Messages, People, Resolution, Sender, Subject, Thing};
+use jidoka_factory_store_sqlite::Sqlite;
+use serde_json::{Value, json};
+
+/// A request is from the User whose number its `x-user` header says: what a sign-in would say, without one.
+struct ByHeader;
+
+impl Callers for ByHeader {
+    fn user(&self, request: &http::request::Parts) -> Option<UserId> {
+        let number = request.headers.get("x-user")?.to_str().ok()?.parse().ok()?;
+        Some(UserId(number))
+    }
+}
+
+const ROOT: u64 = 1;
+const BOB: u64 = 2;
+const EVE: u64 = 3;
+const DAN: u64 = 4;
+const MALLORY: u64 = 5;
+
+struct Served {
+    base: String,
+    store: Arc<Sqlite>,
+}
+
+fn admins() -> Vec<(String, String)> {
+    vec![("gitlab".to_owned(), "root".to_owned())]
+}
+
+/// Five Users: `root` a Factory admin; `bob` the admin of `widgets`, which he adopted and where he is the owner of the Outpost `o1`; `eve` who
+/// reads it; `dan` who writes in it; `mallory` who has no Access.
+async fn serve() -> Served {
+    let store = Arc::new(Sqlite::memory().unwrap());
+    let account = |id: &str, name: &str| Account {
+        forge: "gitlab".to_owned(),
+        id: id.to_owned(),
+        username: name.to_owned(),
+    };
+    let widgets = ProjectId("widgets".to_owned());
+    store
+        .change_directory(&admins(), 1, "set up", &mut |directory| {
+            let root = directory.forge_sign_in(&account("1", "root"), 1)?;
+            for name in ["bob", "eve", "dan", "mallory"] {
+                directory.invite(root, "gitlab", name, 1_000)?;
+            }
+            let bob = directory.forge_sign_in(&account("2", "bob"), 2)?;
+            let eve = directory.forge_sign_in(&account("3", "eve"), 2)?;
+            let dan = directory.forge_sign_in(&account("4", "dan"), 2)?;
+            directory.forge_sign_in(&account("5", "mallory"), 2)?;
+            directory.adopt(bob, &widgets)?;
+            directory.grant(bob, &widgets, eve, Access::Read)?;
+            directory.grant(bob, &widgets, dan, Access::Write)?;
+            directory.register_outpost(bob, "o1")
+        })
+        .unwrap();
+    let ui = Ui::new(Arc::clone(&store), BTreeSet::from(["o1".to_owned()]))
+        .signed_in_by(Arc::new(ByHeader), admins());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let router = ui.router();
+    tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+    Served { base, store }
+}
+
+async fn call(
+    base: &str,
+    method: &'static str,
+    path: &str,
+    user: Option<u64>,
+    body: Option<Value>,
+) -> (u16, Value) {
+    let url = format!("{base}{path}");
+    tokio::task::spawn_blocking(move || {
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .build()
+            .into();
+        let mut request = ureq::http::Request::builder().method(method).uri(&url);
+        if let Some(user) = user {
+            request = request.header("x-user", user.to_string());
+        }
+        let mut response = match body {
+            Some(body) => agent
+                .run(
+                    request
+                        .header("content-type", "application/json")
+                        .body(body.to_string())
+                        .unwrap(),
+                )
+                .unwrap(),
+            None => agent.run(request.body(String::new()).unwrap()).unwrap(),
+        };
+        let status = response.status().as_u16();
+        (
+            status,
+            response.body_mut().read_json().unwrap_or(Value::Null),
+        )
+    })
+    .await
+    .unwrap()
+}
+
+async fn get(served: &Served, path: &str, user: Option<u64>) -> (u16, Value) {
+    call(&served.base, "GET", path, user, None).await
+}
+
+fn ids(messages: &Value) -> Vec<i64> {
+    messages
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|message| message["id"].as_i64().unwrap())
+        .collect()
+}
+
+#[tokio::test]
+async fn nothing_that_needs_access_is_answered_to_a_request_from_no_one() {
+    let served = serve().await;
+    for (method, path) in [
+        ("GET", "/api/projects/widgets/inboxes/human/messages"),
+        ("GET", "/api/outposts/o1/inbox/messages"),
+        ("GET", "/api/projects/widgets/failures"),
+        ("POST", "/api/messages/1/reply"),
+    ] {
+        let body = (method == "POST").then(|| json!({"body": "yes"}));
+        let (status, said) = call(&served.base, method, path, None, body).await;
+        assert_eq!(status, 401, "{path}");
+        assert!(said["message"].as_str().unwrap().contains("sign in"));
+    }
+    // A header that is not a User's number names no one either.
+    let url = format!("{}/api/projects/widgets/failures", served.base);
+    let status = tokio::task::spawn_blocking(move || {
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .build()
+            .into();
+        agent
+            .get(&url)
+            .header("x-user", "me")
+            .call()
+            .unwrap()
+            .status()
+            .as_u16()
+    })
+    .await
+    .unwrap();
+    assert_eq!(status, 401);
+}
+
+#[tokio::test]
+async fn a_project_inbox_is_read_with_read_access_and_by_nobody_else() {
+    let served = serve().await;
+    let request = served
+        .store
+        .send_request("widgets", Sender::Machine, "run the UI review?", 10)
+        .unwrap();
+    let handoff = served
+        .store
+        .send_handoff("widgets", "is the UI acceptable?", 11)
+        .unwrap();
+    let notice = served
+        .store
+        .send_notice("widgets", "dropped a duplicate", 12)
+        .unwrap();
+    served
+        .store
+        .send_handoff("gadgets", "another Project's", 13)
+        .unwrap();
+    let human = "/api/projects/widgets/inboxes/human/messages";
+
+    let (status, found) = get(&served, human, Some(EVE)).await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        ids(&found),
+        [
+            i64::try_from(handoff.0).unwrap(),
+            i64::try_from(notice.0).unwrap()
+        ]
+    );
+    assert_eq!(found[0]["kind"], "handoff");
+    assert_eq!(found[0]["open"], true);
+    assert_eq!(found[1]["open"], false);
+    // The Coordinator's Inbox is for those who may write.
+    let coordinator = "/api/projects/widgets/inboxes/coordinator/messages";
+    assert_eq!(get(&served, coordinator, Some(EVE)).await.0, 403);
+    let (status, found) = get(&served, coordinator, Some(DAN)).await;
+    assert_eq!(status, 200);
+    assert_eq!(ids(&found), [i64::try_from(request.0).unwrap()]);
+
+    // Only what awaits a reply, and after a cursor.
+    let (_, open) = get(&served, &format!("{human}?open=true"), Some(BOB)).await;
+    assert_eq!(ids(&open), [i64::try_from(handoff.0).unwrap()]);
+    let (_, later) = get(&served, &format!("{human}?after={}", handoff.0), Some(BOB)).await;
+    assert_eq!(ids(&later), [i64::try_from(notice.0).unwrap()]);
+
+    // A Factory admin reads every Project's; a User with no Access reads none; a Project nobody adopted is read by an admin only.
+    assert_eq!(get(&served, human, Some(ROOT)).await.0, 200);
+    assert_eq!(get(&served, human, Some(MALLORY)).await.0, 403);
+    assert_eq!(
+        get(
+            &served,
+            "/api/projects/gadgets/inboxes/human/messages",
+            Some(BOB)
+        )
+        .await
+        .0,
+        403
+    );
+    // A User the directory does not hold has no Access.
+    assert_eq!(get(&served, human, Some(99)).await.0, 403);
+    // What is not an Inbox of a Project, or a cursor that is not a number, is a bad request.
+    assert_eq!(
+        get(
+            &served,
+            "/api/projects/widgets/inboxes/attic/messages",
+            Some(BOB)
+        )
+        .await
+        .0,
+        400
+    );
+    assert_eq!(
+        get(&served, &format!("{human}?after=x"), Some(BOB)).await.0,
+        400
+    );
+    assert_eq!(
+        get(&served, &format!("{human}?open=maybe"), Some(BOB))
+            .await
+            .0,
+        400
+    );
+}
+
+#[tokio::test]
+async fn an_outpost_inbox_is_read_by_its_owner_and_the_factory_admins() {
+    let served = serve().await;
+    let host = Subject {
+        thing: Thing::Host,
+        name: "h1".to_owned(),
+        outpost: Some("o1".to_owned()),
+        seen_by: None,
+    };
+    served
+        .store
+        .report_failure(
+            "disk_full",
+            &host,
+            &["widgets".to_owned()],
+            "h1 is out of disk",
+            10,
+        )
+        .unwrap();
+    let path = "/api/outposts/o1/inbox/messages";
+    for allowed in [BOB, ROOT] {
+        let (status, found) = get(&served, path, Some(allowed)).await;
+        assert_eq!(status, 200, "{allowed}");
+        assert_eq!(found[0]["kind"], "alert");
+        assert!(found[0].get("project").is_none());
+    }
+    for refused in [EVE, DAN, MALLORY] {
+        assert_eq!(get(&served, path, Some(refused)).await.0, 403, "{refused}");
+    }
+    assert_eq!(
+        get(&served, "/api/outposts/o2/inbox/messages", Some(ROOT))
+            .await
+            .0,
+        403
+    );
+    assert_eq!(
+        get(&served, &format!("{path}?after=x"), Some(BOB)).await.0,
+        400
+    );
+}
+
+#[tokio::test]
+async fn the_failures_a_project_was_told_of_are_read_with_read_access() {
+    let served = serve().await;
+    let worker = Subject {
+        thing: Thing::Worker,
+        name: "w1".to_owned(),
+        outpost: None,
+        seen_by: None,
+    };
+    let reported = served
+        .store
+        .report_failure(
+            "start_failed",
+            &worker,
+            &["widgets".to_owned()],
+            "could not start",
+            10,
+        )
+        .unwrap();
+    served
+        .store
+        .report_failure(
+            "crash",
+            &Subject {
+                name: "w2".to_owned(),
+                ..worker.clone()
+            },
+            &["gadgets".to_owned()],
+            "crashed",
+            11,
+        )
+        .unwrap();
+    let path = "/api/projects/widgets/failures";
+    let (status, found) = get(&served, path, Some(EVE)).await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        found.as_array().unwrap().len(),
+        1,
+        "the other Project's Failure is not shown"
+    );
+    assert_eq!(found[0]["kind"], "start_failed");
+    assert_eq!(found[0]["thing"], "worker");
+    assert_eq!(found[0]["name"], "w1");
+    assert_eq!(found[0]["standing"], "open");
+    assert_eq!(found[0]["events"], 1);
+
+    served
+        .store
+        .resolve_failure(reported.id, Resolution::Closed, 12)
+        .unwrap();
+    assert_eq!(
+        get(&served, path, Some(EVE)).await.1,
+        json!([]),
+        "only the open ones by default"
+    );
+    let (_, all) = get(&served, &format!("{path}?open=false"), Some(EVE)).await;
+    assert_eq!(all[0]["standing"], "closed");
+    assert_eq!(
+        get(
+            &served,
+            &format!("{path}?open=false&after={}", reported.id.0),
+            Some(EVE)
+        )
+        .await
+        .1,
+        json!([])
+    );
+    assert_eq!(get(&served, path, Some(MALLORY)).await.0, 403);
+    assert_eq!(
+        get(&served, &format!("{path}?after=x"), Some(EVE)).await.0,
+        400
+    );
+}
+
+#[tokio::test]
+async fn a_person_replies_with_write_access_and_what_one_cannot_read_is_not_there() {
+    let served = serve().await;
+    let machine = served
+        .store
+        .send_request("widgets", Sender::Machine, "run it?", 10)
+        .unwrap();
+    let path = |id: u64| format!("/api/messages/{id}/reply");
+    let said = json!({"body": "yes"});
+
+    // Reading is not answering, and what one cannot read is not there.
+    let (status, _) = call(
+        &served.base,
+        "POST",
+        &path(machine.0),
+        Some(EVE),
+        Some(said.clone()),
+    )
+    .await;
+    assert_eq!(status, 403);
+    let (status, _) = call(
+        &served.base,
+        "POST",
+        &path(machine.0),
+        Some(MALLORY),
+        Some(said.clone()),
+    )
+    .await;
+    assert_eq!(status, 404);
+    let (status, _) = call(
+        &served.base,
+        "POST",
+        &path(999),
+        Some(DAN),
+        Some(said.clone()),
+    )
+    .await;
+    assert_eq!(status, 404);
+    let (status, _) = call(
+        &served.base,
+        "POST",
+        "/api/messages/x/reply",
+        Some(DAN),
+        Some(said.clone()),
+    )
+    .await;
+    assert_eq!(status, 400);
+}
+
+#[tokio::test]
+async fn a_writers_reply_closes_a_message_once_and_an_agents_answer_is_delivered_to_it() {
+    let served = serve().await;
+    let machine = served
+        .store
+        .send_request("widgets", Sender::Machine, "run it?", 10)
+        .unwrap();
+    let agent = served
+        .store
+        .send_request(
+            "widgets",
+            Sender::Agent {
+                issue: "widgets#1".to_owned(),
+                role: "developer".to_owned(),
+            },
+            "which of the two?",
+            11,
+        )
+        .unwrap();
+    let notice = served.store.send_notice("widgets", "fyi", 12).unwrap();
+    let path = |id: u64| format!("/api/messages/{id}/reply");
+    let said = json!({"body": "yes"});
+
+    // The Coordinator answers a Decision request: a person does so only once it was passed to them.
+    let (status, refused) = call(
+        &served.base,
+        "POST",
+        &path(machine.0),
+        Some(DAN),
+        Some(said.clone()),
+    )
+    .await;
+    assert_eq!(status, 409);
+    assert!(refused["message"].as_str().unwrap().contains("NotYours"));
+    let escalation = served
+        .store
+        .escalate(machine, "the Coordinator is unsure", 20)
+        .unwrap();
+
+    // A writer answers the escalated request: it closes with its Escalation, and nothing is delivered, since no Agent asked.
+    let (status, replied) = call(
+        &served.base,
+        "POST",
+        &path(machine.0),
+        Some(DAN),
+        Some(said.clone()),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(replied, json!({"closed": [machine.0, escalation.0]}));
+    let (_, closed) = get(
+        &served,
+        "/api/projects/widgets/inboxes/coordinator/messages?open=true",
+        Some(DAN),
+    )
+    .await;
+    assert_eq!(ids(&closed), [i64::try_from(agent.0).unwrap()]);
+    // The first reply closes it: another is refused.
+    let (status, refused) = call(
+        &served.base,
+        "POST",
+        &path(machine.0),
+        Some(BOB),
+        Some(said.clone()),
+    )
+    .await;
+    assert_eq!(status, 409);
+    assert!(refused["message"].as_str().unwrap().contains("NotOpen"));
+    // What needs no reply is refused too.
+    let (status, _) = call(
+        &served.base,
+        "POST",
+        &path(notice.0),
+        Some(DAN),
+        Some(said.clone()),
+    )
+    .await;
+    assert_eq!(status, 409);
+
+    // The answer to an Agent's request, once it was escalated, is delivered to the Agent's Inbox.
+    let agents_escalation = served.store.escalate(agent, "needs a person", 21).unwrap();
+    let (status, replied) = call(
+        &served.base,
+        "POST",
+        &path(agent.0),
+        Some(BOB),
+        Some(json!({"body": "the first"})),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(replied["closed"], json!([agent.0, agents_escalation.0]));
+    let delivered = replied["delivered"].as_u64().unwrap();
+    let message = served
+        .store
+        .message(jidoka_factory_store::MessageId(delivered))
+        .unwrap()
+        .unwrap();
+    assert_eq!(message.body, "the first");
+}
+
+#[tokio::test]
+async fn an_outposts_alert_is_not_replied_to() {
+    let served = serve().await;
+    let host = Subject {
+        thing: Thing::Host,
+        name: "h1".to_owned(),
+        outpost: Some("o1".to_owned()),
+        seen_by: None,
+    };
+    served
+        .store
+        .report_failure("disk_full", &host, &[], "out of disk", 10)
+        .unwrap();
+    let (status, refused) = call(
+        &served.base,
+        "POST",
+        "/api/messages/1/reply",
+        Some(ROOT),
+        Some(json!({"body": "ok"})),
+    )
+    .await;
+    assert_eq!(status, 409);
+    let (status, _) = call(
+        &served.base,
+        "POST",
+        "/api/messages/1/reply",
+        Some(BOB),
+        Some(json!({"body": "ok"})),
+    )
+    .await;
+    assert_eq!(
+        status, 404,
+        "to one who is not a Factory admin it is not there"
+    );
+    assert!(
+        refused["message"]
+            .as_str()
+            .unwrap()
+            .contains("awaits no reply")
+    );
+}

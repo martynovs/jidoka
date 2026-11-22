@@ -205,4 +205,22 @@ impl Failures for Sqlite {
         )?;
         Ok(found.into_iter().collect())
     }
+
+    fn project_failures(
+        &self,
+        project: &str,
+        open_only: bool,
+        after: FailureId,
+        limit: u32,
+    ) -> Result<Vec<(FailureId, Failure)>, Error> {
+        let connection = self.lock()?;
+        let found = query_failures(
+            &connection,
+            "id > ?1 AND (?2 = 0 OR standing = 'open')
+             AND id IN (SELECT failure FROM messages WHERE kind = 'alert' AND project = ?3)
+             ORDER BY id LIMIT ?4",
+            params![signed(after.0)?, open_only, project, limit],
+        )?;
+        Ok(found.into_iter().collect())
+    }
 }

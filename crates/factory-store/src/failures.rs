@@ -46,6 +46,19 @@ pub trait Failures: Send + Sync {
         after: FailureId,
         limit: u32,
     ) -> Result<Vec<(FailureId, Failure)>, Error>;
+
+    /// The Failures that the Inboxes of a Project were told of, with Alerts, after a number, in order, up to `limit`: the open ones only, or
+    /// all of them. They are what a Project can see of the machinery.
+    ///
+    /// # Errors
+    /// [`Error::Storage`] when the database fails.
+    fn project_failures(
+        &self,
+        project: &str,
+        open_only: bool,
+        after: FailureId,
+        limit: u32,
+    ) -> Result<Vec<(FailureId, Failure)>, Error>;
 }
 
 /// A Failure as a table keeps it.

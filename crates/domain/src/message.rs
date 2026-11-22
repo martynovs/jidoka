@@ -272,7 +272,8 @@ impl Book {
     /// escalated request answers the Escalation too. The answer to a Decision request that an Agent sent is delivered to the Agent's Inbox.
     ///
     /// # Errors
-    /// [`Refusal::NoSuchMessage`], [`Refusal::NotOpen`], or [`Refusal::NotYours`].
+    /// [`Refusal::NoSuchMessage`], [`Refusal::NotOpen`], or [`Refusal::NotYours`]: a person answering a Decision request that the Coordinator has
+    /// not escalated.
     pub fn reply(&mut self, id: MessageId, by: Replier, body: &str) -> Result<Replied, Refusal> {
         let message = self.messages.get(&id).ok_or(Refusal::NoSuchMessage)?;
         if message.state != State::Open {
@@ -284,8 +285,14 @@ impl Book {
             Kind::Handoff => (None, None),
             Kind::Notice | Kind::Reply | Kind::Alert => return Err(Refusal::NotOpen),
         };
-        let coordinator_may = message.kind == Kind::DecisionRequest && escalation.is_none();
-        if by == Replier::Coordinator && !coordinator_may {
+        // The Coordinator answers a request that it has not escalated and nothing else; a person answers what was passed to them, a Handoff and
+        // an Escalation, and a request only after it was escalated.
+        let is_request = message.kind == Kind::DecisionRequest;
+        let allowed = match by {
+            Replier::Coordinator => is_request && escalation.is_none(),
+            Replier::Person => !is_request || escalation.is_some(),
+        };
+        if !allowed {
             return Err(Refusal::NotYours);
         }
         let mut closed = vec![id];

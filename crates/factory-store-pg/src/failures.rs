@@ -192,4 +192,22 @@ impl Failures for Postgres {
         )?;
         Ok(found.into_iter().collect())
     }
+
+    fn project_failures(
+        &self,
+        project: &str,
+        open_only: bool,
+        after: FailureId,
+        limit: u32,
+    ) -> Result<Vec<(FailureId, Failure)>, Error> {
+        let mut client = self.lock()?;
+        let found = query_failures(
+            &mut *client,
+            "id > $1 AND (NOT $2 OR standing = 'open')
+             AND id IN (SELECT failure FROM messages WHERE kind = 'alert' AND project = $3)
+             ORDER BY id LIMIT $4",
+            &[&signed(after.0)?, &open_only, &project, &i64::from(limit)],
+        )?;
+        Ok(found.into_iter().collect())
+    }
 }

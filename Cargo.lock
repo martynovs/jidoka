@@ -1826,6 +1826,7 @@ dependencies = [
  "axum",
  "clap",
  "http",
+ "jidoka-auth",
  "jidoka-contract",
  "jidoka-domain",
  "jidoka-factory-store",

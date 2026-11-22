@@ -933,6 +933,21 @@ impl jidoka_factory_store::Failures for Panicking {
     ) -> Result<Option<jidoka_factory_store::Failure>, StoreError> {
         panic!("failure")
     }
+    fn project_failures(
+        &self,
+        _: &str,
+        _: bool,
+        _: jidoka_factory_store::FailureId,
+        _: u32,
+    ) -> Result<
+        Vec<(
+            jidoka_factory_store::FailureId,
+            jidoka_factory_store::Failure,
+        )>,
+        StoreError,
+    > {
+        panic!("project_failures")
+    }
     fn failures(
         &self,
         _: Option<&str>,

@@ -2,7 +2,8 @@
 
 #![expect(
     clippy::unwrap_used,
-    reason = "the helpers of a test: a failed step is a failed test"
+    clippy::panic_in_result_fn,
+    reason = "the helpers of a test: a failed step is a failed test, and a store that gives way is the case"
 )]
 
 use std::collections::BTreeSet;
@@ -142,6 +143,15 @@ async fn an_unknown_outpost_a_bad_cursor_and_a_failing_store_are_answered_as_suc
 
 /// A store that fails every call, and one whose numbers do not fit the contract's.
 struct Unwell(bool);
+
+/// A sign-in that knows every request: the first User.
+struct Anyone;
+
+impl jidoka_factory_cli::ui::Callers for Anyone {
+    fn user(&self, _: &http::request::Parts) -> Option<jidoka_auth::UserId> {
+        Some(jidoka_auth::UserId(1))
+    }
+}
 
 fn sick() -> jidoka_factory_store::Error {
     jidoka_factory_store::Error::Storage("the disk is gone".to_owned())
@@ -294,7 +304,8 @@ impl Store for Unwell {
 #[tokio::test]
 async fn a_store_that_fails_or_does_not_fit_is_a_server_error() {
     for numbers in [false, true] {
-        let ui = Ui::new(Arc::new(Unwell(numbers)), BTreeSet::from(["o1".to_owned()]));
+        let ui = Ui::new(Arc::new(Unwell(numbers)), BTreeSet::from(["o1".to_owned()]))
+            .signed_in_by(Arc::new(Anyone), vec![]);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let router = ui.router();
@@ -305,6 +316,8 @@ async fn a_store_that_fails_or_does_not_fit_is_a_server_error() {
         assert_eq!(get(&base, "/api/outposts").await.0, 500);
         assert_eq!(get(&base, "/api/outposts/o1/events").await.0, 500);
         assert_eq!(get(&base, "/api/health").await.0, 200);
+        // A signed-in User whose Access cannot be looked up is a server error, whether the store fails or gives way.
+        assert_eq!(get(&base, "/api/projects/p/failures").await.0, 500);
         task.abort();
     }
 }
@@ -404,4 +417,163 @@ async fn the_commands_are_listed_whole_however_many_pages_they_take() {
     assert_eq!(status, 200);
     assert_eq!(commands.as_array().unwrap().len(), 1001);
     served.task.abort();
+}
+
+impl jidoka_factory_store::Messages for Unwell {
+    fn send_request(
+        &self,
+        _: &str,
+        _: jidoka_factory_store::Sender,
+        _: &str,
+        _: i64,
+    ) -> Result<jidoka_factory_store::MessageId, jidoka_factory_store::Error> {
+        Err(sick())
+    }
+    fn send_handoff(
+        &self,
+        _: &str,
+        _: &str,
+        _: i64,
+    ) -> Result<jidoka_factory_store::MessageId, jidoka_factory_store::Error> {
+        Err(sick())
+    }
+    fn send_notice(
+        &self,
+        _: &str,
+        _: &str,
+        _: i64,
+    ) -> Result<jidoka_factory_store::MessageId, jidoka_factory_store::Error> {
+        Err(sick())
+    }
+    fn escalate(
+        &self,
+        _: jidoka_factory_store::MessageId,
+        _: &str,
+        _: i64,
+    ) -> Result<jidoka_factory_store::MessageId, jidoka_factory_store::Error> {
+        Err(sick())
+    }
+    fn reply(
+        &self,
+        _: jidoka_factory_store::MessageId,
+        _: jidoka_factory_store::Replier,
+        _: &str,
+        _: i64,
+    ) -> Result<jidoka_factory_store::Replied, jidoka_factory_store::Error> {
+        Err(sick())
+    }
+    fn message(
+        &self,
+        _: jidoka_factory_store::MessageId,
+    ) -> Result<Option<jidoka_factory_store::Message>, jidoka_factory_store::Error> {
+        Err(sick())
+    }
+    fn inbox(
+        &self,
+        _: Option<&str>,
+        _: &jidoka_factory_store::Inbox,
+        _: bool,
+        _: jidoka_factory_store::MessageId,
+        _: u32,
+    ) -> Result<
+        Vec<(
+            jidoka_factory_store::MessageId,
+            jidoka_factory_store::Message,
+        )>,
+        jidoka_factory_store::Error,
+    > {
+        Err(sick())
+    }
+}
+
+impl jidoka_factory_store::Failures for Unwell {
+    fn report_failure(
+        &self,
+        _: &str,
+        _: &jidoka_factory_store::Subject,
+        _: &[String],
+        _: &str,
+        _: i64,
+    ) -> Result<jidoka_factory_store::Reported, jidoka_factory_store::Error> {
+        Err(sick())
+    }
+    fn resolve_failure(
+        &self,
+        _: jidoka_factory_store::FailureId,
+        _: jidoka_factory_store::Resolution,
+        _: i64,
+    ) -> Result<(), jidoka_factory_store::Error> {
+        Err(sick())
+    }
+    fn failure(
+        &self,
+        _: jidoka_factory_store::FailureId,
+    ) -> Result<Option<jidoka_factory_store::Failure>, jidoka_factory_store::Error> {
+        Err(sick())
+    }
+    fn failures(
+        &self,
+        _: Option<&str>,
+        _: bool,
+        _: jidoka_factory_store::FailureId,
+        _: u32,
+    ) -> Result<
+        Vec<(
+            jidoka_factory_store::FailureId,
+            jidoka_factory_store::Failure,
+        )>,
+        jidoka_factory_store::Error,
+    > {
+        Err(sick())
+    }
+    fn project_failures(
+        &self,
+        _: &str,
+        _: bool,
+        _: jidoka_factory_store::FailureId,
+        _: u32,
+    ) -> Result<
+        Vec<(
+            jidoka_factory_store::FailureId,
+            jidoka_factory_store::Failure,
+        )>,
+        jidoka_factory_store::Error,
+    > {
+        Err(sick())
+    }
+}
+
+impl jidoka_factory_store::People for Unwell {
+    fn directory(
+        &self,
+        _: &jidoka_factory_store::Admins,
+    ) -> Result<jidoka_factory_store::Directory, jidoka_factory_store::Error> {
+        // A store whose call does not finish, which is another way for it to fail.
+        assert!(!self.0, "the store gave way");
+        Err(sick())
+    }
+    fn change_directory(
+        &self,
+        _: &jidoka_factory_store::Admins,
+        _: i64,
+        _: &str,
+        _: &mut dyn FnMut(
+            &mut jidoka_factory_store::Directory,
+        ) -> Result<(), jidoka_factory_store::AccessRefusal>,
+    ) -> Result<(), jidoka_factory_store::Error> {
+        Err(sick())
+    }
+}
+
+#[tokio::test]
+async fn without_a_sign_in_nothing_that_needs_access_is_answered() {
+    let served = serve().await;
+    assert_eq!(
+        get(&served.base, "/api/projects/widgets/failures").await.0,
+        401
+    );
+    assert_eq!(
+        get(&served.base, "/api/outposts/o1/inbox/messages").await.0,
+        401
+    );
 }

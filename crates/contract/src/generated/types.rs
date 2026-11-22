@@ -188,3 +188,184 @@ pub struct Anon1 {
     #[serde(rename = "message")]
     pub message: String,
 }
+
+/// A Message as the Factory shows it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct MessageView {
+    #[serde(rename = "id")]
+    pub id: Seq,
+    /// `request`, `escalation`, `handoff`, `notice`, `reply` or `alert`.
+    #[serde(rename = "kind")]
+    pub kind: String,
+    /// The Project it belongs to; none for an Outpost's.
+    #[schema(value_type = String, required = false)]
+    #[serde(rename = "project", default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    /// What it says.
+    #[serde(rename = "body")]
+    pub body: String,
+    /// The Message it is about.
+    #[schema(value_type = Seq, required = false)]
+    #[serde(rename = "refers", default, skip_serializing_if = "Option::is_none")]
+    pub refers: Option<Seq>,
+    /// The Failure an Alert is about.
+    #[schema(value_type = Seq, required = false)]
+    #[serde(rename = "failure", default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<Seq>,
+    /// Whether it awaits a reply.
+    #[serde(rename = "open")]
+    pub open: bool,
+    /// Who replied, `coordinator` or `person`, once someone did.
+    #[schema(value_type = String, required = false)]
+    #[serde(rename = "repliedBy", default, skip_serializing_if = "Option::is_none")]
+    pub replied_by: Option<String>,
+    /// The reply.
+    #[schema(value_type = String, required = false)]
+    #[serde(rename = "reply", default, skip_serializing_if = "Option::is_none")]
+    pub reply: Option<String>,
+}
+
+impl MessageView {
+    pub const DESCRIPTION: &'static str = r#"A Message as the Factory shows it."#;
+    pub const KIND_DESCRIPTION: &'static str =
+        r#"`request`, `escalation`, `handoff`, `notice`, `reply` or `alert`."#;
+    pub const PROJECT_DESCRIPTION: &'static str =
+        r#"The Project it belongs to; none for an Outpost's."#;
+    pub const BODY_DESCRIPTION: &'static str = r#"What it says."#;
+    pub const REFERS_DESCRIPTION: &'static str = r#"The Message it is about."#;
+    pub const FAILURE_DESCRIPTION: &'static str = r#"The Failure an Alert is about."#;
+    pub const OPEN_DESCRIPTION: &'static str = r#"Whether it awaits a reply."#;
+    pub const REPLIED_BY_DESCRIPTION: &'static str =
+        r#"Who replied, `coordinator` or `person`, once someone did."#;
+    pub const REPLY_DESCRIPTION: &'static str = r#"The reply."#;
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Anon2 {
+    #[serde(rename = "message")]
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Anon3 {
+    #[serde(rename = "message")]
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Anon4 {
+    #[serde(rename = "message")]
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Anon5 {
+    #[serde(rename = "message")]
+    pub message: String,
+}
+
+/// A Failure as the Factory shows it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct FailureView {
+    #[serde(rename = "id")]
+    pub id: Seq,
+    /// The kind of fault.
+    #[serde(rename = "kind")]
+    pub kind: String,
+    /// What it is a fault of: `host`, `outpost`, `forge`, `worker` or `coordinator`.
+    #[serde(rename = "thing")]
+    pub thing: String,
+    /// The subject's name.
+    #[serde(rename = "name")]
+    pub name: String,
+    /// The Project that sees it, when only one does.
+    #[schema(value_type = String, required = false)]
+    #[serde(rename = "seenBy", default, skip_serializing_if = "Option::is_none")]
+    pub seen_by: Option<String>,
+    /// How many Events reported it.
+    #[serde(rename = "events")]
+    pub events: i64,
+    /// `open`, `cleared`, `replaced` or `closed`.
+    #[serde(rename = "standing")]
+    pub standing: String,
+}
+
+impl FailureView {
+    pub const DESCRIPTION: &'static str = r#"A Failure as the Factory shows it."#;
+    pub const KIND_DESCRIPTION: &'static str = r#"The kind of fault."#;
+    pub const THING_DESCRIPTION: &'static str =
+        r#"What it is a fault of: `host`, `outpost`, `forge`, `worker` or `coordinator`."#;
+    pub const NAME_DESCRIPTION: &'static str = r#"The subject's name."#;
+    pub const SEEN_BY_DESCRIPTION: &'static str =
+        r#"The Project that sees it, when only one does."#;
+    pub const EVENTS_DESCRIPTION: &'static str = r#"How many Events reported it."#;
+    pub const STANDING_DESCRIPTION: &'static str = r#"`open`, `cleared`, `replaced` or `closed`."#;
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Anon6 {
+    #[serde(rename = "message")]
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Anon7 {
+    #[serde(rename = "message")]
+    pub message: String,
+}
+
+/// The Messages a reply closed, and the Reply it delivered to an Agent.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Replied {
+    /// The Messages it closed, the one replied to first.
+    #[serde(rename = "closed")]
+    pub closed: Vec<Seq>,
+    /// The Message delivered to the Agent that asked, when an Agent did.
+    #[schema(value_type = Seq, required = false)]
+    #[serde(rename = "delivered", default, skip_serializing_if = "Option::is_none")]
+    pub delivered: Option<Seq>,
+}
+
+impl Replied {
+    pub const DESCRIPTION: &'static str =
+        r#"The Messages a reply closed, and the Reply it delivered to an Agent."#;
+    pub const CLOSED_DESCRIPTION: &'static str =
+        r#"The Messages it closed, the one replied to first."#;
+    pub const DELIVERED_DESCRIPTION: &'static str =
+        r#"The Message delivered to the Agent that asked, when an Agent did."#;
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Anon8 {
+    #[serde(rename = "message")]
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Anon9 {
+    #[serde(rename = "message")]
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Anon10 {
+    #[serde(rename = "message")]
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Anon11 {
+    #[serde(rename = "message")]
+    pub message: String,
+}
+
+/// What a person says in reply to a Message.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Reply {
+    #[serde(rename = "body")]
+    pub body: String,
+}
+
+impl Reply {
+    pub const DESCRIPTION: &'static str = r#"What a person says in reply to a Message."#;
+}

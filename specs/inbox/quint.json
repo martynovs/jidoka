@@ -8,7 +8,8 @@
     "OnlyTheFirstReplyCloses",
     "CoordinatorAnswersOnlyUnescalatedRequests",
     "AnAgentIsAnswered",
-    "HiddenWhenItsFailureIsResolved"
+    "HiddenWhenItsFailureIsResolved",
+    "APersonAnswersARequestOnlyOnceEscalated"
   ],
   "witnesses": [
     "NeverEscalated",
@@ -36,6 +37,11 @@
       "knob": "HIDES",
       "to": "false",
       "violates": "HiddenWhenItsFailureIsResolved"
+    },
+    {
+      "knob": "PERSON_AFTER_ESCALATION",
+      "to": "false",
+      "violates": "APersonAnswersARequestOnlyOnceEscalated"
     }
   ],
   "crate": "jidoka-domain",
