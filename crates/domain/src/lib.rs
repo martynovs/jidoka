@@ -6,4 +6,5 @@
 pub mod agent;
 pub mod command;
 pub mod cursor;
+pub mod message;
 pub mod pipeline;

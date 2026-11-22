@@ -840,3 +840,70 @@ fn a_course_that_reaches_an_optional_step_waits_with_no_worker_for_a_decision() 
         "no Worker is placed for a Step that nothing has decided"
     );
 }
+
+impl jidoka_factory_store::Messages for Panicking {
+    fn send_request(
+        &self,
+        _: &str,
+        _: jidoka_factory_store::Sender,
+        _: &str,
+        _: i64,
+    ) -> Result<jidoka_factory_store::MessageId, StoreError> {
+        panic!("send_request")
+    }
+    fn send_handoff(
+        &self,
+        _: &str,
+        _: &str,
+        _: i64,
+    ) -> Result<jidoka_factory_store::MessageId, StoreError> {
+        panic!("send_handoff")
+    }
+    fn send_notice(
+        &self,
+        _: &str,
+        _: &str,
+        _: i64,
+    ) -> Result<jidoka_factory_store::MessageId, StoreError> {
+        panic!("send_notice")
+    }
+    fn escalate(
+        &self,
+        _: jidoka_factory_store::MessageId,
+        _: &str,
+        _: i64,
+    ) -> Result<jidoka_factory_store::MessageId, StoreError> {
+        panic!("escalate")
+    }
+    fn reply(
+        &self,
+        _: jidoka_factory_store::MessageId,
+        _: jidoka_factory_store::Replier,
+        _: &str,
+        _: i64,
+    ) -> Result<jidoka_factory_store::Replied, StoreError> {
+        panic!("reply")
+    }
+    fn message(
+        &self,
+        _: jidoka_factory_store::MessageId,
+    ) -> Result<Option<jidoka_factory_store::Message>, StoreError> {
+        panic!("message")
+    }
+    fn inbox(
+        &self,
+        _: &str,
+        _: &jidoka_factory_store::Inbox,
+        _: bool,
+        _: jidoka_factory_store::MessageId,
+        _: u32,
+    ) -> Result<
+        Vec<(
+            jidoka_factory_store::MessageId,
+            jidoka_factory_store::Message,
+        )>,
+        StoreError,
+    > {
+        panic!("inbox")
+    }
+}

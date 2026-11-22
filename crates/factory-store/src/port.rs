@@ -1,4 +1,9 @@
 pub use jidoka_domain::command::{Claim, CommandId, Refusal, Status, WorkerId};
+pub use jidoka_domain::message::{
+    Inbox, Kind, Message, MessageId, Refusal as MessageRefusal, Replied, Replier, Sender, State,
+};
+
+use crate::Messages;
 
 /// The issue and Role that one record of Commands is for.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -102,6 +107,9 @@ pub enum Error {
     /// The rules refused the change.
     #[error("refused: {0:?}")]
     Refused(Refusal),
+    /// The rules of Messages refused the change.
+    #[error("refused: {0:?}")]
+    Message(jidoka_domain::message::Refusal),
     /// A batch of Events that is not one stretch of a stream, each Event one after the last.
     #[error("malformed: {0}")]
     Malformed(String),
@@ -263,13 +271,61 @@ pub trait Store: Send + Sync {
 }
 
 /// A store of any engine, chosen when the Factory starts: it passes every call to the engine it holds.
-pub struct Dynamic(Box<dyn Store>);
+pub struct Dynamic(Box<dyn Engine>);
+
+/// What an engine is: a [`Store`] that also keeps the [`Messages`].
+trait Engine: Store + Messages {}
+
+impl<T: Store + Messages> Engine for T {}
 
 impl Dynamic {
     /// A store that is `engine`.
     #[must_use]
-    pub fn new(engine: impl Store + 'static) -> Self {
+    pub fn new(engine: impl Store + Messages + 'static) -> Self {
         Self(Box::new(engine))
+    }
+}
+
+impl Messages for Dynamic {
+    fn send_request(
+        &self,
+        project: &str,
+        from: Sender,
+        body: &str,
+        at: i64,
+    ) -> Result<MessageId, Error> {
+        self.0.send_request(project, from, body, at)
+    }
+
+    fn send_handoff(&self, project: &str, body: &str, at: i64) -> Result<MessageId, Error> {
+        self.0.send_handoff(project, body, at)
+    }
+
+    fn send_notice(&self, project: &str, body: &str, at: i64) -> Result<MessageId, Error> {
+        self.0.send_notice(project, body, at)
+    }
+
+    fn escalate(&self, id: MessageId, body: &str, at: i64) -> Result<MessageId, Error> {
+        self.0.escalate(id, body, at)
+    }
+
+    fn reply(&self, id: MessageId, by: Replier, body: &str, at: i64) -> Result<Replied, Error> {
+        self.0.reply(id, by, body, at)
+    }
+
+    fn message(&self, id: MessageId) -> Result<Option<Message>, Error> {
+        self.0.message(id)
+    }
+
+    fn inbox(
+        &self,
+        project: &str,
+        inbox: &Inbox,
+        awaiting_only: bool,
+        after: MessageId,
+        limit: u32,
+    ) -> Result<Vec<(MessageId, Message)>, Error> {
+        self.0.inbox(project, inbox, awaiting_only, after, limit)
     }
 }
 

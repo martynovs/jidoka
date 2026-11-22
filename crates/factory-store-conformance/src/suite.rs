@@ -1,5 +1,6 @@
 use jidoka_factory_store::{
-    Advance, CommandId, CourseRow, Error, Event, Issue, Key, Refusal, RoleSetting, Store, WorkerId,
+    Advance, CommandId, CourseRow, Error, Event, Inbox, Issue, Key, Kind, MessageId,
+    MessageRefusal, Messages, Refusal, Replier, RoleSetting, Sender, State, Store, WorkerId,
 };
 
 fn key(issue: &str) -> Key {
@@ -35,7 +36,7 @@ fn kinds(store: &impl Store) -> Vec<String> {
 ///
 /// # Panics
 /// When the store answers differently from the port's contract.
-pub fn conformance<S: Store>(make: impl Fn() -> S) {
+pub fn conformance<S: Store + Messages>(make: impl Fn() -> S) {
     placing_records_the_command_and_its_event(&make());
     a_refused_step_writes_nothing(&make());
     superseding_voids_and_refuses_the_old_claims(&make());
@@ -55,6 +56,8 @@ pub fn conformance<S: Store>(make: impl Fn() -> S) {
     a_course_is_advanced_with_its_next_worker_and_the_place_looked_at(&make());
     the_end_of_a_course_closes_the_workers_of_its_issue(&make());
     reads_by_cursor_come_in_order_a_page_at_a_time(&make());
+    messages_are_delivered_to_an_inbox_and_read_in_order(&make());
+    the_first_reply_closes_a_message_and_an_escalation_goes_with_its_request(&make());
 }
 
 fn placing_records_the_command_and_its_event(store: &impl Store) {
@@ -722,4 +725,176 @@ fn a_layer_holds_pipelines_by_name(store: &impl Store) {
         store.pipeline("project/p", "dev").unwrap().as_deref(),
         Some("{\"steps\": 3}")
     );
+}
+
+fn agent() -> Sender {
+    Sender::Agent {
+        issue: "p#1".to_owned(),
+        role: "developer".to_owned(),
+    }
+}
+
+fn messages_are_delivered_to_an_inbox_and_read_in_order(store: &(impl Store + Messages)) {
+    let request = store
+        .send_request("p", Sender::Machine, "run the UI review?", 10)
+        .unwrap();
+    let handoff = store
+        .send_handoff("p", "is the UI acceptable?", 11)
+        .unwrap();
+    let notice = store.send_notice("p", "dropped the duplicate", 12).unwrap();
+    let other = store
+        .send_request("q", Sender::Machine, "another Project's", 13)
+        .unwrap();
+    assert_eq!(
+        [request, handoff, notice, other],
+        [MessageId(1), MessageId(2), MessageId(3), MessageId(4)]
+    );
+
+    let message = store.message(request).unwrap().unwrap();
+    assert_eq!(
+        (message.kind, message.project.as_str(), &message.inbox),
+        (Kind::DecisionRequest, "p", &Inbox::Coordinator)
+    );
+    assert_eq!(message.state, State::Open);
+    assert_eq!(store.message(MessageId(9)).unwrap(), None);
+
+    let ids = |found: Vec<(MessageId, jidoka_factory_store::Message)>| -> Vec<u64> {
+        found.into_iter().map(|(id, _)| id.0).collect()
+    };
+    assert_eq!(
+        ids(store
+            .inbox("p", &Inbox::Coordinator, false, MessageId(0), 10)
+            .unwrap()),
+        [1]
+    );
+    assert_eq!(
+        ids(store
+            .inbox("p", &Inbox::Human, false, MessageId(0), 10)
+            .unwrap()),
+        [2, 3]
+    );
+    assert_eq!(
+        ids(store
+            .inbox("p", &Inbox::Human, true, MessageId(0), 10)
+            .unwrap()),
+        [2],
+        "a Notice awaits no reply"
+    );
+    assert_eq!(
+        ids(store
+            .inbox("p", &Inbox::Human, false, MessageId(2), 10)
+            .unwrap()),
+        [3]
+    );
+    assert_eq!(
+        ids(store
+            .inbox("p", &Inbox::Human, false, MessageId(0), 1)
+            .unwrap()),
+        [2]
+    );
+    assert_eq!(
+        ids(store
+            .inbox("q", &Inbox::Coordinator, false, MessageId(0), 10)
+            .unwrap()),
+        [4]
+    );
+    assert_eq!(
+        ids(store
+            .inbox(
+                "p",
+                &Inbox::Agent {
+                    issue: "p#1".to_owned(),
+                    role: "developer".to_owned()
+                },
+                false,
+                MessageId(0),
+                10
+            )
+            .unwrap()),
+        Vec::<u64>::new()
+    );
+    assert_eq!(
+        kinds(store),
+        [
+            "message_sent",
+            "message_sent",
+            "message_sent",
+            "message_sent"
+        ]
+    );
+}
+
+fn the_first_reply_closes_a_message_and_an_escalation_goes_with_its_request(
+    store: &(impl Store + Messages),
+) {
+    let asked = store
+        .send_request("p", agent(), "which of the two?", 10)
+        .unwrap();
+    let escalation = store.escalate(asked, "needs a person", 11).unwrap();
+    assert_eq!(
+        store.message(escalation).unwrap().unwrap().refers,
+        Some(asked)
+    );
+    assert!(matches!(
+        store.escalate(asked, "again", 12),
+        Err(Error::Message(MessageRefusal::AlreadyEscalated))
+    ));
+    assert!(matches!(
+        store.reply(asked, Replier::Coordinator, "after all", 13),
+        Err(Error::Message(MessageRefusal::NotYours))
+    ));
+    let settled = kinds(store).len();
+
+    // A person's reply to the Escalation answers the Agent's request and delivers the answer to its Inbox.
+    let replied = store
+        .reply(escalation, Replier::Person, "the first", 14)
+        .unwrap();
+    assert_eq!(replied.closed, [escalation, asked]);
+    let delivered = replied.delivered.unwrap();
+    for id in [asked, escalation] {
+        assert_eq!(
+            store.message(id).unwrap().unwrap().state,
+            State::Closed(Some((Replier::Person, "the first".to_owned())))
+        );
+    }
+    let reply = store.message(delivered).unwrap().unwrap();
+    assert_eq!(
+        (reply.kind, reply.refers, reply.body.as_str()),
+        (Kind::Reply, Some(asked), "the first")
+    );
+    let inbox = store
+        .inbox(
+            "p",
+            &Inbox::Agent {
+                issue: "p#1".to_owned(),
+                role: "developer".to_owned(),
+            },
+            false,
+            MessageId(0),
+            10,
+        )
+        .unwrap();
+    assert_eq!(inbox.len(), 1);
+    assert_eq!(inbox[0].0, delivered);
+    assert_eq!(kinds(store)[settled..], ["message_replied"]);
+
+    // The first reply closes it: a second is refused and writes nothing.
+    assert!(matches!(
+        store.reply(asked, Replier::Person, "no", 15),
+        Err(Error::Message(MessageRefusal::NotOpen))
+    ));
+    assert!(matches!(
+        store.reply(MessageId(99), Replier::Person, "no", 16),
+        Err(Error::Message(MessageRefusal::NoSuchMessage))
+    ));
+    assert_eq!(kinds(store).len(), settled + 1);
+
+    // The Coordinator answers a request it did not escalate, and a machine's request has no Agent to deliver to.
+    let machine = store
+        .send_request("p", Sender::Machine, "run it?", 17)
+        .unwrap();
+    let replied = store
+        .reply(machine, Replier::Coordinator, "run", 18)
+        .unwrap();
+    assert_eq!((replied.closed, replied.delivered), (vec![machine], None));
 }

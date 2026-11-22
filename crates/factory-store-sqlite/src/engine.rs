@@ -27,6 +27,12 @@ CREATE TABLE IF NOT EXISTS issues (
 CREATE TABLE IF NOT EXISTS events (
     seq INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, kind TEXT NOT NULL, body TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS messages (
+    id INTEGER PRIMARY KEY, kind TEXT NOT NULL, project TEXT NOT NULL,
+    inbox TEXT NOT NULL, inbox_issue TEXT, inbox_role TEXT,
+    sender TEXT, sender_issue TEXT, sender_role TEXT,
+    refers INTEGER, body TEXT NOT NULL, open INTEGER NOT NULL, replier TEXT, reply TEXT
+);
 CREATE TABLE IF NOT EXISTS courses (
     issue TEXT PRIMARY KEY, pipeline TEXT NOT NULL, state TEXT NOT NULL
 );
@@ -54,7 +60,7 @@ CREATE TABLE IF NOT EXISTS outpost_events (
     clippy::needless_pass_by_value,
     reason = "a function path for `map_err`, which hands the error over by value"
 )]
-fn storage(error: rusqlite::Error) -> Error {
+pub(crate) fn storage(error: rusqlite::Error) -> Error {
     Error::Storage(error.to_string())
 }
 
@@ -75,12 +81,12 @@ fn status(text: &str) -> Result<Status, Error> {
     }
 }
 
-fn unsigned(value: i64) -> Result<u64, Error> {
+pub(crate) fn unsigned(value: i64) -> Result<u64, Error> {
     u64::try_from(value)
         .map_err(|error| Error::Storage(format!("negative number {value}: {error}")))
 }
 
-fn signed(value: u64) -> Result<i64, Error> {
+pub(crate) fn signed(value: u64) -> Result<i64, Error> {
     i64::try_from(value)
         .map_err(|error| Error::Storage(format!("number {value} out of range: {error}")))
 }
@@ -118,14 +124,14 @@ impl Sqlite {
         })
     }
 
-    fn lock(&self) -> Result<MutexGuard<'_, Connection>, Error> {
+    pub(crate) fn lock(&self) -> Result<MutexGuard<'_, Connection>, Error> {
         self.connection
             .lock()
             .map_err(|error| Error::Storage(format!("the connection lock is poisoned: {error}")))
     }
 
     /// Run `body` in one transaction: it commits when `body` succeeds and is undone when it fails.
-    fn transact<T>(
+    pub(crate) fn transact<T>(
         &self,
         body: impl FnOnce(&Transaction<'_>) -> Result<T, Error>,
     ) -> Result<T, Error> {

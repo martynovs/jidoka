@@ -1,0 +1,36 @@
+{
+  "spec": "inbox.qnt",
+  "max_steps": 30,
+  "samples": 20000,
+  "invariants": [
+    "EscalationGoesWithItsRequest",
+    "InformationIsNeverOpen",
+    "OnlyTheFirstReplyCloses",
+    "CoordinatorAnswersOnlyUnescalatedRequests",
+    "AnAgentIsAnswered"
+  ],
+  "witnesses": [
+    "NeverEscalated",
+    "NeverDelivered",
+    "NeverAPersonClosedAnEscalated"
+  ],
+  "mutants": [
+    {
+      "knob": "ESCALATION_CLOSES_REQUEST",
+      "to": "false",
+      "violates": "EscalationGoesWithItsRequest"
+    },
+    {
+      "knob": "COORDINATOR_RESTRICTED",
+      "to": "false",
+      "violates": "CoordinatorAnswersOnlyUnescalatedRequests"
+    },
+    {
+      "knob": "DELIVERS",
+      "to": "false",
+      "violates": "AnAgentIsAnswered"
+    }
+  ],
+  "crate": "jidoka-domain",
+  "replay": "message_replay"
+}

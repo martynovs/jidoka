@@ -142,6 +142,10 @@ _Avoid_: approval, ask
 A Message type: the Coordinator, unable to resolve a Decision request, passes it to a person with the original Message attached. It goes to the human Inbox.
 _Avoid_: question, ask
 
+**Reply**:
+A Message type: the answer to a Decision request that an Agent sent, delivered to the Agent's Inbox. It needs no answer. (The first reply to any Message closes it; that is a reply, not a Reply.)
+_Avoid_: response, answer message
+
 **Notice**:
 A Message type: the Coordinator tells a person a decision it made that really matters. It needs no answer.
 _Avoid_: notification, report

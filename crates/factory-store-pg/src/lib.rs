@@ -2,5 +2,6 @@
 //! takes one advisory lock, so Command ids, which count from the store's highest, stay unique when two Factories share a database.
 
 mod engine;
+mod messages;
 
 pub use engine::*;
