@@ -272,7 +272,7 @@ The model cannot check the Host and Forge effects of 4.9; say so in the spec so 
 
 ## 7. Sources
 
-Local: `/Users/sergey/Projects/jidoka/CONTEXT.md`, `docs/events.md`, `docs/work.md`, `docs/architecture.md`, `docs/adr/0005` to `0008`, `docs/research/factory-outpost-transport.md`, `docs/research/command-delivery.md`.
+Local: `jidoka/CONTEXT.md`, `docs/events.md`, `docs/work.md`, `docs/architecture.md`, `docs/adr/0005` to `0008`, `docs/research/factory-outpost-transport.md`, `docs/research/command-delivery.md`.
 
 Source code, read 2026-11-21: [iroh](https://github.com/n0-computer/iroh) (`iroh/src/socket.rs`, `iroh/src/endpoint/quic.rs`, `iroh/src/endpoint/connection.rs`), [noq](https://github.com/n0-computer/noq) (`noq-proto/src/config/transport.rs`, `noq-proto/src/connection/mod.rs`), [irpc](https://github.com/n0-computer/irpc), [iroh #4319](https://github.com/n0-computer/iroh/issues/4319), [iroh #4644](https://github.com/n0-computer/iroh/issues/4644), [Rust std `Instant`](https://github.com/rust-lang/rust/blob/master/library/std/src/time.rs) and [its Unix clock selection](https://github.com/rust-lang/rust/blob/master/library/std/src/sys/time/unix.rs), [Nomad](https://github.com/hashicorp/nomad) (`client/heartbeatstop.go`, `client/client.go`, `nomad/heartbeat.go`, `scheduler/reconciler/reconnecting_picker.go`), [client-go leader election](https://github.com/kubernetes/client-go/blob/master/tools/leaderelection/leaderelection.go), [etcd v3lock.proto](https://github.com/etcd-io/etcd/blob/main/server/etcdserver/api/v3lock/v3lockpb/v3lock.proto).
 

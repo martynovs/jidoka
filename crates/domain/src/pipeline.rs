@@ -1,5 +1,5 @@
-//! A Pipeline and an issue's run through it ([work](../../../docs/work.md#moving-a-pipeline-forward)): Steps for Roles, and routes from each
-//! Step's outcomes to the next Step, back to an earlier one, or to the end. Only an explicit done with an outcome moves a run; the
+//! A Pipeline and an issue's Course through it ([work](../../../docs/work.md#moving-a-pipeline-forward)): Steps for Roles, and routes from each
+//! Step's outcomes to the next Step, back to an earlier one, or to the end. Only an explicit done with an outcome moves a Course; the
 //! Coordinator's done on an optional Step means it was not run.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -49,7 +49,7 @@ pub enum Invalid {
     Empty,
     /// Two Steps have one name.
     Duplicate(StepName),
-    /// A Step has no outcome, or an optional Step has only `not_run`: a run that runs it could never leave it.
+    /// A Step has no outcome, or an optional Step has only `not_run`: a Course that runs the Step could never leave it.
     NoRoute(StepName),
     /// A route leads to a Step that is not there.
     Dangling(StepName, StepName),
@@ -59,13 +59,13 @@ pub enum Invalid {
     NotOptional(StepName),
     /// A Step cannot be reached from the first.
     Unreachable(StepName),
-    /// No Step that a run can reach has a route to the end.
+    /// No Step that a Course can reach has a route to the end.
     Endless,
-    /// A run that reaches the Step can never reach the end.
+    /// A Course that reaches the Step can never reach the end.
     NoWayOut(StepName),
 }
 
-/// A Pipeline: Steps, the first of which is where a run begins.
+/// A Pipeline: Steps, the first of which is where a Course begins.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Pipeline {
     first: Step,
@@ -157,7 +157,7 @@ impl Pipeline {
     }
 }
 
-/// Where a run stands.
+/// Where a Course stands.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum State {
     /// The Step's visit is under way and awaits its done.
@@ -168,7 +168,7 @@ pub enum State {
     Completed,
 }
 
-/// Why a run refuses a done or a decision.
+/// Why a Course refuses a done or a decision.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Refusal {
     /// A done came when no visit is awaiting one.
@@ -179,15 +179,15 @@ pub enum Refusal {
     UnknownOutcome,
 }
 
-/// An issue's run through a Pipeline, with the visits so far.
+/// An issue's Course through a Pipeline, with the visits so far.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Run {
+pub struct Course {
     state: State,
     visits: Vec<(StepName, Outcome)>,
 }
 
-impl Run {
-    /// A run that has just reached the first Step.
+impl Course {
+    /// A Course that has just reached the first Step.
     #[must_use]
     pub fn begin(pipeline: &Pipeline) -> Self {
         Self {
@@ -196,7 +196,7 @@ impl Run {
         }
     }
 
-    /// Where the run stands.
+    /// Where the Course stands.
     #[must_use]
     pub fn state(&self) -> &State {
         &self.state
@@ -208,7 +208,7 @@ impl Run {
         &self.visits
     }
 
-    /// Mark the visit under way done with an outcome: the run follows the Step's route for it.
+    /// Mark the visit under way done with an outcome: the Course follows the Step's route for it.
     ///
     /// # Errors
     /// [`Refusal`] when no visit awaits a done, or the Step has no such outcome.

@@ -8,7 +8,7 @@
 use std::collections::BTreeMap;
 
 use jidoka_domain::pipeline::{
-    Invalid, Next, Outcome, Pipeline, Refusal, Run, State, Step, StepName,
+    Course, Invalid, Next, Outcome, Pipeline, Refusal, State, Step, StepName,
 };
 
 fn name(text: &str) -> StepName {
@@ -68,28 +68,30 @@ fn dev() -> Pipeline {
 #[test]
 fn a_run_follows_the_routes_of_the_outcomes_and_completes() {
     let pipeline = dev();
-    let mut run = Run::begin(&pipeline);
-    assert_eq!(run.state(), &State::At(name("plan")));
-    run.done(&pipeline, &outcome("planned")).unwrap();
-    run.done(&pipeline, &outcome("done")).unwrap();
-    assert_eq!(run.state(), &State::At(name("review")));
+    let mut course = Course::begin(&pipeline);
+    assert_eq!(course.state(), &State::At(name("plan")));
+    course.done(&pipeline, &outcome("planned")).unwrap();
+    course.done(&pipeline, &outcome("done")).unwrap();
+    assert_eq!(course.state(), &State::At(name("review")));
 
     // Review sends the work back, as often as needed: each visit is its own.
-    run.done(&pipeline, &outcome("changes_requested")).unwrap();
-    assert_eq!(run.state(), &State::At(name("develop")));
-    run.done(&pipeline, &outcome("done")).unwrap();
-    run.done(&pipeline, &outcome("approved")).unwrap();
+    course
+        .done(&pipeline, &outcome("changes_requested"))
+        .unwrap();
+    assert_eq!(course.state(), &State::At(name("develop")));
+    course.done(&pipeline, &outcome("done")).unwrap();
+    course.done(&pipeline, &outcome("approved")).unwrap();
     assert_eq!(
-        run.state(),
+        course.state(),
         &State::Deciding(name("ui")),
         "an optional Step awaits the Coordinator"
     );
 
-    run.decide(&pipeline, false).unwrap();
-    assert_eq!(run.state(), &State::At(name("merge")));
-    run.done(&pipeline, &outcome("merged")).unwrap();
-    assert_eq!(run.state(), &State::Completed);
-    let visited: Vec<&str> = run
+    course.decide(&pipeline, false).unwrap();
+    assert_eq!(course.state(), &State::At(name("merge")));
+    course.done(&pipeline, &outcome("merged")).unwrap();
+    assert_eq!(course.state(), &State::Completed);
+    let visited: Vec<&str> = course
         .visits()
         .iter()
         .map(|(step, _)| step.0.as_str())
@@ -100,59 +102,61 @@ fn a_run_follows_the_routes_of_the_outcomes_and_completes() {
             "plan", "develop", "review", "develop", "review", "ui", "merge"
         ]
     );
-    assert_eq!(run.visits()[5].1, Outcome::not_run());
+    assert_eq!(course.visits()[5].1, Outcome::not_run());
 }
 
 #[test]
 fn an_optional_step_that_runs_is_done_like_any_other() {
     let pipeline = dev();
-    let mut run = Run::begin(&pipeline);
+    let mut course = Course::begin(&pipeline);
     for done in ["planned", "done", "approved"] {
-        run.done(&pipeline, &outcome(done)).unwrap();
+        course.done(&pipeline, &outcome(done)).unwrap();
     }
-    run.decide(&pipeline, true).unwrap();
-    assert_eq!(run.state(), &State::At(name("ui")));
-    run.done(&pipeline, &outcome("changes_requested")).unwrap();
-    assert_eq!(run.state(), &State::At(name("develop")));
+    course.decide(&pipeline, true).unwrap();
+    assert_eq!(course.state(), &State::At(name("ui")));
+    course
+        .done(&pipeline, &outcome("changes_requested"))
+        .unwrap();
+    assert_eq!(course.state(), &State::At(name("develop")));
 }
 
 #[test]
 fn only_an_explicit_done_with_a_known_outcome_moves_a_run() {
     let pipeline = dev();
-    let mut run = Run::begin(&pipeline);
+    let mut course = Course::begin(&pipeline);
     assert_eq!(
-        run.done(&pipeline, &outcome("approved")),
+        course.done(&pipeline, &outcome("approved")),
         Err(Refusal::UnknownOutcome)
     );
     assert_eq!(
-        run.done(&pipeline, &Outcome::not_run()),
+        course.done(&pipeline, &Outcome::not_run()),
         Err(Refusal::UnknownOutcome),
         "only the Coordinator's decision on an optional Step is not run"
     );
     assert_eq!(
-        run.decide(&pipeline, true),
+        course.decide(&pipeline, true),
         Err(Refusal::NotAwaitingDecision)
     );
-    assert_eq!(run.state(), &State::At(name("plan")));
-    assert_eq!(run.visits().len(), 0);
+    assert_eq!(course.state(), &State::At(name("plan")));
+    assert_eq!(course.visits().len(), 0);
 
     for done in ["planned", "done", "approved"] {
-        run.done(&pipeline, &outcome(done)).unwrap();
+        course.done(&pipeline, &outcome(done)).unwrap();
     }
     assert_eq!(
-        run.done(&pipeline, &outcome("approved")),
+        course.done(&pipeline, &outcome("approved")),
         Err(Refusal::NotAwaitingDone),
         "the Coordinator has yet to decide"
     );
-    run.decide(&pipeline, false).unwrap();
-    run.done(&pipeline, &outcome("merged")).unwrap();
+    course.decide(&pipeline, false).unwrap();
+    course.done(&pipeline, &outcome("merged")).unwrap();
     assert_eq!(
-        run.done(&pipeline, &outcome("merged")),
+        course.done(&pipeline, &outcome("merged")),
         Err(Refusal::NotAwaitingDone),
-        "a completed run moves no more"
+        "a completed Course moves no more"
     );
     assert_eq!(
-        run.decide(&pipeline, false),
+        course.decide(&pipeline, false),
         Err(Refusal::NotAwaitingDecision)
     );
 }
@@ -201,10 +205,10 @@ fn a_run_whose_first_step_is_optional_waits_for_the_coordinator() {
         &[("done", None), ("not_run", None)],
     )])
     .unwrap();
-    let mut run = Run::begin(&pipeline);
-    assert_eq!(run.state(), &State::Deciding(name("docs")));
-    run.decide(&pipeline, false).unwrap();
-    assert_eq!(run.state(), &State::Completed);
+    let mut course = Course::begin(&pipeline);
+    assert_eq!(course.state(), &State::Deciding(name("docs")));
+    course.decide(&pipeline, false).unwrap();
+    assert_eq!(course.state(), &State::Completed);
 }
 
 #[test]
@@ -231,7 +235,7 @@ fn a_step_no_run_can_reach_and_an_end_no_run_can_reach_are_refused() {
         Pipeline::new(vec![step("a", "r", true, &[("not_run", None)])]),
         Err(Invalid::NoRoute(name("a")))
     );
-    // The end is reachable from a, but a run that goes on to b is stuck there.
+    // The end is reachable from a, but a Course that goes on to b is stuck there.
     assert_eq!(
         Pipeline::new(vec![
             step("a", "r", false, &[("go", Some("b")), ("end", None)]),
@@ -250,11 +254,11 @@ fn a_worker_cannot_say_not_run_for_a_step_the_coordinator_decided_to_run() {
         &[("done", None), ("not_run", None)],
     )])
     .unwrap();
-    let mut run = Run::begin(&pipeline);
-    run.decide(&pipeline, true).unwrap();
+    let mut course = Course::begin(&pipeline);
+    course.decide(&pipeline, true).unwrap();
     assert_eq!(
-        run.done(&pipeline, &outcome("not_run")),
+        course.done(&pipeline, &outcome("not_run")),
         Err(Refusal::UnknownOutcome)
     );
-    assert_eq!(run.state(), &State::At(name("docs")));
+    assert_eq!(course.state(), &State::At(name("docs")));
 }

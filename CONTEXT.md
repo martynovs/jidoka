@@ -42,6 +42,10 @@ _Avoid_: workflow, flow, process
 A position in a Pipeline, for one Role. Each time the Pipeline reaches a Step, that visit is marked done with an outcome, and several Jobs may work on one visit.
 _Avoid_: stage, phase
 
+**Course**:
+An issue's passage through its Pipeline: where it stands (at a Step, waiting for the Coordinator to decide an optional Step, or complete) and the visits marked done so far, each with its outcome.
+_Avoid_: run, pipeline run, journey, instance
+
 **Triage**:
 The Role whose Job chooses the Pipeline of an issue the Factory has no record of.
 _Avoid_: sorting, intake
@@ -85,6 +89,10 @@ _Avoid_: order, task
 **Worker**:
 The binding of an Agent to a slot on a Host, a terminal window, for an issue and a Role, using a Worktree; the Coordinator's is for its Project. Restarting the Agent in its window keeps the Worker; a later visit of a Step is a new Worker. One Worker at a time is the current one for its issue and Role (the Coordinator's, for its Project); a Worker that a replacement made not current is superseded. It ends when the Factory closes the Agent, and the slot is released for other Workers.
 _Avoid_: subagent, child, agent (for the binding)
+
+**Run**:
+One invocation of a Worker's Agent, from the Outpost starting its program to that program ending. A Worker has a Run at a time, and restarting the Agent in its window starts a new Run of the same Worker. The Agent's bearer lasts one Run.
+_Avoid_: session (that is the conversation), job, execution
 
 **Worktree**:
 A working copy of a Project's repository on one Host, belonging to the issue and Role it serves, or, for the Coordinator, to its Project.
