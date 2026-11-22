@@ -1,0 +1,256 @@
+//! The directory of Users in SQLite: it is read whole, the rules of `jidoka_auth::Directory` are applied to it, and the result replaces the
+//! tables with one Event in one transaction. A directory is a few dozen rows, so a change costs no more than that.
+
+use jidoka_factory_store::{
+    AccessRefusal, Admins, Directory, DirectoryRows, Error, People, Snapshot,
+};
+use rusqlite::{Connection, Transaction, params};
+
+use crate::engine::{Sqlite, signed, storage, unsigned};
+
+/// Every row of a query, each as `read` makes it.
+fn all<T>(
+    connection: &Connection,
+    sql: &str,
+    read: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+) -> Result<Vec<T>, Error> {
+    connection
+        .prepare(sql)
+        .map_err(storage)?
+        .query_map([], read)
+        .map_err(storage)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(storage)
+}
+
+fn load(connection: &Connection) -> Result<DirectoryRows, Error> {
+    let users = all(
+        connection,
+        "SELECT id, forge, account_id, username, factory_admin FROM people ORDER BY id",
+        |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, bool>(4)?,
+            ))
+        },
+    )?;
+    let passkeys = all(
+        connection,
+        "SELECT person, credential FROM passkeys ORDER BY person, credential",
+        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?)),
+    )?;
+    let grants = all(
+        connection,
+        "SELECT project, person, access FROM grants ORDER BY project, person",
+        |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        },
+    )?;
+    let outposts = all(
+        connection,
+        "SELECT endpoint, owner FROM registered_outposts ORDER BY endpoint",
+        |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+    )?;
+    Ok(DirectoryRows {
+        users: users
+            .into_iter()
+            .map(|(id, forge, account, username, admin)| {
+                Ok((unsigned(id)?, forge, account, username, admin))
+            })
+            .collect::<Result<_, Error>>()?,
+        passkeys: passkeys
+            .into_iter()
+            .map(|(person, credential)| Ok((unsigned(person)?, credential)))
+            .collect::<Result<_, Error>>()?,
+        invitations: all(
+            connection,
+            "SELECT forge, username, expires_at FROM invitations ORDER BY ord",
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?,
+        claimed: all(
+            connection,
+            "SELECT forge, username FROM claimed_names ORDER BY forge, username",
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?,
+        grants: grants
+            .into_iter()
+            .map(|(project, person, access)| Ok((project, unsigned(person)?, access)))
+            .collect::<Result<_, Error>>()?,
+        outposts: outposts
+            .into_iter()
+            .map(|(endpoint, owner)| Ok((endpoint, unsigned(owner)?)))
+            .collect::<Result<_, Error>>()?,
+    })
+}
+
+fn directory_of(rows: DirectoryRows, admins: &Admins) -> Result<Directory, Error> {
+    Ok(Directory::restore(
+        Snapshot::try_from(rows).map_err(Error::Storage)?,
+        admins,
+    ))
+}
+
+fn replace(transaction: &Transaction<'_>, rows: &DirectoryRows) -> Result<(), Error> {
+    for table in [
+        "people",
+        "passkeys",
+        "invitations",
+        "claimed_names",
+        "grants",
+        "registered_outposts",
+    ] {
+        transaction
+            .execute(&format!("DELETE FROM {table}"), [])
+            .map_err(storage)?;
+    }
+    for (id, forge, account, username, admin) in &rows.users {
+        transaction
+            .execute(
+                "INSERT INTO people (id, forge, account_id, username, factory_admin) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![signed(*id)?, forge, account, username, admin],
+            )
+            .map_err(storage)?;
+    }
+    for (person, credential) in &rows.passkeys {
+        transaction
+            .execute(
+                "INSERT INTO passkeys (person, credential) VALUES (?1, ?2)",
+                params![signed(*person)?, credential],
+            )
+            .map_err(storage)?;
+    }
+    for (order, (forge, username, expires)) in rows.invitations.iter().enumerate() {
+        transaction
+            .execute(
+                "INSERT INTO invitations (ord, forge, username, expires_at) VALUES (?1, ?2, ?3, ?4)",
+                params![signed(u64::try_from(order).unwrap_or_default())?, forge, username, expires],
+            )
+            .map_err(storage)?;
+    }
+    for (forge, username) in &rows.claimed {
+        transaction
+            .execute(
+                "INSERT INTO claimed_names (forge, username) VALUES (?1, ?2)",
+                params![forge, username],
+            )
+            .map_err(storage)?;
+    }
+    for (project, person, access) in &rows.grants {
+        transaction
+            .execute(
+                "INSERT INTO grants (project, person, access) VALUES (?1, ?2, ?3)",
+                params![project, signed(*person)?, access],
+            )
+            .map_err(storage)?;
+    }
+    for (endpoint, owner) in &rows.outposts {
+        transaction
+            .execute(
+                "INSERT INTO registered_outposts (endpoint, owner) VALUES (?1, ?2)",
+                params![endpoint, signed(*owner)?],
+            )
+            .map_err(storage)?;
+    }
+    Ok(())
+}
+
+impl People for Sqlite {
+    fn directory(&self, admins: &Admins) -> Result<Directory, Error> {
+        // One read transaction, so that the tables are of one version even while another process replaces them.
+        let connection = self.lock()?;
+        let transaction = connection.unchecked_transaction().map_err(storage)?;
+        directory_of(load(&transaction)?, admins)
+    }
+
+    fn change_directory(
+        &self,
+        admins: &Admins,
+        at: i64,
+        what: &str,
+        change: &mut dyn FnMut(&mut Directory) -> Result<(), AccessRefusal>,
+    ) -> Result<(), Error> {
+        self.transact(|transaction| {
+            let mut directory = directory_of(load(transaction)?, admins)?;
+            change(&mut directory).map_err(Error::Access)?;
+            replace(transaction, &DirectoryRows::from(&directory.snapshot()))?;
+            transaction
+                .execute(
+                    "INSERT INTO events (at, kind, body) VALUES (?1, ?2, ?3)",
+                    params![
+                        at,
+                        "access_changed",
+                        serde_json::json!({"what": what}).to_string()
+                    ],
+                )
+                .map_err(storage)?;
+            Ok(())
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_table_that_is_gone_and_a_row_that_is_not_a_directory_are_storage_errors() {
+        let admins: [(String, String); 0] = [];
+        for table in [
+            "people",
+            "passkeys",
+            "invitations",
+            "claimed_names",
+            "grants",
+            "registered_outposts",
+        ] {
+            let store = Sqlite::memory().unwrap();
+            store
+                .lock()
+                .unwrap()
+                .execute_batch(&format!("DROP TABLE {table}"))
+                .unwrap();
+            assert!(
+                matches!(store.directory(&admins), Err(Error::Storage(_))),
+                "{table}"
+            );
+            let changed = store.change_directory(&admins, 1, "x", &mut |_| Ok(()));
+            assert!(matches!(changed, Err(Error::Storage(_))), "{table}");
+        }
+        for (sql, what) in [
+            (
+                "INSERT INTO people VALUES (-1, 'f', 'i', 'u', 0)",
+                "a User with a negative number",
+            ),
+            (
+                "INSERT INTO passkeys VALUES (-1, x'00')",
+                "a passkey with a negative number",
+            ),
+            (
+                "INSERT INTO grants VALUES ('p', -1, 'read')",
+                "a grant with a negative number",
+            ),
+            (
+                "INSERT INTO registered_outposts VALUES ('o', -1)",
+                "an Outpost with a negative owner",
+            ),
+            (
+                "INSERT INTO grants VALUES ('p', 1, 'owner')",
+                "a grant that is not one",
+            ),
+        ] {
+            let store = Sqlite::memory().unwrap();
+            store.lock().unwrap().execute_batch(sql).unwrap();
+            assert!(
+                matches!(store.directory(&admins), Err(Error::Storage(_))),
+                "{what}"
+            );
+        }
+    }
+}

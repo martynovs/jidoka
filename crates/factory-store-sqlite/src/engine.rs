@@ -34,6 +34,24 @@ CREATE TABLE IF NOT EXISTS messages (
     refers INTEGER, failure INTEGER, hidden INTEGER NOT NULL,
     body TEXT NOT NULL, open INTEGER NOT NULL, replier TEXT, reply TEXT
 );
+CREATE TABLE IF NOT EXISTS people (
+    id INTEGER PRIMARY KEY, forge TEXT NOT NULL, account_id TEXT NOT NULL, username TEXT NOT NULL, factory_admin INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS passkeys (
+    person INTEGER NOT NULL, credential BLOB NOT NULL, PRIMARY KEY (person, credential)
+);
+CREATE TABLE IF NOT EXISTS invitations (
+    ord INTEGER PRIMARY KEY, forge TEXT NOT NULL, username TEXT NOT NULL, expires_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS claimed_names (
+    forge TEXT NOT NULL, username TEXT NOT NULL, PRIMARY KEY (forge, username)
+);
+CREATE TABLE IF NOT EXISTS grants (
+    project TEXT NOT NULL, person INTEGER NOT NULL, access TEXT NOT NULL, PRIMARY KEY (project, person)
+);
+CREATE TABLE IF NOT EXISTS registered_outposts (
+    endpoint TEXT PRIMARY KEY, owner INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS failures (
     id INTEGER PRIMARY KEY, kind TEXT NOT NULL, thing TEXT NOT NULL, name TEXT NOT NULL, outpost TEXT, seen_by TEXT,
     events INTEGER NOT NULL, standing TEXT NOT NULL

@@ -948,3 +948,23 @@ impl jidoka_factory_store::Failures for Panicking {
         panic!("failures")
     }
 }
+
+impl jidoka_factory_store::People for Panicking {
+    fn directory(
+        &self,
+        _: &jidoka_factory_store::Admins,
+    ) -> Result<jidoka_factory_store::Directory, StoreError> {
+        panic!("directory")
+    }
+    fn change_directory(
+        &self,
+        _: &jidoka_factory_store::Admins,
+        _: i64,
+        _: &str,
+        _: &mut dyn FnMut(
+            &mut jidoka_factory_store::Directory,
+        ) -> Result<(), jidoka_factory_store::AccessRefusal>,
+    ) -> Result<(), StoreError> {
+        panic!("change_directory")
+    }
+}

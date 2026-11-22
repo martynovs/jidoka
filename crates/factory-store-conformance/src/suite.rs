@@ -1,3 +1,4 @@
+use jidoka_factory_store::{AccessRefusal, Directory, People};
 use jidoka_factory_store::{
     Advance, CommandId, CourseRow, Error, Event, FailureId, FailureRefusal, Failures, Inbox, Issue,
     Key, Kind, MessageId, MessageRefusal, Messages, Refusal, Replier, Resolution, RoleSetting,
@@ -37,7 +38,7 @@ fn kinds(store: &impl Store) -> Vec<String> {
 ///
 /// # Panics
 /// When the store answers differently from the port's contract.
-pub fn conformance<S: Store + Messages + Failures>(make: impl Fn() -> S) {
+pub fn conformance<S: Store + Messages + Failures + People>(make: impl Fn() -> S) {
     placing_records_the_command_and_its_event(&make());
     a_refused_step_writes_nothing(&make());
     superseding_voids_and_refuses_the_old_claims(&make());
@@ -60,6 +61,8 @@ pub fn conformance<S: Store + Messages + Failures>(make: impl Fn() -> S) {
     messages_are_delivered_to_an_inbox_and_read_in_order(&make());
     a_failure_is_one_record_whose_alerts_hide_when_it_is_resolved(&make());
     hosts_of_one_name_on_two_outposts_are_two_failures(&make());
+    the_directory_is_kept_whole(&make());
+    the_rules_hold_on_a_directory_that_was_kept_and_a_refused_change_keeps_nothing(&make());
     the_first_reply_closes_a_message_and_an_escalation_goes_with_its_request(&make());
 }
 
@@ -1041,4 +1044,145 @@ fn hosts_of_one_name_on_two_outposts_are_two_failures(store: &(impl Store + Mess
         store.failure(FailureId(1)).unwrap().unwrap().standing,
         Standing::Open
     );
+}
+
+fn the_directory_is_kept_whole(store: &(impl Store + People)) {
+    use jidoka_auth::{Access, Account, ProjectId, UserId};
+
+    let admins = [("gitlab".to_owned(), "root".to_owned())];
+    let account = |id: &str, username: &str| Account {
+        forge: "gitlab".to_owned(),
+        id: id.to_owned(),
+        username: username.to_owned(),
+    };
+    assert_eq!(store.directory(&admins).unwrap().users(), []);
+
+    let change =
+        |what: &str,
+         at: i64,
+         change: &mut dyn FnMut(&mut Directory) -> Result<(), AccessRefusal>| {
+            store.change_directory(&admins, at, what, change).unwrap();
+        };
+    let widgets = ProjectId("widgets".to_owned());
+    change("the admin signed in", 10, &mut |directory| {
+        directory.forge_sign_in(&account("1", "root"), 10).map(drop)
+    });
+    change("an invitation", 11, &mut |directory| {
+        directory.invite(UserId(1), "gitlab", "bob", 1_000)?;
+        directory.invite(UserId(1), "gitlab", "eve", 2_000)
+    });
+    change("bob signed in", 12, &mut |directory| {
+        directory.forge_sign_in(&account("2", "bob"), 12).map(drop)
+    });
+    change("passkeys, a Project and an Outpost", 13, &mut |directory| {
+        directory.register_passkey(UserId(1), b"\x00key\xff")?;
+        directory.register_passkey(UserId(2), b"bobs")?;
+        directory.adopt(UserId(2), &widgets)?;
+        directory.grant(UserId(2), &widgets, UserId(1), Access::Write)?;
+        let gadgets = ProjectId("gadgets".to_owned());
+        directory.adopt(UserId(2), &gadgets)?;
+        directory.grant(UserId(2), &gadgets, UserId(1), Access::Read)?;
+        directory.register_outpost(UserId(2), "o1")
+    });
+
+    // It is read back whole: the Users and their passkeys, what is outstanding, what was claimed, the grants, the registrations.
+    let read = store.directory(&admins).unwrap();
+    let users = read.users();
+    assert_eq!(users.len(), 2);
+    assert!(users[0].factory_admin && !users[1].factory_admin);
+    assert_eq!(users[0].account, account("1", "root"));
+    assert!(users[0].passkeys.iter().any(|key| key == b"\x00key\xff"));
+    assert_eq!(
+        read.invitations(),
+        [("gitlab".to_owned(), "eve".to_owned(), 2_000)]
+    );
+    assert!(
+        read.claimed()
+            .contains(&("gitlab".to_owned(), "root".to_owned()))
+    );
+    assert_eq!(read.access(UserId(1), &widgets), Some(Access::Write));
+    assert_eq!(read.access(UserId(2), &widgets), Some(Access::Admin));
+    assert!(read.accepts("o1") && read.routes("o1", &widgets));
+    // A Factory admin is one while the configuration names them: read without the entry, they are not, and what was kept is not lost.
+    let without = store.directory(&[]).unwrap();
+    assert!(read.is_factory_admin(UserId(1)) && !without.is_factory_admin(UserId(1)));
+    assert_eq!(without.snapshot(), read.snapshot());
+    // What the directory knows without the configuration is the same as with it.
+    assert_eq!(
+        store.directory(&admins).unwrap().snapshot(),
+        read.snapshot()
+    );
+}
+
+fn the_rules_hold_on_a_directory_that_was_kept_and_a_refused_change_keeps_nothing(
+    store: &(impl Store + People),
+) {
+    use jidoka_auth::{Access, Account, ProjectId, UserId};
+
+    let admins = [("gitlab".to_owned(), "root".to_owned())];
+    let account = |id: &str, username: &str| Account {
+        forge: "gitlab".to_owned(),
+        id: id.to_owned(),
+        username: username.to_owned(),
+    };
+    let widgets = ProjectId("widgets".to_owned());
+    store
+        .change_directory(&admins, 10, "set up", &mut |directory| {
+            let root = directory.forge_sign_in(&account("1", "root"), 10)?;
+            directory.invite(root, "gitlab", "bob", 1_000)?;
+            directory.invite(root, "gitlab", "eve", 2_000)?;
+            let bob = directory.forge_sign_in(&account("2", "bob"), 12)?;
+            directory.register_passkey(root, b"key")?;
+            directory.adopt(bob, &widgets)
+        })
+        .unwrap();
+    // The rules still hold on what was kept: the Forge sign-in is closed to a User with a passkey, an invitation is used up once, a name that
+    // was claimed is not claimed again.
+    let sign_in = |at: i64, id: &str, name: &str| {
+        let mut outcome = None;
+        let kept = store.change_directory(&admins, at, "sign-in", &mut |directory| {
+            outcome = Some(directory.forge_sign_in(&account(id, name), at));
+            outcome.unwrap().map(drop)
+        });
+        (kept.is_ok(), outcome.unwrap())
+    };
+    assert_eq!(
+        sign_in(20, "1", "root").1,
+        Err(AccessRefusal::ForgeSignInClosed)
+    );
+    assert_eq!(
+        sign_in(21, "9", "mallory").1,
+        Err(AccessRefusal::NotInvited)
+    );
+    assert_eq!(
+        sign_in(22, "9", "root").1,
+        Err(AccessRefusal::NotInvited),
+        "the configured name is bound to its first account"
+    );
+    assert!(
+        sign_in(23, "3", "eve").0,
+        "an invitation is kept until used"
+    );
+
+    // A refused change keeps nothing and writes no Event, and one that fails half way undoes the half.
+    let events = kinds(store).len();
+    let before = store.directory(&admins).unwrap().snapshot();
+    let refused = store.change_directory(&admins, 30, "a grant by a non-admin", &mut |directory| {
+        directory.grant(UserId(3), &widgets, UserId(3), Access::Admin)
+    });
+    assert!(matches!(
+        refused,
+        Err(Error::Access(AccessRefusal::NotProjectAdmin))
+    ));
+    let half = store.change_directory(&admins, 31, "half", &mut |directory| {
+        directory.grant(UserId(2), &widgets, UserId(3), Access::Read)?;
+        directory.grant(UserId(3), &widgets, UserId(3), Access::Admin)
+    });
+    assert!(matches!(
+        half,
+        Err(Error::Access(AccessRefusal::NotProjectAdmin))
+    ));
+    assert_eq!(store.directory(&admins).unwrap().snapshot(), before);
+    assert_eq!(kinds(store).len(), events);
+    assert!(kinds(store).iter().all(|kind| kind == "access_changed"));
 }

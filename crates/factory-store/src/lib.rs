@@ -3,10 +3,12 @@
 //!
 //! The port is blocking: an engine is a database, and a shell that is asynchronous runs a call on a thread of its own.
 
+mod directory;
 mod failures;
 mod messages;
 mod port;
 
+pub use directory::*;
 pub use failures::*;
 pub use messages::*;
 pub use port::*;

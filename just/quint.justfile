@@ -77,6 +77,10 @@ quint-wrq-run:
     files=(specs/*/.wrq.toml)
     [ "${#files[@]}" -gt 0 ] || { echo "no specs/*/.wrq.toml: nothing to check" >&2; exit 1; }
     declare -A ids models
+    # A job this run leaves behind, paused at its largest size or because the run was interrupted, would hold the queue: the run cancels what it
+    # submitted when it ends (a job that already ended is not touched).
+    cancel_left() { for id in "${ids[@]}"; do wrq cancel "$id" >/dev/null 2>&1 || true; done; }
+    trap cancel_left EXIT
     for file in "${files[@]}"; do
         job="$(basename "$(dirname "$file")")"
         models[$job]="$file"

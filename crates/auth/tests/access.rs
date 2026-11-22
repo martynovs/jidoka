@@ -424,3 +424,30 @@ fn what_the_directory_holds_can_be_listed() {
         Access::Admin
     );
 }
+
+#[test]
+fn a_factory_admin_stops_being_one_when_the_configuration_stops_naming_them_and_is_one_again_when_it_does()
+ {
+    let (directory, admin) = with_admin();
+    assert!(directory.is_factory_admin(admin));
+    let kept = directory.snapshot();
+    let listed = [("gitlab".to_owned(), "root".to_owned())];
+
+    let removed = Directory::restore(kept.clone(), &[]);
+    assert!(!removed.is_factory_admin(admin));
+    assert_eq!(removed.access(admin, &project("widgets")), None);
+    let mut removed = removed;
+    assert_eq!(
+        removed.invite(admin, "gitlab", "bob", 10),
+        Err(Refusal::NotFactoryAdmin)
+    );
+    assert_eq!(
+        removed.drop_passkeys(admin, admin),
+        Err(Refusal::NotFactoryAdmin)
+    );
+    assert!(!removed.may_act_on_outpost(admin, "o1"));
+
+    // What was kept says they were named, so naming them again makes them one again.
+    assert_eq!(removed.snapshot(), kept);
+    assert!(Directory::restore(kept, &listed).is_factory_admin(admin));
+}

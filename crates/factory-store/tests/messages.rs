@@ -189,3 +189,70 @@ fn a_failure_row_that_is_not_one_is_refused_with_what_is_wrong() {
     };
     assert!(Failure::try_from(standing).unwrap_err().contains("lost"));
 }
+
+#[test]
+fn a_directory_is_read_back_from_its_rows_as_it_was_written() {
+    use jidoka_auth::{Access, Account, Directory, ProjectId, UserId};
+    use jidoka_factory_store::DirectoryRows;
+
+    let admins = [("gitlab".to_owned(), "root".to_owned())];
+    let mut directory = Directory::restore(jidoka_auth::Snapshot::default(), &admins);
+    let account = |id: &str, name: &str| Account {
+        forge: "gitlab".to_owned(),
+        id: id.to_owned(),
+        username: name.to_owned(),
+    };
+    let root = directory.forge_sign_in(&account("1", "root"), 0).unwrap();
+    directory.invite(root, "gitlab", "bob", 50).unwrap();
+    directory.invite(root, "gitlab", "bob", 60).unwrap();
+    directory.register_passkey(root, b"a").unwrap();
+    directory.register_passkey(root, b"b").unwrap();
+    let widgets = ProjectId("widgets".to_owned());
+    directory.adopt(root, &widgets).unwrap();
+    directory
+        .grant(root, &widgets, root, Access::Admin)
+        .unwrap();
+    directory.register_outpost(root, "o1").unwrap();
+
+    let snapshot = directory.snapshot();
+    let rows = DirectoryRows::from(&snapshot);
+    assert_eq!(rows.users.len(), 1);
+    assert_eq!(rows.passkeys.len(), 2);
+    assert_eq!(
+        rows.invitations.len(),
+        2,
+        "two outstanding, in the order they were made"
+    );
+    let back = jidoka_auth::Snapshot::try_from(rows).unwrap();
+    assert_eq!(back, snapshot);
+    let mut restored = Directory::restore(back, &admins);
+    // It goes on where it stood: the next User is the next number, and the Forge sign-in is closed to the one with a passkey.
+    restored.invite(UserId(1), "gitlab", "eve", 70).unwrap();
+    let eve = restored.forge_sign_in(&account("2", "eve"), 1).unwrap();
+    assert_eq!(eve, UserId(2));
+    assert_eq!(
+        restored.forge_sign_in(&account("1", "root"), 1),
+        Err(jidoka_auth::Refusal::ForgeSignInClosed)
+    );
+}
+
+#[test]
+fn rows_that_are_not_a_directory_are_refused_with_what_is_wrong() {
+    use jidoka_auth::Snapshot;
+    use jidoka_factory_store::DirectoryRows;
+
+    let stray = DirectoryRows {
+        passkeys: vec![(7, b"k".to_vec())],
+        ..DirectoryRows::default()
+    };
+    assert!(
+        Snapshot::try_from(stray)
+            .unwrap_err()
+            .contains("passkey of the User 7")
+    );
+    let grant = DirectoryRows {
+        grants: vec![("p".to_owned(), 1, "owner".to_owned())],
+        ..DirectoryRows::default()
+    };
+    assert!(Snapshot::try_from(grant).unwrap_err().contains("owner"));
+}

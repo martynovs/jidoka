@@ -4,7 +4,8 @@ pub use jidoka_domain::message::{
     Inbox, Kind, Message, MessageId, Refusal as MessageRefusal, Replied, Replier, Sender, State,
 };
 
-use crate::{Failures, Messages};
+use crate::AccessRefusal;
+use crate::{Admins, Directory, Failures, Messages, People};
 
 /// The issue and Role that one record of Commands is for.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -114,6 +115,9 @@ pub enum Error {
     /// The rules of Failures refused the change.
     #[error("refused: {0:?}")]
     Failure(jidoka_domain::failure::Refusal),
+    /// The rules of Access refused the change.
+    #[error("refused: {0:?}")]
+    Access(jidoka_auth::Refusal),
     /// A batch of Events that is not one stretch of a stream, each Event one after the last.
     #[error("malformed: {0}")]
     Malformed(String),
@@ -277,16 +281,32 @@ pub trait Store: Send + Sync {
 /// A store of any engine, chosen when the Factory starts: it passes every call to the engine it holds.
 pub struct Dynamic(Box<dyn Engine>);
 
-/// What an engine is: a [`Store`] that also keeps the [`Messages`] and the [`Failures`].
-trait Engine: Store + Messages + Failures {}
+/// What an engine is: a [`Store`] that also keeps the [`Messages`], the [`Failures`] and the [`People`].
+trait Engine: Store + Messages + Failures + People {}
 
-impl<T: Store + Messages + Failures> Engine for T {}
+impl<T: Store + Messages + Failures + People> Engine for T {}
 
 impl Dynamic {
     /// A store that is `engine`.
     #[must_use]
-    pub fn new(engine: impl Store + Messages + Failures + 'static) -> Self {
+    pub fn new(engine: impl Store + Messages + Failures + People + 'static) -> Self {
         Self(Box::new(engine))
+    }
+}
+
+impl People for Dynamic {
+    fn directory(&self, admins: &Admins) -> Result<Directory, Error> {
+        self.0.directory(admins)
+    }
+
+    fn change_directory(
+        &self,
+        admins: &Admins,
+        at: i64,
+        what: &str,
+        change: &mut dyn FnMut(&mut Directory) -> Result<(), AccessRefusal>,
+    ) -> Result<(), Error> {
+        self.0.change_directory(admins, at, what, change)
     }
 }
 

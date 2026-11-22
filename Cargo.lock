@@ -1853,6 +1853,7 @@ dependencies = [
 name = "jidoka-factory-store"
 version = "0.0.0"
 dependencies = [
+ "jidoka-auth",
  "jidoka-domain",
  "thiserror 2.0.21",
 ]
@@ -1861,6 +1862,7 @@ dependencies = [
 name = "jidoka-factory-store-conformance"
 version = "0.0.0"
 dependencies = [
+ "jidoka-auth",
  "jidoka-factory-store",
 ]
 

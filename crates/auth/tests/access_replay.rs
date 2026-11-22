@@ -81,7 +81,7 @@ impl State<Replay> for Observed {
                         user.id.0,
                         Known {
                             name: user.account.username,
-                            admin: user.factory_admin,
+                            admin: driver.directory.is_factory_admin(user.id),
                             keys: user
                                 .passkeys
                                 .iter()
@@ -207,6 +207,11 @@ impl Driver for Replay {
     }
 
     fn step(&mut self, step: &Step) -> quint_connect::Result {
+        // What a store keeps is the whole of what the directory holds: every step runs on a directory that was kept and read back.
+        self.directory = Directory::restore(
+            self.directory.snapshot(),
+            &[(FORGE.to_owned(), "adm".to_owned())],
+        );
         switch!(step {
             init => *self = Self::default(),
             invite(by: u64, name: String) => {

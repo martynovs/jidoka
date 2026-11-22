@@ -1,0 +1,185 @@
+//! The directory of Users in Postgres: it is read whole, the rules of `jidoka_auth::Directory` are applied to it, and the result replaces the
+//! tables with one Event in one transaction, as on SQLite.
+
+use jidoka_factory_store::{
+    AccessRefusal, Admins, Directory, DirectoryRows, Error, People, Snapshot,
+};
+use postgres::{GenericClient, Transaction};
+
+use crate::engine::{Postgres, signed, storage, unsigned};
+
+fn load(client: &mut impl GenericClient) -> Result<DirectoryRows, Error> {
+    let mut rows = DirectoryRows::default();
+    for row in client
+        .query(
+            "SELECT id, forge, account_id, username, factory_admin FROM people ORDER BY id",
+            &[],
+        )
+        .map_err(storage)?
+    {
+        rows.users.push((
+            unsigned(row.get(0))?,
+            row.get(1),
+            row.get(2),
+            row.get(3),
+            row.get(4),
+        ));
+    }
+    for row in client
+        .query(
+            "SELECT person, credential FROM passkeys ORDER BY person, credential",
+            &[],
+        )
+        .map_err(storage)?
+    {
+        rows.passkeys.push((unsigned(row.get(0))?, row.get(1)));
+    }
+    for row in client
+        .query(
+            "SELECT forge, username, expires_at FROM invitations ORDER BY ord",
+            &[],
+        )
+        .map_err(storage)?
+    {
+        rows.invitations.push((row.get(0), row.get(1), row.get(2)));
+    }
+    for row in client
+        .query(
+            "SELECT forge, username FROM claimed_names ORDER BY forge, username",
+            &[],
+        )
+        .map_err(storage)?
+    {
+        rows.claimed.push((row.get(0), row.get(1)));
+    }
+    for row in client
+        .query(
+            "SELECT project, person, access FROM grants ORDER BY project, person",
+            &[],
+        )
+        .map_err(storage)?
+    {
+        rows.grants
+            .push((row.get(0), unsigned(row.get(1))?, row.get(2)));
+    }
+    for row in client
+        .query(
+            "SELECT endpoint, owner FROM registered_outposts ORDER BY endpoint",
+            &[],
+        )
+        .map_err(storage)?
+    {
+        rows.outposts.push((row.get(0), unsigned(row.get(1))?));
+    }
+    Ok(rows)
+}
+
+fn directory_of(rows: DirectoryRows, admins: &Admins) -> Result<Directory, Error> {
+    Ok(Directory::restore(
+        Snapshot::try_from(rows).map_err(Error::Storage)?,
+        admins,
+    ))
+}
+
+fn replace(transaction: &mut Transaction<'_>, rows: &DirectoryRows) -> Result<(), Error> {
+    for table in [
+        "people",
+        "passkeys",
+        "invitations",
+        "claimed_names",
+        "grants",
+        "registered_outposts",
+    ] {
+        transaction
+            .execute(&format!("DELETE FROM {table}"), &[])
+            .map_err(storage)?;
+    }
+    for (id, forge, account, username, admin) in &rows.users {
+        transaction
+            .execute(
+                "INSERT INTO people (id, forge, account_id, username, factory_admin) VALUES ($1, $2, $3, $4, $5)",
+                &[&signed(*id)?, forge, account, username, admin],
+            )
+            .map_err(storage)?;
+    }
+    for (person, credential) in &rows.passkeys {
+        transaction
+            .execute(
+                "INSERT INTO passkeys (person, credential) VALUES ($1, $2)",
+                &[&signed(*person)?, credential],
+            )
+            .map_err(storage)?;
+    }
+    for (order, (forge, username, expires)) in rows.invitations.iter().enumerate() {
+        transaction
+            .execute(
+                "INSERT INTO invitations (ord, forge, username, expires_at) VALUES ($1, $2, $3, $4)",
+                &[&signed(u64::try_from(order).unwrap_or_default())?, forge, username, expires],
+            )
+            .map_err(storage)?;
+    }
+    for (forge, username) in &rows.claimed {
+        transaction
+            .execute(
+                "INSERT INTO claimed_names (forge, username) VALUES ($1, $2)",
+                &[forge, username],
+            )
+            .map_err(storage)?;
+    }
+    for (project, person, access) in &rows.grants {
+        transaction
+            .execute(
+                "INSERT INTO grants (project, person, access) VALUES ($1, $2, $3)",
+                &[project, &signed(*person)?, access],
+            )
+            .map_err(storage)?;
+    }
+    for (endpoint, owner) in &rows.outposts {
+        transaction
+            .execute(
+                "INSERT INTO registered_outposts (endpoint, owner) VALUES ($1, $2)",
+                &[endpoint, &signed(*owner)?],
+            )
+            .map_err(storage)?;
+    }
+    Ok(())
+}
+
+impl People for Postgres {
+    fn directory(&self, admins: &Admins) -> Result<Directory, Error> {
+        // One repeatable-read transaction, so that the tables are of one version even while another Factory replaces them.
+        let mut client = self.lock()?;
+        let mut transaction = client
+            .build_transaction()
+            .isolation_level(postgres::IsolationLevel::RepeatableRead)
+            .read_only(true)
+            .start()
+            .map_err(storage)?;
+        let rows = load(&mut transaction)?;
+        transaction.commit().map_err(storage)?;
+        directory_of(rows, admins)
+    }
+
+    fn change_directory(
+        &self,
+        admins: &Admins,
+        at: i64,
+        what: &str,
+        change: &mut dyn FnMut(&mut Directory) -> Result<(), AccessRefusal>,
+    ) -> Result<(), Error> {
+        self.transact(|transaction| {
+            let mut directory = directory_of(load(transaction)?, admins)?;
+            change(&mut directory).map_err(Error::Access)?;
+            replace(transaction, &DirectoryRows::from(&directory.snapshot()))?;
+            let body = serde_json::json!({"what": what}).to_string();
+            transaction
+                .execute(
+                    "INSERT INTO events (seq, at, kind, body)
+                     SELECT COALESCE(MAX(seq), 0) + 1, $1, $2, $3 FROM events",
+                    &[&at, &"access_changed", &body],
+                )
+                .map_err(storage)?;
+            Ok(())
+        })
+    }
+}

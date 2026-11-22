@@ -9,6 +9,7 @@ license.workspace = true
 layer = "services"
 
 [dependencies]
+jidoka-auth = { path = "../auth" }
 jidoka-domain = { path = "../domain" }
 thiserror = "2"
 

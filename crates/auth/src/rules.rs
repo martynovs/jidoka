@@ -58,6 +58,8 @@ pub enum Refusal {
 #[derive(Debug, Clone)]
 struct User {
     account: Account,
+    /// Whether the User was named a Factory admin by the configuration when they first signed in. They are one while the configuration names
+    /// them still, so that removing the entry removes the role.
     factory_admin: bool,
     passkeys: BTreeSet<Vec<u8>>,
 }
@@ -88,10 +90,26 @@ pub struct Listed {
     pub id: UserId,
     /// The Forge account they first signed in with.
     pub account: Account,
-    /// Whether the deployment named them a Factory admin.
+    /// Whether the deployment named them a Factory admin when they first signed in: they are one only while it still does
+    /// ([`Directory::is_factory_admin`]).
     pub factory_admin: bool,
     /// Their passkeys' credentials.
     pub passkeys: BTreeSet<Vec<u8>>,
+}
+
+/// Everything a [`Directory`] holds that is not the deployment's configuration, as a store keeps it.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Snapshot {
+    /// The Users, in the order of their numbers.
+    pub users: Vec<Listed>,
+    /// The invitations not used up, in the order they were made, as Forge, username and the time they expire.
+    pub invitations: Vec<(String, String, i64)>,
+    /// The configured admin names that an account has signed in as.
+    pub claimed: BTreeSet<(String, String)>,
+    /// The Access that Users were granted in each Project that was adopted.
+    pub grants: BTreeMap<ProjectId, BTreeMap<UserId, Access>>,
+    /// The Outposts that were registered and their owners.
+    pub outposts: BTreeMap<String, UserId>,
 }
 
 /// The Users, their invitations and their Access.
@@ -118,6 +136,59 @@ impl Directory {
                 .map(|(forge, username)| ((*forge).to_owned(), (*username).to_owned()))
                 .collect(),
             ..Self::default()
+        }
+    }
+
+    /// What the directory holds, to be kept by a store.
+    #[must_use]
+    pub fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            users: self.users(),
+            invitations: self.invitations(),
+            claimed: self.claimed_names.clone(),
+            grants: self.projects.clone(),
+            outposts: self.outposts.clone(),
+        }
+    }
+
+    /// A directory as a store kept it, with the Factory admins that the deployment's configuration names, by Forge and username.
+    #[must_use]
+    pub fn restore(snapshot: Snapshot, factory_admins: &[(String, String)]) -> Self {
+        let next = snapshot
+            .users
+            .iter()
+            .map(|user| user.id.0)
+            .max()
+            .unwrap_or(0);
+        Self {
+            users: snapshot
+                .users
+                .into_iter()
+                .map(|user| {
+                    (
+                        user.id,
+                        User {
+                            account: user.account,
+                            factory_admin: user.factory_admin,
+                            passkeys: user.passkeys,
+                        },
+                    )
+                })
+                .collect(),
+            invitations: snapshot
+                .invitations
+                .into_iter()
+                .map(|(forge, username, expires_at)| Invitation {
+                    forge,
+                    username,
+                    expires_at,
+                })
+                .collect(),
+            admin_names: factory_admins.to_vec(),
+            claimed_names: snapshot.claimed,
+            projects: snapshot.grants,
+            outposts: snapshot.outposts,
+            next,
         }
     }
 
@@ -173,7 +244,7 @@ impl Directory {
         username: &str,
         expires_at: i64,
     ) -> Result<(), Refusal> {
-        if !self.users.get(&by).is_some_and(|user| user.factory_admin) {
+        if !self.is_factory_admin(by) {
             return Err(Refusal::NotFactoryAdmin);
         }
         self.invitations.push(Invitation {
@@ -269,7 +340,7 @@ impl Directory {
     /// # Errors
     /// [`Refusal::NotFactoryAdmin`] or [`Refusal::NoSuchUser`].
     pub fn drop_passkeys(&mut self, by: UserId, user: UserId) -> Result<Change, Refusal> {
-        if !self.users.get(&by).is_some_and(|admin| admin.factory_admin) {
+        if !self.is_factory_admin(by) {
             return Err(Refusal::NotFactoryAdmin);
         }
         self.clear(user, Some(by))
@@ -334,6 +405,17 @@ impl Directory {
         Ok(())
     }
 
+    /// Whether a User is a Factory admin: the configuration named them at their first sign-in and names them still.
+    #[must_use]
+    pub fn is_factory_admin(&self, user: UserId) -> bool {
+        self.users.get(&user).is_some_and(|found| {
+            found.factory_admin
+                && self.admin_names.iter().any(|(forge, username)| {
+                    *forge == found.account.forge && *username == found.account.username
+                })
+        })
+    }
+
     /// What a User may do in a Project: what they were granted, and at least read for a Factory admin, who is not an admin of a Project by
     /// that alone.
     #[must_use]
@@ -343,11 +425,7 @@ impl Directory {
             .get(project)
             .and_then(|grants| grants.get(&user))
             .copied();
-        let factory_admin = self
-            .users
-            .get(&user)
-            .is_some_and(|found| found.factory_admin);
-        match (granted, factory_admin) {
+        match (granted, self.is_factory_admin(user)) {
             (Some(access), _) => Some(access),
             (None, true) => Some(Access::Read),
             (None, false) => None,
@@ -409,13 +487,9 @@ impl Directory {
     /// admins.
     #[must_use]
     pub fn may_act_on_outpost(&self, user: UserId, outpost: &str) -> bool {
-        self.outposts.get(outpost).is_some_and(|owner| {
-            *owner == user
-                || self
-                    .users
-                    .get(&user)
-                    .is_some_and(|found| found.factory_admin)
-        })
+        self.outposts
+            .get(outpost)
+            .is_some_and(|owner| *owner == user || self.is_factory_admin(user))
     }
 
     /// Whether a User may read a Project and its human Inbox.

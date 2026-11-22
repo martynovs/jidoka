@@ -9,6 +9,7 @@ license.workspace = true
 layer = "tooling"
 
 [dependencies]
+jidoka-auth = { path = "../auth" }
 jidoka-factory-store = { path = "../factory-store" }
 
 [lints]
