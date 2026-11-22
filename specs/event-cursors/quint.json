@@ -11,6 +11,12 @@
     "NeverCaughtUp"
   ],
   "mutants": [
-    { "knob": "GAPLESS", "to": "false", "violates": "NoGap" }
-  ]
+    {
+      "knob": "GAPLESS",
+      "to": "false",
+      "violates": "NoGap"
+    }
+  ],
+  "crate": "jidoka-domain",
+  "replay": "cursor_replay"
 }

@@ -82,10 +82,14 @@ naming a mechanism nothing invokes, reads exactly like one that is still true.
 
 `just --list` shows the recipes.
 
+Tools the recipes call: `cargo-nextest` (0.9.99 or newer), `cargo-llvm-cov`, `cargo-crap`, `jq` and `bun` for `just gate` and `just api`; `quint` for `just quint`; Docker and `hc` for `just itest`; `wrq` for `just quint-wrq`.
+
 - `just check`, `test`, `gate` and `quint` write their whole output to `tmp/<recipe>.log` and print a result line and, on failure, the lines that say why (`just/scripts/quiet.sh`), so a run does not fill an agent's context; read the log for the rest.
 - `just check`: format check, then clippy (pedantic + strict, warnings denied). Must pass before every commit.
 - `just test`: the suite under nextest; extra arguments go to it, e.g. `just test -E 'test(name)'`.
 - `just crap`: the CRAP report. `just crap-baseline` regenerates `.cargo-crap.json`; a function enters the baseline only on purpose, since a function over the threshold (`.cargo-crap.toml`) otherwise fails the gate.
+- `just itest`: the few tests that need a system outside the repository: the Postgres engines against a throwaway Postgres in Docker, and the `hc` adapter against the `hc` on this machine. The gate runs none of them: every test in it needs nothing external and stays under 5 s (10 s at most).
+- `just layers`: fails when a crate names no layer or depends on a higher one (runs in the gate).
 - `just api`: regenerate the Rust that the emitter writes from `api/` into its crate; the gate fails when the committed files are stale.
 - `just quint-wrq`: the models' invariants checked over their whole state space on wrq's queue (outside the gate; needs a current `wrq`).
 - `just quint`: the Quint models under `specs/` on the simulator (outside the gate); `bun run check` in `api/` compiles the TypeSpec.

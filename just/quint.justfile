@@ -25,6 +25,7 @@ quint-run:
         return "$status"
     }
     check_types() { quint typecheck "$1" >/dev/null; }
+    run_replay() { cargo nextest run -p "$1" --run-ignored only --no-tests=fail -E "binary($2)" >"tmp/quint/$name-replay.log" 2>&1; }
     for cfg in "${models[@]}"; do
         dir="$(dirname "$cfg")"; name="$(basename "$dir")"
         spec="$dir/$(jq -er '.spec' "$cfg")"
@@ -55,6 +56,11 @@ quint-run:
             phase "mutant $knob typecheck" check_types "$mutant" || { echo "model $name: with $knob = $to the model does not typecheck" >&2; exit 1; }
             phase "mutant $knob" violated "$mutant" 50000 "$violates" || { echo "model $name: with $knob = $to, $violates does not fail" >&2; exit 1; }
         done
+        # A model with code to hold it to is replayed against that code: the executions of the model, the state compared after each step.
+        if crate="$(jq -er '.crate' "$cfg" 2>/dev/null)"; then
+            replay="$(jq -er '.replay' "$cfg")"
+            phase replay run_replay "$crate" "$replay" || { cat "tmp/quint/$name-replay.log"; echo "model $name: the replay against $crate diverges" >&2; exit 1; }
+        fi
         echo "model $name: ok ($(wc -w <<<"$invariants" | tr -d ' ') invariants, $(wc -w <<<"$witnesses" | tr -d ' ') witnesses, $count mutants)"
     done
 

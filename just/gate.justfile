@@ -7,7 +7,7 @@ cov_floor := "90"
 crap_threshold := shell("v=$(sed -nE 's/^threshold[[:space:]]*=[[:space:]]*([0-9]+).*/\\1/p' .cargo-crap.toml 2>/dev/null | head -n1); echo ${v:-30}")
 
 # Build scripts run outside the instrumented binary. Keep main.rs: integration tests cover the binary end to end.
-crap_excludes := "--exclude '**/tests/**' --exclude '**/examples/**' --exclude '**/benches/**' --exclude '**/build.rs' --exclude '**/generated/**'"
+crap_excludes := "--exclude '**/tests/**' --exclude '**/examples/**' --exclude '**/benches/**' --exclude '**/build.rs' --exclude '**/generated/**' --exclude '**/store-pg/**' --exclude '**/outpost-store-pg/**' --exclude '**/factory-cli/src/engine.rs' --exclude '**/outpost-cli/src/engine.rs'"
 
 # Instrument and lint in one build: clippy alone only checks types and cannot supply the test build's objects.
 # The workspace wrapper limits clippy to our crates; RUSTFLAGS carries -D warnings into the instrumented build.
@@ -55,7 +55,7 @@ gate:
     @just/scripts/quiet.sh gate {{ just_executable() }} gate-run
 
 [private]
-gate-run: fmt-check clippy api-check lcov crap-check coverage-check
+gate-run: fmt-check clippy layers api-check lcov crap-check coverage-check
 
 # Fail on a CRAP regression, or a new function over the threshold, against `.cargo-crap.json`. Reads tmp/lcov.info.
 [private]

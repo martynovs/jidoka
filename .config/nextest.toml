@@ -4,3 +4,7 @@ nextest-version = "0.9.99"
 # state, inject a clock or use a smaller scale.
 [profile.default]
 slow-timeout = { period = "5s", terminate-after = 2 }
+
+# `just itest`: the few tests that need Postgres or `hc`. They start real systems, so they get more time than the gate allows.
+[profile.itest]
+slow-timeout = { period = "30s", terminate-after = 4 }

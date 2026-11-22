@@ -1,3 +1,8 @@
 /target
 /tmp
 /api/node_modules
+/*.key
+/*.db
+/*.db-wal
+/*.db-shm
+/work

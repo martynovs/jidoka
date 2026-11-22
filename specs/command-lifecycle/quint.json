@@ -35,5 +35,7 @@
       "to": "false",
       "violates": "NoAgentForSeen"
     }
-  ]
+  ],
+  "crate": "jidoka-domain",
+  "replay": "command_replay"
 }
