@@ -1,0 +1,320 @@
+//! The Outpost's MCP endpoint: who may call it, what it answers, and where a tool call goes.
+
+#![expect(
+    clippy::unwrap_used,
+    reason = "the helpers of a test: a failed step is a failed test"
+)]
+
+use std::sync::Arc;
+
+use jidoka_domain::command::WorkerId;
+use jidoka_outpost_cli::mcp::{Tokens, router};
+use jidoka_outpost_store::OutpostStore;
+use jidoka_outpost_store_sqlite::Sqlite;
+use serde_json::{Value, json};
+
+struct Endpoint {
+    url: String,
+    tokens: Arc<Tokens>,
+    store: Arc<Sqlite>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+async fn endpoint() -> Endpoint {
+    let tokens = Arc::new(Tokens::default());
+    let store = Arc::new(Sqlite::memory().unwrap());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    let app = router(Arc::clone(&tokens), Arc::clone(&store));
+    let task = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    Endpoint {
+        url,
+        tokens,
+        store,
+        task,
+    }
+}
+
+async fn post(url: &str, bearer: Option<&str>, body: &str) -> (u16, String) {
+    let (url, bearer, body) = (url.to_owned(), bearer.map(str::to_owned), body.to_owned());
+    tokio::task::spawn_blocking(move || {
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .build()
+            .into();
+        let mut request = agent.post(&url).header("Content-Type", "application/json");
+        if let Some(bearer) = bearer {
+            request = request.header("Authorization", &format!("Bearer {bearer}"));
+        }
+        let mut response = request.send(body).unwrap();
+        (
+            response.status().as_u16(),
+            response.body_mut().read_to_string().unwrap(),
+        )
+    })
+    .await
+    .unwrap()
+}
+
+async fn rpc(endpoint: &Endpoint, bearer: &str, request: &Value) -> Value {
+    let (status, body) = post(&endpoint.url, Some(bearer), &request.to_string()).await;
+    assert_eq!(status, 200, "{body}");
+    serde_json::from_str(&body).unwrap()
+}
+
+fn worker(name: &str) -> WorkerId {
+    WorkerId(name.to_owned())
+}
+
+#[tokio::test]
+async fn no_request_is_served_without_a_bearer_minted_for_an_agent() {
+    let endpoint = endpoint().await;
+    let ping = json!({"jsonrpc": "2.0", "id": 1, "method": "ping"}).to_string();
+    assert_eq!(post(&endpoint.url, None, &ping).await.0, 401);
+    assert_eq!(post(&endpoint.url, Some("made-up"), &ping).await.0, 401);
+    let bearer = endpoint.tokens.mint(&worker("w1"), &["done"]).unwrap();
+    assert_eq!(bearer.len(), 64);
+    assert_eq!(post(&endpoint.url, Some(&bearer), &ping).await.0, 200);
+    endpoint.tokens.revoke(&worker("w1"));
+    assert_eq!(
+        post(&endpoint.url, Some(&bearer), &ping).await.0,
+        401,
+        "revoked when the Agent is over"
+    );
+    endpoint.task.abort();
+}
+
+#[tokio::test]
+async fn both_eras_are_spoken_with_no_session_needed() {
+    let endpoint = endpoint().await;
+    let bearer = endpoint.tokens.mint(&worker("w1"), &["done"]).unwrap();
+
+    // The 2026-07-28 era sends no initialize: the tools are listed at once.
+    let listed = rpc(
+        &endpoint,
+        &bearer,
+        &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
+    )
+    .await;
+    assert_eq!(listed["result"]["tools"][0]["name"], "done");
+    assert_eq!(
+        listed["result"]["tools"][0]["inputSchema"]["required"],
+        json!(["outcome"])
+    );
+
+    // The earlier era opens with initialize and a notification.
+    let opened = rpc(
+        &endpoint,
+        &bearer,
+        &json!({"jsonrpc": "2.0", "id": 2, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}}),
+    )
+    .await;
+    assert_eq!(opened["result"]["protocolVersion"], "2025-03-26");
+    assert_eq!(opened["result"]["serverInfo"]["name"], "jidoka-outpost");
+    let bare = rpc(
+        &endpoint,
+        &bearer,
+        &json!({"jsonrpc": "2.0", "id": 3, "method": "initialize"}),
+    )
+    .await;
+    assert_eq!(bare["result"]["protocolVersion"], "2025-11-25");
+    let note = post(
+        &endpoint.url,
+        Some(&bearer),
+        &json!({"jsonrpc": "2.0", "method": "notifications/initialized"}).to_string(),
+    )
+    .await;
+    assert_eq!(note.0, 202);
+    assert_eq!(
+        rpc(
+            &endpoint,
+            &bearer,
+            &json!({"jsonrpc": "2.0", "id": 4, "method": "ping"})
+        )
+        .await["result"],
+        json!({})
+    );
+    endpoint.task.abort();
+}
+
+#[tokio::test]
+async fn a_tool_call_is_recorded_as_an_event_of_the_agents_worker() {
+    let endpoint = endpoint().await;
+    let bearer = endpoint.tokens.mint(&worker("w1"), &["done"]).unwrap();
+    let call = |outcome: Value| json!({"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": "done", "arguments": {"outcome": outcome}}});
+    let done = rpc(&endpoint, &bearer, &call(json!("approved"))).await;
+    assert_eq!(done["result"]["isError"], false);
+    assert!(
+        done["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Event 1")
+    );
+    let events = endpoint.store.events_after(0, 10).unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].kind, "agent_done");
+    assert_eq!(
+        serde_json::from_str::<Value>(&events[0].body).unwrap(),
+        json!({"worker": "w1", "outcome": "approved"})
+    );
+
+    assert_eq!(
+        rpc(&endpoint, &bearer, &call(json!(7))).await["error"]["code"],
+        -32602,
+        "an outcome is text"
+    );
+    assert_eq!(
+        rpc(&endpoint, &bearer, &call(json!("x".repeat(257)))).await["error"]["code"],
+        -32602,
+        "an outcome that could fill a message is refused"
+    );
+    assert_eq!(
+        rpc(&endpoint, &bearer, &call(json!("x".repeat(256)))).await["result"]["isError"],
+        false
+    );
+    assert_eq!(endpoint.store.events_after(0, 10).unwrap().len(), 2);
+    endpoint.task.abort();
+}
+
+#[tokio::test]
+async fn an_agent_has_only_the_tools_of_its_role_and_errors_are_answered_as_json_rpc() {
+    let endpoint = endpoint().await;
+    let none = endpoint.tokens.mint(&worker("w2"), &[]).unwrap();
+    let listed = rpc(
+        &endpoint,
+        &none,
+        &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
+    )
+    .await;
+    assert_eq!(listed["result"]["tools"], json!([]));
+    let refused = rpc(
+        &endpoint,
+        &none,
+        &json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "done", "arguments": {"outcome": "x"}}}),
+    )
+    .await;
+    assert_eq!(refused["error"]["code"], -32602);
+    assert_eq!(endpoint.store.events_after(0, 10).unwrap().len(), 0);
+
+    assert_eq!(
+        rpc(
+            &endpoint,
+            &none,
+            &json!({"jsonrpc": "2.0", "id": 3, "method": "resources/list"})
+        )
+        .await["error"]["code"],
+        -32601
+    );
+    assert_eq!(
+        rpc(&endpoint, &none, &json!({"jsonrpc": "2.0", "id": 4})).await["error"]["code"],
+        -32600
+    );
+    let (status, body) = post(&endpoint.url, Some(&none), "not json").await;
+    assert_eq!(status, 200);
+    assert!(body.contains("-32700"), "{body}");
+    endpoint.task.abort();
+}
+
+#[tokio::test]
+async fn a_failing_store_is_a_tool_error_and_not_a_lost_call() {
+    struct Failing;
+    impl OutpostStore for Failing {
+        fn record_commands(
+            &self,
+            _: &[jidoka_outpost_store::Known],
+        ) -> Result<(), jidoka_outpost_store::Error> {
+            Ok(())
+        }
+        fn commands_cursor(&self) -> Result<u64, jidoka_outpost_store::Error> {
+            Ok(0)
+        }
+        fn unapplied(
+            &self,
+        ) -> Result<Vec<jidoka_outpost_store::Known>, jidoka_outpost_store::Error> {
+            Ok(vec![])
+        }
+        fn receive(
+            &self,
+            _: &jidoka_outpost_store::Claim,
+            _: i64,
+        ) -> Result<jidoka_outpost_store::Outcome, jidoka_outpost_store::Error> {
+            Ok(jidoka_outpost_store::Outcome::Refused)
+        }
+        fn reconcile(
+            &self,
+            _: &[(u64, WorkerId)],
+            _: i64,
+        ) -> Result<std::collections::BTreeSet<WorkerId>, jidoka_outpost_store::Error> {
+            Ok(std::collections::BTreeSet::default())
+        }
+        fn superseded_cursor(&self) -> Result<u64, jidoka_outpost_store::Error> {
+            Ok(0)
+        }
+        fn seen(
+            &self,
+        ) -> Result<std::collections::BTreeSet<WorkerId>, jidoka_outpost_store::Error> {
+            Ok(std::collections::BTreeSet::default())
+        }
+        fn record_exit(
+            &self,
+            _: &str,
+            _: &WorkerId,
+            _: &str,
+            _: i64,
+        ) -> Result<bool, jidoka_outpost_store::Error> {
+            Ok(false)
+        }
+        fn running(&self) -> Result<Vec<jidoka_outpost_store::Known>, jidoka_outpost_store::Error> {
+            Ok(vec![])
+        }
+        fn exited(
+            &self,
+        ) -> Result<std::collections::BTreeSet<WorkerId>, jidoka_outpost_store::Error> {
+            Ok(std::collections::BTreeSet::default())
+        }
+        fn agents(
+            &self,
+        ) -> Result<std::collections::BTreeSet<WorkerId>, jidoka_outpost_store::Error> {
+            Ok(std::collections::BTreeSet::default())
+        }
+        fn record_event(
+            &self,
+            _: &str,
+            _: &str,
+            _: i64,
+        ) -> Result<u64, jidoka_outpost_store::Error> {
+            Err(jidoka_outpost_store::Error::Storage(
+                "the disk is gone".to_owned(),
+            ))
+        }
+        fn events_after(
+            &self,
+            _: u64,
+            _: u32,
+        ) -> Result<Vec<jidoka_outpost_store::Event>, jidoka_outpost_store::Error> {
+            Ok(vec![])
+        }
+    }
+    let tokens = Arc::new(Tokens::default());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    let app = router(Arc::clone(&tokens), Arc::new(Failing));
+    let task = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let bearer = tokens.mint(&worker("w1"), &["done"]).unwrap();
+    let (_, body) = post(
+        &url,
+        Some(&bearer),
+        &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "done", "arguments": {"outcome": "x"}}}).to_string(),
+    )
+    .await;
+    let answered: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        answered["result"]["isError"], true,
+        "the Agent is told, so it can say it again"
+    );
+    task.abort();
+}

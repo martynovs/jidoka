@@ -1,0 +1,509 @@
+//! The Factory's side of the link, called as the contract's `Api`: each operation, its refusals and what it does with a store that fails.
+
+#![expect(
+    clippy::unwrap_used,
+    clippy::panic,
+    reason = "the helpers of a test: a failed step is a failed test"
+)]
+
+use std::sync::Arc;
+
+use jidoka_factory_cli::service::Service;
+use jidoka_protocol::client::Error;
+use jidoka_protocol::client::jidoka_link::{
+    Api, claim, read_commands, read_held, read_superseded, report_events,
+};
+use jidoka_protocol::types as wire;
+use jidoka_store::{Answer, CommandId, Event, Key, Store, Stored, WorkerId};
+use jidoka_store_sqlite::Sqlite;
+
+fn key(issue: &str) -> Key {
+    Key {
+        issue: issue.to_owned(),
+        role: "developer".to_owned(),
+    }
+}
+
+fn worker(name: &str) -> WorkerId {
+    WorkerId(name.to_owned())
+}
+
+fn service() -> (Arc<Sqlite>, Service<Sqlite>) {
+    let store = Arc::new(Sqlite::memory().unwrap());
+    (Arc::clone(&store), Service::new(store, "o1".to_owned()))
+}
+
+fn commands(after: &str, limit: Option<&str>) -> read_commands::Request {
+    read_commands::Request {
+        after: Some(after.to_owned()),
+        limit: limit.map(str::to_owned),
+    }
+}
+
+fn started(seq: i64) -> wire::Event {
+    wire::Event {
+        seq: wire::Cursor(seq),
+        at: "2026-11-22T00:00:00Z".to_owned(),
+        body: wire::EventBody::WorkerStarted(wire::WorkerStarted {
+            kind: "worker_started".to_owned(),
+            worker: wire::WorkerId("w1".to_owned()),
+            command: wire::CommandId("1".to_owned()),
+        }),
+    }
+}
+
+fn request_message<R: std::fmt::Debug>(error: Error<R>) -> String {
+    match error {
+        Error::Request(message) => message,
+        other => panic!("not a bad request: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn commands_are_read_by_cursor_in_pages() {
+    let (store, service) = service();
+    for issue in ["i1", "i2", "i3"] {
+        store
+            .place(&key(issue), worker(&format!("w-{issue}")), 1)
+            .unwrap();
+    }
+    let first = service
+        .read_commands(commands("0", Some("2")))
+        .await
+        .unwrap();
+    assert_eq!(first.commands.len(), 2);
+    assert_eq!(first.next, wire::Cursor(2));
+    let wire::CommandBody::StartWorker(start) = &first.commands[0].body else {
+        panic!("a start");
+    };
+    assert_eq!(
+        (
+            start.worker.0.as_str(),
+            start.issue.0.as_str(),
+            start.role.0.as_str()
+        ),
+        ("w-i1", "i1", "developer")
+    );
+    assert_eq!(first.commands[1].id, wire::CommandId("2".to_owned()));
+    let rest = service.read_commands(commands("2", None)).await.unwrap();
+    assert_eq!(rest.commands.len(), 1);
+    assert_eq!(rest.next, wire::Cursor(3));
+    let none = service
+        .read_commands(commands("3", Some("0")))
+        .await
+        .unwrap();
+    assert_eq!((none.commands.len(), none.next), (0, wire::Cursor(3)));
+    let all = service
+        .read_commands(commands("0", Some("5000")))
+        .await
+        .unwrap();
+    assert_eq!(all.commands.len(), 3, "a limit is capped, not refused");
+}
+
+#[tokio::test]
+async fn a_request_the_contract_does_not_allow_is_refused() {
+    let (_, service) = service();
+    let missing = service
+        .read_commands(read_commands::Request {
+            after: None,
+            limit: None,
+        })
+        .await
+        .unwrap_err();
+    assert!(request_message(missing).contains("after is required"));
+    let bad_cursor = service
+        .read_commands(commands("x", None))
+        .await
+        .unwrap_err();
+    assert!(request_message(bad_cursor).starts_with("after:"));
+    let bad_limit = service
+        .read_commands(commands("0", Some("many")))
+        .await
+        .unwrap_err();
+    assert!(request_message(bad_limit).starts_with("limit:"));
+    let bad_id = service
+        .claim(claim::Request {
+            id: "one".to_owned(),
+        })
+        .await
+        .unwrap_err();
+    assert!(request_message(bad_id).starts_with("id:"));
+    let bad_after = service
+        .read_superseded(read_superseded::Request {
+            after: Some("-1".to_owned()),
+            limit: None,
+        })
+        .await
+        .unwrap_err();
+    assert!(request_message(bad_after).starts_with("after:"));
+}
+
+fn refusal(error: Error<claim::Refusal>) -> wire::RefusalReason {
+    match error {
+        Error::Refused(claim::Refusal::Status409(body)) => body.reason,
+        other => panic!("not a refusal: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_claim_is_granted_or_refused_with_its_reason() {
+    let (store, service) = service();
+    store.place(&key("i1"), worker("w1"), 1).unwrap();
+    store.supersede(&key("i1"), worker("w2"), 2).unwrap();
+    store.place(&key("i2"), worker("w3"), 3).unwrap();
+    store.supersede(&key("i2"), worker("w4"), 4).unwrap();
+
+    let granted = service
+        .claim(claim::Request { id: "2".to_owned() })
+        .await
+        .unwrap();
+    assert_eq!(granted.command.id, wire::CommandId("2".to_owned()));
+    let again = service
+        .claim(claim::Request { id: "2".to_owned() })
+        .await
+        .unwrap();
+    assert_eq!(
+        again.command.id, granted.command.id,
+        "a granted claim is granted again"
+    );
+
+    let voided = service
+        .claim(claim::Request { id: "1".to_owned() })
+        .await
+        .unwrap_err();
+    assert_eq!(refusal(voided), wire::RefusalReason::Voided);
+    let unknown = service
+        .claim(claim::Request {
+            id: "99".to_owned(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(refusal(unknown), wire::RefusalReason::NotFound);
+
+    // Claimed first, then its Worker is replaced: not voided, but no longer current.
+    let claimed = service
+        .claim(claim::Request { id: "4".to_owned() })
+        .await
+        .unwrap();
+    assert_eq!(claimed.command.id, wire::CommandId("4".to_owned()));
+    store.supersede(&key("i2"), worker("w5"), 5).unwrap();
+    let late = service
+        .claim(claim::Request { id: "4".to_owned() })
+        .await
+        .unwrap_err();
+    assert_eq!(refusal(late), wire::RefusalReason::Superseded);
+}
+
+#[tokio::test]
+async fn events_are_kept_by_cursor_whatever_their_kind() {
+    let (store, service) = service();
+    let batch = |events: Vec<wire::Event>| report_events::Request {
+        body: wire::EventBatch { events },
+    };
+    let exited = wire::Event {
+        seq: wire::Cursor(2),
+        at: "2026-11-22T00:00:01Z".to_owned(),
+        body: wire::EventBody::WorkerExited(wire::WorkerExited {
+            kind: "worker_exited".to_owned(),
+            worker: wire::WorkerId("w1".to_owned()),
+            status: wire::ExitStatus::Code(2),
+        }),
+    };
+    let stopped = wire::Event {
+        seq: wire::Cursor(3),
+        at: "2026-11-22T00:00:02Z".to_owned(),
+        body: wire::EventBody::WorkerStopped(wire::WorkerStopped {
+            kind: "worker_stopped".to_owned(),
+            worker: wire::WorkerId("w1".to_owned()),
+        }),
+    };
+    let dropped = wire::Event {
+        seq: wire::Cursor(4),
+        at: "2026-11-22T00:00:03Z".to_owned(),
+        body: wire::EventBody::GrantDropped(wire::GrantDropped {
+            kind: "grant_dropped".to_owned(),
+            worker: wire::WorkerId("w1".to_owned()),
+            command: wire::CommandId("1".to_owned()),
+        }),
+    };
+    assert_eq!(
+        service.read_held(read_held::Request {}).await.unwrap().held,
+        wire::Cursor(0)
+    );
+    let held = service
+        .report_events(batch(vec![started(1), exited, stopped, dropped]))
+        .await
+        .unwrap();
+    assert_eq!(held.held, wire::Cursor(4));
+    assert_eq!(
+        service.read_held(read_held::Request {}).await.unwrap().held,
+        wire::Cursor(4)
+    );
+    let kinds: Vec<String> = store
+        .outpost_events("o1", 0, 10)
+        .unwrap()
+        .into_iter()
+        .map(|e| e.kind)
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            "worker_started",
+            "worker_exited",
+            "worker_stopped",
+            "grant_dropped"
+        ]
+    );
+    let stored = store.outpost_events("o1", 0, 1).unwrap();
+    assert_eq!(stored[0].at, 1_795_305_600_000);
+    assert!(stored[0].body.contains("\"kind\":\"worker_started\""));
+
+    let gap = service
+        .report_events(batch(vec![started(9)]))
+        .await
+        .unwrap();
+    assert_eq!(gap.held, wire::Cursor(4), "a batch after a gap is not kept");
+}
+
+#[tokio::test]
+async fn an_event_the_store_cannot_keep_is_refused() {
+    let (_, service) = service();
+    let negative = service
+        .report_events(report_events::Request {
+            body: wire::EventBatch {
+                events: vec![started(-1)],
+            },
+        })
+        .await
+        .unwrap_err();
+    assert!(request_message(negative).starts_with("seq -1:"));
+    let mut late = started(1);
+    late.at = "someday".to_owned();
+    let bad_time = service
+        .report_events(report_events::Request {
+            body: wire::EventBatch { events: vec![late] },
+        })
+        .await
+        .unwrap_err();
+    assert!(request_message(bad_time).contains("someday"));
+    let not_consecutive = service
+        .report_events(report_events::Request {
+            body: wire::EventBatch {
+                events: vec![started(1), started(3)],
+            },
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(not_consecutive, Error::Unlisted { .. }));
+}
+
+#[tokio::test]
+async fn supersessions_are_read_by_cursor() {
+    let (store, service) = service();
+    store.place(&key("i1"), worker("w1"), 1).unwrap();
+    store.supersede(&key("i1"), worker("w2"), 2).unwrap();
+    let page = service
+        .read_superseded(read_superseded::Request {
+            after: Some("0".to_owned()),
+            limit: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(page.superseded.len(), 1);
+    assert_eq!(page.superseded[0].worker, wire::WorkerId("w1".to_owned()));
+    assert_eq!(page.next, wire::Cursor(1));
+    let none = service
+        .read_superseded(read_superseded::Request {
+            after: Some("1".to_owned()),
+            limit: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!((none.superseded.len(), none.next), (0, wire::Cursor(1)));
+}
+
+/// A store that fails every call.
+struct Broken;
+
+fn storage() -> jidoka_store::Error {
+    jidoka_store::Error::Storage("the disk is gone".to_owned())
+}
+
+impl Store for Broken {
+    fn place(&self, _: &Key, _: WorkerId, _: i64) -> Result<CommandId, jidoka_store::Error> {
+        Err(storage())
+    }
+    fn supersede(&self, _: &Key, _: WorkerId, _: i64) -> Result<CommandId, jidoka_store::Error> {
+        Err(storage())
+    }
+    fn claim(&self, _: CommandId, _: i64) -> Result<Option<Answer>, jidoka_store::Error> {
+        Err(storage())
+    }
+    fn adopt_issue(
+        &self,
+        _: &jidoka_store::Issue,
+        _: &str,
+        _: WorkerId,
+        _: i64,
+    ) -> Result<Option<CommandId>, jidoka_store::Error> {
+        Err(storage())
+    }
+    fn commands_after(&self, _: u64, _: u32) -> Result<Vec<Stored>, jidoka_store::Error> {
+        Err(storage())
+    }
+    fn superseded_after(
+        &self,
+        _: u64,
+        _: u32,
+    ) -> Result<Vec<(u64, WorkerId)>, jidoka_store::Error> {
+        Err(storage())
+    }
+    fn accept_events(&self, _: &str, _: &[Event]) -> Result<u64, jidoka_store::Error> {
+        Err(storage())
+    }
+    fn held(&self, _: &str) -> Result<u64, jidoka_store::Error> {
+        Err(storage())
+    }
+    fn events(&self, _: u64, _: u32) -> Result<Vec<Event>, jidoka_store::Error> {
+        Err(storage())
+    }
+    fn outpost_events(&self, _: &str, _: u64, _: u32) -> Result<Vec<Event>, jidoka_store::Error> {
+        Err(storage())
+    }
+}
+
+fn is_server_error<T, R: std::fmt::Debug>(result: &Result<T, Error<R>>) -> bool {
+    matches!(result, Err(Error::Unlisted { status, .. }) if status.as_u16() == 500)
+}
+
+#[tokio::test]
+async fn a_store_that_fails_is_a_server_error_on_every_operation() {
+    let service = Service::new(Arc::new(Broken), "o1".to_owned());
+    assert!(is_server_error(
+        &service.read_commands(commands("0", None)).await.map(drop)
+    ));
+    assert!(is_server_error(
+        &service
+            .claim(claim::Request { id: "1".to_owned() })
+            .await
+            .map(drop)
+    ));
+    assert!(is_server_error(
+        &service
+            .report_events(report_events::Request {
+                body: wire::EventBatch {
+                    events: vec![started(1)]
+                }
+            })
+            .await
+            .map(drop)
+    ));
+    assert!(is_server_error(
+        &service.read_held(read_held::Request {}).await.map(drop)
+    ));
+    assert!(is_server_error(
+        &service
+            .read_superseded(read_superseded::Request {
+                after: Some("0".to_owned()),
+                limit: None
+            })
+            .await
+            .map(drop)
+    ));
+}
+
+/// A store whose numbers do not fit the contract's.
+struct Huge;
+
+impl Store for Huge {
+    fn place(&self, _: &Key, _: WorkerId, _: i64) -> Result<CommandId, jidoka_store::Error> {
+        Err(storage())
+    }
+    fn supersede(&self, _: &Key, _: WorkerId, _: i64) -> Result<CommandId, jidoka_store::Error> {
+        Err(storage())
+    }
+    fn claim(&self, _: CommandId, _: i64) -> Result<Option<Answer>, jidoka_store::Error> {
+        Err(storage())
+    }
+    fn adopt_issue(
+        &self,
+        _: &jidoka_store::Issue,
+        _: &str,
+        _: WorkerId,
+        _: i64,
+    ) -> Result<Option<CommandId>, jidoka_store::Error> {
+        Err(storage())
+    }
+    fn commands_after(&self, _: u64, _: u32) -> Result<Vec<Stored>, jidoka_store::Error> {
+        Ok(vec![Stored {
+            id: CommandId(u64::MAX),
+            key: key("i1"),
+            worker: worker("w1"),
+        }])
+    }
+    fn superseded_after(
+        &self,
+        _: u64,
+        _: u32,
+    ) -> Result<Vec<(u64, WorkerId)>, jidoka_store::Error> {
+        Ok(vec![(u64::MAX, worker("w1"))])
+    }
+    fn accept_events(&self, _: &str, _: &[Event]) -> Result<u64, jidoka_store::Error> {
+        Ok(u64::MAX)
+    }
+    fn held(&self, _: &str) -> Result<u64, jidoka_store::Error> {
+        Ok(u64::MAX)
+    }
+    fn events(&self, _: u64, _: u32) -> Result<Vec<Event>, jidoka_store::Error> {
+        Ok(Vec::new())
+    }
+    fn outpost_events(&self, _: &str, _: u64, _: u32) -> Result<Vec<Event>, jidoka_store::Error> {
+        Ok(Vec::new())
+    }
+}
+
+#[tokio::test]
+async fn a_number_that_does_not_fit_the_contract_is_a_bad_request_not_a_wrap() {
+    let service = Service::new(Arc::new(Huge), "o1".to_owned());
+    assert!(matches!(
+        service.read_commands(commands("0", None)).await,
+        Err(Error::Request(_))
+    ));
+    assert!(matches!(
+        service.read_held(read_held::Request {}).await,
+        Err(Error::Request(_))
+    ));
+    assert!(matches!(
+        service
+            .read_superseded(read_superseded::Request {
+                after: Some("0".to_owned()),
+                limit: None
+            })
+            .await,
+        Err(Error::Request(_))
+    ));
+}
+
+#[tokio::test]
+async fn a_page_is_never_longer_than_the_most_and_never_empty_for_a_limit_of_zero() {
+    let (store, service) = service();
+    for number in 0..1001 {
+        store
+            .place(
+                &key(&format!("i{number}")),
+                worker(&format!("w{number}")),
+                1,
+            )
+            .unwrap();
+    }
+    let huge = service
+        .read_commands(commands("0", Some("100000")))
+        .await
+        .unwrap();
+    assert_eq!(huge.commands.len(), 1000);
+    let zero = service
+        .read_commands(commands("0", Some("0")))
+        .await
+        .unwrap();
+    assert_eq!(zero.commands.len(), 1, "a page always makes progress");
+}

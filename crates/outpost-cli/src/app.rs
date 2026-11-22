@@ -1,0 +1,213 @@
+//! The Outpost's commands: print its endpoint id, which a User registers, and run.
+
+use std::future::Future;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context as _, Result};
+use clap::{Args, Parser, Subcommand};
+use jidoka_outpost_driver::Driver;
+use jidoka_outpost_driver::hc::Hc;
+use jidoka_outpost_store::{Dynamic, OutpostStore};
+use jidoka_protocol::client::jidoka_link::Api;
+use jidoka_protocol::irpc::jidoka_link::{Protocol, Remote};
+use jidoka_transport::{ALPN, Config, address, bind, client, load_or_create_key};
+
+use crate::engine;
+use crate::mcp::{self, Tokens};
+use crate::sync::{Mcp, Outpost, Settings};
+
+/// The Outpost.
+#[derive(Debug, Parser)]
+#[command(name = "jidoka-outpost", version)]
+pub struct Cli {
+    /// What to do.
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+/// What an Outpost runs with.
+#[derive(Debug, Args)]
+pub struct Run {
+    /// The Outpost's own database, a SQLite file made if it is not there; or name `--postgres`.
+    #[arg(long)]
+    pub db: Option<PathBuf>,
+    /// A Postgres database to use instead, by URL.
+    #[arg(long)]
+    pub postgres: Option<String>,
+    /// The key file, made if it is not there.
+    #[arg(long)]
+    pub key_file: PathBuf,
+    /// The Factory's endpoint id.
+    #[arg(long)]
+    pub factory: String,
+    /// A direct address of the Factory, `ip:port` (repeatable).
+    #[arg(long)]
+    pub factory_direct: Vec<String>,
+    /// The relay the Factory is homed on, by URL.
+    #[arg(long)]
+    pub factory_relay: Option<String>,
+    /// A relay server of this Outpost, by URL (repeatable); none means direct addresses only.
+    #[arg(long)]
+    pub relay: Vec<String>,
+    /// The directory under which each Worker gets a directory of its own.
+    #[arg(long)]
+    pub work_dir: PathBuf,
+    /// Milliseconds between passes.
+    #[arg(long, default_value_t = 2000)]
+    pub interval_ms: u64,
+    /// The address to serve the Outpost's MCP endpoint on, `ip:port`; none means no endpoint.
+    #[arg(long)]
+    pub mcp_bind: Option<String>,
+    /// Make one pass and exit.
+    #[arg(long)]
+    pub once: bool,
+    /// The program of an Agent and its arguments.
+    #[arg(last = true, required = true)]
+    pub agent: Vec<String>,
+}
+
+/// What the Outpost does.
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// Print the endpoint id of the key in a file, making the key if there is none: the id a User registers in the Factory.
+    Id {
+        /// The key file.
+        #[arg(long)]
+        key_file: PathBuf,
+    },
+    /// Dial the Factory and run Agents until interrupted.
+    Run(Box<Run>),
+}
+
+/// Run a command; `shutdown` ends a `run`.
+///
+/// # Errors
+/// What went wrong, with its context.
+pub async fn run(cli: Cli, shutdown: impl Future<Output = ()> + Send) -> Result<()> {
+    run_with(cli, shutdown, |owner| Arc::new(Hc::new("hc", owner))).await
+}
+
+/// [`run`] with the terminal driver of the caller's choice, given the id of the endpoint that owns its terminals.
+///
+/// # Errors
+/// What went wrong, with its context.
+pub async fn run_with<D: Driver + 'static>(
+    cli: Cli,
+    shutdown: impl Future<Output = ()> + Send,
+    driver: impl FnOnce(&str) -> Arc<D> + Send,
+) -> Result<()> {
+    match cli.command {
+        Command::Id { key_file } => println!("{}", load_or_create_key(&key_file)?.public()),
+        Command::Run(args) => run_agents(*args, shutdown, driver).await?,
+    }
+    Ok(())
+}
+
+async fn run_agents<D: Driver + 'static>(
+    args: Run,
+    shutdown: impl Future<Output = ()> + Send,
+    driver: impl FnOnce(&str) -> Arc<D> + Send,
+) -> Result<()> {
+    let (db, postgres) = (args.db.clone(), args.postgres.clone());
+    // On a thread of its own: the Postgres client runs a runtime of its own, which cannot start inside this one.
+    let store = Arc::new(
+        tokio::task::spawn_blocking(move || engine::open(db.as_deref(), postgres.as_deref()))
+            .await??,
+    );
+    let endpoint = bind(Config {
+        alpn: ALPN.to_vec(),
+        secret_key: Some(load_or_create_key(&args.key_file)?),
+        relays: args.relay,
+        bind: None,
+    })
+    .await?;
+    let target = address(
+        &args.factory,
+        &args.factory_direct,
+        args.factory_relay.as_deref(),
+    )?;
+    let link = Remote(client::<Protocol>(endpoint.clone(), target, ALPN));
+    let driver = driver(&endpoint.id().to_string());
+    // The terminal driver runs its programs from its own directory: the Workers' directories are named absolutely.
+    std::fs::create_dir_all(&args.work_dir).with_context(|| args.work_dir.display().to_string())?;
+    let work_dir = args
+        .work_dir
+        .canonicalize()
+        .with_context(|| args.work_dir.display().to_string())?;
+    let (mcp, endpoint_task) = match &args.mcp_bind {
+        Some(address) => {
+            let (mcp, task) = serve_mcp(address, &store).await?;
+            (Some(mcp), Some(task))
+        }
+        None => (None, None),
+    };
+    let outpost = Outpost::new(
+        link,
+        store,
+        driver,
+        Settings {
+            agent: args.agent,
+            work_dir,
+            page: 100,
+            mcp,
+        },
+    );
+    let ended = passes(&outpost, args.interval_ms, args.once, shutdown).await;
+    if let Some(task) = endpoint_task {
+        task.abort();
+    }
+    endpoint.close().await;
+    ended
+}
+
+/// Serve the MCP endpoint on `address` and say how Agents are told of it.
+async fn serve_mcp(
+    address: &str,
+    store: &Arc<Dynamic>,
+) -> Result<(Mcp, tokio::task::JoinHandle<()>)> {
+    let tokens = Arc::new(Tokens::default());
+    let listener = tokio::net::TcpListener::bind(address)
+        .await
+        .with_context(|| format!("the MCP address {address}"))?;
+    let url = format!("http://{}/mcp", listener.local_addr()?);
+    println!("mcp address {url}");
+    let router = mcp::router(Arc::clone(&tokens), Arc::clone(store));
+    let task = tokio::spawn(async move { drop(axum::serve(listener, router).await) });
+    Ok((
+        Mcp {
+            tokens,
+            url,
+            tools: vec!["done".to_owned()],
+        },
+        task,
+    ))
+}
+
+/// Make passes until `shutdown`, or one pass when `once`; a pass that fails ends only a single pass, unless it is the only one.
+async fn passes<A: Api, S: OutpostStore + 'static, D: Driver + 'static>(
+    outpost: &Outpost<A, S, D>,
+    interval_ms: u64,
+    once: bool,
+    shutdown: impl Future<Output = ()> + Send,
+) -> Result<()> {
+    tokio::pin!(shutdown);
+    let mut ticks = tokio::time::interval(Duration::from_millis(interval_ms.max(1)));
+    loop {
+        tokio::select! {
+            () = &mut shutdown => return Ok(()),
+            _ = ticks.tick() => {}
+        }
+        match outpost.pass().await {
+            Ok(report) => tracing::info!(?report, "a pass"),
+            Err(error) if once => return Err(error.into()),
+            Err(error) => {
+                tracing::warn!(%error, "a pass failed; the next one goes on from it");
+            }
+        }
+        if once {
+            return Ok(());
+        }
+    }
+}

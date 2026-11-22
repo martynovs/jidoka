@@ -1,0 +1,543 @@
+//! One pass of an Outpost against the Factory: read the Commands by cursor, ask for a claim of each before applying it, learn the
+//! supersessions, watch the Agents and report the Events by cursor. The Factory has no call of its own to the Outpost, so every pass is the
+//! Outpost's ([ADR 0009](../../../docs/adr/0009-commands-are-recorded-and-claimed-before-any-effect.md)).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, PoisonError};
+
+use jidoka_domain::command::{Claim, CommandId, Outcome, WorkerId};
+use jidoka_outpost_driver::{Change, Driver, Exit, Open, Terminal, TerminalId};
+use jidoka_outpost_store::{Known, OutpostStore};
+use jidoka_protocol::client::Error as LinkError;
+use jidoka_protocol::client::jidoka_link::{
+    Api, claim, read_commands, read_held, read_superseded, report_events,
+};
+use jidoka_protocol::types as wire;
+
+use crate::mcp::Tokens;
+use crate::{clock, events};
+
+/// The Outpost's MCP endpoint as an Agent is told of it: where it is, and the tools every Agent started is granted.
+#[derive(Debug, Clone)]
+pub struct Mcp {
+    /// The bearers that are good now, shared with the endpoint.
+    pub tokens: Arc<Tokens>,
+    /// The URL at which an Agent reaches the endpoint on its Host.
+    pub url: String,
+    /// The tools a bearer is minted for.
+    pub tools: Vec<String>,
+}
+
+/// What the Outpost starts an Agent with, and how it pages.
+#[derive(Debug, Clone)]
+pub struct Settings {
+    /// The program of an Agent and its arguments.
+    pub agent: Vec<String>,
+    /// The directory under which each Worker gets a directory of its own.
+    pub work_dir: PathBuf,
+    /// How many records one call reads or sends.
+    pub page: u32,
+    /// The MCP endpoint of this Outpost, when it serves one: each Agent started gets a bearer for it.
+    pub mcp: Option<Mcp>,
+}
+
+/// Why a pass failed.
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    /// The link to the Factory failed or the Factory refused.
+    #[error("link: {0}")]
+    Link(String),
+    /// The Outpost's own store failed.
+    #[error("store: {0}")]
+    Store(String),
+    /// The terminal driver failed.
+    #[error("driver: {0}")]
+    Driver(String),
+    /// A Command or an Event was not what the contract says.
+    #[error("contract: {0}")]
+    Contract(String),
+}
+
+fn link<R: std::fmt::Debug>(error: &LinkError<R>) -> Error {
+    Error::Link(error.to_string())
+}
+
+/// What one pass did.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Report {
+    /// Commands read for the first time.
+    pub read: usize,
+    /// Agents started.
+    pub started: usize,
+    /// Claims the Factory refused.
+    pub refused: usize,
+    /// Agents stopped because their Worker was superseded.
+    pub stopped: usize,
+    /// How far the Factory holds the Outpost's Event stream.
+    pub held: u64,
+}
+
+/// What lives only as long as the process: claims already refused are not asked for again, and the driver's changes are read once.
+#[derive(Default)]
+struct Local {
+    refused: BTreeSet<CommandId>,
+    observed: u64,
+}
+
+/// An Outpost: the link to the Factory, its own store, a terminal driver, and what it runs.
+pub struct Outpost<A, S, D> {
+    link: A,
+    store: Arc<S>,
+    driver: Arc<D>,
+    settings: Settings,
+    local: Mutex<Local>,
+}
+
+/// The name of a Worker's terminal: lower case letters, digits, `-` and `_` from the Worker's id, then a hash of the whole id, at most 32
+/// characters in all, as a driver may insist. Two Workers never share a name by sharing a prefix; the Worker of a terminal is read from its
+/// `worker` label, which holds the id as it is.
+#[must_use]
+pub fn terminal_name(worker: &WorkerId) -> String {
+    let readable: String = worker
+        .0
+        .chars()
+        .map(|c| match c.to_ascii_lowercase() {
+            c @ ('a'..='z' | '0'..='9' | '-' | '_') => c,
+            _ => '-',
+        })
+        .take(12)
+        .collect();
+    format!("w-{readable}-{:016x}", fnv1a(worker.0.as_bytes()))
+}
+
+/// FNV-1a, 64 bits: a hash that is the same on every run and every Rust version, since a name must be.
+fn fnv1a(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+        (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3)
+    })
+}
+
+/// The Worker whose Agent a terminal holds, from its `worker` label.
+fn worker_of(terminal: &Terminal) -> Option<WorkerId> {
+    terminal.labels.get("worker").cloned().map(WorkerId)
+}
+
+impl<A: Api, S: OutpostStore + 'static, D: Driver + 'static> Outpost<A, S, D> {
+    /// An Outpost that talks to the Factory through `link`.
+    #[must_use]
+    pub fn new(link: A, store: Arc<S>, driver: Arc<D>, settings: Settings) -> Self {
+        Self {
+            link,
+            store,
+            driver,
+            settings,
+            local: Mutex::new(Local::default()),
+        }
+    }
+
+    async fn store<T: Send + 'static>(
+        &self,
+        body: impl FnOnce(&S) -> Result<T, jidoka_outpost_store::Error> + Send + 'static,
+    ) -> Result<T, Error> {
+        let store = Arc::clone(&self.store);
+        tokio::task::spawn_blocking(move || body(&store))
+            .await
+            .map_err(|error| Error::Store(error.to_string()))?
+            .map_err(|error| Error::Store(error.to_string()))
+    }
+
+    async fn driver<T: Send + 'static>(
+        &self,
+        body: impl FnOnce(&D) -> Result<T, jidoka_outpost_driver::Error> + Send + 'static,
+    ) -> Result<T, Error> {
+        let driver = Arc::clone(&self.driver);
+        tokio::task::spawn_blocking(move || body(&driver))
+            .await
+            .map_err(|error| Error::Driver(error.to_string()))?
+            .map_err(|error| Error::Driver(error.to_string()))
+    }
+
+    /// One pass: learn the supersessions and stop those Agents, adopt, read, claim and apply, watch, report. Reconciling comes first, so
+    /// a Worker that was superseded is never reopened and a grant for it is not applied.
+    ///
+    /// # Errors
+    /// [`Error`] when the link, the store or the driver fails; what was done before stays done, and the next pass goes on from it.
+    pub async fn pass(&self) -> Result<Report, Error> {
+        let mut report = Report::default();
+        // A terminal that will not open is the driver's trouble, and does not stop the Commands, the Events and the other Agents.
+        let mut late = None;
+        let outcome = self.steps(&mut report, &mut late).await;
+        if outcome.is_err() {
+            // An Agent that ended while the link was down is recorded when it is seen, so that its Event carries the time it ended.
+            drop(self.watch().await);
+        }
+        outcome?;
+        late.map_or(Ok(report), Err)
+    }
+
+    async fn steps(&self, report: &mut Report, late: &mut Option<Error>) -> Result<(), Error> {
+        self.reconcile().await?;
+        report.stopped = keep(late, self.stop_superseded().await)?.unwrap_or(0);
+        keep(late, self.adopt().await)?;
+        keep(late, self.refresh_bearers().await)?;
+        report.read = self.read_commands().await?;
+        let (started, refused) = self.apply(late).await?;
+        report.started = started;
+        report.refused = refused;
+        keep(late, self.watch().await)?;
+        report.held = self.report().await?;
+        Ok(())
+    }
+
+    /// Open the terminal of every Worker whose start is recorded, whose Agent has not ended and whose terminal is not there: a crash between the record and the open
+    /// leaves that, and opening under the same name starts no second Agent.
+    async fn adopt(&self) -> Result<(), Error> {
+        let running = self.store(S::running).await?;
+        if running.is_empty() {
+            return Ok(());
+        }
+        let exited = self.store(S::exited).await?;
+        let present: BTreeSet<WorkerId> = self
+            .driver(D::list)
+            .await?
+            .iter()
+            .filter_map(worker_of)
+            .collect();
+        let mut first = None;
+        for known in running {
+            if !present.contains(&known.worker)
+                && !exited.contains(&known.worker)
+                && let Err(error) = self.open(&known.worker.clone(), Some(&known)).await
+            {
+                first.get_or_insert(error);
+            }
+        }
+        first.map_or(Ok(()), Err)
+    }
+
+    async fn open(&self, worker: &WorkerId, known: Option<&Known>) -> Result<TerminalId, Error> {
+        let mut env = BTreeMap::from([("JIDOKA_WORKER".to_owned(), worker.0.clone())]);
+        let mut labels = BTreeMap::from([("worker".to_owned(), worker.0.clone())]);
+        if let Some(known) = known {
+            env.insert("JIDOKA_ISSUE".to_owned(), known.issue.clone());
+            env.insert("JIDOKA_ROLE".to_owned(), known.role.clone());
+            labels.insert("command".to_owned(), known.id.0.to_string());
+        }
+        let open = Open {
+            name: terminal_name(worker),
+            argv: self.settings.agent.clone(),
+            cwd: self.settings.work_dir.join(terminal_name(worker)),
+            env,
+            labels,
+        };
+        std::fs::create_dir_all(&open.cwd)
+            .map_err(|error| Error::Driver(format!("{}: {error}", open.cwd.display())))?;
+        let mut open = open;
+        if let Some(mcp) = &self.settings.mcp {
+            // Each run of an Agent has a bearer of its own: those of an earlier run are over with it.
+            mcp.tokens.revoke(worker);
+            let file = self.give_bearer(worker, mcp)?;
+            open.env
+                .insert("JIDOKA_MCP_URL".to_owned(), mcp.url.clone());
+            open.env
+                .insert("JIDOKA_BEARER_FILE".to_owned(), file.display().to_string());
+        }
+        let opened = self.driver(move |driver| driver.open(&open)).await;
+        if opened.is_err() {
+            self.revoke(worker);
+        }
+        opened
+    }
+
+    async fn read_commands(&self) -> Result<usize, Error> {
+        let mut after = self.store(S::commands_cursor).await?;
+        let mut read = 0;
+        loop {
+            let page = self
+                .link
+                .read_commands(read_commands::Request {
+                    after: Some(after.to_string()),
+                    limit: Some(self.settings.page.to_string()),
+                })
+                .await
+                .map_err(|error| link(&error))?;
+            let known = page
+                .commands
+                .iter()
+                .map(known_of)
+                .collect::<Result<Vec<_>, _>>()?;
+            let next = u64::try_from(page.next.0)
+                .map_err(|error| Error::Contract(format!("next {}: {error}", page.next.0)))?;
+            if known.is_empty() || next <= after {
+                return Ok(read);
+            }
+            read += known.len();
+            self.store(move |store| store.record_commands(&known))
+                .await?;
+            after = next;
+        }
+    }
+
+    /// Ask for the claim of each Command not yet applied, and apply the grants: the start is recorded before the terminal is opened.
+    async fn apply(&self, late: &mut Option<Error>) -> Result<(usize, usize), Error> {
+        let (mut started, mut refused) = (0, 0);
+        for known in self.store(S::unapplied).await? {
+            if self.local().refused.contains(&known.id) {
+                continue;
+            }
+            let answer = self
+                .link
+                .claim(claim::Request {
+                    id: known.id.0.to_string(),
+                })
+                .await;
+            let granted = match answer {
+                Ok(granted) => granted,
+                Err(LinkError::Refused(_)) => {
+                    self.local().refused.insert(known.id);
+                    refused += 1;
+                    continue;
+                }
+                Err(error) => return Err(link(&error)),
+            };
+            let worker = match &granted.command.body {
+                wire::CommandBody::StartWorker(start) => WorkerId(start.worker.0.clone()),
+                wire::CommandBody::StopWorker(stop) => WorkerId(stop.worker.0.clone()),
+            };
+            let decided = Claim {
+                id: known.id,
+                worker: worker.clone(),
+                granted: true,
+            };
+            let at = clock::now_ms();
+            let outcome = self.store(move |store| store.receive(&decided, at)).await?;
+            if outcome == Outcome::Started {
+                match self.open(&worker, Some(&known)).await {
+                    Ok(_) => started += 1,
+                    Err(error) => {
+                        late.get_or_insert(error);
+                    }
+                }
+            }
+        }
+        Ok((started, refused))
+    }
+
+    /// Learn the supersessions and record them with an Event each.
+    async fn reconcile(&self) -> Result<(), Error> {
+        let mut after = self.store(S::superseded_cursor).await?;
+        loop {
+            let page = self
+                .link
+                .read_superseded(read_superseded::Request {
+                    after: Some(after.to_string()),
+                    limit: Some(self.settings.page.to_string()),
+                })
+                .await
+                .map_err(|error| link(&error))?;
+            let rows = page
+                .superseded
+                .iter()
+                .map(|row| {
+                    let seq = u64::try_from(row.seq.0)
+                        .map_err(|error| Error::Contract(format!("seq {}: {error}", row.seq.0)))?;
+                    Ok((seq, WorkerId(row.worker.0.clone())))
+                })
+                .collect::<Result<Vec<_>, Error>>()?;
+            let next = u64::try_from(page.next.0)
+                .map_err(|error| Error::Contract(format!("next {}: {error}", page.next.0)))?;
+            if rows.is_empty() || next <= after {
+                return Ok(());
+            }
+            let at = clock::now_ms();
+            self.store(move |store| store.reconcile(&rows, at)).await?;
+            after = next;
+        }
+    }
+
+    /// Stop the Agent of every Worker whose supersession is recorded and whose terminal is still there. It is a state to reach, not a step
+    /// after the record: a stop that failed, or a process that died after the record, is made good by the next pass.
+    async fn stop_superseded(&self) -> Result<usize, Error> {
+        let seen = self.store(S::seen).await?;
+        for worker in &seen {
+            self.revoke(worker);
+        }
+        if seen.is_empty() {
+            return Ok(0);
+        }
+        self.driver(move |driver| {
+            let (mut stopped, mut failure) = (0, None);
+            for terminal in driver.list()? {
+                if worker_of(&terminal).is_some_and(|worker| seen.contains(&worker)) {
+                    // One terminal that will not close does not keep the others open.
+                    match driver.close(&terminal.id) {
+                        Ok(()) => stopped += 1,
+                        Err(error) => failure = failure.or(Some(error)),
+                    }
+                }
+            }
+            failure.map_or(Ok(stopped), Err)
+        })
+        .await
+    }
+
+    /// Record how the Agents ended as Events, each ending once: what was recorded before a restart is not recorded again.
+    async fn watch(&self) -> Result<(), Error> {
+        let after = self.local().observed;
+        let (observations, workers) = self
+            .driver(move |driver| {
+                let workers: BTreeMap<TerminalId, WorkerId> = driver
+                    .list()?
+                    .into_iter()
+                    .filter_map(|terminal| Some((terminal.id.clone(), worker_of(&terminal)?)))
+                    .collect();
+                Ok((driver.observe(after)?, workers))
+            })
+            .await?;
+        for observation in observations {
+            if let (Change::Exited(exit), Some(worker)) =
+                (&observation.change, workers.get(&observation.terminal))
+            {
+                let status = match exit {
+                    Exit::Code(code) => serde_json::json!(code),
+                    Exit::Signal(signal) => serde_json::json!(signal),
+                };
+                let body = serde_json::json!({"worker": worker.0, "status": status}).to_string();
+                self.revoke(worker);
+                let terminal = observation.terminal.0.clone();
+                let worker = worker.clone();
+                let at = clock::now_ms();
+                self.store(move |store| store.record_exit(&terminal, &worker, &body, at))
+                    .await?;
+            }
+            self.local().observed = observation.seq;
+        }
+        Ok(())
+    }
+
+    /// Send the Events the Factory does not hold, from what it says it holds.
+    async fn report(&self) -> Result<u64, Error> {
+        let mut held = self
+            .link
+            .read_held(read_held::Request {})
+            .await
+            .map_err(|error| link(&error))?
+            .held
+            .0;
+        loop {
+            let after = u64::try_from(held)
+                .map_err(|error| Error::Contract(format!("held {held}: {error}")))?;
+            let page = self.settings.page;
+            let recorded = self
+                .store(move |store| store.events_after(after, page))
+                .await?;
+            if recorded.is_empty() {
+                return Ok(after);
+            }
+            let batch = recorded
+                .iter()
+                .map(events::to_wire)
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(Error::Contract)?;
+            let answer = self
+                .link
+                .report_events(report_events::Request {
+                    body: wire::EventBatch { events: batch },
+                })
+                .await
+                .map_err(|error| link(&error))?;
+            if answer.held.0 <= held {
+                return Ok(after);
+            }
+            held = answer.held.0;
+        }
+    }
+
+    /// Revoke the bearers of a Worker whose Agent is over, and remove the file that held one.
+    fn revoke(&self, worker: &WorkerId) {
+        if let Some(mcp) = &self.settings.mcp {
+            mcp.tokens.revoke(worker);
+            drop(std::fs::remove_file(self.bearer_file(worker)));
+        }
+    }
+
+    fn bearer_file(&self, worker: &WorkerId) -> PathBuf {
+        self.settings
+            .work_dir
+            .join(format!("{}.bearer", terminal_name(worker)))
+    }
+
+    /// Mint a bearer for the Agent of `worker` and put it in a file only its user reads, outside the directory it works in: the file a
+    /// header helper prints from, read again whenever the Agent connects.
+    fn give_bearer(&self, worker: &WorkerId, mcp: &Mcp) -> Result<PathBuf, Error> {
+        let tools: Vec<&str> = mcp.tools.iter().map(String::as_str).collect();
+        let bearer = mcp.tokens.mint(worker, &tools).map_err(Error::Driver)?;
+        let file = self.bearer_file(worker);
+        write_private(&file, &bearer)
+            .map_err(|error| Error::Driver(format!("{}: {error}", file.display())))?;
+        Ok(file)
+    }
+
+    /// A running Agent whose bearer this process does not know (the Outpost restarted) gets a new one in the same file.
+    async fn refresh_bearers(&self) -> Result<(), Error> {
+        let Some(mcp) = &self.settings.mcp else {
+            return Ok(());
+        };
+        let exited = self.store(S::exited).await?;
+        for known in self.store(S::running).await? {
+            if !exited.contains(&known.worker) && !mcp.tokens.has(&known.worker) {
+                self.give_bearer(&known.worker, mcp)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn local(&self) -> std::sync::MutexGuard<'_, Local> {
+        self.local.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+fn known_of(command: &wire::Command) -> Result<Known, Error> {
+    let id = command
+        .id
+        .0
+        .parse::<u64>()
+        .map_err(|error| Error::Contract(format!("Command id {}: {error}", command.id.0)))?;
+    match &command.body {
+        wire::CommandBody::StartWorker(start) => Ok(Known {
+            id: CommandId(id),
+            issue: start.issue.0.clone(),
+            role: start.role.0.clone(),
+            worker: WorkerId(start.worker.0.clone()),
+        }),
+        wire::CommandBody::StopWorker(_) => Err(Error::Contract(format!(
+            "Command {id}: a stop is not applied by this Outpost yet"
+        ))),
+    }
+}
+
+/// Keep the first failure of the driver to report at the end of the pass, and go on; any other failure ends the pass at once.
+fn keep<T>(late: &mut Option<Error>, result: Result<T, Error>) -> Result<Option<T>, Error> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(error @ Error::Driver(_)) => {
+            late.get_or_insert(error);
+            Ok(None)
+        }
+        Err(other) => Err(other),
+    }
+}
+
+/// Write a file that only its user can read, replacing what was there.
+fn write_private(path: &std::path::Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)?;
+    file.write_all(text.as_bytes())
+}

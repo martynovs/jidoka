@@ -1,0 +1,1073 @@
+//! The walking skeleton: a Factory and an Outpost, each with its own SQLite store, over an iroh link on loopback, running the Command
+//! lifecycle: a Command is recorded, claimed, applied, and its Events come back by cursor.
+
+#![expect(
+    clippy::unwrap_used,
+    reason = "the helpers of a test: a failed step is a failed test"
+)]
+
+use std::collections::BTreeSet;
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Duration;
+
+use jidoka_factory_cli::service::serve;
+use jidoka_outpost_cli::sync::{Error, Outpost, Report, Settings, terminal_name};
+use jidoka_outpost_driver::{Driver, Exit};
+use jidoka_outpost_store::{OutpostStore, WorkerId};
+use jidoka_outpost_store_sqlite::Sqlite as OutpostDb;
+use jidoka_protocol::irpc::jidoka_link::{Protocol, Remote};
+use jidoka_store::{Key, Store};
+use jidoka_store_sqlite::Sqlite as FactoryDb;
+use jidoka_testkit::FakeDriver;
+use jidoka_transport::{ALPN, Config, Endpoint, EndpointId, bind, client};
+
+static NEXT: AtomicU32 = AtomicU32::new(0);
+
+struct World {
+    factory: Arc<FactoryDb>,
+    factory_endpoint: Endpoint,
+    outpost_store: Arc<OutpostDb>,
+    driver: Arc<FakeDriver>,
+    outpost_endpoint: Endpoint,
+    work: PathBuf,
+}
+
+fn config() -> Config {
+    Config {
+        alpn: ALPN.to_vec(),
+        bind: Some("127.0.0.1:0".to_owned()),
+        ..Config::default()
+    }
+}
+
+fn key_of(issue: &str) -> Key {
+    Key {
+        issue: issue.to_owned(),
+        role: "developer".to_owned(),
+    }
+}
+
+fn key() -> Key {
+    Key {
+        issue: "i1".to_owned(),
+        role: "developer".to_owned(),
+    }
+}
+
+fn worker(name: &str) -> jidoka_store::WorkerId {
+    jidoka_store::WorkerId(name.to_owned())
+}
+
+/// A Factory serving `registered`, and the Outpost's side of the world.
+async fn world(register_outpost: bool) -> World {
+    let factory = Arc::new(FactoryDb::memory().unwrap());
+    let factory_endpoint = bind(config()).await.unwrap();
+    let outpost_endpoint = bind(config()).await.unwrap();
+    let registered: BTreeSet<EndpointId> = if register_outpost {
+        BTreeSet::from([outpost_endpoint.id()])
+    } else {
+        BTreeSet::new()
+    };
+    tokio::spawn(serve(
+        factory_endpoint.clone(),
+        Arc::clone(&factory),
+        registered,
+    ));
+    World {
+        factory,
+        factory_endpoint,
+        outpost_store: Arc::new(OutpostDb::memory().unwrap()),
+        driver: Arc::new(FakeDriver::default()),
+        outpost_endpoint,
+        work: std::env::temp_dir().join(format!(
+            "jidoka-skeleton-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        )),
+    }
+}
+
+impl World {
+    /// An Outpost process: it starts with nothing in memory and shares the store and the driver, as a restart does.
+    fn outpost(&self) -> Outpost<Remote, OutpostDb, FakeDriver> {
+        let link = Remote(client::<Protocol>(
+            self.outpost_endpoint.clone(),
+            self.factory_endpoint.addr(),
+            ALPN,
+        ));
+        Outpost::new(
+            link,
+            Arc::clone(&self.outpost_store),
+            Arc::clone(&self.driver),
+            Settings {
+                agent: vec!["agent".to_owned()],
+                work_dir: self.work.clone(),
+                page: 2,
+                mcp: None,
+            },
+        )
+    }
+
+    fn factory_kinds(&self) -> Vec<String> {
+        self.factory
+            .events(0, 100)
+            .unwrap()
+            .into_iter()
+            .map(|event| event.kind)
+            .collect()
+    }
+
+    fn outpost_kinds(&self) -> Vec<String> {
+        self.factory
+            .outpost_events(&self.outpost_endpoint.id().to_string(), 0, 100)
+            .unwrap()
+            .into_iter()
+            .map(|event| event.kind)
+            .collect()
+    }
+
+    fn terminals(&self) -> Vec<String> {
+        self.driver
+            .list()
+            .unwrap()
+            .into_iter()
+            .map(|terminal| terminal.name)
+            .collect()
+    }
+}
+
+async fn pass(outpost: &Outpost<Remote, OutpostDb, FakeDriver>) -> Result<Report, Error> {
+    tokio::time::timeout(Duration::from_secs(20), outpost.pass())
+        .await
+        .expect("a pass finishes")
+}
+
+#[tokio::test]
+async fn a_command_is_claimed_applied_and_its_events_come_back_by_cursor() {
+    let world = world(true).await;
+    let outpost = world.outpost();
+    world.factory.place(&key(), worker("w1"), 1).unwrap();
+
+    let report = pass(&outpost).await.unwrap();
+    assert_eq!(
+        report,
+        Report {
+            read: 1,
+            started: 1,
+            refused: 0,
+            stopped: 0,
+            held: 1,
+        }
+    );
+    assert_eq!(
+        world.terminals(),
+        [terminal_name(&jidoka_domain::command::WorkerId(
+            "w1".into()
+        ))]
+    );
+    assert_eq!(world.outpost_kinds(), ["worker_started"]);
+    assert_eq!(world.factory_kinds(), ["worker_placed", "claim_granted"]);
+
+    let quiet = pass(&outpost).await.unwrap();
+    assert_eq!(
+        (quiet.read, quiet.started, quiet.stopped, quiet.held),
+        (0, 0, 0, 1)
+    );
+}
+
+#[tokio::test]
+async fn a_replacement_stops_the_superseded_agent_and_starts_its_own() {
+    let world = world(true).await;
+    let outpost = world.outpost();
+    world.factory.place(&key(), worker("w1"), 1).unwrap();
+    pass(&outpost).await.unwrap();
+
+    world.factory.supersede(&key(), worker("w2"), 2).unwrap();
+    let report = pass(&outpost).await.unwrap();
+    assert_eq!((report.read, report.started, report.stopped), (1, 1, 1));
+    assert_eq!(
+        world.terminals(),
+        [terminal_name(&jidoka_domain::command::WorkerId(
+            "w2".into()
+        ))],
+        "the old Agent is stopped"
+    );
+    assert_eq!(
+        world.outpost_store.agents().unwrap(),
+        BTreeSet::from([WorkerId("w2".to_owned())])
+    );
+    assert_eq!(
+        world.outpost_kinds(),
+        ["worker_started", "worker_stopped", "worker_started"]
+    );
+    assert_eq!(report.held, 3);
+}
+
+#[tokio::test]
+async fn a_voided_command_is_refused_and_starts_nothing() {
+    let world = world(true).await;
+    let outpost = world.outpost();
+    world.factory.place(&key(), worker("w1"), 1).unwrap();
+    world.factory.supersede(&key(), worker("w2"), 2).unwrap();
+
+    let report = pass(&outpost).await.unwrap();
+    assert_eq!((report.read, report.started, report.refused), (2, 1, 1));
+    assert_eq!(world.driver.started(), 1);
+    assert_eq!(
+        world.terminals(),
+        [terminal_name(&jidoka_domain::command::WorkerId(
+            "w2".into()
+        ))]
+    );
+    assert!(world.factory_kinds().contains(&"claim_refused".to_owned()));
+
+    let again = pass(&outpost).await.unwrap();
+    assert_eq!(again.refused, 0, "a refused claim is not asked for again");
+}
+
+#[tokio::test]
+async fn a_restarted_outpost_starts_nothing_twice_and_reopens_a_lost_terminal() {
+    let world = world(true).await;
+    world.factory.place(&key(), worker("w1"), 1).unwrap();
+    pass(&world.outpost()).await.unwrap();
+    assert_eq!(world.driver.started(), 1);
+
+    let restarted = world.outpost();
+    let report = pass(&restarted).await.unwrap();
+    assert_eq!((report.started, report.read), (0, 0));
+    assert_eq!(world.driver.started(), 1);
+
+    let terminal = world.driver.list().unwrap().remove(0).id;
+    world.driver.close(&terminal).unwrap();
+    pass(&restarted).await.unwrap();
+    assert_eq!(
+        world.terminals(),
+        [terminal_name(&jidoka_domain::command::WorkerId(
+            "w1".into()
+        ))],
+        "the Agent is back in a terminal of its own"
+    );
+    assert_eq!(
+        world.outpost_kinds(),
+        ["worker_started"],
+        "and nothing is recorded twice"
+    );
+}
+
+#[tokio::test]
+async fn an_agent_that_exits_is_reported() {
+    let world = world(true).await;
+    let outpost = world.outpost();
+    world.factory.place(&key(), worker("w1"), 1).unwrap();
+    pass(&outpost).await.unwrap();
+
+    let terminal = world.driver.list().unwrap().remove(0).id;
+    world.driver.exit(&terminal, Exit::Code(2));
+    let report = pass(&outpost).await.unwrap();
+    assert_eq!(report.held, 2);
+    let events = world
+        .factory
+        .outpost_events(&world.outpost_endpoint.id().to_string(), 1, 10)
+        .unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].kind, "worker_exited");
+    assert!(
+        events[0].body.contains("\"status\":2"),
+        "{}",
+        events[0].body
+    );
+}
+
+#[tokio::test]
+async fn an_outpost_that_is_not_registered_gets_nothing() {
+    let world = world(false).await;
+    world.factory.place(&key(), worker("w1"), 1).unwrap();
+    let outcome = pass(&world.outpost()).await;
+    assert!(matches!(outcome, Err(Error::Link(_))), "{outcome:?}");
+    assert_eq!(world.driver.started(), 0);
+}
+
+#[tokio::test]
+async fn each_worker_gets_a_directory_of_its_own() {
+    let world = world(true).await;
+    world.factory.place(&key(), worker("w1"), 1).unwrap();
+    pass(&world.outpost()).await.unwrap();
+    let directory = world
+        .work
+        .join(terminal_name(&jidoka_domain::command::WorkerId(
+            "w1".into(),
+        )));
+    assert!(
+        directory.is_dir(),
+        "{} is where the Agent runs",
+        directory.display()
+    );
+    assert_eq!(world.driver.list().unwrap()[0].cwd, directory);
+    drop(std::fs::remove_dir_all(&world.work));
+}
+
+fn name(worker: &str) -> String {
+    terminal_name(&jidoka_domain::command::WorkerId(worker.to_owned()))
+}
+
+/// A driver whose first close fails, as a driver that is briefly down does.
+struct Flaky {
+    inner: Arc<FakeDriver>,
+    fail_next_close: std::sync::atomic::AtomicBool,
+    /// A terminal that never closes.
+    stuck: std::sync::Mutex<Option<jidoka_outpost_driver::TerminalId>>,
+}
+
+impl Driver for Flaky {
+    fn probe(&self) -> Result<jidoka_outpost_driver::Probe, jidoka_outpost_driver::Error> {
+        self.inner.probe()
+    }
+    fn open(
+        &self,
+        open: &jidoka_outpost_driver::Open,
+    ) -> Result<jidoka_outpost_driver::TerminalId, jidoka_outpost_driver::Error> {
+        self.inner.open(open)
+    }
+    fn list(&self) -> Result<Vec<jidoka_outpost_driver::Terminal>, jidoka_outpost_driver::Error> {
+        self.inner.list()
+    }
+    fn send(
+        &self,
+        terminal: &jidoka_outpost_driver::TerminalId,
+        input: &jidoka_outpost_driver::Input,
+    ) -> Result<(), jidoka_outpost_driver::Error> {
+        self.inner.send(terminal, input)
+    }
+    fn read(
+        &self,
+        terminal: &jidoka_outpost_driver::TerminalId,
+        lines: usize,
+    ) -> Result<String, jidoka_outpost_driver::Error> {
+        self.inner.read(terminal, lines)
+    }
+    fn observe(
+        &self,
+        after: u64,
+    ) -> Result<Vec<jidoka_outpost_driver::Observation>, jidoka_outpost_driver::Error> {
+        self.inner.observe(after)
+    }
+    fn close(
+        &self,
+        terminal: &jidoka_outpost_driver::TerminalId,
+    ) -> Result<(), jidoka_outpost_driver::Error> {
+        if self.fail_next_close.swap(false, Ordering::Relaxed) {
+            return Err(jidoka_outpost_driver::Error::Driver(
+                "the driver is down".to_owned(),
+            ));
+        }
+        if self
+            .stuck
+            .lock()
+            .is_ok_and(|stuck| stuck.as_ref() == Some(terminal))
+        {
+            return Err(jidoka_outpost_driver::Error::Driver(
+                "the terminal will not close".to_owned(),
+            ));
+        }
+        self.inner.close(terminal)
+    }
+}
+
+#[tokio::test]
+async fn a_superseded_agent_whose_stop_failed_is_stopped_by_a_later_pass() {
+    let world = world(true).await;
+    let flaky = Arc::new(Flaky {
+        inner: Arc::clone(&world.driver),
+        fail_next_close: std::sync::atomic::AtomicBool::new(false),
+        stuck: std::sync::Mutex::new(None),
+    });
+    let link = Remote(client::<Protocol>(
+        world.outpost_endpoint.clone(),
+        world.factory_endpoint.addr(),
+        ALPN,
+    ));
+    let outpost = Outpost::new(
+        link,
+        Arc::clone(&world.outpost_store),
+        Arc::clone(&flaky),
+        Settings {
+            agent: vec!["agent".to_owned()],
+            work_dir: world.work.clone(),
+            page: 2,
+            mcp: None,
+        },
+    );
+    world.factory.place(&key(), worker("w1"), 1).unwrap();
+    outpost.pass().await.unwrap();
+    world.factory.supersede(&key(), worker("w2"), 2).unwrap();
+
+    flaky.fail_next_close.store(true, Ordering::Relaxed);
+    assert!(matches!(outpost.pass().await, Err(Error::Driver(_))));
+    let both: BTreeSet<String> = world.terminals().into_iter().collect();
+    assert_eq!(
+        both,
+        BTreeSet::from([name("w1"), name("w2")]),
+        "the old Agent still runs, and the new one started anyway"
+    );
+    let later = outpost.pass().await.unwrap();
+    assert_eq!(later.stopped, 1);
+    assert_eq!(world.terminals(), [name("w2")]);
+    drop(std::fs::remove_dir_all(&world.work));
+}
+
+#[tokio::test]
+async fn an_ending_is_reported_once_however_often_the_outpost_restarts() {
+    let world = world(true).await;
+    world.factory.place(&key(), worker("w1"), 1).unwrap();
+    pass(&world.outpost()).await.unwrap();
+    let terminal = world.driver.list().unwrap().remove(0).id;
+    world.driver.exit(&terminal, Exit::Code(2));
+    for _ in 0..3 {
+        pass(&world.outpost()).await.unwrap();
+    }
+    let kinds = world.outpost_kinds();
+    assert_eq!(
+        kinds
+            .iter()
+            .filter(|kind| kind.as_str() == "worker_exited")
+            .count(),
+        1,
+        "{kinds:?}"
+    );
+    drop(std::fs::remove_dir_all(&world.work));
+}
+
+#[tokio::test]
+async fn workers_whose_ids_look_alike_have_terminals_of_their_own() {
+    let world = world(true).await;
+    let long = "a".repeat(40);
+    let alike = format!("{}b", "a".repeat(39));
+    for (issue, id) in [
+        ("i1", "Worker.1"),
+        ("i2", "worker-1"),
+        ("i3", long.as_str()),
+        ("i4", alike.as_str()),
+        ("i5", "w-1"),
+    ] {
+        world.factory.place(&key_for(issue), worker(id), 1).unwrap();
+    }
+    let report = pass(&world.outpost()).await.unwrap();
+    assert_eq!(report.started, 5);
+    let names = world.terminals();
+    assert_eq!(names.iter().collect::<BTreeSet<_>>().len(), 5, "{names:?}");
+    assert!(names.iter().all(|name| name.len() <= 32), "{names:?}");
+
+    // One of them exits: the Event names that Worker as it is, not as its terminal was named.
+    let terminals = world.driver.list().unwrap();
+    let wanted = terminals
+        .iter()
+        .find(|terminal| terminal.labels.get("worker").map(String::as_str) == Some("w-1"))
+        .unwrap();
+    world.driver.exit(&wanted.id, Exit::Code(1));
+    pass(&world.outpost()).await.unwrap();
+    let exited: Vec<String> = world
+        .factory
+        .outpost_events(&world.outpost_endpoint.id().to_string(), 0, 100)
+        .unwrap()
+        .into_iter()
+        .filter(|event| event.kind == "worker_exited")
+        .map(|event| event.body)
+        .collect();
+    assert_eq!(exited.len(), 1);
+    assert!(exited[0].contains("\"worker\":\"w-1\""), "{}", exited[0]);
+
+    // Replacing one stops that Worker's Agent and no other.
+    world
+        .factory
+        .supersede(&key_for("i2"), worker("w9"), 2)
+        .unwrap();
+    pass(&world.outpost()).await.unwrap();
+    let remaining: BTreeSet<String> = world
+        .driver
+        .list()
+        .unwrap()
+        .into_iter()
+        .filter_map(|terminal| terminal.labels.get("worker").cloned())
+        .collect();
+    assert_eq!(
+        remaining,
+        BTreeSet::from([
+            "Worker.1".to_owned(),
+            long,
+            alike,
+            "w-1".to_owned(),
+            "w9".to_owned()
+        ])
+    );
+    drop(std::fs::remove_dir_all(&world.work));
+}
+
+fn key_for(issue: &str) -> Key {
+    key_of(issue)
+}
+
+#[tokio::test]
+async fn a_worker_superseded_while_its_terminal_was_lost_is_not_reopened() {
+    let world = world(true).await;
+    let outpost = world.outpost();
+    world.factory.place(&key(), worker("w1"), 1).unwrap();
+    outpost.pass().await.unwrap();
+    let terminal = world.driver.list().unwrap().remove(0).id;
+    world.driver.close(&terminal).unwrap();
+    world.factory.supersede(&key(), worker("w2"), 2).unwrap();
+
+    outpost.pass().await.unwrap();
+    assert_eq!(world.terminals(), [name("w2")]);
+    assert_eq!(
+        world.driver.started(),
+        2,
+        "w1 was started once and w2 once: a stale Agent is never reopened"
+    );
+    drop(std::fs::remove_dir_all(&world.work));
+}
+
+/// A driver that cannot open the terminal of one Worker.
+struct Picky {
+    inner: Arc<FakeDriver>,
+    bad: &'static str,
+}
+
+impl Driver for Picky {
+    fn probe(&self) -> Result<jidoka_outpost_driver::Probe, jidoka_outpost_driver::Error> {
+        self.inner.probe()
+    }
+    fn open(
+        &self,
+        open: &jidoka_outpost_driver::Open,
+    ) -> Result<jidoka_outpost_driver::TerminalId, jidoka_outpost_driver::Error> {
+        if open.labels.get("worker").map(String::as_str) == Some(self.bad) {
+            return Err(jidoka_outpost_driver::Error::Driver(
+                "name in use".to_owned(),
+            ));
+        }
+        self.inner.open(open)
+    }
+    fn list(&self) -> Result<Vec<jidoka_outpost_driver::Terminal>, jidoka_outpost_driver::Error> {
+        self.inner.list()
+    }
+    fn send(
+        &self,
+        terminal: &jidoka_outpost_driver::TerminalId,
+        input: &jidoka_outpost_driver::Input,
+    ) -> Result<(), jidoka_outpost_driver::Error> {
+        self.inner.send(terminal, input)
+    }
+    fn read(
+        &self,
+        terminal: &jidoka_outpost_driver::TerminalId,
+        lines: usize,
+    ) -> Result<String, jidoka_outpost_driver::Error> {
+        self.inner.read(terminal, lines)
+    }
+    fn observe(
+        &self,
+        after: u64,
+    ) -> Result<Vec<jidoka_outpost_driver::Observation>, jidoka_outpost_driver::Error> {
+        self.inner.observe(after)
+    }
+    fn close(
+        &self,
+        terminal: &jidoka_outpost_driver::TerminalId,
+    ) -> Result<(), jidoka_outpost_driver::Error> {
+        self.inner.close(terminal)
+    }
+}
+
+#[tokio::test]
+async fn a_terminal_that_will_not_open_does_not_stop_the_other_workers_or_the_events() {
+    let world = world(true).await;
+    let picky = Arc::new(Picky {
+        inner: Arc::clone(&world.driver),
+        bad: "bad",
+    });
+    let link = Remote(client::<Protocol>(
+        world.outpost_endpoint.clone(),
+        world.factory_endpoint.addr(),
+        ALPN,
+    ));
+    let outpost = Outpost::new(
+        link,
+        Arc::clone(&world.outpost_store),
+        Arc::clone(&picky),
+        Settings {
+            agent: vec!["agent".to_owned()],
+            work_dir: world.work.clone(),
+            page: 2,
+            mcp: None,
+        },
+    );
+    world
+        .factory
+        .place(&key_of("i1"), worker("bad"), 1)
+        .unwrap();
+    world
+        .factory
+        .place(&key_of("i2"), worker("good"), 2)
+        .unwrap();
+
+    for _ in 0..3 {
+        let outcome = outpost.pass().await;
+        assert!(
+            matches!(outcome, Err(Error::Driver(_))),
+            "the failure is reported: {outcome:?}"
+        );
+        assert_eq!(world.terminals(), [name("good")], "the other Worker runs");
+        assert_eq!(
+            world
+                .factory
+                .held(&world.outpost_endpoint.id().to_string())
+                .unwrap(),
+            2,
+            "and the Events of both starts reach the Factory"
+        );
+    }
+    drop(std::fs::remove_dir_all(&world.work));
+}
+
+#[tokio::test]
+async fn a_reopened_agent_is_told_its_issue_and_role_and_a_finished_one_is_not_reopened() {
+    let world = world(true).await;
+    let outpost = world.outpost();
+    world.factory.place(&key(), worker("w1"), 1).unwrap();
+    outpost.pass().await.unwrap();
+    let first = world.driver.list().unwrap().remove(0);
+    assert_eq!(first.labels.get("command").map(String::as_str), Some("1"));
+
+    // The terminal is lost while the Agent runs: it comes back as it was started.
+    world.driver.close(&first.id).unwrap();
+    outpost.pass().await.unwrap();
+    let again = world.driver.list().unwrap().remove(0);
+    assert_eq!(
+        again.labels, first.labels,
+        "the issue, the Role and the Command are as at the start"
+    );
+    assert_eq!(world.driver.argv(&again.id), Some(vec!["agent".to_owned()]));
+
+    // The Agent ends and its terminal is removed: it is over, and is not started again.
+    world.driver.exit(&again.id, Exit::Code(0));
+    outpost.pass().await.unwrap();
+    world.driver.close(&again.id).unwrap();
+    outpost.pass().await.unwrap();
+    outpost.pass().await.unwrap();
+    assert_eq!(world.terminals(), Vec::<String>::new());
+    assert_eq!(world.driver.started(), 2);
+    drop(std::fs::remove_dir_all(&world.work));
+}
+
+#[tokio::test]
+async fn adopting_goes_on_to_the_next_worker_when_one_will_not_open() {
+    let world = world(true).await;
+    let picky = Arc::new(Picky {
+        inner: Arc::clone(&world.driver),
+        bad: "bad",
+    });
+    let link = Remote(client::<Protocol>(
+        world.outpost_endpoint.clone(),
+        world.factory_endpoint.addr(),
+        ALPN,
+    ));
+    let outpost = Outpost::new(
+        link,
+        Arc::clone(&world.outpost_store),
+        Arc::clone(&picky),
+        Settings {
+            agent: vec!["agent".to_owned()],
+            work_dir: world.work.clone(),
+            page: 2,
+            mcp: None,
+        },
+    );
+    world
+        .factory
+        .place(&key_of("i1"), worker("bad"), 1)
+        .unwrap();
+    world
+        .factory
+        .place(&key_of("i2"), worker("good"), 2)
+        .unwrap();
+    outpost.pass().await.unwrap_err();
+    let good = world.driver.list().unwrap().remove(0);
+    world.driver.close(&good.id).unwrap();
+
+    outpost.pass().await.unwrap_err();
+    assert_eq!(
+        world.terminals(),
+        [name("good")],
+        "the good Worker is adopted although the bad one comes first"
+    );
+    drop(std::fs::remove_dir_all(&world.work));
+}
+
+#[tokio::test]
+async fn an_agent_says_done_through_the_outposts_mcp_endpoint_and_the_factory_hears_of_it() {
+    use jidoka_outpost_cli::mcp::{Tokens, router};
+    use jidoka_outpost_cli::sync::Mcp;
+
+    let world = world(true).await;
+    let tokens = Arc::new(Tokens::default());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    let app = router(Arc::clone(&tokens), Arc::clone(&world.outpost_store));
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let link = Remote(client::<Protocol>(
+        world.outpost_endpoint.clone(),
+        world.factory_endpoint.addr(),
+        ALPN,
+    ));
+    let outpost = Outpost::new(
+        link,
+        Arc::clone(&world.outpost_store),
+        Arc::clone(&world.driver),
+        Settings {
+            agent: vec!["agent".to_owned()],
+            work_dir: world.work.clone(),
+            page: 10,
+            mcp: Some(Mcp {
+                tokens: Arc::clone(&tokens),
+                url: url.clone(),
+                tools: vec!["done".to_owned()],
+            }),
+        },
+    );
+    world.factory.place(&key(), worker("w1"), 1).unwrap();
+    outpost.pass().await.unwrap();
+
+    // The Agent's bearer is in a file only its user reads, outside the directory it works in.
+    let file = world.work.join(format!("{}.bearer", name("w1")));
+    let bearer = std::fs::read_to_string(&file).unwrap();
+    assert_eq!(
+        std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert!(
+        !world
+            .work
+            .join(name("w1"))
+            .join(format!("{}.bearer", name("w1")))
+            .exists()
+    );
+    bearer_is_only_in_its_file(&world.driver, &bearer, &file);
+    let say = |bearer: String| {
+        let url = url.clone();
+        async move {
+            tokio::task::spawn_blocking(move || {
+                let agent: ureq::Agent = ureq::Agent::config_builder()
+                    .http_status_as_error(false)
+                    .build()
+                    .into();
+                let call = serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                    "params": {"name": "done", "arguments": {"outcome": "approved"}}});
+                agent
+                    .post(&url)
+                    .header("Authorization", &format!("Bearer {bearer}"))
+                    .send(call.to_string())
+                    .unwrap()
+                    .status()
+                    .as_u16()
+            })
+            .await
+            .unwrap()
+        }
+    };
+    assert_eq!(say(bearer.clone()).await, 200);
+    let report = outpost.pass().await.unwrap();
+    assert_eq!(report.held, 2);
+    let heard = world
+        .factory
+        .outpost_events(&world.outpost_endpoint.id().to_string(), 1, 10)
+        .unwrap();
+    assert_eq!(heard[0].kind, "agent_done");
+    assert!(
+        heard[0].body.contains("\"outcome\":\"approved\""),
+        "{}",
+        heard[0].body
+    );
+    assert!(
+        heard[0].body.contains("\"worker\":\"w1\""),
+        "{}",
+        heard[0].body
+    );
+
+    // When the Agent ends its bearer is revoked.
+    let terminal = world.driver.list().unwrap().remove(0).id;
+    world.driver.exit(&terminal, Exit::Code(0));
+    outpost.pass().await.unwrap();
+    assert_eq!(say(bearer).await, 401);
+    server.abort();
+    drop(std::fs::remove_dir_all(&world.work));
+}
+
+async fn status_of(url: &str, bearer: &str) -> u16 {
+    let (url, bearer) = (url.to_owned(), bearer.to_owned());
+    tokio::task::spawn_blocking(move || {
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .build()
+            .into();
+        agent
+            .post(&url)
+            .header("Authorization", &format!("Bearer {bearer}"))
+            .send(serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "ping"}).to_string())
+            .unwrap()
+            .status()
+            .as_u16()
+    })
+    .await
+    .unwrap()
+}
+
+/// An Outpost process with an MCP endpoint of its own on loopback, sharing the world's stores and driver, as a restart does.
+async fn mcp_process(
+    world: &World,
+) -> (
+    Outpost<Remote, OutpostDb, FakeDriver>,
+    String,
+    tokio::task::JoinHandle<()>,
+) {
+    use jidoka_outpost_cli::mcp::{Tokens, router};
+    use jidoka_outpost_cli::sync::Mcp;
+
+    let tokens = Arc::new(Tokens::default());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    let app = router(Arc::clone(&tokens), Arc::clone(&world.outpost_store));
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let link = Remote(client::<Protocol>(
+        world.outpost_endpoint.clone(),
+        world.factory_endpoint.addr(),
+        ALPN,
+    ));
+    let outpost = Outpost::new(
+        link,
+        Arc::clone(&world.outpost_store),
+        Arc::clone(&world.driver),
+        Settings {
+            agent: vec!["agent".to_owned()],
+            work_dir: world.work.clone(),
+            page: 10,
+            mcp: Some(Mcp {
+                tokens,
+                url: url.clone(),
+                tools: vec!["done".to_owned()],
+            }),
+        },
+    );
+    (outpost, url, server)
+}
+
+#[tokio::test]
+async fn a_restarted_agent_gets_a_new_bearer_and_the_old_one_is_over() {
+    let world = world(true).await;
+    let (outpost, url, server) = mcp_process(&world).await;
+    world.factory.place(&key(), worker("w1"), 1).unwrap();
+    outpost.pass().await.unwrap();
+    let file = world.work.join(format!("{}.bearer", name("w1")));
+    let first = std::fs::read_to_string(&file).unwrap();
+    assert_eq!(status_of(&url, &first).await, 200);
+
+    // The terminal is lost and the Agent is started again: a bearer of its own.
+    let terminal = world.driver.list().unwrap().remove(0).id;
+    world.driver.close(&terminal).unwrap();
+    outpost.pass().await.unwrap();
+    let second = std::fs::read_to_string(&file).unwrap();
+    assert_ne!(first, second);
+    assert_eq!(
+        status_of(&url, &first).await,
+        401,
+        "the bearer of the earlier run is over"
+    );
+    assert_eq!(status_of(&url, &second).await, 200);
+    server.abort();
+    drop(std::fs::remove_dir_all(&world.work));
+}
+
+#[tokio::test]
+async fn an_outpost_that_restarts_gives_the_agents_it_still_runs_a_bearer_it_knows() {
+    let world = world(true).await;
+    let (before, url, first_server) = mcp_process(&world).await;
+    world.factory.place(&key(), worker("w1"), 1).unwrap();
+    before.pass().await.unwrap();
+    let file = world.work.join(format!("{}.bearer", name("w1")));
+    let stale = std::fs::read_to_string(&file).unwrap();
+    first_server.abort();
+
+    // The process is new: it knows no bearer, and the Agent in its terminal still runs.
+    let (after, new_url, second_server) = mcp_process(&world).await;
+    assert_ne!(url, new_url);
+    assert_eq!(status_of(&new_url, &stale).await, 401);
+    after.pass().await.unwrap();
+    let fresh = std::fs::read_to_string(&file).unwrap();
+    assert_ne!(
+        stale, fresh,
+        "the file the Agent reads holds a bearer the new process knows"
+    );
+    assert_eq!(status_of(&new_url, &fresh).await, 200);
+    assert_eq!(
+        world.driver.started(),
+        1,
+        "and the Agent was not started again"
+    );
+
+    // It ends: nothing of it is left to use.
+    let terminal = world.driver.list().unwrap().remove(0).id;
+    world.driver.exit(&terminal, Exit::Code(0));
+    after.pass().await.unwrap();
+    assert_eq!(status_of(&new_url, &fresh).await, 401);
+    assert!(!file.exists(), "the bearer file goes with the Agent");
+    after.pass().await.unwrap();
+    assert!(
+        !file.exists(),
+        "and is not made again for an Agent that is over"
+    );
+    second_server.abort();
+    drop(std::fs::remove_dir_all(&world.work));
+}
+
+#[tokio::test]
+async fn a_bearer_file_that_cannot_be_written_is_a_driver_error_and_nothing_stays_good() {
+    let world = world(true).await;
+    let (outpost, url, server) = mcp_process(&world).await;
+    world.factory.place(&key(), worker("w1"), 1).unwrap();
+    // Something that is not a file is where the bearer file goes.
+    std::fs::create_dir_all(world.work.join(format!("{}.bearer", name("w1")))).unwrap();
+    let outcome = outpost.pass().await;
+    assert!(
+        matches!(&outcome, Err(Error::Driver(message)) if message.contains(".bearer")),
+        "{outcome:?}"
+    );
+    assert_eq!(
+        world.terminals(),
+        Vec::<String>::new(),
+        "no Agent runs without the means to tell it its bearer"
+    );
+    assert_eq!(status_of(&url, "anything").await, 401);
+    server.abort();
+    drop(std::fs::remove_dir_all(&world.work));
+}
+
+#[tokio::test]
+async fn one_terminal_that_will_not_close_does_not_keep_the_others_running() {
+    let world = world(true).await;
+    let flaky = Arc::new(Flaky {
+        inner: Arc::clone(&world.driver),
+        fail_next_close: std::sync::atomic::AtomicBool::new(false),
+        stuck: std::sync::Mutex::new(None),
+    });
+    let link = Remote(client::<Protocol>(
+        world.outpost_endpoint.clone(),
+        world.factory_endpoint.addr(),
+        ALPN,
+    ));
+    let outpost = Outpost::new(
+        link,
+        Arc::clone(&world.outpost_store),
+        Arc::clone(&flaky),
+        Settings {
+            agent: vec!["agent".to_owned()],
+            work_dir: world.work.clone(),
+            page: 10,
+            mcp: None,
+        },
+    );
+    world.factory.place(&key_of("a"), worker("w1"), 1).unwrap();
+    world.factory.place(&key_of("b"), worker("w3"), 1).unwrap();
+    outpost.pass().await.unwrap();
+    let w1 = world
+        .driver
+        .list()
+        .unwrap()
+        .into_iter()
+        .find(|terminal| terminal.name == name("w1"))
+        .unwrap();
+    *flaky.stuck.lock().unwrap() = Some(w1.id);
+    world
+        .factory
+        .supersede(&key_of("a"), worker("w2"), 2)
+        .unwrap();
+    world
+        .factory
+        .supersede(&key_of("b"), worker("w4"), 2)
+        .unwrap();
+
+    assert!(matches!(outpost.pass().await, Err(Error::Driver(_))));
+    let running: BTreeSet<String> = world.terminals().into_iter().collect();
+    assert!(
+        !running.contains(&name("w3")),
+        "the other Agent is stopped all the same: {running:?}"
+    );
+    assert!(
+        running.contains(&name("w1")),
+        "the stuck one is still there"
+    );
+    drop(std::fs::remove_dir_all(&world.work));
+}
+
+/// The Agent's environment says where its bearer is, and never holds it.
+fn bearer_is_only_in_its_file(driver: &FakeDriver, bearer: &str, file: &std::path::Path) {
+    let terminal = driver.list().unwrap().remove(0).id;
+    let env = driver.env(&terminal).unwrap();
+    assert!(
+        env.values().all(|value| !value.contains(bearer.trim())),
+        "the bearer is in a file, never in the environment: {env:?}"
+    );
+    assert_eq!(
+        env.get("JIDOKA_BEARER_FILE").map(String::as_str),
+        Some(file.display().to_string().as_str())
+    );
+}
+
+#[tokio::test]
+async fn the_bearer_of_a_superseded_agent_is_over_with_its_stop() {
+    let world = world(true).await;
+    let (outpost, url, server) = mcp_process(&world).await;
+    world.factory.place(&key(), worker("w1"), 1).unwrap();
+    outpost.pass().await.unwrap();
+    let file = world.work.join(format!("{}.bearer", name("w1")));
+    let bearer = std::fs::read_to_string(&file).unwrap();
+    assert_eq!(status_of(&url, &bearer).await, 200);
+
+    world.factory.supersede(&key(), worker("w2"), 2).unwrap();
+    outpost.pass().await.unwrap();
+    assert_eq!(status_of(&url, &bearer).await, 401);
+    assert!(!file.exists(), "and the file is gone");
+    server.abort();
+    drop(std::fs::remove_dir_all(&world.work));
+}
+
+#[tokio::test]
+async fn every_agent_that_still_runs_gets_a_bearer_after_the_outpost_restarts() {
+    let world = world(true).await;
+    let (first, _, server) = mcp_process(&world).await;
+    world.factory.place(&key_of("a"), worker("w1"), 1).unwrap();
+    world.factory.place(&key_of("b"), worker("w3"), 1).unwrap();
+    first.pass().await.unwrap();
+    server.abort();
+
+    // A new process knows no bearer, and both Agents are still in their terminals.
+    let (second, url, server) = mcp_process(&world).await;
+    second.pass().await.unwrap();
+    for worker in ["w1", "w3"] {
+        let file = world.work.join(format!("{}.bearer", name(worker)));
+        let bearer = std::fs::read_to_string(&file).unwrap();
+        assert_eq!(status_of(&url, &bearer).await, 200, "{worker}");
+    }
+    let before =
+        std::fs::read_to_string(world.work.join(format!("{}.bearer", name("w1")))).unwrap();
+    second.pass().await.unwrap();
+    let after = std::fs::read_to_string(world.work.join(format!("{}.bearer", name("w1")))).unwrap();
+    assert_eq!(before, after, "a bearer that is good is not minted again");
+    server.abort();
+    drop(std::fs::remove_dir_all(&world.work));
+}

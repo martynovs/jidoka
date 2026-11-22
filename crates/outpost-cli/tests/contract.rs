@@ -1,0 +1,686 @@
+//! The Outpost against a Factory that answers as the test says: what it does with answers the contract allows but the Outpost cannot use,
+//! and with a store or a driver that fails.
+
+#![expect(
+    clippy::unwrap_used,
+    reason = "the helpers of a test: a failed step is a failed test"
+)]
+
+use std::collections::BTreeSet;
+use std::future::{Future, ready};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use jidoka_outpost_cli::events::to_wire;
+use jidoka_outpost_cli::sync::{Error, Outpost, Settings};
+use jidoka_outpost_driver::{Driver, Observation, Open, Probe, Terminal, TerminalId};
+use jidoka_outpost_store::{Claim, CommandId, Event, Known, Outcome, OutpostStore, WorkerId};
+use jidoka_outpost_store_sqlite::Sqlite;
+use jidoka_protocol::client::Error as LinkError;
+use jidoka_protocol::client::jidoka_link::{
+    Api, claim, read_commands, read_held, read_superseded, report_events,
+};
+use jidoka_protocol::types as wire;
+use jidoka_testkit::FakeDriver;
+
+/// A Factory that answers each operation with a function of the test's choosing.
+struct Link {
+    read_commands: fn() -> Result<read_commands::Answer, read_commands::Error>,
+    claim: fn() -> Result<claim::Answer, claim::Error>,
+    read_held: fn() -> Result<read_held::Answer, read_held::Error>,
+    report_events:
+        fn(&report_events::Request) -> Result<report_events::Answer, report_events::Error>,
+    read_superseded: fn() -> Result<read_superseded::Answer, read_superseded::Error>,
+}
+
+fn cursor(value: i64) -> wire::Cursor {
+    wire::Cursor(value)
+}
+
+fn start(id: &str, worker: &str) -> wire::Command {
+    wire::Command {
+        id: wire::CommandId(id.to_owned()),
+        seq: cursor(id.parse().unwrap_or(0)),
+        body: wire::CommandBody::StartWorker(wire::StartWorker {
+            kind: "start_worker".to_owned(),
+            worker: wire::WorkerId(worker.to_owned()),
+            issue: wire::IssueId("i1".to_owned()),
+            role: wire::RoleName("developer".to_owned()),
+        }),
+    }
+}
+
+fn silent() -> Link {
+    Link {
+        read_commands: || {
+            Ok(wire::CommandPage {
+                commands: vec![],
+                next: cursor(0),
+            })
+        },
+        claim: || {
+            Err(LinkError::Refused(claim::Refusal::Status409(wire::Anon1 {
+                reason: wire::RefusalReason::NotFound,
+            })))
+        },
+        read_held: || Ok(wire::Held { held: cursor(0) }),
+        report_events: |request| {
+            Ok(wire::Held {
+                held: request
+                    .body
+                    .events
+                    .last()
+                    .map_or(cursor(0), |event| event.seq.clone()),
+            })
+        },
+        read_superseded: || {
+            Ok(wire::SupersededPage {
+                superseded: vec![],
+                next: cursor(0),
+            })
+        },
+    }
+}
+
+impl Api for Link {
+    fn read_commands(
+        &self,
+        _: read_commands::Request,
+    ) -> impl Future<Output = Result<read_commands::Answer, read_commands::Error>> + Send {
+        ready((self.read_commands)())
+    }
+
+    fn claim(
+        &self,
+        _: claim::Request,
+    ) -> impl Future<Output = Result<claim::Answer, claim::Error>> + Send {
+        ready((self.claim)())
+    }
+
+    fn report_events(
+        &self,
+        request: report_events::Request,
+    ) -> impl Future<Output = Result<report_events::Answer, report_events::Error>> + Send {
+        ready((self.report_events)(&request))
+    }
+
+    fn read_held(
+        &self,
+        _: read_held::Request,
+    ) -> impl Future<Output = Result<read_held::Answer, read_held::Error>> + Send {
+        ready((self.read_held)())
+    }
+
+    fn read_superseded(
+        &self,
+        _: read_superseded::Request,
+    ) -> impl Future<Output = Result<read_superseded::Answer, read_superseded::Error>> + Send {
+        ready((self.read_superseded)())
+    }
+}
+
+fn settings() -> Settings {
+    Settings {
+        agent: vec!["agent".to_owned()],
+        work_dir: std::env::temp_dir().join(format!("jidoka-contract-{}", std::process::id())),
+        page: 10,
+        mcp: None,
+    }
+}
+
+fn outpost(link: Link) -> Outpost<Link, Sqlite, FakeDriver> {
+    Outpost::new(
+        link,
+        Arc::new(Sqlite::memory().unwrap()),
+        Arc::new(FakeDriver::default()),
+        settings(),
+    )
+}
+
+fn contract(outcome: &Result<jidoka_outpost_cli::sync::Report, Error>) -> bool {
+    matches!(outcome, Err(Error::Contract(_)))
+}
+
+#[tokio::test]
+async fn an_answer_the_outpost_cannot_use_is_a_contract_error() {
+    let mut link = silent();
+    link.read_commands = || {
+        Ok(wire::CommandPage {
+            commands: vec![wire::Command {
+                id: wire::CommandId("one".to_owned()),
+                ..start("1", "w1")
+            }],
+            next: cursor(1),
+        })
+    };
+    assert!(contract(&outpost(link).pass().await));
+
+    let mut link = silent();
+    link.read_commands = || {
+        Ok(wire::CommandPage {
+            commands: vec![wire::Command {
+                body: wire::CommandBody::StopWorker(wire::StopWorker {
+                    kind: "stop_worker".to_owned(),
+                    worker: wire::WorkerId("w1".to_owned()),
+                }),
+                ..start("1", "w1")
+            }],
+            next: cursor(1),
+        })
+    };
+    assert!(contract(&outpost(link).pass().await));
+
+    let mut link = silent();
+    link.read_commands = || {
+        Ok(wire::CommandPage {
+            commands: vec![start("1", "w1")],
+            next: cursor(-1),
+        })
+    };
+    assert!(contract(&outpost(link).pass().await));
+
+    let mut link = silent();
+    link.read_superseded = || {
+        Ok(wire::SupersededPage {
+            superseded: vec![wire::Superseded {
+                seq: cursor(-1),
+                worker: wire::WorkerId("w1".to_owned()),
+            }],
+            next: cursor(1),
+        })
+    };
+    assert!(contract(&outpost(link).pass().await));
+
+    let mut link = silent();
+    link.read_superseded = || {
+        Ok(wire::SupersededPage {
+            superseded: vec![wire::Superseded {
+                seq: cursor(1),
+                worker: wire::WorkerId("w1".to_owned()),
+            }],
+            next: cursor(-1),
+        })
+    };
+    assert!(contract(&outpost(link).pass().await));
+
+    let mut link = silent();
+    link.read_held = || Ok(wire::Held { held: cursor(-3) });
+    assert!(contract(&outpost(link).pass().await));
+}
+
+#[tokio::test]
+async fn a_page_that_does_not_move_the_cursor_ends_the_reading() {
+    let mut link = silent();
+    link.read_commands = || {
+        Ok(wire::CommandPage {
+            commands: vec![start("1", "w1")],
+            next: cursor(0),
+        })
+    };
+    link.read_superseded = || {
+        Ok(wire::SupersededPage {
+            superseded: vec![wire::Superseded {
+                seq: cursor(1),
+                worker: wire::WorkerId("w9".to_owned()),
+            }],
+            next: cursor(0),
+        })
+    };
+    let report = outpost(link).pass().await.unwrap();
+    assert_eq!((report.read, report.stopped), (0, 0));
+}
+
+#[tokio::test]
+async fn events_are_sent_again_only_while_the_factory_moves_its_cursor() {
+    let driver = Arc::new(FakeDriver::default());
+    let store = Arc::new(Sqlite::memory().unwrap());
+    store
+        .record_event("worker_exited", r#"{"worker":"w1","status":1}"#, 1_000)
+        .unwrap();
+    let mut link = silent();
+    link.report_events = |_| Ok(wire::Held { held: cursor(0) });
+    let stuck = Outpost::new(link, Arc::clone(&store), Arc::clone(&driver), settings())
+        .pass()
+        .await
+        .unwrap();
+    assert_eq!(
+        stuck.held, 0,
+        "an answer that holds nothing new ends the sending"
+    );
+}
+
+#[tokio::test]
+async fn a_link_that_fails_is_a_link_error() {
+    let mut link = silent();
+    link.read_commands = || Err(LinkError::Request("down".to_owned()));
+    assert!(matches!(outpost(link).pass().await, Err(Error::Link(_))));
+
+    let mut link = silent();
+    link.read_commands = || {
+        Ok(wire::CommandPage {
+            commands: vec![start("1", "w1")],
+            next: cursor(1),
+        })
+    };
+    link.claim = || Err(LinkError::Request("down".to_owned()));
+    assert!(matches!(outpost(link).pass().await, Err(Error::Link(_))));
+
+    let mut link = silent();
+    link.read_superseded = || Err(LinkError::Request("down".to_owned()));
+    assert!(matches!(outpost(link).pass().await, Err(Error::Link(_))));
+
+    let mut link = silent();
+    link.read_held = || Err(LinkError::Request("down".to_owned()));
+    assert!(matches!(outpost(link).pass().await, Err(Error::Link(_))));
+
+    let store = Arc::new(Sqlite::memory().unwrap());
+    store
+        .record_event("worker_exited", r#"{"worker":"w1","status":1}"#, 1_000)
+        .unwrap();
+    let mut link = silent();
+    link.report_events = |_| Err(LinkError::Request("down".to_owned()));
+    let failing = Outpost::new(link, store, Arc::new(FakeDriver::default()), settings());
+    assert!(matches!(failing.pass().await, Err(Error::Link(_))));
+}
+
+#[tokio::test]
+async fn an_event_the_contract_cannot_carry_is_a_contract_error() {
+    let store = Arc::new(Sqlite::memory().unwrap());
+    store.record_event("something_new", "{}", 1).unwrap();
+    let outpost = Outpost::new(silent(), store, Arc::new(FakeDriver::default()), settings());
+    assert!(contract(&outpost.pass().await));
+}
+
+fn event(kind: &str, body: &str, at: i64, seq: u64) -> Event {
+    Event {
+        seq,
+        at,
+        kind: kind.to_owned(),
+        body: body.to_owned(),
+    }
+}
+
+#[test]
+fn an_event_becomes_a_tagged_body_with_the_command_as_text() {
+    let started = to_wire(&event(
+        "worker_started",
+        r#"{"worker":"w1","command":7}"#,
+        0,
+        3,
+    ))
+    .unwrap();
+    assert_eq!(started.seq, cursor(3));
+    assert_eq!(started.at, "1970-01-01T00:00:00Z");
+    let wire::EventBody::WorkerStarted(body) = started.body else {
+        panic!("started")
+    };
+    assert_eq!(
+        (
+            body.kind.as_str(),
+            body.worker.0.as_str(),
+            body.command.0.as_str()
+        ),
+        ("worker_started", "w1", "7")
+    );
+    let signalled = to_wire(&event(
+        "worker_exited",
+        r#"{"worker":"w1","status":"SIGKILL"}"#,
+        0,
+        1,
+    ))
+    .unwrap();
+    assert!(matches!(signalled.body, wire::EventBody::WorkerExited(_)));
+}
+
+#[test]
+fn an_event_that_is_not_one_is_refused_with_its_place() {
+    assert!(
+        to_wire(&event("worker_started", "not json", 0, 5))
+            .unwrap_err()
+            .contains("Event 5")
+    );
+    assert!(
+        to_wire(&event("worker_started", "[1]", 0, 6))
+            .unwrap_err()
+            .contains("not an object")
+    );
+    assert!(
+        to_wire(&event("unheard_of", "{}", 0, 7))
+            .unwrap_err()
+            .contains("unheard_of")
+    );
+    assert!(
+        to_wire(&event("worker_stopped", r#"{"worker":"w"}"#, i64::MAX, 8)).is_err(),
+        "a time out of range"
+    );
+    assert!(
+        to_wire(&event("worker_stopped", r#"{"worker":"w"}"#, 0, u64::MAX)).is_err(),
+        "a place out of range"
+    );
+}
+
+/// A store that fails every call.
+struct FaultStore;
+
+fn fault() -> jidoka_outpost_store::Error {
+    jidoka_outpost_store::Error::Storage("the disk is gone".to_owned())
+}
+
+impl OutpostStore for FaultStore {
+    fn record_commands(&self, _: &[Known]) -> Result<(), jidoka_outpost_store::Error> {
+        Err(fault())
+    }
+    fn commands_cursor(&self) -> Result<u64, jidoka_outpost_store::Error> {
+        Err(fault())
+    }
+    fn unapplied(&self) -> Result<Vec<Known>, jidoka_outpost_store::Error> {
+        Err(fault())
+    }
+    fn receive(&self, _: &Claim, _: i64) -> Result<Outcome, jidoka_outpost_store::Error> {
+        Err(fault())
+    }
+    fn reconcile(
+        &self,
+        _: &[(u64, WorkerId)],
+        _: i64,
+    ) -> Result<BTreeSet<WorkerId>, jidoka_outpost_store::Error> {
+        Err(fault())
+    }
+    fn superseded_cursor(&self) -> Result<u64, jidoka_outpost_store::Error> {
+        Err(fault())
+    }
+    fn seen(&self) -> Result<BTreeSet<WorkerId>, jidoka_outpost_store::Error> {
+        Err(fault())
+    }
+    fn record_exit(
+        &self,
+        _: &str,
+        _: &WorkerId,
+        _: &str,
+        _: i64,
+    ) -> Result<bool, jidoka_outpost_store::Error> {
+        Err(fault())
+    }
+    fn running(&self) -> Result<Vec<Known>, jidoka_outpost_store::Error> {
+        Err(fault())
+    }
+    fn exited(&self) -> Result<BTreeSet<WorkerId>, jidoka_outpost_store::Error> {
+        Err(fault())
+    }
+    fn agents(&self) -> Result<BTreeSet<WorkerId>, jidoka_outpost_store::Error> {
+        Err(fault())
+    }
+    fn record_event(&self, _: &str, _: &str, _: i64) -> Result<u64, jidoka_outpost_store::Error> {
+        Err(fault())
+    }
+    fn events_after(&self, _: u64, _: u32) -> Result<Vec<Event>, jidoka_outpost_store::Error> {
+        Err(fault())
+    }
+}
+
+/// A driver that fails every call.
+struct FaultDriver;
+
+fn broken() -> jidoka_outpost_driver::Error {
+    jidoka_outpost_driver::Error::Driver("the driver is gone".to_owned())
+}
+
+impl Driver for FaultDriver {
+    fn probe(&self) -> Result<Probe, jidoka_outpost_driver::Error> {
+        Err(broken())
+    }
+    fn open(&self, _: &Open) -> Result<TerminalId, jidoka_outpost_driver::Error> {
+        Err(broken())
+    }
+    fn list(&self) -> Result<Vec<Terminal>, jidoka_outpost_driver::Error> {
+        Err(broken())
+    }
+    fn send(
+        &self,
+        _: &TerminalId,
+        _: &jidoka_outpost_driver::Input,
+    ) -> Result<(), jidoka_outpost_driver::Error> {
+        Err(broken())
+    }
+    fn read(&self, _: &TerminalId, _: usize) -> Result<String, jidoka_outpost_driver::Error> {
+        Err(broken())
+    }
+    fn observe(&self, _: u64) -> Result<Vec<Observation>, jidoka_outpost_driver::Error> {
+        Err(broken())
+    }
+    fn close(&self, _: &TerminalId) -> Result<(), jidoka_outpost_driver::Error> {
+        Err(broken())
+    }
+}
+
+#[tokio::test]
+async fn a_store_or_a_driver_that_fails_is_reported_as_such() {
+    let on_store = Outpost::new(
+        silent(),
+        Arc::new(FaultStore),
+        Arc::new(FakeDriver::default()),
+        settings(),
+    );
+    assert!(matches!(on_store.pass().await, Err(Error::Store(_))));
+
+    let on_driver = Outpost::new(
+        silent(),
+        Arc::new(Sqlite::memory().unwrap()),
+        Arc::new(FaultDriver),
+        settings(),
+    );
+    assert!(
+        matches!(on_driver.pass().await, Err(Error::Driver(_))),
+        "the Agents are watched on every pass"
+    );
+
+    let store = Arc::new(Sqlite::memory().unwrap());
+    store
+        .receive(
+            &Claim {
+                id: CommandId(1),
+                worker: WorkerId("w1".to_owned()),
+                granted: true,
+            },
+            1,
+        )
+        .unwrap();
+    let adopting = Outpost::new(
+        silent(),
+        Arc::clone(&store),
+        Arc::new(FaultDriver),
+        settings(),
+    );
+    assert!(matches!(adopting.pass().await, Err(Error::Driver(_))));
+
+    let mut link = silent();
+    link.read_commands = || {
+        Ok(wire::CommandPage {
+            commands: vec![start("1", "w1")],
+            next: cursor(1),
+        })
+    };
+    link.claim = || {
+        Ok(wire::ClaimGranted {
+            command: start("1", "w1"),
+        })
+    };
+    let opening = Outpost::new(
+        link,
+        Arc::new(Sqlite::memory().unwrap()),
+        Arc::new(FaultDriver),
+        settings(),
+    );
+    assert!(matches!(opening.pass().await, Err(Error::Driver(_))));
+}
+
+/// A store with nothing in it that cannot say which supersessions it has recorded.
+struct Hollow;
+
+impl OutpostStore for Hollow {
+    fn record_commands(&self, _: &[Known]) -> Result<(), jidoka_outpost_store::Error> {
+        Ok(())
+    }
+    fn commands_cursor(&self) -> Result<u64, jidoka_outpost_store::Error> {
+        Ok(0)
+    }
+    fn unapplied(&self) -> Result<Vec<Known>, jidoka_outpost_store::Error> {
+        Ok(Vec::new())
+    }
+    fn receive(&self, _: &Claim, _: i64) -> Result<Outcome, jidoka_outpost_store::Error> {
+        Ok(Outcome::Refused)
+    }
+    fn reconcile(
+        &self,
+        _: &[(u64, WorkerId)],
+        _: i64,
+    ) -> Result<BTreeSet<WorkerId>, jidoka_outpost_store::Error> {
+        Ok(BTreeSet::new())
+    }
+    fn superseded_cursor(&self) -> Result<u64, jidoka_outpost_store::Error> {
+        Ok(0)
+    }
+    fn seen(&self) -> Result<BTreeSet<WorkerId>, jidoka_outpost_store::Error> {
+        Err(fault())
+    }
+    fn record_exit(
+        &self,
+        _: &str,
+        _: &WorkerId,
+        _: &str,
+        _: i64,
+    ) -> Result<bool, jidoka_outpost_store::Error> {
+        Ok(false)
+    }
+    fn running(&self) -> Result<Vec<Known>, jidoka_outpost_store::Error> {
+        Ok(Vec::new())
+    }
+    fn exited(&self) -> Result<BTreeSet<WorkerId>, jidoka_outpost_store::Error> {
+        Ok(BTreeSet::new())
+    }
+    fn agents(&self) -> Result<BTreeSet<WorkerId>, jidoka_outpost_store::Error> {
+        Ok(BTreeSet::new())
+    }
+    fn record_event(&self, _: &str, _: &str, _: i64) -> Result<u64, jidoka_outpost_store::Error> {
+        Ok(1)
+    }
+    fn events_after(&self, _: u64, _: u32) -> Result<Vec<Event>, jidoka_outpost_store::Error> {
+        Ok(Vec::new())
+    }
+}
+
+#[tokio::test]
+async fn a_failure_that_is_not_the_drivers_ends_the_pass_at_once() {
+    let outpost = Outpost::new(
+        silent(),
+        Arc::new(Hollow),
+        Arc::new(FakeDriver::default()),
+        settings(),
+    );
+    assert!(matches!(outpost.pass().await, Err(Error::Store(_))));
+}
+
+#[tokio::test]
+async fn a_work_directory_that_cannot_be_made_is_a_driver_error() {
+    let mut link = silent();
+    link.read_commands = || {
+        Ok(wire::CommandPage {
+            commands: vec![start("1", "w1")],
+            next: cursor(1),
+        })
+    };
+    link.claim = || {
+        Ok(wire::ClaimGranted {
+            command: start("1", "w1"),
+        })
+    };
+    let in_a_file = Settings {
+        work_dir: PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml"),
+        ..settings()
+    };
+    let outpost = Outpost::new(
+        link,
+        Arc::new(Sqlite::memory().unwrap()),
+        Arc::new(FakeDriver::default()),
+        in_a_file,
+    );
+    let outcome = outpost.pass().await;
+    assert!(
+        matches!(&outcome, Err(Error::Driver(message)) if message.contains("Cargo.toml")),
+        "{outcome:?}"
+    );
+}
+
+#[tokio::test]
+async fn an_agent_that_ends_while_the_link_is_down_is_recorded_when_it_is_seen() {
+    let driver = Arc::new(FakeDriver::default());
+    let terminal = driver
+        .open(&Open {
+            name: "w-w1".to_owned(),
+            argv: vec!["agent".to_owned()],
+            cwd: std::env::temp_dir(),
+            env: std::collections::BTreeMap::new(),
+            labels: std::collections::BTreeMap::from([("worker".to_owned(), "w1".to_owned())]),
+        })
+        .unwrap();
+    driver.exit(&terminal, jidoka_outpost_driver::Exit::Code(1));
+    let store = Arc::new(Sqlite::memory().unwrap());
+    let mut link = silent();
+    link.read_superseded = || Err(LinkError::Request("down".to_owned()));
+    let outpost = Outpost::new(link, Arc::clone(&store), driver, settings());
+    assert!(matches!(outpost.pass().await, Err(Error::Link(_))));
+    let kinds: Vec<String> = store
+        .events_after(0, 10)
+        .unwrap()
+        .into_iter()
+        .map(|event| event.kind)
+        .collect();
+    assert_eq!(
+        kinds,
+        ["worker_exited"],
+        "recorded in the outage, not after it"
+    );
+}
+
+#[tokio::test]
+async fn a_grant_for_a_worker_the_outpost_knows_is_superseded_starts_nothing() {
+    // The Factory superseded w1 after the Outpost asked, and still grants the claim it was asked before.
+    let mut link = silent();
+    link.read_superseded = || {
+        Ok(wire::SupersededPage {
+            superseded: vec![wire::Superseded {
+                seq: cursor(1),
+                worker: wire::WorkerId("w1".to_owned()),
+            }],
+            next: cursor(1),
+        })
+    };
+    link.read_commands = || {
+        Ok(wire::CommandPage {
+            commands: vec![start("1", "w1")],
+            next: cursor(1),
+        })
+    };
+    link.claim = || {
+        Ok(wire::ClaimGranted {
+            command: start("1", "w1"),
+        })
+    };
+    let driver = Arc::new(FakeDriver::default());
+    let store = Arc::new(Sqlite::memory().unwrap());
+    let outpost = Outpost::new(link, Arc::clone(&store), Arc::clone(&driver), settings());
+    let report = outpost.pass().await.unwrap();
+    assert_eq!(report.started, 0);
+    assert_eq!(
+        driver.started(),
+        0,
+        "no Agent for a Worker that is not current"
+    );
+    let kinds: Vec<String> = store
+        .events_after(0, 10)
+        .unwrap()
+        .into_iter()
+        .map(|event| event.kind)
+        .collect();
+    assert!(kinds.contains(&"grant_dropped".to_owned()), "{kinds:?}");
+}

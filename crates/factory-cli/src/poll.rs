@@ -1,0 +1,182 @@
+//! Tracking the Forges ([ADR 0008](../../../docs/adr/0008-the-factory-polls-forges-and-takes-no-webhooks.md)): the Factory polls each
+//! adopted Project's Forge and registers an issue it has no record of, which goes through a Job in the Triage Role
+//! ([work](../../../docs/work.md#from-an-issue-to-jobs)): in one transaction the issue is recorded and a Triage Worker placed for it.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use anyhow::{Context as _, Result, bail};
+use jidoka_forge::{Forge, Repo};
+use jidoka_forge_forgejo::Forgejo;
+use jidoka_forge_github::Github;
+use jidoka_forge_gitlab::Gitlab;
+use jidoka_store::{Issue, Store, WorkerId};
+use serde::Deserialize;
+
+use crate::clock;
+
+/// The Role whose Job chooses the Pipeline of an issue the Factory has no record of.
+pub const TRIAGE: &str = "triage";
+
+/// A Project as the configuration names it.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ProjectConfig {
+    /// The Factory's id of the Project.
+    pub id: String,
+    /// The kind of Forge: `forgejo`, `gitea`, `github` or `gitlab`.
+    pub forge: String,
+    /// The address of the Forge's API.
+    pub url: String,
+    /// The repository, `owner/name` (on GitLab the group path may have slashes).
+    pub repo: String,
+    /// The file that holds the token the Factory works with on this repository.
+    pub token_file: PathBuf,
+}
+
+/// A Project the Factory tracks.
+pub struct Project {
+    id: String,
+    repo: Repo,
+    forge: Box<dyn Forge>,
+}
+
+impl Project {
+    /// A Project tracked through `forge`, whatever it is.
+    #[must_use]
+    pub fn new(id: &str, repo: Repo, forge: Box<dyn Forge>) -> Self {
+        Self {
+            id: id.to_owned(),
+            repo,
+            forge,
+        }
+    }
+}
+
+/// Read the Projects of a configuration, and reach each one's Forge.
+///
+/// # Errors
+/// When the text is not a list of Projects, two Projects share an id or a repository, a Forge kind is unknown, a repository is not `owner/name` or a token file cannot be read.
+pub fn projects(config: &str) -> Result<Vec<Project>> {
+    let configured: Vec<ProjectConfig> =
+        serde_json::from_str(config).context("the projects are a JSON list")?;
+    let mut ids = std::collections::BTreeSet::new();
+    let mut repos = std::collections::BTreeSet::new();
+    for project in &configured {
+        if !ids.insert(project.id.as_str()) {
+            bail!("{}: two Projects have this id", project.id);
+        }
+        if !repos.insert((project.url.trim_end_matches('/'), project.repo.as_str())) {
+            bail!("{}: this repository is another Project's", project.id);
+        }
+    }
+    configured.iter().map(project).collect()
+}
+
+fn project(config: &ProjectConfig) -> Result<Project> {
+    let token = std::fs::read_to_string(&config.token_file)
+        .with_context(|| config.token_file.display().to_string())?;
+    let token = token.trim();
+    let forge: Box<dyn Forge> = match config.forge.as_str() {
+        "forgejo" | "gitea" => Box::new(Forgejo::new(&config.url, token)),
+        "github" => Box::new(Github::new(&config.url, token)),
+        "gitlab" => Box::new(Gitlab::new(&config.url, token)),
+        other => bail!("{}: not a Forge kind: {other}", config.id),
+    };
+    let (owner, name) = config
+        .repo
+        .rsplit_once('/')
+        .with_context(|| format!("{}: a repository is owner/name: {}", config.id, config.repo))?;
+    Ok(Project {
+        id: config.id.clone(),
+        repo: Repo {
+            owner: owner.to_owned(),
+            name: name.to_owned(),
+        },
+        forge,
+    })
+}
+
+/// What one poll registered.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Registered {
+    /// The Project.
+    pub project: String,
+    /// The issue's number on its Forge.
+    pub number: u64,
+    /// The id of the Command that starts its Triage Worker.
+    pub command: u64,
+}
+
+/// What one poll found wrong: a Forge it could not reach, or a store that failed. A Forge that cannot be reached is a Failure to show,
+/// never a reason to stop polling the others.
+#[derive(Debug)]
+pub struct Trouble {
+    /// The Project.
+    pub project: String,
+    /// What happened.
+    pub what: String,
+}
+
+/// The Factory's tracking of its Projects' Forges.
+pub struct Poller<S> {
+    store: Arc<S>,
+    projects: Vec<Project>,
+}
+
+impl<S: Store> Poller<S> {
+    /// A poller of `projects`, registering what it finds in `store`.
+    #[must_use]
+    pub fn new(store: Arc<S>, projects: Vec<Project>) -> Self {
+        Self { store, projects }
+    }
+
+    /// Read each Project's open issues and register those the Factory has no record of. Blocking: the ports are.
+    pub fn poll(&self) -> (Vec<Registered>, Vec<Trouble>) {
+        let (mut registered, mut troubles) = (Vec::new(), Vec::new());
+        for project in &self.projects {
+            let issues = match project.forge.open_issues(&project.repo) {
+                Ok(issues) => issues,
+                Err(error) => {
+                    troubles.push(Trouble {
+                        project: project.id.clone(),
+                        what: error.to_string(),
+                    });
+                    continue;
+                }
+            };
+            for issue in issues {
+                let first = Issue {
+                    project: project.id.clone(),
+                    number: issue.number,
+                    title: issue.title,
+                };
+                let worker = WorkerId(format!("{TRIAGE}-{}-{}", project.id, issue.number));
+                match self
+                    .store
+                    .adopt_issue(&first, TRIAGE, worker, clock::now_ms())
+                {
+                    Ok(Some(command)) => registered.push(Registered {
+                        project: project.id.clone(),
+                        number: issue.number,
+                        command: command.0,
+                    }),
+                    Ok(None) => {}
+                    Err(error) => troubles.push(Trouble {
+                        project: project.id.clone(),
+                        what: format!("issue {}: {error}", issue.number),
+                    }),
+                }
+            }
+        }
+        (registered, troubles)
+    }
+}
+
+impl std::fmt::Debug for Project {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Project")
+            .field("id", &self.id)
+            .field("repo", &format!("{}/{}", self.repo.owner, self.repo.name))
+            .finish_non_exhaustive()
+    }
+}

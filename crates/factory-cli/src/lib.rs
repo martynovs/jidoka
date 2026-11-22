@@ -1,0 +1,8 @@
+//! The Factory: it serves the link to its registered Outposts, answering from its store.
+
+pub mod app;
+pub mod clock;
+pub mod engine;
+pub mod poll;
+pub mod service;
+pub mod ui;

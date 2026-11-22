@@ -1,0 +1,43 @@
+[package]
+name = "jidoka-factory-cli"
+description = "The Factory: it serves the link to its registered Outposts."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[package.metadata.jidoka]
+layer = "process"
+
+[[bin]]
+name = "jidoka-factory"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
+clap = { version = "4", features = ["derive"] }
+http = "1"
+jidoka-contract = { path = "../contract" }
+jidoka-domain = { path = "../domain" }
+jidoka-forge = { path = "../forge" }
+jidoka-forge-forgejo = { path = "../forge-forgejo" }
+jidoka-forge-github = { path = "../forge-github" }
+jidoka-forge-gitlab = { path = "../forge-gitlab" }
+jidoka-protocol = { path = "../protocol" }
+jidoka-store = { path = "../store" }
+jidoka-store-pg = { path = "../store-pg" }
+jidoka-store-sqlite = { path = "../store-sqlite" }
+jidoka-transport = { path = "../transport" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+time = { version = "0.3", features = ["formatting", "parsing"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "time"] }
+tracing = "0.1"
+tracing-subscriber = "0.3"
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+jidoka-forge-conformance = { path = "../forge-conformance" }
+ureq = { version = "3", features = ["json"] }

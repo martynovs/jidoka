@@ -1,0 +1,332 @@
+//! The UI API, served on loopback and called as a browser or a Manager on another machine would.
+
+#![expect(
+    clippy::unwrap_used,
+    reason = "the helpers of a test: a failed step is a failed test"
+)]
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+use jidoka_factory_cli::ui::Ui;
+use jidoka_store::{Event, Key, Store, WorkerId};
+use jidoka_store_sqlite::Sqlite;
+use serde_json::{Value, json};
+
+struct Served {
+    base: String,
+    store: Arc<Sqlite>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+async fn serve() -> Served {
+    let store = Arc::new(Sqlite::memory().unwrap());
+    let ui = Ui::new(
+        Arc::clone(&store),
+        BTreeSet::from(["o1".to_owned(), "o2".to_owned()]),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let router = ui.router();
+    let task = tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+    Served { base, store, task }
+}
+
+async fn get(base: &str, path: &str) -> (u16, Value) {
+    let url = format!("{base}{path}");
+    tokio::task::spawn_blocking(move || {
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .build()
+            .into();
+        let mut response = agent.get(&url).call().unwrap();
+        let status = response.status().as_u16();
+        let body: Value = response.body_mut().read_json().unwrap_or(Value::Null);
+        (status, body)
+    })
+    .await
+    .unwrap()
+}
+
+fn key(issue: &str) -> Key {
+    Key {
+        issue: issue.to_owned(),
+        role: "developer".to_owned(),
+    }
+}
+
+#[tokio::test]
+async fn the_factory_says_it_is_up_and_what_it_holds() {
+    let served = serve().await;
+    assert_eq!(
+        get(&served.base, "/api/health").await,
+        (200, json!({"status": "ok"}))
+    );
+    assert_eq!(get(&served.base, "/api/commands").await, (200, json!([])));
+
+    served
+        .store
+        .place(&key("i1"), WorkerId("w1".into()), 1)
+        .unwrap();
+    served
+        .store
+        .place(&key("i2"), WorkerId("w2".into()), 2)
+        .unwrap();
+    let (status, commands) = get(&served.base, "/api/commands").await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        commands,
+        json!([
+            {"id": 1, "issue": "i1", "role": "developer", "worker": "w1"},
+            {"id": 2, "issue": "i2", "role": "developer", "worker": "w2"},
+        ])
+    );
+
+    let events: Vec<Event> = (1..=3)
+        .map(|seq| Event {
+            seq,
+            at: 1_000 + i64::try_from(seq).unwrap(),
+            kind: "worker_started".into(),
+            body: "{}".into(),
+        })
+        .collect();
+    served.store.accept_events("o1", &events).unwrap();
+    let (_, outposts) = get(&served.base, "/api/outposts").await;
+    assert_eq!(
+        outposts,
+        json!([{"id": "o1", "held": 3}, {"id": "o2", "held": 0}])
+    );
+
+    let (status, seen) = get(&served.base, "/api/outposts/o1/events?after=1").await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        seen,
+        json!([
+            {"seq": 2, "at": 1002, "kind": "worker_started", "body": "{}"},
+            {"seq": 3, "at": 1003, "kind": "worker_started", "body": "{}"},
+        ])
+    );
+    assert_eq!(
+        get(&served.base, "/api/outposts/o1/events")
+            .await
+            .1
+            .as_array()
+            .unwrap()
+            .len(),
+        3,
+        "after defaults to the start"
+    );
+    served.task.abort();
+}
+
+#[tokio::test]
+async fn an_unknown_outpost_a_bad_cursor_and_a_failing_store_are_answered_as_such() {
+    let served = serve().await;
+    assert_eq!(
+        get(&served.base, "/api/outposts/nobody/events").await.0,
+        404
+    );
+    assert_eq!(
+        get(&served.base, "/api/outposts/o1/events?after=soon")
+            .await
+            .0,
+        400
+    );
+    let (status, document) = get(&served.base, "/api/openapi.json").await;
+    assert_eq!(status, 200);
+    assert!(document["paths"]["/api/health"].is_object(), "{document}");
+    served.task.abort();
+}
+
+/// A store that fails every call, and one whose numbers do not fit the contract's.
+struct Unwell(bool);
+
+fn sick() -> jidoka_store::Error {
+    jidoka_store::Error::Storage("the disk is gone".to_owned())
+}
+
+impl Store for Unwell {
+    fn place(
+        &self,
+        _: &Key,
+        _: WorkerId,
+        _: i64,
+    ) -> Result<jidoka_store::CommandId, jidoka_store::Error> {
+        Err(sick())
+    }
+    fn supersede(
+        &self,
+        _: &Key,
+        _: WorkerId,
+        _: i64,
+    ) -> Result<jidoka_store::CommandId, jidoka_store::Error> {
+        Err(sick())
+    }
+    fn claim(
+        &self,
+        _: jidoka_store::CommandId,
+        _: i64,
+    ) -> Result<Option<jidoka_store::Answer>, jidoka_store::Error> {
+        Err(sick())
+    }
+    fn adopt_issue(
+        &self,
+        _: &jidoka_store::Issue,
+        _: &str,
+        _: WorkerId,
+        _: i64,
+    ) -> Result<Option<jidoka_store::CommandId>, jidoka_store::Error> {
+        Err(sick())
+    }
+    fn commands_after(
+        &self,
+        _: u64,
+        _: u32,
+    ) -> Result<Vec<jidoka_store::Stored>, jidoka_store::Error> {
+        if self.0 {
+            Ok(vec![jidoka_store::Stored {
+                id: jidoka_store::CommandId(u64::MAX),
+                key: key("i1"),
+                worker: WorkerId("w".into()),
+            }])
+        } else {
+            Err(sick())
+        }
+    }
+    fn superseded_after(
+        &self,
+        _: u64,
+        _: u32,
+    ) -> Result<Vec<(u64, WorkerId)>, jidoka_store::Error> {
+        Err(sick())
+    }
+    fn accept_events(&self, _: &str, _: &[Event]) -> Result<u64, jidoka_store::Error> {
+        Err(sick())
+    }
+    fn held(&self, _: &str) -> Result<u64, jidoka_store::Error> {
+        Err(sick())
+    }
+    fn events(&self, _: u64, _: u32) -> Result<Vec<Event>, jidoka_store::Error> {
+        Err(sick())
+    }
+    fn outpost_events(&self, _: &str, _: u64, _: u32) -> Result<Vec<Event>, jidoka_store::Error> {
+        Err(sick())
+    }
+}
+
+#[tokio::test]
+async fn a_store_that_fails_or_does_not_fit_is_a_server_error() {
+    for numbers in [false, true] {
+        let ui = Ui::new(Arc::new(Unwell(numbers)), BTreeSet::from(["o1".to_owned()]));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let router = ui.router();
+        let task = tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+        assert_eq!(get(&base, "/api/commands").await.0, 500);
+        assert_eq!(get(&base, "/api/outposts").await.0, 500);
+        assert_eq!(get(&base, "/api/outposts/o1/events").await.0, 500);
+        assert_eq!(get(&base, "/api/health").await.0, 200);
+        task.abort();
+    }
+}
+
+#[tokio::test]
+async fn serve_runs_the_ui_api_next_to_the_link_until_it_is_stopped() {
+    use clap::Parser as _;
+    use jidoka_factory_cli::app::{Cli, run};
+
+    let dir = std::env::temp_dir().join(format!("jidoka-serve-ui-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let arguments = vec![
+        "jidoka-factory".to_owned(),
+        "serve".to_owned(),
+        "--db".to_owned(),
+        dir.join("factory.db").display().to_string(),
+        "--key-file".to_owned(),
+        dir.join("key").display().to_string(),
+        "--bind".to_owned(),
+        "127.0.0.1:0".to_owned(),
+        "--http".to_owned(),
+        format!("127.0.0.1:{port}"),
+    ];
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let serving = tokio::spawn(async move {
+        run(Cli::parse_from(arguments), async {
+            drop(stopped.await);
+        })
+        .await
+        .unwrap();
+    });
+    let base = format!("http://127.0.0.1:{port}");
+    let mut up = false;
+    for _ in 0..2000 {
+        let attempt = tokio::task::spawn_blocking({
+            let url = format!("{base}/api/health");
+            move || ureq::get(&url).call().is_ok()
+        })
+        .await
+        .unwrap();
+        if attempt {
+            up = true;
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(up, "the UI API answers");
+    stop.send(()).unwrap();
+    serving.await.unwrap();
+    drop(std::fs::remove_dir_all(dir));
+}
+
+#[tokio::test]
+async fn an_outpost_id_that_is_not_one_stops_serve() {
+    use clap::Parser as _;
+    use jidoka_factory_cli::app::{Cli, run};
+
+    let dir = std::env::temp_dir().join(format!("jidoka-serve-bad-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let outcome = run(
+        Cli::parse_from([
+            "jidoka-factory",
+            "serve",
+            "--db",
+            &dir.join("factory.db").display().to_string(),
+            "--key-file",
+            &dir.join("key").display().to_string(),
+            "--outpost",
+            "nonsense",
+        ]),
+        std::future::pending(),
+    )
+    .await;
+    assert!(outcome.unwrap_err().to_string().contains("nonsense"));
+    drop(std::fs::remove_dir_all(dir));
+}
+
+#[tokio::test]
+async fn the_commands_are_listed_whole_however_many_pages_they_take() {
+    let served = serve().await;
+    for number in 0..1001 {
+        served
+            .store
+            .place(
+                &key(&format!("i{number}")),
+                WorkerId(format!("w{number}")),
+                1,
+            )
+            .unwrap();
+    }
+    let (status, commands) = get(&served.base, "/api/commands").await;
+    assert_eq!(status, 200);
+    assert_eq!(commands.as_array().unwrap().len(), 1001);
+    served.task.abort();
+}

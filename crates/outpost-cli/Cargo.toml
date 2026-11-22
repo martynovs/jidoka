@@ -1,0 +1,42 @@
+[package]
+name = "jidoka-outpost-cli"
+description = "The Outpost: it dials the Factory, applies the Commands it is granted and runs the Agents."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[package.metadata.jidoka]
+layer = "process"
+
+[[bin]]
+name = "jidoka-outpost"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
+getrandom = "0.4"
+clap = { version = "4", features = ["derive"] }
+jidoka-domain = { path = "../domain" }
+jidoka-outpost-driver = { path = "../outpost-driver" }
+jidoka-outpost-store = { path = "../outpost-store" }
+jidoka-outpost-store-pg = { path = "../outpost-store-pg" }
+jidoka-outpost-store-sqlite = { path = "../outpost-store-sqlite" }
+jidoka-protocol = { path = "../protocol" }
+jidoka-transport = { path = "../transport" }
+serde_json = "1"
+thiserror = "2"
+time = { version = "0.3", features = ["formatting", "parsing"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "time"] }
+tracing = "0.1"
+tracing-subscriber = "0.3"
+
+[dev-dependencies]
+jidoka-factory-cli = { path = "../factory-cli" }
+jidoka-store = { path = "../store" }
+jidoka-store-sqlite = { path = "../store-sqlite" }
+jidoka-testkit = { path = "../testkit" }
+ureq = { version = "3", features = ["json"] }
+
+[lints]
+workspace = true

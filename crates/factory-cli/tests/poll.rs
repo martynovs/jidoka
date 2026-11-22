@@ -1,0 +1,402 @@
+//! Tracking a Forge: issues the Factory has no record of go to Triage, once, whatever the Forge does next.
+
+#![expect(
+    clippy::unwrap_used,
+    clippy::panic,
+    clippy::panic_in_result_fn,
+    clippy::unreachable,
+    reason = "the helpers of a test: a failed step is a failed test, and a Forge that panics is the case"
+)]
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use jidoka_factory_cli::poll::{Poller, projects};
+use jidoka_forge_conformance::{Model, ModelIssue, Reply, Request, Stub};
+use jidoka_store::Store;
+use jidoka_store_sqlite::Sqlite;
+use serde_json::{Value, json};
+
+/// A stand-in Forgejo that lists the open issues of `acme/widgets` and nothing else.
+fn forgejo(model: &mut Model, request: &Request) -> Reply {
+    // The token in the file, trimmed, is what the Forge is shown.
+    if model.reject
+        || request.headers.get("authorization").map(String::as_str) != Some("token secret")
+    {
+        return Reply {
+            status: 401,
+            body: json!({}),
+        };
+    }
+    assert!(
+        request
+            .path
+            .starts_with("/api/v1/repos/acme/widgets/issues?state=open"),
+        "{}",
+        request.path
+    );
+    let page: usize = request.path.split("page=").nth(1).unwrap().parse().unwrap();
+    let open: Vec<Value> = model
+        .issues
+        .iter()
+        .filter(|(_, issue)| issue.open)
+        .map(|(number, issue)| json!({"number": number, "title": issue.title, "body": "", "state": "open", "labels": []}))
+        .skip((page - 1) * 50)
+        .take(50)
+        .collect();
+    Reply {
+        status: 200,
+        body: Value::Array(open),
+    }
+}
+
+fn issue(title: &str, open: bool) -> ModelIssue {
+    ModelIssue {
+        title: title.to_owned(),
+        open,
+        ..ModelIssue::default()
+    }
+}
+
+struct Dir(PathBuf);
+
+impl Dir {
+    fn new(name: &str) -> Self {
+        let path = std::env::temp_dir().join(format!("jidoka-poll-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::write(path.join("token"), "secret\n").unwrap();
+        Self(path)
+    }
+}
+
+impl Drop for Dir {
+    fn drop(&mut self) {
+        drop(std::fs::remove_dir_all(&self.0));
+    }
+}
+
+fn config(dir: &Dir, forge: &str, url: &str, repo: &str, id: &str) -> Value {
+    json!({"id": id, "forge": forge, "url": url, "repo": repo, "token_file": dir.0.join("token")})
+}
+
+#[test]
+fn an_issue_with_no_record_goes_to_triage_once() {
+    let dir = Dir::new("once");
+    let stub = Stub::start(forgejo);
+    {
+        let mut model = stub.model();
+        model.add(issue("first", true));
+        model.add(issue("closed", false));
+        model.add(issue("second", true));
+    }
+    let store = Arc::new(Sqlite::memory().unwrap());
+    let list = json!([config(
+        &dir,
+        "forgejo",
+        stub.url(),
+        "acme/widgets",
+        "widgets"
+    )])
+    .to_string();
+    let poller = Poller::new(Arc::clone(&store), projects(&list).unwrap());
+
+    let (registered, troubles) = poller.poll();
+    assert_eq!(troubles.len(), 0);
+    assert_eq!(
+        registered
+            .iter()
+            .map(|r| (r.project.as_str(), r.number, r.command))
+            .collect::<Vec<_>>(),
+        [("widgets", 1, 1), ("widgets", 3, 2)]
+    );
+    let commands = store.commands_after(0, 10).unwrap();
+    assert_eq!(commands[0].key.issue, "widgets#1");
+    assert_eq!(commands[0].key.role, "triage");
+    assert_eq!(commands[0].worker.0, "triage-widgets-1");
+
+    let again = poller.poll();
+    assert_eq!(
+        (again.0.len(), again.1.len()),
+        (0, 0),
+        "an issue the Factory has a record of is not registered again"
+    );
+
+    stub.model().add(issue("third", true));
+    let later = poller.poll();
+    assert_eq!(later.0.len(), 1);
+    assert_eq!(later.0[0].number, 4);
+    assert_eq!(store.commands_after(0, 10).unwrap().len(), 3);
+    let kinds: Vec<String> = store
+        .events(0, 20)
+        .unwrap()
+        .into_iter()
+        .map(|e| e.kind)
+        .collect();
+    assert_eq!(
+        kinds
+            .iter()
+            .filter(|kind| kind.as_str() == "issue_registered")
+            .count(),
+        3
+    );
+}
+
+#[test]
+fn a_forge_that_cannot_be_reached_is_trouble_and_the_others_are_still_polled() {
+    let dir = Dir::new("trouble");
+    let up = Stub::start(forgejo);
+    up.model().add(issue("only", true));
+    let down = Stub::start(forgejo);
+    down.model().reject = true;
+    let store = Arc::new(Sqlite::memory().unwrap());
+    let list = json!([
+        config(&dir, "forgejo", down.url(), "acme/widgets", "denied"),
+        config(&dir, "gitea", "http://127.0.0.1:1", "acme/widgets", "gone"),
+        config(&dir, "forgejo", up.url(), "acme/widgets", "fine"),
+    ])
+    .to_string();
+    let (registered, troubles) = Poller::new(Arc::clone(&store), projects(&list).unwrap()).poll();
+    assert_eq!(registered.len(), 1);
+    assert_eq!(registered[0].project, "fine");
+    let named: Vec<&str> = troubles.iter().map(|t| t.project.as_str()).collect();
+    assert_eq!(named, ["denied", "gone"]);
+    assert!(
+        troubles[0].what.contains("not allowed"),
+        "{}",
+        troubles[0].what
+    );
+    assert!(
+        troubles[1].what.contains("cannot reach"),
+        "{}",
+        troubles[1].what
+    );
+}
+
+#[test]
+fn a_project_whose_worker_id_is_taken_is_trouble_not_a_panic() {
+    let dir = Dir::new("taken");
+    let stub = Stub::start(forgejo);
+    stub.model().add(issue("first", true));
+    let store = Arc::new(Sqlite::memory().unwrap());
+    // The Worker id of this issue's Triage is already another record's.
+    store
+        .place(
+            &jidoka_store::Key {
+                issue: "elsewhere".into(),
+                role: "developer".into(),
+            },
+            jidoka_store::WorkerId("triage-widgets-1".into()),
+            1,
+        )
+        .unwrap();
+    let list = json!([config(
+        &dir,
+        "forgejo",
+        stub.url(),
+        "acme/widgets",
+        "widgets"
+    )])
+    .to_string();
+    let (registered, troubles) = Poller::new(store, projects(&list).unwrap()).poll();
+    assert_eq!(registered.len(), 0);
+    assert_eq!(troubles.len(), 1);
+    assert!(
+        troubles[0].what.starts_with("issue 1:"),
+        "{}",
+        troubles[0].what
+    );
+}
+
+#[test]
+fn the_configuration_names_each_kind_of_forge_and_refuses_what_it_cannot_use() {
+    let dir = Dir::new("config");
+    let good = json!([
+        config(&dir, "forgejo", "https://f.example", "a/b", "p1"),
+        config(&dir, "gitea", "https://g.example", "a/b", "p2"),
+        config(&dir, "github", "https://api.github.com", "a/b", "p3"),
+        config(&dir, "gitlab", "https://gl.example", "group/sub/b", "p4"),
+    ])
+    .to_string();
+    assert_eq!(projects(&good).unwrap().len(), 4);
+    projects("not json").unwrap_err();
+    let unknown = json!([config(&dir, "sourcehut", "https://s.example", "a/b", "p")]).to_string();
+    assert!(
+        projects(&unknown)
+            .unwrap_err()
+            .to_string()
+            .contains("sourcehut")
+    );
+    let flat = json!([config(&dir, "forgejo", "https://f.example", "nowhere", "p")]).to_string();
+    assert!(
+        projects(&flat)
+            .unwrap_err()
+            .to_string()
+            .contains("owner/name")
+    );
+    let tokenless = json!([{"id": "p", "forge": "forgejo", "url": "u", "repo": "a/b", "token_file": "/nonexistent/token"}]).to_string();
+    assert!(
+        projects(&tokenless)
+            .unwrap_err()
+            .to_string()
+            .contains("/nonexistent/token")
+    );
+}
+
+#[tokio::test]
+async fn serve_polls_the_forges_it_is_given_and_a_bad_list_stops_it() {
+    use clap::Parser as _;
+    use jidoka_factory_cli::app::{Cli, run};
+
+    let dir = Dir::new("serve");
+    let stub = Stub::start(forgejo);
+    stub.model().add(issue("first", true));
+    let refusing = Stub::start(forgejo);
+    refusing.model().reject = true;
+    let list = json!([
+        config(&dir, "forgejo", refusing.url(), "acme/widgets", "denied"),
+        config(&dir, "forgejo", stub.url(), "acme/widgets", "widgets"),
+    ]);
+    std::fs::write(dir.0.join("projects.json"), list.to_string()).unwrap();
+    let database = dir.0.join("factory.db");
+    let arguments = |projects: &str| {
+        vec![
+            "jidoka-factory".to_owned(),
+            "serve".to_owned(),
+            "--db".to_owned(),
+            database.display().to_string(),
+            "--key-file".to_owned(),
+            dir.0.join("key").display().to_string(),
+            "--bind".to_owned(),
+            "127.0.0.1:0".to_owned(),
+            "--projects".to_owned(),
+            projects.to_owned(),
+            "--poll-secs".to_owned(),
+            "1".to_owned(),
+        ]
+    };
+
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let serving = tokio::spawn({
+        let arguments = arguments(&dir.0.join("projects.json").display().to_string());
+        async move {
+            run(Cli::parse_from(arguments), async {
+                drop(stopped.await);
+            })
+            .await
+            .unwrap();
+        }
+    });
+    let store = Sqlite::open(&database).unwrap();
+    let mut found = false;
+    for _ in 0..20_000 {
+        if store.commands_after(0, 10).unwrap().len() == 1 {
+            found = true;
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(found, "the first poll registered the issue");
+    stop.send(()).unwrap();
+    serving.await.unwrap();
+
+    let bad = run(
+        Cli::parse_from(arguments(&dir.0.join("missing.json").display().to_string())),
+        std::future::pending(),
+    )
+    .await;
+    assert!(bad.unwrap_err().to_string().contains("missing.json"));
+}
+
+/// A Forge whose adapter has a bug: it panics.
+struct Panicking;
+
+impl jidoka_forge::Forge for Panicking {
+    fn open_issues(
+        &self,
+        _: &jidoka_forge::Repo,
+    ) -> Result<Vec<jidoka_forge::Issue>, jidoka_forge::Error> {
+        panic!("a bug in an adapter");
+    }
+    fn create_issue(
+        &self,
+        _: &jidoka_forge::Repo,
+        _: &str,
+        _: &str,
+    ) -> Result<jidoka_forge::Issue, jidoka_forge::Error> {
+        unreachable!()
+    }
+    fn comment(&self, _: &jidoka_forge::Repo, _: u64, _: &str) -> Result<(), jidoka_forge::Error> {
+        unreachable!()
+    }
+    fn set_labels(
+        &self,
+        _: &jidoka_forge::Repo,
+        _: u64,
+        _: &[String],
+    ) -> Result<(), jidoka_forge::Error> {
+        unreachable!()
+    }
+    fn close(&self, _: &jidoka_forge::Repo, _: u64) -> Result<(), jidoka_forge::Error> {
+        unreachable!()
+    }
+}
+
+#[tokio::test]
+async fn a_poll_that_panics_is_logged_and_the_next_one_still_runs() {
+    use jidoka_factory_cli::app::poll_once;
+    use jidoka_factory_cli::poll::Project;
+
+    let repo = jidoka_forge::Repo {
+        owner: "acme".into(),
+        name: "widgets".into(),
+    };
+    let project = Project::new("widgets", repo, Box::new(Panicking));
+    assert!(format!("{project:?}").contains("acme/widgets"));
+    let store = Arc::new(jidoka_store::Dynamic::new(Sqlite::memory().unwrap()));
+    let poller = Arc::new(Poller::new(store, vec![project]));
+    // A poll that panics is logged, not carried: the next one runs.
+    poll_once(&poller).await;
+    poll_once(&poller).await;
+}
+
+#[tokio::test]
+async fn a_poll_logs_what_it_registered_and_what_went_wrong() {
+    use jidoka_factory_cli::app::poll_once;
+
+    let dir = Dir::new("logged");
+    let stub = Stub::start(forgejo);
+    stub.model().add(issue("first", true));
+    let refusing = Stub::start(forgejo);
+    refusing.model().reject = true;
+    let list = json!([
+        config(&dir, "forgejo", refusing.url(), "acme/widgets", "denied"),
+        config(&dir, "forgejo", stub.url(), "acme/widgets", "widgets"),
+    ])
+    .to_string();
+    let store = Arc::new(jidoka_store::Dynamic::new(Sqlite::memory().unwrap()));
+    let poller = Arc::new(Poller::new(Arc::clone(&store), projects(&list).unwrap()));
+    poll_once(&poller).await;
+    assert_eq!(store.commands_after(0, 10).unwrap().len(), 1);
+}
+
+#[test]
+fn two_projects_cannot_share_an_id_or_a_repository() {
+    let dir = Dir::new("shared");
+    let same_id = json!([
+        config(&dir, "forgejo", "https://f.example", "a/b", "p"),
+        config(&dir, "forgejo", "https://f.example", "a/c", "p"),
+    ])
+    .to_string();
+    assert!(projects(&same_id).unwrap_err().to_string().contains("id"));
+    let same_repo = json!([
+        config(&dir, "forgejo", "https://f.example", "a/b", "p"),
+        config(&dir, "forgejo", "https://f.example/", "a/b", "q"),
+    ])
+    .to_string();
+    assert!(
+        projects(&same_repo)
+            .unwrap_err()
+            .to_string()
+            .contains("repository")
+    );
+}

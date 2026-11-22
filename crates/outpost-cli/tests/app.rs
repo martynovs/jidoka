@@ -1,0 +1,321 @@
+//! The Outpost's `run` as a process would run it, against a Factory served by the Factory's own `serve`.
+
+#![expect(
+    clippy::unwrap_used,
+    reason = "the helpers of a test: a failed step is a failed test"
+)]
+
+use std::net::UdpSocket;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use clap::Parser as _;
+use jidoka_factory_cli::app as factory;
+use jidoka_outpost_cli::app::{Cli, run_with};
+use jidoka_outpost_cli::sync::terminal_name;
+use jidoka_outpost_driver::Driver as _;
+use jidoka_testkit::FakeDriver;
+use jidoka_transport::load_or_create_key;
+
+struct Dir(PathBuf);
+
+impl Dir {
+    fn new(name: &str) -> Self {
+        let path = std::env::temp_dir().join(format!("jidoka-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+
+    fn join(&self, name: &str) -> String {
+        self.0.join(name).display().to_string()
+    }
+}
+
+impl Drop for Dir {
+    fn drop(&mut self) {
+        drop(std::fs::remove_dir_all(&self.0));
+    }
+}
+
+fn free_port() -> u16 {
+    UdpSocket::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+fn id_of(key_file: &str) -> String {
+    load_or_create_key(Path::new(key_file))
+        .unwrap()
+        .public()
+        .to_string()
+}
+
+async fn factory_cli(arguments: &[&str]) {
+    let mut all = vec!["jidoka-factory"];
+    all.extend_from_slice(arguments);
+    factory::run(factory::Cli::parse_from(all), std::future::pending())
+        .await
+        .unwrap();
+}
+
+/// A Factory serving on loopback to `outpost_id`; the sender ends it.
+struct Served {
+    stop: tokio::sync::oneshot::Sender<()>,
+    task: tokio::task::JoinHandle<()>,
+    port: u16,
+}
+
+fn serve(dir: &Dir, factory_key: &str, outpost_id: &str) -> Served {
+    let port = free_port();
+    let arguments = vec![
+        "jidoka-factory".to_owned(),
+        "serve".to_owned(),
+        "--db".to_owned(),
+        dir.join("factory.db"),
+        "--key-file".to_owned(),
+        factory_key.to_owned(),
+        "--bind".to_owned(),
+        format!("127.0.0.1:{port}"),
+        "--outpost".to_owned(),
+        outpost_id.to_owned(),
+    ];
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let task = tokio::spawn(async move {
+        factory::run(factory::Cli::parse_from(arguments), async {
+            drop(stopped.await);
+        })
+        .await
+        .unwrap();
+    });
+    Served { stop, task, port }
+}
+
+fn outpost_cli(dir: &Dir, factory_id: &str, port: u16, extra: &[&str]) -> Cli {
+    let mut arguments = vec![
+        "jidoka-outpost".to_owned(),
+        "run".to_owned(),
+        "--db".to_owned(),
+        dir.join("outpost.db"),
+        "--key-file".to_owned(),
+        dir.join("outpost.key"),
+        "--factory".to_owned(),
+        factory_id.to_owned(),
+        "--factory-direct".to_owned(),
+        format!("127.0.0.1:{port}"),
+        "--work-dir".to_owned(),
+        dir.join("work"),
+        "--interval-ms".to_owned(),
+        "1".to_owned(),
+    ];
+    arguments.extend(extra.iter().map(|argument| (*argument).to_owned()));
+    arguments.extend(["--".to_owned(), "agent".to_owned(), "--go".to_owned()]);
+    Cli::parse_from(arguments)
+}
+
+#[tokio::test]
+async fn an_outpost_makes_one_pass_against_a_served_factory() {
+    let dir = Dir::new("once");
+    let factory_key = dir.join("factory.key");
+    let factory_id = id_of(&factory_key);
+    let outpost_id = id_of(&dir.join("outpost.key"));
+    factory_cli(&[
+        "place",
+        "--db",
+        &dir.join("factory.db"),
+        "--issue",
+        "i1",
+        "--role",
+        "developer",
+        "--worker",
+        "w1",
+    ])
+    .await;
+    let served = serve(&dir, &factory_key, &outpost_id);
+
+    let driver = Arc::new(FakeDriver::default());
+    let given = Arc::clone(&driver);
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        run_with(
+            outpost_cli(&dir, &factory_id, served.port, &["--once"]),
+            std::future::pending(),
+            move |_owner| given,
+        ),
+    )
+    .await
+    .expect("the pass finishes")
+    .unwrap();
+    assert_eq!(driver.started(), 1);
+    let terminal: Vec<String> = driver
+        .list()
+        .unwrap()
+        .into_iter()
+        .map(|terminal| terminal.name)
+        .collect();
+    assert_eq!(
+        terminal,
+        [terminal_name(&jidoka_domain::command::WorkerId(
+            "w1".into()
+        ))]
+    );
+    assert_eq!(
+        driver.argv(&jidoka_outpost_driver::TerminalId("t1".into())),
+        Some(vec!["agent".to_owned(), "--go".to_owned()])
+    );
+
+    served.stop.send(()).unwrap();
+    served.task.await.unwrap();
+}
+
+#[tokio::test]
+async fn an_outpost_keeps_passing_until_it_is_stopped() {
+    let dir = Dir::new("loop");
+    let factory_key = dir.join("factory.key");
+    let factory_id = id_of(&factory_key);
+    let outpost_id = id_of(&dir.join("outpost.key"));
+    factory_cli(&[
+        "place",
+        "--db",
+        &dir.join("factory.db"),
+        "--issue",
+        "i1",
+        "--role",
+        "developer",
+        "--worker",
+        "w1",
+    ])
+    .await;
+    let served = serve(&dir, &factory_key, &outpost_id);
+
+    let driver = Arc::new(FakeDriver::default());
+    let watched = Arc::clone(&driver);
+    let given = Arc::clone(&driver);
+    let stop_when_started = async move {
+        while watched.started() == 0 {
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        run_with(
+            outpost_cli(&dir, &factory_id, served.port, &[]),
+            stop_when_started,
+            move |_owner| given,
+        ),
+    )
+    .await
+    .expect("the loop ends when it is stopped")
+    .unwrap();
+    assert_eq!(driver.started(), 1);
+
+    served.stop.send(()).unwrap();
+    served.task.await.unwrap();
+}
+
+#[tokio::test]
+async fn a_failed_pass_is_an_error_for_one_pass_and_survived_in_the_loop() {
+    let dir = Dir::new("failing");
+    let factory_key = dir.join("factory.key");
+    let factory_id = id_of(&factory_key);
+    // The Outpost is not registered: every call is refused.
+    let served = serve(&dir, &factory_key, &id_of(&dir.join("someone.key")));
+
+    let driver = Arc::new(FakeDriver::default());
+    let given = Arc::clone(&driver);
+    let once = tokio::time::timeout(
+        Duration::from_secs(30),
+        run_with(
+            outpost_cli(&dir, &factory_id, served.port, &["--once"]),
+            std::future::pending(),
+            move |_owner| given,
+        ),
+    )
+    .await
+    .expect("the pass finishes");
+    assert!(once.is_err());
+
+    let given = Arc::clone(&driver);
+    let survived = tokio::time::timeout(
+        Duration::from_millis(500),
+        run_with(
+            outpost_cli(&dir, &factory_id, served.port, &[]),
+            std::future::pending(),
+            move |_owner| given,
+        ),
+    )
+    .await;
+    assert!(
+        survived.is_err(),
+        "the loop goes on: only the timeout ends it"
+    );
+
+    served.stop.send(()).unwrap();
+    served.task.await.unwrap();
+}
+
+#[tokio::test]
+async fn an_outpost_serves_its_mcp_endpoint_and_a_bad_address_stops_it() {
+    let dir = Dir::new("mcp");
+    let factory_key = dir.join("factory.key");
+    let factory_id = id_of(&factory_key);
+    let outpost_id = id_of(&dir.join("outpost.key"));
+    factory_cli(&[
+        "place",
+        "--db",
+        &dir.join("factory.db"),
+        "--issue",
+        "i1",
+        "--role",
+        "developer",
+        "--worker",
+        "w1",
+    ])
+    .await;
+    let served = serve(&dir, &factory_key, &outpost_id);
+
+    let driver = Arc::new(FakeDriver::default());
+    let given = Arc::clone(&driver);
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        run_with(
+            outpost_cli(
+                &dir,
+                &factory_id,
+                served.port,
+                &["--once", "--mcp-bind", "127.0.0.1:0"],
+            ),
+            std::future::pending(),
+            move |_owner| given,
+        ),
+    )
+    .await
+    .expect("the pass finishes")
+    .unwrap();
+    assert_eq!(driver.started(), 1);
+    // The Agent was given a bearer: its file is beside its directory.
+    let name = terminal_name(&jidoka_domain::command::WorkerId("w1".into()));
+    assert!(
+        std::path::Path::new(&dir.join("work"))
+            .join(format!("{name}.bearer"))
+            .exists()
+    );
+
+    let bad = run_with(
+        outpost_cli(
+            &dir,
+            &factory_id,
+            served.port,
+            &["--once", "--mcp-bind", "not an address"],
+        ),
+        std::future::pending(),
+        |_owner| Arc::new(FakeDriver::default()),
+    )
+    .await;
+    assert!(bad.unwrap_err().to_string().contains("the MCP address"));
+
+    served.stop.send(()).unwrap();
+    served.task.await.unwrap();
+}
