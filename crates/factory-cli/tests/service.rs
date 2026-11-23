@@ -430,6 +430,29 @@ impl Store for Broken {
         Err(storage())
     }
 
+    fn hear(
+        &self,
+        _: &WorkerId,
+        _: i64,
+        _: Option<i64>,
+    ) -> Result<(), jidoka_factory_store::Error> {
+        Err(storage())
+    }
+    fn current_workers(
+        &self,
+    ) -> Result<Vec<jidoka_factory_store::Current>, jidoka_factory_store::Error> {
+        Err(storage())
+    }
+    fn touch_outpost(&self, _: &str, _: i64, _: i64) -> Result<(), jidoka_factory_store::Error> {
+        Err(storage())
+    }
+    fn outpost_contact(
+        &self,
+        _: &str,
+    ) -> Result<Option<jidoka_factory_store::Contact>, jidoka_factory_store::Error> {
+        Err(storage())
+    }
+
     fn set_kinds(&self, _: &str, _: &[String]) -> Result<(), jidoka_factory_store::Error> {
         Err(storage())
     }
@@ -625,6 +648,29 @@ impl Store for Huge {
         _: i64,
     ) -> Result<(), jidoka_factory_store::Error> {
         Ok(())
+    }
+
+    fn hear(
+        &self,
+        _: &WorkerId,
+        _: i64,
+        _: Option<i64>,
+    ) -> Result<(), jidoka_factory_store::Error> {
+        Ok(())
+    }
+    fn current_workers(
+        &self,
+    ) -> Result<Vec<jidoka_factory_store::Current>, jidoka_factory_store::Error> {
+        Ok(Vec::new())
+    }
+    fn touch_outpost(&self, _: &str, _: i64, _: i64) -> Result<(), jidoka_factory_store::Error> {
+        Ok(())
+    }
+    fn outpost_contact(
+        &self,
+        _: &str,
+    ) -> Result<Option<jidoka_factory_store::Contact>, jidoka_factory_store::Error> {
+        Ok(None)
     }
 
     fn set_kinds(&self, _: &str, _: &[String]) -> Result<(), jidoka_factory_store::Error> {

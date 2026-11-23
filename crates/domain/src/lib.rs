@@ -9,3 +9,4 @@ pub mod cursor;
 pub mod failure;
 pub mod message;
 pub mod pipeline;
+pub mod silence;

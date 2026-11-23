@@ -1,0 +1,8 @@
+[jobs.silence]
+kind = "quint"
+model = "silence.qnt"
+module = "silence"
+init = "init"
+step = "step"
+invariants = ["OnlyLiveWorkersAreOpen", "NoFailureForAWorkerHeardSinceTheSweep", "EverySilentWorkerHasAFailure", "OnlySilentWorkersGetAFailure", "NoNewFailureWhileWaiting", "NoNewFailureForAFaultyWorker", "NoNewFailureWhileTheLinkIsQuiet"]
+size = "small"

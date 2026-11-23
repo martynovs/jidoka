@@ -83,12 +83,15 @@ impl<S: Store + Failures + Messages> Driver<S> {
         if let Err(error) = faults::sweep_replaced(&*self.store) {
             return (skipped, Some(error));
         }
+
         for outpost in &self.outposts {
             if let Err(error) = self.drive(outpost, &mut skipped) {
                 return (skipped, Some(error));
             }
         }
-        (skipped, None)
+        // After the Events: what they said of the Workers is noted before the Workers are looked at.
+        let looked = crate::silence::sweep(&*self.store, &self.outposts, clock::now_ms());
+        (skipped, looked.err())
     }
 
     fn drive(
@@ -177,13 +180,11 @@ impl<S: Store + Failures + Messages> Driver<S> {
     fn note(&self, event: &Event) -> Result<(), jidoka_factory_store::Error> {
         match event.kind.as_str() {
             "worker_start_failed" => faults::start_failed(&*self.store, &event.body),
-            "agent_asked" => crate::asks::asked(&*self.store, &event.body).map(drop),
-            "agent_done" => {
-                let said: Value = serde_json::from_str(&event.body).unwrap_or(Value::Null);
-                said.get("worker")
-                    .and_then(Value::as_str)
-                    .map_or(Ok(()), |worker| faults::working(&*self.store, worker))
+            "agent_asked" => {
+                working(&*self.store, &event.body)?;
+                crate::asks::asked(&*self.store, &event.body).map(drop)
             }
+            "agent_done" | "worker_started" | "worker_status" => working(&*self.store, &event.body),
             _ => Ok(()),
         }
     }
@@ -418,4 +419,12 @@ impl From<LayerError> for Reaction {
             files @ LayerError::Files(_) => Self::Wait(files.to_string()),
         }
     }
+}
+
+/// An Event shows the Worker it names working: the Failure of its start, if open, is over.
+fn working<S: Failures>(store: &S, body: &str) -> Result<(), jidoka_factory_store::Error> {
+    let said: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+    said.get("worker")
+        .and_then(Value::as_str)
+        .map_or(Ok(()), |worker| faults::working(store, worker))
 }

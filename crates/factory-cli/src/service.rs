@@ -110,6 +110,7 @@ fn kind(body: &wire::EventBody) -> &'static str {
         wire::EventBody::GrantDropped(_) => "grant_dropped",
         wire::EventBody::AgentDone(_) => "agent_done",
         wire::EventBody::AgentAsked(_) => "agent_asked",
+        wire::EventBody::WorkerStatus(_) => "worker_status",
     }
 }
 
@@ -134,8 +135,13 @@ impl<S: Store + Messages + 'static> Api for Service<S> {
     ) -> Result<read_commands::Answer, read_commands::Error> {
         let after = cursor(request.after.as_ref(), "after")?;
         let limit = page(request.limit.as_ref())?;
+        // Every pass of an Outpost reads the Commands, so this is how the Factory knows the link is up.
+        let outpost = self.outpost.clone();
         let stored = self
-            .call(move |store| store.commands_after(after, limit))
+            .call(move |store| {
+                store.touch_outpost(&outpost, clock::now_ms(), crate::silence::LINK)?;
+                store.commands_after(after, limit)
+            })
             .await
             .map_err(|message| internal(&message))?;
         let commands = stored.iter().map(command).collect::<Result<Vec<_>, _>>()?;
@@ -278,7 +284,18 @@ impl<S: Store + Messages + 'static> Api for Service<S> {
             .collect::<Result<Vec<_>, _>>()?;
         let outpost = self.outpost.clone();
         let held = self
-            .call(move |store| store.accept_events(&outpost, &events))
+            .call(move |store| {
+                let held = store.accept_events(&outpost, &events)?;
+                // A Worker is heard when its Event arrives, not when the Driver gets to it: an Event that the Driver must wait at is not a
+                // reason for the Workers behind it to look silent.
+                let now = clock::now_ms();
+                for event in &events {
+                    if let Some(said) = crate::silence::said_by(&event.kind) {
+                        crate::silence::heard(store, &event.body, said, now)?;
+                    }
+                }
+                Ok(held)
+            })
             .await
             .map_err(|message| internal(&message))?;
         Ok(wire::Held {

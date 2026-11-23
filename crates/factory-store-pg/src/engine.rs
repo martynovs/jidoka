@@ -4,7 +4,8 @@ use std::sync::{Mutex, MutexGuard};
 use jidoka_domain::command::{CommandId, Factory, Record, Refusal, Status, WorkerId};
 use jidoka_domain::cursor::{Batch, Held};
 use jidoka_factory_store::{
-    Advance, Answer, CourseRow, Error, Event, Issue, Key, RoleSetting, Store, Stored,
+    Advance, Answer, Contact, CourseRow, Current, Error, Event, Issue, Key, RoleSetting, Store,
+    Stored,
 };
 use postgres::{Client, NoTls, Transaction};
 
@@ -56,6 +57,12 @@ CREATE TABLE IF NOT EXISTS registered_outposts (
 );
 CREATE TABLE IF NOT EXISTS sign_ins (
     id TEXT PRIMARY KEY, person BIGINT NOT NULL, method TEXT NOT NULL, created BIGINT NOT NULL, last_seen BIGINT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS worker_heard (
+    worker TEXT PRIMARY KEY, heard BIGINT NOT NULL, waiting_until BIGINT
+);
+CREATE TABLE IF NOT EXISTS outpost_contact (
+    outpost TEXT PRIMARY KEY, at BIGINT NOT NULL, since BIGINT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS pendings (
     id TEXT PRIMARY KEY, kind TEXT NOT NULL, payload TEXT NOT NULL, expires BIGINT NOT NULL
@@ -521,6 +528,70 @@ impl Store for Postgres {
             .query_opt("SELECT seq FROM driven WHERE outpost = $1", &[&outpost])
             .map_err(storage)?;
         row.map_or(Ok(0), |row| unsigned(row.get(0)))
+    }
+
+    fn hear(&self, worker: &WorkerId, at: i64, waiting_until: Option<i64>) -> Result<(), Error> {
+        self.lock()?
+            .execute(
+                "INSERT INTO worker_heard (worker, heard, waiting_until) VALUES ($1, $2, $3)
+                 ON CONFLICT (worker) DO UPDATE SET
+                    heard = GREATEST(worker_heard.heard, excluded.heard),
+                    waiting_until = GREATEST(worker_heard.waiting_until, excluded.waiting_until)",
+                &[&worker.0, &at, &waiting_until],
+            )
+            .map(drop)
+            .map_err(storage)
+    }
+
+    fn current_workers(&self) -> Result<Vec<Current>, Error> {
+        let rows = self
+            .lock()?
+            .query(
+                "SELECT ledgers.current, ledgers.issue, ledgers.role, worker_heard.heard, worker_heard.waiting_until
+                 FROM ledgers LEFT JOIN worker_heard ON worker_heard.worker = ledgers.current
+                 WHERE ledgers.current IS NOT NULL ORDER BY ledgers.issue, ledgers.role",
+                &[],
+            )
+            .map_err(storage)?;
+        Ok(rows
+            .iter()
+            .map(|row| Current {
+                worker: WorkerId(row.get(0)),
+                key: Key {
+                    issue: row.get(1),
+                    role: row.get(2),
+                },
+                heard: row.get(3),
+                waiting_until: row.get(4),
+            })
+            .collect())
+    }
+
+    fn touch_outpost(&self, outpost: &str, at: i64, gap: i64) -> Result<(), Error> {
+        self.lock()?
+            .execute(
+                "INSERT INTO outpost_contact (outpost, at, since) VALUES ($1, $2, $2)
+                 ON CONFLICT (outpost) DO UPDATE SET
+                    since = CASE WHEN excluded.at - outpost_contact.at > $3 THEN excluded.at ELSE outpost_contact.since END,
+                    at = GREATEST(outpost_contact.at, excluded.at)",
+                &[&outpost, &at, &gap],
+            )
+            .map(drop)
+            .map_err(storage)
+    }
+
+    fn outpost_contact(&self, outpost: &str) -> Result<Option<Contact>, Error> {
+        Ok(self
+            .lock()?
+            .query_opt(
+                "SELECT at, since FROM outpost_contact WHERE outpost = $1",
+                &[&outpost],
+            )
+            .map_err(storage)?
+            .map(|row| Contact {
+                at: row.get(0),
+                since: row.get(1),
+            }))
     }
 
     fn set_kinds(&self, outpost: &str, kinds: &[String]) -> Result<(), Error> {

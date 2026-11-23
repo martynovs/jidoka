@@ -1,0 +1,423 @@
+//! A Worker that no Event shows working: the Factory notes what Events say of it and looks at every current Worker, opening a Failure of
+//! silence for those that are silent. A Failure ends when the Worker is heard again or replaced.
+
+#![expect(
+    clippy::unwrap_used,
+    reason = "the helpers of a test: a failed step is a failed test"
+)]
+
+use std::sync::Arc;
+
+use jidoka_domain::failure::{Resolution, Standing, Thing};
+use jidoka_factory_cli::drive::Driver;
+use jidoka_factory_cli::faults::{self, SILENT};
+use jidoka_factory_cli::service::Service;
+use jidoka_factory_cli::silence::{LIMIT, LINK, Said, WAIT, heard, said_by, sweep};
+use jidoka_factory_store::{
+    Event, Failure, FailureId, Failures, Inbox, Key, MessageId, Messages, Store, WorkerId,
+};
+use jidoka_factory_store_sqlite::Sqlite;
+use jidoka_protocol::client::jidoka_link::{Api, read_commands, report_events};
+use jidoka_protocol::types as wire;
+
+fn store() -> Arc<Sqlite> {
+    let store = Arc::new(Sqlite::memory().unwrap());
+    for (role, worker) in [("developer", "w1"), ("coordinator", "c1")] {
+        store
+            .place(
+                &Key {
+                    issue: "p#1".to_owned(),
+                    role: role.to_owned(),
+                },
+                WorkerId(worker.to_owned()),
+                1,
+            )
+            .unwrap();
+    }
+    store
+}
+
+/// The Factory looks at `now`, the Outpost `o1` having called every so often since it last did: the link has been up.
+fn look(store: &Sqlite, now: i64) {
+    let mut at = store
+        .outpost_contact("o1")
+        .unwrap()
+        .map_or(now, |contact| contact.at);
+    while at < now {
+        at = (at + LINK / 2).min(now);
+        store.touch_outpost("o1", at, LINK).unwrap();
+    }
+    store.touch_outpost("o1", now, LINK).unwrap();
+    sweep(store, &["o1".to_owned()], now).unwrap();
+}
+
+/// The Factory looks at `now`, the Outpost `o1` having called only now, after a time out of reach.
+fn look_after_an_outage(store: &Sqlite, now: i64) {
+    store.touch_outpost("o1", now, LINK).unwrap();
+    sweep(store, &["o1".to_owned()], now).unwrap();
+}
+
+fn say(store: &Sqlite, worker: &str, said: Said, now: i64) {
+    heard(
+        store,
+        &serde_json::json!({"worker": worker}).to_string(),
+        said,
+        now,
+    )
+    .unwrap();
+}
+
+fn silent(store: &Sqlite, open: bool) -> Vec<Failure> {
+    store
+        .failures(Some(SILENT), open, FailureId(0), 100)
+        .unwrap()
+        .into_iter()
+        .map(|(_, failure)| failure)
+        .collect()
+}
+
+fn names(failures: &[Failure]) -> Vec<&str> {
+    failures
+        .iter()
+        .map(|failure| failure.subject.name.as_str())
+        .collect()
+}
+
+#[test]
+fn a_worker_unheard_for_longer_than_its_limit_has_a_failure_that_ends_when_it_is_heard() {
+    let store = store();
+    // The Factory first looks at 1000: the time of a Worker it has heard nothing of starts then.
+    look(&store, 1000);
+    look(&store, 1000 + LIMIT);
+    assert_eq!(silent(&store, true), []);
+    look(&store, 1000 + LIMIT + 1);
+    let open = silent(&store, true);
+    assert_eq!(names(&open), ["c1", "w1"]);
+    assert_eq!(open[0].subject.thing, Thing::Coordinator);
+    assert_eq!(open[1].subject.thing, Thing::Worker);
+
+    // Looking again at the same silence is the same Failure.
+    look(&store, 1000 + LIMIT + 60_000);
+    assert_eq!(silent(&store, true).len(), 2);
+    assert_eq!(
+        store
+            .failures(Some(SILENT), false, FailureId(0), 100)
+            .unwrap()
+            .len(),
+        2
+    );
+
+    // An Event of the Worker: its Failure is over at the next look, and it is silent again only a limit after it was heard.
+    let spoke = 1000 + LIMIT + 120_000;
+    say(&store, "w1", Said::Working, spoke);
+    look(&store, spoke + 1);
+    assert_eq!(names(&silent(&store, true)), ["c1"]);
+    assert!(
+        store
+            .failures(Some(SILENT), false, FailureId(0), 100)
+            .unwrap()
+            .iter()
+            .any(|(_, failure)| failure.subject.name == "w1"
+                && failure.standing == Standing::Resolved(Resolution::Cleared))
+    );
+    look(&store, spoke + LIMIT);
+    assert_eq!(names(&silent(&store, true)), ["c1"]);
+    look(&store, spoke + LIMIT + 1);
+    assert_eq!(names(&silent(&store, true)), ["c1", "w1"]);
+}
+
+#[test]
+fn a_worker_that_waits_has_a_failure_of_its_own_or_is_done_has_no_new_failure_and_none_ends_by_it()
+{
+    let store = store();
+    look(&store, 0);
+    // w1 asked at 10: it is not silent until the wait is over, whatever the limit says.
+    say(&store, "w1", Said::Asked, 10);
+    look(&store, 11 + LIMIT);
+    assert_eq!(names(&silent(&store, true)), ["c1"]);
+    look(&store, 10 + WAIT);
+    assert_eq!(names(&silent(&store, true)), ["c1"]);
+    look(&store, 10 + WAIT + 1);
+    assert_eq!(names(&silent(&store, true)), ["c1", "w1"]);
+    // Its Failure is not ended by waiting again, but by being heard.
+    say(&store, "w1", Said::Asked, 10 + WAIT + 2);
+    look(&store, 10 + WAIT + 3);
+    assert_eq!(names(&silent(&store, true)), ["c1"]);
+
+    // A Worker that said its Step is done is not silent, however long it is, and the time it was heard no longer matters.
+    let store = self::store();
+    look(&store, 0);
+    say(&store, "w1", Said::Done, 5);
+    look(&store, 10 * LIMIT);
+    assert_eq!(names(&silent(&store, true)), ["c1"]);
+
+    // A Worker whose Agent could not be started has said so: its silence is not a second Failure.
+    let store = self::store();
+    faults::start_failed(&*store, r#"{"worker": "w1", "reason": "no such program"}"#).unwrap();
+    look(&store, 0);
+    look(&store, LIMIT + 1);
+    assert_eq!(names(&silent(&store, true)), ["c1"]);
+}
+
+#[test]
+fn a_quiet_link_opens_no_failure_and_ends_none_and_time_out_of_reach_is_not_held_against_a_worker()
+{
+    // The link has never been up, or there is no Outpost to be up: no Worker is silent.
+    let store = store();
+    sweep(&*store, &["o1".to_owned()], 0).unwrap();
+    sweep(&*store, &["o1".to_owned()], 5 * LIMIT).unwrap();
+    sweep(&*store, &[], 5 * LIMIT).unwrap();
+    assert_eq!(silent(&store, true), []);
+
+    // The Failures that are open stay open when the link goes quiet: the Worker was not heard, and only hearing it ends one.
+    let store = self::store();
+    look(&store, 0);
+    look(&store, LIMIT + 1);
+    assert_eq!(silent(&store, true).len(), 2);
+    sweep(&*store, &["o1".to_owned()], LIMIT + 1 + LINK + 1).unwrap();
+    assert_eq!(silent(&store, true).len(), 2);
+
+    // After a time out of reach, every Worker is timed from when the link came back, since what it said meanwhile is on its way.
+    let store = self::store();
+    look(&store, 0);
+    let back = 3 * LIMIT;
+    look_after_an_outage(&store, back);
+    look(&store, back + LIMIT);
+    assert_eq!(silent(&store, true), []);
+    look(&store, back + LIMIT + 1);
+    assert_eq!(silent(&store, true).len(), 2);
+}
+
+#[test]
+fn a_replaced_worker_has_no_failure_and_its_replacement_a_clock_of_its_own() {
+    let store = store();
+    look(&store, 0);
+    look(&store, LIMIT + 1);
+    assert_eq!(names(&silent(&store, true)), ["c1", "w1"]);
+    store
+        .supersede(
+            &Key {
+                issue: "p#1".to_owned(),
+                role: "developer".to_owned(),
+            },
+            WorkerId("w1-again".to_owned()),
+            2,
+        )
+        .unwrap();
+    // The Driver does this before it looks: the Failure of a Worker that was replaced is over.
+    faults::sweep_replaced(&*store).unwrap();
+    look(&store, LIMIT + 2);
+    assert_eq!(names(&silent(&store, true)), ["c1"]);
+    assert!(
+        store
+            .failures(Some(SILENT), false, FailureId(0), 100)
+            .unwrap()
+            .iter()
+            .any(|(_, failure)| failure.subject.name == "w1"
+                && failure.standing == Standing::Resolved(Resolution::Replaced))
+    );
+    look(&store, LIMIT + 3 + LIMIT);
+    assert_eq!(names(&silent(&store, true)), ["c1", "w1-again"]);
+}
+
+#[test]
+fn the_people_and_the_coordinator_are_told_of_a_silent_worker_and_the_coordinators_failure_only_the_people()
+ {
+    let store = store();
+    look(&store, 0);
+    look(&store, LIMIT + 1);
+    let told = |inbox: &Inbox| -> Vec<String> {
+        store
+            .inbox(Some("p"), inbox, false, MessageId(0), 100)
+            .unwrap()
+            .into_iter()
+            .map(|(_, message)| message.body)
+            .collect()
+    };
+    assert!(told(&Inbox::Human).iter().any(|body| body.contains("w1")));
+    assert!(told(&Inbox::Human).iter().any(|body| body.contains("c1")));
+    assert!(
+        told(&Inbox::Coordinator)
+            .iter()
+            .any(|body| body.contains("w1"))
+    );
+    assert!(
+        !told(&Inbox::Coordinator)
+            .iter()
+            .any(|body| body.contains("c1"))
+    );
+}
+
+#[test]
+fn which_events_show_a_worker_working_and_which_name_no_current_worker() {
+    assert_eq!(said_by("worker_started"), Some(Said::Working));
+    assert_eq!(said_by("worker_status"), Some(Said::Working));
+    assert_eq!(said_by("agent_asked"), Some(Said::Asked));
+    assert_eq!(said_by("agent_done"), Some(Said::Done));
+    assert_eq!(said_by("worker_exited"), None);
+    let store = store();
+    for body in [
+        r#"{"worker": "ghost"}"#,
+        "not json",
+        "[]",
+        r#"{"state": "working"}"#,
+    ] {
+        heard(&*store, body, Said::Working, 5).unwrap();
+    }
+    assert!(
+        store
+            .current_workers()
+            .unwrap()
+            .iter()
+            .all(|one| one.heard.is_none())
+    );
+}
+
+fn status(seq: i64, worker: &str) -> wire::Event {
+    wire::Event {
+        seq: wire::Cursor(seq),
+        at: "2026-11-22T00:00:00Z".to_owned(),
+        body: wire::EventBody::WorkerStatus(wire::WorkerStatus {
+            kind: "worker_status".to_owned(),
+            worker: wire::WorkerId(worker.to_owned()),
+            state: "working".to_owned(),
+            message: String::new(),
+        }),
+    }
+}
+
+#[tokio::test]
+async fn a_worker_is_heard_when_its_event_arrives_and_the_driver_ends_the_failure_it_had() {
+    let store = store();
+    let service = Service::new(Arc::clone(&store), "o1".to_owned());
+    let driver = Driver::new(Arc::clone(&store), vec!["o1".to_owned()]);
+    // Every Worker was last heard at the beginning of time, and the Outpost has just called: they are silent.
+    store.hear(&WorkerId("w1".to_owned()), 1, None).unwrap();
+    store.hear(&WorkerId("c1".to_owned()), 1, None).unwrap();
+    // The Outpost has been calling for a long while.
+    let now = jidoka_factory_cli::clock::now_ms();
+    store
+        .touch_outpost("o1", now - 2 * LIMIT, i64::MAX)
+        .unwrap();
+    store.touch_outpost("o1", now - 1, i64::MAX).unwrap();
+    service
+        .read_commands(read_commands::Request {
+            after: Some("0".to_owned()),
+            limit: None,
+        })
+        .await
+        .unwrap();
+    assert!(store.outpost_contact("o1").unwrap().is_some());
+    let (_, failure) = driver.pass();
+    assert!(failure.is_none(), "{failure:?}");
+    assert_eq!(names(&silent(&store, true)), ["c1", "w1"]);
+
+    // The Event is noted when the Outpost reports it, before the Driver looks at it; one that names no Worker changes nothing.
+    service
+        .report_events(report_events::Request {
+            body: wire::EventBatch {
+                events: vec![status(1, "w1"), status(2, "ghost")],
+            },
+        })
+        .await
+        .unwrap();
+    let (_, failure) = driver.pass();
+    assert!(failure.is_none(), "{failure:?}");
+    assert_eq!(names(&silent(&store, true)), ["c1"]);
+    let current = store.current_workers().unwrap();
+    assert!(
+        current
+            .iter()
+            .find(|one| one.worker.0 == "w1")
+            .unwrap()
+            .heard
+            .is_some_and(|at| at > 1)
+    );
+    assert_eq!(
+        current
+            .iter()
+            .find(|one| one.worker.0 == "c1")
+            .unwrap()
+            .heard,
+        Some(1)
+    );
+}
+
+/// A store in a file, which another connection can break as a failing disk would.
+fn broken_store() -> (Arc<Sqlite>, rusqlite::Connection) {
+    static COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let path = std::env::temp_dir().join(format!(
+        "jidoka-silence-{}-{}-{}.db",
+        std::process::id(),
+        jidoka_factory_cli::clock::now_ms(),
+        COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let store = Arc::new(Sqlite::open(&path).unwrap());
+    store
+        .place(
+            &Key {
+                issue: "p#1".to_owned(),
+                role: "developer".to_owned(),
+            },
+            WorkerId("w1".to_owned()),
+            1,
+        )
+        .unwrap();
+    (store, rusqlite::Connection::open(&path).unwrap())
+}
+
+fn event(seq: u64, kind: &str, body: &str) -> Event {
+    Event {
+        seq,
+        at: 1,
+        kind: kind.to_owned(),
+        body: body.to_owned(),
+    }
+}
+
+#[test]
+fn a_store_that_fails_stops_the_pass_at_the_event_that_needed_it() {
+    // A question that cannot be put to the Coordinator stops the pass, and the Event is looked at again.
+    let (store, other) = broken_store();
+    let driver = Driver::new(Arc::clone(&store), vec!["o1".to_owned()]);
+    other.execute_batch("DROP TABLE messages").unwrap();
+    store
+        .accept_events(
+            "o1",
+            &[event(
+                1,
+                "agent_asked",
+                r#"{"worker": "w1", "question": "Which?"}"#,
+            )],
+        )
+        .unwrap();
+    assert!(driver.pass().1.is_some());
+    assert_eq!(store.driven("o1").unwrap(), 0);
+
+    // Reading the Course of a Worker that is done fails: the pass stops there too.
+    let (store, other) = broken_store();
+    let driver = Driver::new(Arc::clone(&store), vec!["o1".to_owned()]);
+    other.execute_batch("DROP TABLE courses").unwrap();
+    store
+        .accept_events(
+            "o1",
+            &[event(
+                1,
+                "agent_done",
+                r#"{"worker": "w1", "outcome": "x"}"#,
+            )],
+        )
+        .unwrap();
+    assert!(driver.pass().1.is_some());
+    assert_eq!(store.driven("o1").unwrap(), 0);
+
+    // A store that cannot say who is current fails the look, after the Events were driven.
+    let (store, other) = broken_store();
+    let driver = Driver::new(Arc::clone(&store), vec!["o1".to_owned()]);
+    other.execute_batch("DROP TABLE worker_heard").unwrap();
+    store
+        .accept_events("o1", &[event(1, "worker_exited", r#"{"worker": "w1"}"#)])
+        .unwrap();
+    assert!(driver.pass().1.is_some());
+    assert_eq!(store.driven("o1").unwrap(), 1, "the Event was driven");
+}

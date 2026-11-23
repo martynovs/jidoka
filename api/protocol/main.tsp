@@ -163,6 +163,16 @@ model AgentAsked {
   question: string;
 }
 
+/** The Agent of a Worker said in its terminal what it is doing: working, waiting or done. Only a change is reported. */
+model WorkerStatus {
+  kind: "worker_status";
+  worker: WorkerId;
+  state: string;
+
+  /** What it said about it, cut to a bounded length: a change of it shows the Agent works. */
+  message: string;
+}
+
 /** What happened. */
 union EventBody {
   worker_started: WorkerStarted,
@@ -172,6 +182,7 @@ union EventBody {
   grant_dropped: GrantDropped,
   agent_done: AgentDone,
   agent_asked: AgentAsked,
+  worker_status: WorkerStatus,
 }
 
 /** A recorded change the Outpost observed, with the time it happened on the Host. */

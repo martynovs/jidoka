@@ -276,6 +276,29 @@ impl Store for Unwell {
         Err(sick())
     }
 
+    fn hear(
+        &self,
+        _: &WorkerId,
+        _: i64,
+        _: Option<i64>,
+    ) -> Result<(), jidoka_factory_store::Error> {
+        Err(sick())
+    }
+    fn current_workers(
+        &self,
+    ) -> Result<Vec<jidoka_factory_store::Current>, jidoka_factory_store::Error> {
+        Err(sick())
+    }
+    fn touch_outpost(&self, _: &str, _: i64, _: i64) -> Result<(), jidoka_factory_store::Error> {
+        Err(sick())
+    }
+    fn outpost_contact(
+        &self,
+        _: &str,
+    ) -> Result<Option<jidoka_factory_store::Contact>, jidoka_factory_store::Error> {
+        Err(sick())
+    }
+
     fn set_kinds(&self, _: &str, _: &[String]) -> Result<(), jidoka_factory_store::Error> {
         Err(sick())
     }

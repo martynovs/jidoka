@@ -1201,6 +1201,65 @@ async fn a_done_through_the_outpost_moves_the_course_and_starts_the_next_steps_a
     );
 }
 
+#[tokio::test]
+async fn what_an_agent_says_it_is_doing_is_an_event_of_its_worker_each_time_with_a_bounded_message()
+{
+    let world = world(true).await;
+    let outpost = world.outpost();
+    world.factory.place(&key(), worker("w1"), 1).unwrap();
+    pass(&outpost).await.unwrap();
+    let terminal = world.driver.list().unwrap().remove(0).id;
+    let long = "日".repeat(200);
+    for (state, message) in [
+        ("working", "reading"),
+        ("working", "editing"),
+        ("waiting", ""),
+        ("working", long.as_str()),
+    ] {
+        world.driver.report(&terminal, state, message);
+        pass(&outpost).await.unwrap();
+    }
+    let statuses: Vec<serde_json::Value> = world
+        .outpost_store
+        .events_after(0, 100)
+        .unwrap()
+        .into_iter()
+        .filter(|event| event.kind == "worker_status")
+        .map(|event| serde_json::from_str(&event.body).unwrap())
+        .collect();
+    let said: Vec<_> = statuses
+        .iter()
+        .map(|status| {
+            (
+                status["state"].as_str().unwrap(),
+                status["message"].as_str().unwrap().len(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        said,
+        [
+            ("working", 7),
+            ("working", 7),
+            ("waiting", 0),
+            ("working", 255)
+        ]
+    );
+    assert!(statuses.iter().all(|status| status["worker"] == "w1"));
+    // The Factory hears of them as the events of that Worker.
+    assert_eq!(
+        world
+            .factory
+            .outpost_events(&world.outpost_endpoint.id().to_string(), 0, 100)
+            .unwrap()
+            .iter()
+            .filter(|event| event.kind == "worker_status")
+            .count(),
+        4
+    );
+    drop(std::fs::remove_dir_all(&world.work));
+}
+
 /// One call of the Outpost's MCP endpoint, as an Agent makes it: the JSON-RPC answer.
 async fn tool(
     url: &str,

@@ -80,6 +80,19 @@ pub struct Report {
     pub held: u64,
 }
 
+/// The longest state or message of a status that an Event carries, in bytes: a program says what it likes, and an Event travels in a message
+/// of bounded size.
+const MAX_STATUS: usize = 256;
+
+/// `text` cut to at most `longest` bytes, at a character.
+fn cut(text: &str, longest: usize) -> &str {
+    let mut end = longest.min(text.len());
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text.get(..end).unwrap_or_default()
+}
+
 /// What lives only as long as the process: claims already refused are not asked for again, and the driver's changes are read once.
 #[derive(Default)]
 struct Local {
@@ -518,9 +531,34 @@ impl<A: Api, S: OutpostStore + 'static, D: Driver + 'static> Outpost<A, S, D> {
                 self.store(move |store| store.record_exit(&terminal, &worker, &body, at))
                     .await?;
             }
+            if let (Change::Status { state, message }, Some(worker)) =
+                (&observation.change, workers.get(&observation.terminal))
+            {
+                self.report_status(worker, state, message).await?;
+            }
             self.local().observed = observation.seq;
         }
         Ok(())
+    }
+
+    /// An Agent said what it is doing in its terminal: an Event, since that it says anything shows that it works. The driver reports only what
+    /// differs from what the program said before.
+    async fn report_status(
+        &self,
+        worker: &WorkerId,
+        state: &str,
+        message: &str,
+    ) -> Result<(), Error> {
+        let body = serde_json::json!({
+            "worker": worker.0,
+            "state": cut(state, MAX_STATUS),
+            "message": cut(message, MAX_STATUS),
+        })
+        .to_string();
+        let at = clock::now_ms();
+        self.store(move |store| store.record_event("worker_status", &body, at))
+            .await
+            .map(drop)
     }
 
     /// The Factory holds this Outpost's Events up to the place it says, and every one of them was recorded in this store. If the store does

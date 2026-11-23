@@ -87,6 +87,28 @@ pub struct Advance {
     pub close: bool,
 }
 
+/// A Worker that is the current one for its Role on an issue, and when the Factory last heard it work.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Current {
+    /// The Worker.
+    pub worker: WorkerId,
+    /// The issue and Role it is current for.
+    pub key: Key,
+    /// When an Event last showed it working, as the Factory noted it; none until it has been.
+    pub heard: Option<i64>,
+    /// Until when a Decision request it asked makes it not silent; none if it asked none.
+    pub waiting_until: Option<i64>,
+}
+
+/// When an Outpost called the Factory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Contact {
+    /// The last call.
+    pub at: i64,
+    /// The first call of the run it is in: the one after the last silence longer than the gap the calls were made with.
+    pub since: i64,
+}
+
 /// What a layer of the configuration says of a Role: the text of its Brief section and the kind of its Agent, each absent unless set.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RoleSetting {
@@ -270,6 +292,31 @@ pub trait Store: Send + Sync {
     /// # Errors
     /// [`Error::Storage`] when the database fails.
     fn kinds(&self, outpost: &str) -> Result<Vec<String>, Error>;
+
+    /// An Event showed the Worker working at `at`, and, when it asked for a decision, that it is waiting for the answer until `waiting_until`.
+    /// What is noted is never moved back: the later of what was and what is.
+    ///
+    /// # Errors
+    /// [`Error::Storage`] when the database fails.
+    fn hear(&self, worker: &WorkerId, at: i64, waiting_until: Option<i64>) -> Result<(), Error>;
+
+    /// Every Worker that is the current one for a Role on an issue, in the order of issue and Role.
+    ///
+    /// # Errors
+    /// [`Error::Storage`] when the database fails.
+    fn current_workers(&self) -> Result<Vec<Current>, Error>;
+
+    /// An Outpost called the Factory at `at`. A call more than `gap` after the one before it begins a new run of calls.
+    ///
+    /// # Errors
+    /// [`Error::Storage`] when the database fails.
+    fn touch_outpost(&self, outpost: &str, at: i64, gap: i64) -> Result<(), Error>;
+
+    /// When an Outpost last called the Factory, and when its run of calls began; none if it never has.
+    ///
+    /// # Errors
+    /// [`Error::Storage`] when the database fails.
+    fn outpost_contact(&self, outpost: &str) -> Result<Option<Contact>, Error>;
 
     /// Look at the Events of an Outpost up to `upto`, and apply what they changed (`None` when they changed nothing), all in one
     /// transaction: the Course is written, the next Step's Worker is made current (placed, or superseding the Role's Worker before it) and
@@ -584,6 +631,22 @@ impl Store for Dynamic {
 
     fn kinds(&self, outpost: &str) -> Result<Vec<String>, Error> {
         self.0.kinds(outpost)
+    }
+
+    fn hear(&self, worker: &WorkerId, at: i64, waiting_until: Option<i64>) -> Result<(), Error> {
+        self.0.hear(worker, at, waiting_until)
+    }
+
+    fn current_workers(&self) -> Result<Vec<Current>, Error> {
+        self.0.current_workers()
+    }
+
+    fn touch_outpost(&self, outpost: &str, at: i64, gap: i64) -> Result<(), Error> {
+        self.0.touch_outpost(outpost, at, gap)
+    }
+
+    fn outpost_contact(&self, outpost: &str) -> Result<Option<Contact>, Error> {
+        self.0.outpost_contact(outpost)
     }
 
     fn advance(

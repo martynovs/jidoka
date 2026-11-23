@@ -379,6 +379,29 @@ impl Store for Panicking {
         panic!("advance")
     }
 
+    fn hear(
+        &self,
+        _: &WorkerId,
+        _: i64,
+        _: Option<i64>,
+    ) -> Result<(), jidoka_factory_store::Error> {
+        panic!("hear")
+    }
+    fn current_workers(
+        &self,
+    ) -> Result<Vec<jidoka_factory_store::Current>, jidoka_factory_store::Error> {
+        panic!("current_workers")
+    }
+    fn touch_outpost(&self, _: &str, _: i64, _: i64) -> Result<(), jidoka_factory_store::Error> {
+        panic!("hear")
+    }
+    fn outpost_contact(
+        &self,
+        _: &str,
+    ) -> Result<Option<jidoka_factory_store::Contact>, jidoka_factory_store::Error> {
+        panic!("outpost_contact")
+    }
+
     fn set_kinds(&self, _: &str, _: &[String]) -> Result<(), jidoka_factory_store::Error> {
         panic!("set_kinds")
     }

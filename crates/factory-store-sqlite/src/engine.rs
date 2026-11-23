@@ -5,7 +5,8 @@ use std::sync::{Mutex, MutexGuard};
 use jidoka_domain::command::{CommandId, Factory, Record, Refusal, Status, WorkerId};
 use jidoka_domain::cursor::{Batch, Held};
 use jidoka_factory_store::{
-    Advance, Answer, CourseRow, Error, Event, Issue, Key, RoleSetting, Store, Stored,
+    Advance, Answer, Contact, CourseRow, Current, Error, Event, Issue, Key, RoleSetting, Store,
+    Stored,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
@@ -57,6 +58,12 @@ CREATE TABLE IF NOT EXISTS registered_outposts (
 );
 CREATE TABLE IF NOT EXISTS sign_ins (
     id TEXT PRIMARY KEY, person INTEGER NOT NULL, method TEXT NOT NULL, created INTEGER NOT NULL, last_seen INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS worker_heard (
+    worker TEXT PRIMARY KEY, heard INTEGER NOT NULL, waiting_until INTEGER
+);
+CREATE TABLE IF NOT EXISTS outpost_contact (
+    outpost TEXT PRIMARY KEY, at INTEGER NOT NULL, since INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS pendings (
     id TEXT PRIMARY KEY, kind TEXT NOT NULL, payload TEXT NOT NULL, expires INTEGER NOT NULL
@@ -550,6 +557,77 @@ impl Store for Sqlite {
             .optional()
             .map_err(storage)?;
         seq.map_or(Ok(0), unsigned)
+    }
+
+    fn hear(&self, worker: &WorkerId, at: i64, waiting_until: Option<i64>) -> Result<(), Error> {
+        self.lock()?
+            .execute(
+                "INSERT INTO worker_heard (worker, heard, waiting_until) VALUES (?1, ?2, ?3)
+                 ON CONFLICT (worker) DO UPDATE SET
+                    heard = MAX(heard, excluded.heard),
+                    waiting_until = CASE
+                        WHEN excluded.waiting_until IS NULL THEN waiting_until
+                        WHEN waiting_until IS NULL THEN excluded.waiting_until
+                        ELSE MAX(waiting_until, excluded.waiting_until) END",
+                params![worker.0, at, waiting_until],
+            )
+            .map(drop)
+            .map_err(storage)
+    }
+
+    fn current_workers(&self) -> Result<Vec<Current>, Error> {
+        let connection = self.lock()?;
+        let mut statement = connection
+            .prepare(
+                "SELECT ledgers.current, ledgers.issue, ledgers.role, worker_heard.heard, worker_heard.waiting_until
+                 FROM ledgers LEFT JOIN worker_heard ON worker_heard.worker = ledgers.current
+                 WHERE ledgers.current IS NOT NULL ORDER BY ledgers.issue, ledgers.role",
+            )
+            .map_err(storage)?;
+        statement
+            .query_map([], |row| {
+                Ok(Current {
+                    worker: WorkerId(row.get(0)?),
+                    key: Key {
+                        issue: row.get(1)?,
+                        role: row.get(2)?,
+                    },
+                    heard: row.get(3)?,
+                    waiting_until: row.get(4)?,
+                })
+            })
+            .map_err(storage)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(storage)
+    }
+
+    fn touch_outpost(&self, outpost: &str, at: i64, gap: i64) -> Result<(), Error> {
+        self.lock()?
+            .execute(
+                "INSERT INTO outpost_contact (outpost, at, since) VALUES (?1, ?2, ?2)
+                 ON CONFLICT (outpost) DO UPDATE SET
+                    since = CASE WHEN excluded.at - at > ?3 THEN excluded.at ELSE since END,
+                    at = MAX(at, excluded.at)",
+                params![outpost, at, gap],
+            )
+            .map(drop)
+            .map_err(storage)
+    }
+
+    fn outpost_contact(&self, outpost: &str) -> Result<Option<Contact>, Error> {
+        self.lock()?
+            .query_row(
+                "SELECT at, since FROM outpost_contact WHERE outpost = ?1",
+                params![outpost],
+                |row| {
+                    Ok(Contact {
+                        at: row.get(0)?,
+                        since: row.get(1)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(storage)
     }
 
     fn set_kinds(&self, outpost: &str, kinds: &[String]) -> Result<(), Error> {

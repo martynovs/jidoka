@@ -11,6 +11,8 @@ use crate::layers::project_of;
 
 /// The kind of a Failure of a Worker whose Agent could not be started.
 pub const START_FAILED: &str = "start_failed";
+/// The kind of a Failure of a Worker that no Event has shown working for longer than its limit.
+pub const SILENT: &str = "silent";
 /// The kind of a Failure of a Forge that cannot be reached.
 pub const UNREACHABLE: &str = "unreachable";
 /// The kind of a Failure of a Forge that answered, and refused or said what the Factory cannot read.
@@ -20,7 +22,10 @@ pub const REFUSED: &str = "refused";
 const COORDINATOR: &str = "coordinator";
 
 /// The open Failures of a kind, with their numbers.
-fn open_of<S: Failures>(store: &S, kind: &str) -> Result<Vec<(FailureId, Failure)>, Error> {
+pub(crate) fn open_of<S: Failures>(
+    store: &S,
+    kind: &str,
+) -> Result<Vec<(FailureId, Failure)>, Error> {
     let mut found = Vec::new();
     let mut after = FailureId(0);
     loop {
@@ -76,7 +81,8 @@ pub fn start_failed<S: Store + Failures>(store: &S, body: &str) -> Result<(), Er
     Ok(())
 }
 
-/// A Worker said something, so its Agent runs: the Failure of its start, if open, is over.
+/// A Worker said something, so its Agent runs: the Failure of its start, if open, is over. The Failure of its silence ends with the next look
+/// at the Workers, which knows when it was heard.
 ///
 /// # Errors
 /// [`Error`] when the store fails.
@@ -94,10 +100,12 @@ pub fn working<S: Failures>(store: &S, worker: &str) -> Result<(), Error> {
 /// # Errors
 /// [`Error`] when the store fails.
 pub fn sweep_replaced<S: Store + Failures>(store: &S) -> Result<(), Error> {
-    for (id, failure) in open_of(store, START_FAILED)? {
-        let standing = store.worker_standing(&WorkerId(failure.subject.name.clone()))?;
-        if standing.is_some_and(|(_, current)| !current) {
-            store.resolve_failure(id, Resolution::Replaced, clock::now_ms())?;
+    for kind in [START_FAILED, SILENT] {
+        for (id, failure) in open_of(store, kind)? {
+            let standing = store.worker_standing(&WorkerId(failure.subject.name.clone()))?;
+            if standing.is_some_and(|(_, current)| !current) {
+                store.resolve_failure(id, Resolution::Replaced, clock::now_ms())?;
+            }
         }
     }
     Ok(())

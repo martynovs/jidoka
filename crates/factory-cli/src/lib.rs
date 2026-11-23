@@ -15,4 +15,5 @@ pub mod pipelines;
 pub mod poll;
 pub mod roles;
 pub mod service;
+pub mod silence;
 pub mod ui;

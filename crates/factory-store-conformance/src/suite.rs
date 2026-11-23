@@ -65,6 +65,8 @@ pub fn conformance<S: Store + Messages + Failures + People + SignIns + Pendings>
     hosts_of_one_name_on_two_outposts_are_two_failures(&make());
     a_project_reads_the_failures_it_was_told_of(&make());
     the_directory_is_kept_whole(&make());
+    what_was_heard_of_the_current_workers_only_moves_forward(&make());
+    an_outposts_last_call_only_moves_forward(&make());
     a_passkey_is_registered_with_its_record_and_the_record_goes_with_it(&make());
     what_a_first_request_kept_is_taken_once_before_it_ends(&make());
     sign_ins_are_made_used_ended_and_end_with_the_passkeys(&make());
@@ -1132,6 +1134,105 @@ fn the_directory_is_kept_whole(store: &(impl Store + People)) {
     assert_eq!(
         store.directory(&admins).unwrap().snapshot(),
         read.snapshot()
+    );
+}
+
+fn what_was_heard_of_the_current_workers_only_moves_forward(store: &impl Store) {
+    let key = |issue: &str, role: &str| Key {
+        issue: issue.to_owned(),
+        role: role.to_owned(),
+    };
+    assert_eq!(store.current_workers().unwrap(), []);
+    store
+        .place(&key("p#1", "developer"), worker("w1"), 1)
+        .unwrap();
+    store
+        .place(&key("p#1", "planner"), worker("w2"), 2)
+        .unwrap();
+    store
+        .place(&key("p#2", "developer"), worker("w3"), 3)
+        .unwrap();
+
+    // Nothing is known of a Worker until it is heard, and the Workers are in the order of issue and Role.
+    let current = store.current_workers().unwrap();
+    let named: Vec<_> = current
+        .iter()
+        .map(|current| current.worker.0.as_str())
+        .collect();
+    assert_eq!(named, ["w1", "w2", "w3"]);
+    assert!(
+        current
+            .iter()
+            .all(|current| current.heard.is_none() && current.waiting_until.is_none())
+    );
+
+    // What is noted is the later of what was and what is: an old Event read late does not take a Worker back.
+    store.hear(&worker("w1"), 100, None).unwrap();
+    store.hear(&worker("w1"), 50, None).unwrap();
+    store.hear(&worker("w1"), 120, Some(500)).unwrap();
+    store.hear(&worker("w1"), 130, None).unwrap();
+    store.hear(&worker("w1"), 140, Some(300)).unwrap();
+    let w1 = store
+        .current_workers()
+        .unwrap()
+        .into_iter()
+        .find(|current| current.worker == worker("w1"))
+        .unwrap();
+    assert_eq!((w1.heard, w1.waiting_until), (Some(140), Some(500)));
+    assert_eq!(w1.key, key("p#1", "developer"));
+
+    // A Worker that another replaced, or that was closed, is not current; one the Factory never placed is not made one by being heard.
+    store.hear(&worker("nobody"), 9, None).unwrap();
+    store
+        .supersede(&key("p#1", "developer"), worker("w1-again"), 200)
+        .unwrap();
+    let after: Vec<_> = store
+        .current_workers()
+        .unwrap()
+        .into_iter()
+        .map(|current| current.worker.0)
+        .collect();
+    assert_eq!(after, ["w1-again", "w2", "w3"]);
+}
+
+fn an_outposts_last_call_only_moves_forward(store: &impl Store) {
+    use jidoka_factory_store::Contact;
+
+    assert_eq!(store.outpost_contact("o1").unwrap(), None);
+    store.touch_outpost("o1", 100, 50).unwrap();
+    store.touch_outpost("o1", 90, 50).unwrap();
+    store.touch_outpost("o2", 500, 50).unwrap();
+    assert_eq!(
+        store.outpost_contact("o1").unwrap(),
+        Some(Contact {
+            at: 100,
+            since: 100
+        })
+    );
+    // Calls within the gap of each other are one run; one after a longer silence begins another.
+    store.touch_outpost("o1", 140, 50).unwrap();
+    store.touch_outpost("o1", 190, 50).unwrap();
+    assert_eq!(
+        store.outpost_contact("o1").unwrap(),
+        Some(Contact {
+            at: 190,
+            since: 100
+        })
+    );
+    store.touch_outpost("o1", 300, 50).unwrap();
+    assert_eq!(
+        store.outpost_contact("o1").unwrap(),
+        Some(Contact {
+            at: 300,
+            since: 300
+        })
+    );
+    assert_eq!(
+        store.outpost_contact("o2").unwrap(),
+        Some(Contact {
+            at: 500,
+            since: 500
+        })
     );
 }
 

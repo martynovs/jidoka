@@ -1,0 +1,167 @@
+//! A Worker that no Event shows working ([events](../../../docs/events.md#an-agent-that-stops-working)): what an Event says of a Worker is
+//! noted as it is looked at, and each pass of the Driver looks at every current Worker with the rules of `jidoka_domain::silence`, opening a
+//! Failure of silence for those that are silent and ending it for those that are not. How many times to ask the Agent for a report, and when
+//! to restart it, are not built: the Failure stays open and visible for a person to act on.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use jidoka_domain::failure::{Subject, Thing};
+use jidoka_domain::silence::{Watch, Watched};
+use jidoka_factory_store::{Error, Failures, Store, WorkerId};
+use serde_json::Value;
+
+use crate::faults::{self, SILENT, START_FAILED};
+use crate::layers::project_of;
+
+/// How long a Worker may go unheard before it is silent, in milliseconds. A default, until the layers of the configuration give each Role its
+/// own.
+pub const LIMIT: i64 = 30 * 60 * 1000;
+
+/// How long a Worker that asked for a decision is not silent while it waits, in milliseconds.
+pub const WAIT: i64 = 60 * 60 * 1000;
+
+/// What a Worker that is done waits until: for ever.
+const FOREVER: i64 = i64::MAX;
+
+/// How long an Outpost may go without calling the Factory before the link is quiet, in milliseconds: a pass is seconds apart.
+pub const LINK: i64 = 5 * 60 * 1000;
+
+/// The Role of the Coordinator, whose Worker's Failure only the people are told of.
+const COORDINATOR: &str = "coordinator";
+
+/// What an Event says of a Worker that makes it heard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Said {
+    /// It is working.
+    Working,
+    /// It asked for a decision: it waits for the answer.
+    Asked,
+    /// It said its Step is done: nothing more is expected of it.
+    Done,
+}
+
+/// What an Event of this kind says of the Worker it names, if it says that it is working.
+#[must_use]
+pub fn said_by(kind: &str) -> Option<Said> {
+    match kind {
+        "worker_started" | "worker_status" => Some(Said::Working),
+        "agent_asked" => Some(Said::Asked),
+        "agent_done" => Some(Said::Done),
+        _ => None,
+    }
+}
+
+/// An Event named a Worker as working: it is heard now, a Decision request makes it wait `WAIT` for the answer, and a done makes it wait for
+/// ever. What does not name the current Worker of a Role is no one's.
+///
+/// # Errors
+/// [`Error`] when the store fails.
+pub fn heard<S: Store>(store: &S, body: &str, said: Said, now: i64) -> Result<(), Error> {
+    let Ok(Value::Object(fields)) = serde_json::from_str::<Value>(body) else {
+        return Ok(());
+    };
+    let Some(worker) = fields.get("worker").and_then(Value::as_str) else {
+        return Ok(());
+    };
+    let worker = WorkerId(worker.to_owned());
+    if !store
+        .worker_standing(&worker)?
+        .is_some_and(|(_, current)| current)
+    {
+        return Ok(());
+    }
+    let waiting_until = match said {
+        Said::Working => None,
+        Said::Asked => Some(now + WAIT),
+        Said::Done => Some(FOREVER),
+    };
+    store.hear(&worker, now, waiting_until)
+}
+
+/// How the link to the Outposts stands: whether any has been quiet (one that has never called is, and so is one that has not for `LINK`, and
+/// with no Outpost there is no link), and when the latest run of calls of any began, before which no Worker can be said to have been quiet.
+fn link<S: Store>(store: &S, outposts: &[String], now: i64) -> Result<(bool, i64), Error> {
+    let mut quiet = outposts.is_empty();
+    let mut since = i64::MIN;
+    for outpost in outposts {
+        match store.outpost_contact(outpost)? {
+            Some(contact) if now - contact.at <= LINK => since = since.max(contact.since),
+            _ => quiet = true,
+        }
+    }
+    Ok((quiet, since))
+}
+
+/// Look at every current Worker at `now`.
+///
+/// # Errors
+/// [`Error`] when the store fails.
+pub fn sweep<S: Store + Failures>(store: &S, outposts: &[String], now: i64) -> Result<(), Error> {
+    let current = store.current_workers()?;
+    let (quiet, up_since) = link(store, outposts, now)?;
+    let names = |kind: &str| -> Result<BTreeSet<String>, Error> {
+        Ok(faults::open_of(store, kind)?
+            .into_iter()
+            .map(|(_, failure)| failure.subject.name)
+            .collect())
+    };
+    let faulty = names(START_FAILED)?;
+    let open = names(SILENT)?;
+    let mut workers = BTreeMap::new();
+    for one in &current {
+        // The Factory has not heard of a Worker yet: its time starts when the Factory first looks.
+        let heard = if let Some(heard) = one.heard {
+            heard
+        } else {
+            store.hear(&one.worker, now, None)?;
+            now
+        };
+        workers.insert(
+            one.worker.0.clone(),
+            Watched {
+                // After a time out of reach every Worker is timed from when the link came back: what it did meanwhile is on its way.
+                heard: heard.max(up_since),
+                waiting_until: one.waiting_until.unwrap_or(0),
+                faulty: faulty.contains(&one.worker.0),
+            },
+        );
+    }
+    let swept = Watch::restore(workers, open, quiet).sweep(now, LIMIT);
+    for worker in &swept.opened {
+        let Some(one) = current.iter().find(|one| &one.worker.0 == worker) else {
+            continue;
+        };
+        let subject = Subject {
+            thing: if one.key.role == COORDINATOR {
+                Thing::Coordinator
+            } else {
+                Thing::Worker
+            },
+            name: worker.clone(),
+            outpost: None,
+            seen_by: None,
+        };
+        let projects: Vec<String> = project_of(&one.key.issue)
+            .map(str::to_owned)
+            .into_iter()
+            .collect();
+        store.report_failure(
+            SILENT,
+            &subject,
+            &projects,
+            &format!(
+                "no Event has shown {worker} working for {} minutes",
+                LIMIT / 60_000
+            ),
+            now,
+        )?;
+    }
+    for worker in &swept.cleared {
+        for (id, failure) in faults::open_of(store, SILENT)? {
+            if &failure.subject.name == worker {
+                store.resolve_failure(id, jidoka_domain::failure::Resolution::Cleared, now)?;
+            }
+        }
+    }
+    Ok(())
+}

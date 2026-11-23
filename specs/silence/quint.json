@@ -1,0 +1,48 @@
+{
+  "spec": "silence.qnt",
+  "max_steps": 30,
+  "samples": 20000,
+  "invariants": [
+    "OnlyLiveWorkersAreOpen",
+    "NoFailureForAWorkerHeardSinceTheSweep",
+    "EverySilentWorkerHasAFailure",
+    "OnlySilentWorkersGetAFailure",
+    "NoNewFailureWhileWaiting",
+    "NoNewFailureForAFaultyWorker",
+    "NoNewFailureWhileTheLinkIsQuiet"
+  ],
+  "witnesses": [
+    "NeverOpened",
+    "NeverWaited",
+    "NeverFinished"
+  ],
+  "mutants": [
+    {
+      "knob": "DETECTS",
+      "to": "false",
+      "violates": "EverySilentWorkerHasAFailure"
+    },
+    {
+      "knob": "EXEMPT_WAITING",
+      "to": "false",
+      "violates": "NoNewFailureWhileWaiting"
+    },
+    {
+      "knob": "EXEMPT_FAULTY",
+      "to": "false",
+      "violates": "NoNewFailureForAFaultyWorker"
+    },
+    {
+      "knob": "EXEMPT_LINK",
+      "to": "false",
+      "violates": "NoNewFailureWhileTheLinkIsQuiet"
+    },
+    {
+      "knob": "CLEARS_WHEN_HEARD",
+      "to": "false",
+      "violates": "NoFailureForAWorkerHeardSinceTheSweep"
+    }
+  ],
+  "crate": "jidoka-domain",
+  "replay": "silence_replay"
+}

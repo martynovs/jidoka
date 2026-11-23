@@ -351,6 +351,7 @@ pub enum EventBody {
     GrantDropped(GrantDropped),
     AgentDone(AgentDone),
     AgentAsked(AgentAsked),
+    WorkerStatus(WorkerStatus),
 }
 impl EventBody {
     pub const DESCRIPTION: &'static str = r#"What happened."#;
@@ -512,6 +513,32 @@ fn literal_agentasked_kind<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<String, D::Error> {
     one_of(deserializer, &["agent_asked"])
+}
+
+/// The Agent of a Worker said in its terminal what it is doing: working, waiting or done. Only a change is reported.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WorkerStatus {
+    #[serde(rename = "kind", deserialize_with = "literal_workerstatus_kind")]
+    pub kind: String,
+    #[serde(rename = "worker")]
+    pub worker: WorkerId,
+    #[serde(rename = "state")]
+    pub state: String,
+    /// What it said about it, cut to a bounded length: a change of it shows the Agent works.
+    #[serde(rename = "message")]
+    pub message: String,
+}
+
+impl WorkerStatus {
+    pub const DESCRIPTION: &'static str = r#"The Agent of a Worker said in its terminal what it is doing: working, waiting or done. Only a change is reported."#;
+    pub const MESSAGE_DESCRIPTION: &'static str =
+        r#"What it said about it, cut to a bounded length: a change of it shows the Agent works."#;
+}
+
+fn literal_workerstatus_kind<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<String, D::Error> {
+    one_of(deserializer, &["worker_status"])
 }
 
 /// The kinds of Agent an Outpost can run.
