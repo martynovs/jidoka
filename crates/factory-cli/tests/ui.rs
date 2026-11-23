@@ -148,8 +148,8 @@ struct Unwell(bool);
 struct Anyone;
 
 impl jidoka_factory_cli::ui::Callers for Anyone {
-    fn user(&self, _: &http::request::Parts) -> Option<jidoka_auth::UserId> {
-        Some(jidoka_auth::UserId(1))
+    fn user<'a>(&'a self, _: &'a http::request::Parts) -> jidoka_factory_cli::ui::CallerFuture<'a> {
+        Box::pin(std::future::ready(Some(jidoka_auth::UserId(1))))
     }
 }
 

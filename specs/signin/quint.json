@@ -1,0 +1,35 @@
+{
+  "spec": "signin.qnt",
+  "max_steps": 30,
+  "samples": 20000,
+  "invariants": [
+    "OnlyTheAliveAreServed",
+    "DroppingEndsEverySignIn",
+    "TimesAreSound"
+  ],
+  "witnesses": [
+    "NeverASignIn",
+    "NeverUsedAgain",
+    "NeverAPasskeySignIn",
+    "NeverTwoSignIns"
+  ],
+  "mutants": [
+    {
+      "knob": "ALIVE_CHECKED",
+      "to": "false",
+      "violates": "OnlyTheAliveAreServed"
+    },
+    {
+      "knob": "ABSOLUTE_CHECKED",
+      "to": "false",
+      "violates": "OnlyTheAliveAreServed"
+    },
+    {
+      "knob": "DROP_ENDS_ALL",
+      "to": "false",
+      "violates": "DroppingEndsEverySignIn"
+    }
+  ],
+  "crate": "jidoka-auth",
+  "replay": "signin_replay"
+}

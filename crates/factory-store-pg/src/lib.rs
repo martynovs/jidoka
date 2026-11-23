@@ -5,5 +5,6 @@ mod directory;
 mod engine;
 mod failures;
 mod messages;
+mod signins;
 
 pub use engine::*;

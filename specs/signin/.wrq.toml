@@ -1,0 +1,8 @@
+[jobs.signin]
+kind = "quint"
+model = "signin.qnt"
+module = "signin"
+init = "init"
+step = "step"
+invariants = ["OnlyTheAliveAreServed", "DroppingEndsEverySignIn", "TimesAreSound"]
+size = "small"

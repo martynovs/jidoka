@@ -16,6 +16,7 @@ path = "src/main.rs"
 anyhow = "1"
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
 clap = { version = "4", features = ["derive"] }
+getrandom = "0.4"
 http = "1"
 jidoka-auth = { path = "../auth" }
 jidoka-contract = { path = "../contract" }
@@ -30,6 +31,7 @@ jidoka-factory-store-pg = { path = "../factory-store-pg" }
 jidoka-factory-store-sqlite = { path = "../factory-store-sqlite" }
 jidoka-transport = { path = "../transport" }
 serde = { version = "1", features = ["derive"] }
+sha2 = "0.11"
 serde_json = "1"
 time = { version = "0.3", features = ["formatting", "parsing"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "time"] }

@@ -5,7 +5,7 @@ pub use jidoka_domain::message::{
 };
 
 use crate::AccessRefusal;
-use crate::{Admins, Directory, Failures, Messages, People};
+use crate::{Admins, Directory, Failures, Messages, People, SignIns};
 
 /// The issue and Role that one record of Commands is for.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -118,6 +118,9 @@ pub enum Error {
     /// The rules of Access refused the change.
     #[error("refused: {0:?}")]
     Access(jidoka_auth::Refusal),
+    /// The rules of sign-ins refused the change.
+    #[error("refused: {0:?}")]
+    SignIn(jidoka_auth::SignInRefusal),
     /// A batch of Events that is not one stretch of a stream, each Event one after the last.
     #[error("malformed: {0}")]
     Malformed(String),
@@ -281,16 +284,52 @@ pub trait Store: Send + Sync {
 /// A store of any engine, chosen when the Factory starts: it passes every call to the engine it holds.
 pub struct Dynamic(Box<dyn Engine>);
 
-/// What an engine is: a [`Store`] that also keeps the [`Messages`], the [`Failures`] and the [`People`].
-trait Engine: Store + Messages + Failures + People {}
+/// What an engine is: a [`Store`] that also keeps the [`Messages`], the [`Failures`], the [`People`] and the [`SignIns`].
+trait Engine: Store + Messages + Failures + People + SignIns {}
 
-impl<T: Store + Messages + Failures + People> Engine for T {}
+impl<T: Store + Messages + Failures + People + SignIns> Engine for T {}
 
 impl Dynamic {
     /// A store that is `engine`.
     #[must_use]
-    pub fn new(engine: impl Store + Messages + Failures + People + 'static) -> Self {
+    pub fn new(engine: impl Store + Messages + Failures + People + SignIns + 'static) -> Self {
         Self(Box::new(engine))
+    }
+}
+
+impl SignIns for Dynamic {
+    fn sign_in(
+        &self,
+        id: &jidoka_auth::SignInId,
+        user: jidoka_auth::UserId,
+        method: jidoka_auth::Method,
+        at: i64,
+    ) -> Result<(), Error> {
+        self.0.sign_in(id, user, method, at)
+    }
+
+    fn look_up_sign_in(
+        &self,
+        id: &jidoka_auth::SignInId,
+        at: i64,
+        life: jidoka_auth::Lifetime,
+    ) -> Result<Option<jidoka_auth::UserId>, Error> {
+        self.0.look_up_sign_in(id, at, life)
+    }
+
+    fn sign_out(&self, id: &jidoka_auth::SignInId, at: i64) -> Result<bool, Error> {
+        self.0.sign_out(id, at)
+    }
+
+    fn sweep_sign_ins(&self, at: i64, life: jidoka_auth::Lifetime) -> Result<usize, Error> {
+        self.0.sweep_sign_ins(at, life)
+    }
+
+    fn sign_ins_of(
+        &self,
+        user: jidoka_auth::UserId,
+    ) -> Result<Vec<(jidoka_auth::SignInId, jidoka_auth::SignIn)>, Error> {
+        self.0.sign_ins_of(user)
     }
 }
 

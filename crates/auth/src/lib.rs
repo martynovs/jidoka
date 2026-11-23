@@ -3,5 +3,9 @@
 //! Access a User has in a Project. It decides; checking a Forge's answer or a passkey's signature is the shell's, which hands this the result.
 
 mod rules;
+mod signin;
 
 pub use rules::*;
+pub use signin::{
+    Lifetime, Method, Refusal as SignInRefusal, SignIn, SignInBook, SignInId, passkeys_dropped,
+};

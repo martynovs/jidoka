@@ -451,3 +451,79 @@ fn a_factory_admin_stops_being_one_when_the_configuration_stops_naming_them_and_
     assert_eq!(removed.snapshot(), kept);
     assert!(Directory::restore(kept, &listed).is_factory_admin(admin));
 }
+
+#[test]
+fn a_sign_in_lives_while_it_is_used_and_not_past_its_absolute_time_and_ends_with_the_passkeys() {
+    use jidoka_auth::{Lifetime, Method, SignInBook, SignInId, SignInRefusal};
+
+    let life = Lifetime {
+        idle: 10,
+        absolute: 25,
+    };
+    let (id, other) = (SignInId("a".to_owned()), SignInId("b".to_owned()));
+    let mut book = SignInBook::default();
+    book.issue(id.clone(), UserId(1), Method::Forge, 0).unwrap();
+    book.issue(other.clone(), UserId(2), Method::Passkey, 0)
+        .unwrap();
+    assert_eq!(
+        book.issue(id.clone(), UserId(1), Method::Forge, 1),
+        Err(SignInRefusal::NameTaken)
+    );
+
+    // Used, it lives on past its idle time; at its absolute time it ends whatever its use.
+    assert_eq!(book.look_up(&id, 9, life), Some(UserId(1)));
+    assert_eq!(book.look_up(&id, 18, life), Some(UserId(1)));
+    assert_eq!(book.look_up(&id, 24, life), Some(UserId(1)));
+    assert_eq!(book.look_up(&id, 25, life), None, "the absolute time");
+    assert_eq!(
+        book.look_up(&id, 26, life),
+        None,
+        "and once gone it is no one's"
+    );
+    // Unused, it ends at its idle time, and the one that is gone is removed.
+    assert_eq!(book.look_up(&other, 10, life), None);
+    assert!(book.rows().is_empty());
+
+    // Ending one, ending all of a User's, and sweeping what is no longer alive.
+    book.issue(id.clone(), UserId(1), Method::Forge, 100)
+        .unwrap();
+    book.issue(other.clone(), UserId(1), Method::Passkey, 100)
+        .unwrap();
+    book.issue(SignInId("c".to_owned()), UserId(2), Method::Passkey, 100)
+        .unwrap();
+    assert!(book.end(&id));
+    assert!(!book.end(&id));
+    assert_eq!(book.end_all(UserId(1)), 1);
+    assert_eq!(book.sweep(105, life), 0);
+    assert_eq!(book.sweep(110, life), 1);
+    assert!(book.rows().is_empty());
+    assert_eq!(SignInBook::restore(book.rows().clone()), book);
+}
+
+#[test]
+fn the_users_whose_passkeys_a_change_dropped_are_found_from_what_was_and_what_is() {
+    use jidoka_auth::passkeys_dropped;
+
+    let (mut directory, admin) = with_admin();
+    directory.invite(admin, "gitlab", "bob", 100).unwrap();
+    let bob = directory
+        .forge_sign_in(&account("gitlab", "2", "bob"), 1)
+        .unwrap();
+    directory.register_passkey(admin, b"a").unwrap();
+    directory.register_passkey(bob, b"b").unwrap();
+    let before = directory.snapshot();
+    assert_eq!(passkeys_dropped(&before, &before), Vec::<UserId>::new());
+    directory.drop_passkeys(admin, bob).unwrap();
+    assert_eq!(passkeys_dropped(&before, &directory.snapshot()), [bob]);
+    // A passkey added is not one dropped, and a User who was not there before is not one who lost anything.
+    directory.register_passkey(bob, b"c").unwrap();
+    let after = directory.snapshot();
+    assert_eq!(
+        passkeys_dropped(&directory_with_no_passkeys(), &after),
+        Vec::<UserId>::new()
+    );
+}
+
+fn directory_with_no_passkeys() -> jidoka_auth::Snapshot {
+    jidoka_auth::Snapshot::default()
+}

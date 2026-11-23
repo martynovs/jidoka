@@ -18,9 +18,17 @@ use serde_json::{Value, json};
 struct ByHeader;
 
 impl Callers for ByHeader {
-    fn user(&self, request: &http::request::Parts) -> Option<UserId> {
-        let number = request.headers.get("x-user")?.to_str().ok()?.parse().ok()?;
-        Some(UserId(number))
+    fn user<'a>(
+        &'a self,
+        request: &'a http::request::Parts,
+    ) -> jidoka_factory_cli::ui::CallerFuture<'a> {
+        let user = request
+            .headers
+            .get("x-user")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|text| text.parse().ok())
+            .map(UserId);
+        Box::pin(std::future::ready(user))
     }
 }
 

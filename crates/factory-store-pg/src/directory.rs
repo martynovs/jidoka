@@ -169,9 +169,21 @@ impl People for Postgres {
     ) -> Result<(), Error> {
         self.transact(|transaction| {
             let mut directory = directory_of(load(transaction)?, admins)?;
+            let before = directory.snapshot();
             change(&mut directory).map_err(Error::Access)?;
-            replace(transaction, &DirectoryRows::from(&directory.snapshot()))?;
-            let body = serde_json::json!({"what": what}).to_string();
+            let after = directory.snapshot();
+            replace(transaction, &DirectoryRows::from(&after))?;
+            // The sign-ins of a User whose passkeys were dropped end with the change that dropped them.
+            let mut ended = 0;
+            for user in jidoka_auth::passkeys_dropped(&before, &after) {
+                ended += transaction
+                    .execute(
+                        "DELETE FROM sign_ins WHERE person = $1",
+                        &[&signed(user.0)?],
+                    )
+                    .map_err(storage)?;
+            }
+            let body = serde_json::json!({"what": what, "ended_sign_ins": ended}).to_string();
             transaction
                 .execute(
                     "INSERT INTO events (seq, at, kind, body)

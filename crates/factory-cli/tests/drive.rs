@@ -1122,3 +1122,35 @@ fn the_start_failure_of_a_worker_that_was_replaced_is_over_and_what_names_no_wor
     assert_eq!(told(&world, "p", &Inbox::Human), 1);
     assert_eq!(told(&world, "p", &Inbox::Coordinator), 0);
 }
+
+impl jidoka_factory_store::SignIns for Panicking {
+    fn sign_in(
+        &self,
+        _: &jidoka_auth::SignInId,
+        _: jidoka_auth::UserId,
+        _: jidoka_auth::Method,
+        _: i64,
+    ) -> Result<(), StoreError> {
+        panic!("sign_in")
+    }
+    fn look_up_sign_in(
+        &self,
+        _: &jidoka_auth::SignInId,
+        _: i64,
+        _: jidoka_auth::Lifetime,
+    ) -> Result<Option<jidoka_auth::UserId>, StoreError> {
+        panic!("look_up_sign_in")
+    }
+    fn sign_out(&self, _: &jidoka_auth::SignInId, _: i64) -> Result<bool, StoreError> {
+        panic!("sign_out")
+    }
+    fn sweep_sign_ins(&self, _: i64, _: jidoka_auth::Lifetime) -> Result<usize, StoreError> {
+        panic!("sweep_sign_ins")
+    }
+    fn sign_ins_of(
+        &self,
+        _: jidoka_auth::UserId,
+    ) -> Result<Vec<(jidoka_auth::SignInId, jidoka_auth::SignIn)>, StoreError> {
+        panic!("sign_ins_of")
+    }
+}

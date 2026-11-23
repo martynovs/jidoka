@@ -178,15 +178,27 @@ impl People for Sqlite {
     ) -> Result<(), Error> {
         self.transact(|transaction| {
             let mut directory = directory_of(load(transaction)?, admins)?;
+            let before = directory.snapshot();
             change(&mut directory).map_err(Error::Access)?;
-            replace(transaction, &DirectoryRows::from(&directory.snapshot()))?;
+            let after = directory.snapshot();
+            replace(transaction, &DirectoryRows::from(&after))?;
+            // The sign-ins of a User whose passkeys were dropped end with the change that dropped them.
+            let mut ended = 0;
+            for user in jidoka_auth::passkeys_dropped(&before, &after) {
+                ended += transaction
+                    .execute(
+                        "DELETE FROM sign_ins WHERE person = ?1",
+                        params![signed(user.0)?],
+                    )
+                    .map_err(storage)?;
+            }
             transaction
                 .execute(
                     "INSERT INTO events (at, kind, body) VALUES (?1, ?2, ?3)",
                     params![
                         at,
                         "access_changed",
-                        serde_json::json!({"what": what}).to_string()
+                        serde_json::json!({"what": what, "ended_sign_ins": ended}).to_string()
                     ],
                 )
                 .map_err(storage)?;

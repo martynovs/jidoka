@@ -7,8 +7,10 @@ mod directory;
 mod failures;
 mod messages;
 mod port;
+mod signins;
 
 pub use directory::*;
 pub use failures::*;
 pub use messages::*;
 pub use port::*;
+pub use signins::*;

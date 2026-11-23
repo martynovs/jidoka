@@ -27,15 +27,19 @@ const PAGE: u32 = 1000;
 /// one that is signed in, and the Access of that User decides what the request may do.
 pub trait Callers: Send + Sync {
     /// The User that `request` is from.
-    fn user(&self, request: &http::request::Parts) -> Option<UserId>;
+    fn user<'a>(&'a self, request: &'a http::request::Parts) -> CallerFuture<'a>;
 }
+
+/// What [`Callers::user`] answers: it may have to ask the store.
+pub type CallerFuture<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Option<UserId>> + Send + 'a>>;
 
 /// No sign-in is configured: no request names a User, so no operation that needs Access is answered.
 pub struct Nobody;
 
 impl Callers for Nobody {
-    fn user(&self, _: &http::request::Parts) -> Option<UserId> {
-        None
+    fn user<'a>(&'a self, _: &'a http::request::Parts) -> CallerFuture<'a> {
+        Box::pin(std::future::ready(None))
     }
 }
 
@@ -45,6 +49,7 @@ pub struct Ui<S> {
     outposts: Arc<BTreeSet<String>>,
     callers: Arc<dyn Callers>,
     admins: Arc<Vec<(String, String)>>,
+    origin: Option<Arc<str>>,
 }
 
 impl<S: Store + Messages + Failures + People + 'static> Ui<S> {
@@ -56,7 +61,15 @@ impl<S: Store + Messages + Failures + People + 'static> Ui<S> {
             outposts: Arc::new(outposts),
             callers: Arc::new(Nobody),
             admins: Arc::new(Vec::new()),
+            origin: None,
         }
+    }
+
+    /// The API served at `origin` (`https://host`): a request that may change something and says it comes from another is refused.
+    #[must_use]
+    pub fn at_origin(mut self, origin: &str) -> Self {
+        self.origin = Some(Arc::from(origin));
+        self
     }
 
     /// The API, knowing who a request is from by `callers`, with the Factory admins that the deployment's configuration names, by Forge and
@@ -74,7 +87,20 @@ impl<S: Store + Messages + Failures + People + 'static> Ui<S> {
 
     /// The router that serves it, with the `OpenAPI` document at `/api/openapi.json`.
     pub fn router(&self) -> Router {
-        let router = jidoka_api::mount(Router::new(), self);
+        let origin = self.origin.clone();
+        let router = jidoka_api::mount(Router::new(), self).layer(axum::middleware::from_fn(
+            move |request: axum::extract::Request, next: axum::middleware::Next| {
+                let origin = origin.clone();
+                async move {
+                    if crate::cookie::from_our_pages(request.method(), request.headers(), origin.as_deref()) {
+                        next.run(request).await
+                    } else {
+                        refuse(StatusCode::FORBIDDEN, "a request that changes something must come from the Factory's own pages")
+                            .0
+                    }
+                }
+            },
+        ));
         router.route(
             "/api/openapi.json",
             axum::routing::get(|| async { axum::Json(jidoka_api::document()) }),
@@ -257,7 +283,7 @@ async fn caller<S: People + Send + Sync + 'static>(
     admins: &Arc<Vec<(String, String)>>,
     request: &http::request::Parts,
 ) -> Result<(UserId, jidoka_factory_store::Directory), Refused> {
-    let Some(user) = callers.user(request) else {
+    let Some(user) = callers.user(request).await else {
         return Err(refuse(StatusCode::UNAUTHORIZED, "sign in first"));
     };
     let admins = Arc::clone(admins);

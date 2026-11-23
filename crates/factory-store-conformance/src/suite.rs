@@ -1,4 +1,4 @@
-use jidoka_factory_store::{AccessRefusal, Directory, People};
+use jidoka_factory_store::{AccessRefusal, Directory, People, SignIns};
 use jidoka_factory_store::{
     Advance, CommandId, CourseRow, Error, Event, FailureId, FailureRefusal, Failures, Inbox, Issue,
     Key, Kind, MessageId, MessageRefusal, Messages, Refusal, Replier, Resolution, RoleSetting,
@@ -38,7 +38,7 @@ fn kinds(store: &impl Store) -> Vec<String> {
 ///
 /// # Panics
 /// When the store answers differently from the port's contract.
-pub fn conformance<S: Store + Messages + Failures + People>(make: impl Fn() -> S) {
+pub fn conformance<S: Store + Messages + Failures + People + SignIns>(make: impl Fn() -> S) {
     placing_records_the_command_and_its_event(&make());
     a_refused_step_writes_nothing(&make());
     superseding_voids_and_refuses_the_old_claims(&make());
@@ -63,6 +63,7 @@ pub fn conformance<S: Store + Messages + Failures + People>(make: impl Fn() -> S
     hosts_of_one_name_on_two_outposts_are_two_failures(&make());
     a_project_reads_the_failures_it_was_told_of(&make());
     the_directory_is_kept_whole(&make());
+    sign_ins_are_made_used_ended_and_end_with_the_passkeys(&make());
     the_rules_hold_on_a_directory_that_was_kept_and_a_refused_change_keeps_nothing(&make());
     the_first_reply_closes_a_message_and_an_escalation_goes_with_its_request(&make());
 }
@@ -1233,4 +1234,113 @@ fn a_project_reads_the_failures_it_was_told_of(store: &(impl Store + Messages + 
     assert_eq!(told("a", false, 1), [2]);
     assert_eq!(told("b", true, 0), [2, 3]);
     assert_eq!(told("nowhere", false, 0), Vec::<u64>::new());
+}
+
+fn sign_ins_are_made_used_ended_and_end_with_the_passkeys(store: &(impl Store + People + SignIns)) {
+    use jidoka_auth::{Account, Lifetime, Method, SignInId, SignInRefusal, UserId};
+
+    let life = Lifetime {
+        idle: 10,
+        absolute: 25,
+    };
+    let id = |name: &str| SignInId(name.to_owned());
+    let admins = [("gitlab".to_owned(), "root".to_owned())];
+    let account = |id: &str, name: &str| Account {
+        forge: "gitlab".to_owned(),
+        id: id.to_owned(),
+        username: name.to_owned(),
+    };
+    store
+        .change_directory(&admins, 1, "set up", &mut |directory| {
+            let root = directory.forge_sign_in(&account("1", "root"), 1)?;
+            directory.invite(root, "gitlab", "bob", 1_000)?;
+            let bob = directory.forge_sign_in(&account("2", "bob"), 1)?;
+            directory.register_passkey(root, b"root-key")?;
+            directory.register_passkey(bob, b"bob-key")
+        })
+        .unwrap();
+
+    store
+        .sign_in(&id("a"), UserId(1), Method::Forge, 100)
+        .unwrap();
+    store
+        .sign_in(&id("b"), UserId(1), Method::Passkey, 101)
+        .unwrap();
+    store
+        .sign_in(&id("c"), UserId(2), Method::Passkey, 102)
+        .unwrap();
+    assert!(matches!(
+        store.sign_in(&id("a"), UserId(2), Method::Forge, 103),
+        Err(Error::SignIn(SignInRefusal::NameTaken))
+    ));
+    assert_eq!(store.sign_ins_of(UserId(1)).unwrap().len(), 2);
+
+    // Used, a sign-in goes on; unused past its idle time, it is gone, and a name once gone is no one's.
+    assert_eq!(
+        store.look_up_sign_in(&id("a"), 105, life).unwrap(),
+        Some(UserId(1))
+    );
+    assert_eq!(store.sign_ins_of(UserId(1)).unwrap()[0].1.last_seen, 105);
+    assert_eq!(
+        store.look_up_sign_in(&id("a"), 114, life).unwrap(),
+        Some(UserId(1))
+    );
+    assert_eq!(store.look_up_sign_in(&id("b"), 112, life).unwrap(), None);
+    assert_eq!(store.look_up_sign_in(&id("b"), 113, life).unwrap(), None);
+    assert_eq!(
+        store.look_up_sign_in(&id("nobody"), 113, life).unwrap(),
+        None
+    );
+    assert_eq!(store.sign_ins_of(UserId(1)).unwrap().len(), 1);
+
+    // The person ends one: once, with an Event.
+    assert!(store.sign_out(&id("a"), 120).unwrap());
+    assert!(!store.sign_out(&id("a"), 121).unwrap());
+    assert_eq!(store.sign_ins_of(UserId(1)).unwrap().len(), 0);
+    let events = store.events(0, 100).unwrap();
+    let count = |kind: &str| events.iter().filter(|event| event.kind == kind).count();
+    assert_eq!((count("signed_in"), count("signed_out")), (3, 1));
+    assert!(
+        events
+            .iter()
+            .all(|event| !event.body.contains("\"a\"") && !event.body.contains("\"c\"")),
+        "no Event holds the name of a cookie"
+    );
+
+    // What is no longer alive is swept, whatever was not used since.
+    store
+        .sign_in(&id("d"), UserId(1), Method::Forge, 200)
+        .unwrap();
+    assert_eq!(
+        store.sweep_sign_ins(205, life).unwrap(),
+        1,
+        "only the old one of Bob's"
+    );
+    assert_eq!(store.sign_ins_of(UserId(2)).unwrap().len(), 0);
+    assert_eq!(store.sign_ins_of(UserId(1)).unwrap().len(), 1);
+
+    // Dropping the passkeys of a User ends every sign-in of theirs in the change that drops them, and no one else's.
+    store
+        .sign_in(&id("e"), UserId(2), Method::Passkey, 210)
+        .unwrap();
+    store
+        .sign_in(&id("f"), UserId(2), Method::Forge, 211)
+        .unwrap();
+    store
+        .change_directory(&admins, 212, "dropped", &mut |directory| {
+            directory.drop_passkeys(UserId(1), UserId(2)).map(drop)
+        })
+        .unwrap();
+    assert_eq!(store.sign_ins_of(UserId(2)).unwrap().len(), 0);
+    assert_eq!(store.sign_ins_of(UserId(1)).unwrap().len(), 1);
+    let last = store.events(0, 100).unwrap().pop().unwrap();
+    assert_eq!(last.kind, "access_changed");
+    assert!(last.body.contains("\"ended_sign_ins\":2"), "{}", last.body);
+    // A change that drops no passkey ends none.
+    store
+        .change_directory(&admins, 213, "another", &mut |directory| {
+            directory.register_passkey(UserId(1), b"another-key")
+        })
+        .unwrap();
+    assert_eq!(store.sign_ins_of(UserId(1)).unwrap().len(), 1);
 }

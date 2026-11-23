@@ -9,6 +9,7 @@ license.workspace = true
 layer = "services"
 
 [dependencies]
+jidoka-auth = { path = "../auth" }
 jidoka-domain = { path = "../domain" }
 jidoka-factory-store = { path = "../factory-store" }
 serde_json = "1"

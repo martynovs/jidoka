@@ -1825,6 +1825,7 @@ dependencies = [
  "anyhow",
  "axum",
  "clap",
+ "getrandom 0.4.3",
  "http",
  "jidoka-auth",
  "jidoka-contract",
@@ -1843,6 +1844,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "sha2",
  "time",
  "tokio",
  "tracing",
@@ -1871,6 +1873,7 @@ dependencies = [
 name = "jidoka-factory-store-pg"
 version = "0.0.0"
 dependencies = [
+ "jidoka-auth",
  "jidoka-domain",
  "jidoka-factory-store",
  "jidoka-factory-store-conformance",
@@ -1882,6 +1885,7 @@ dependencies = [
 name = "jidoka-factory-store-sqlite"
 version = "0.0.0"
 dependencies = [
+ "jidoka-auth",
  "jidoka-domain",
  "jidoka-factory-store",
  "jidoka-factory-store-conformance",

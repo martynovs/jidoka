@@ -51,6 +51,9 @@ CREATE TABLE IF NOT EXISTS grants (
 CREATE TABLE IF NOT EXISTS registered_outposts (
     endpoint TEXT PRIMARY KEY, owner BIGINT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS sign_ins (
+    id TEXT PRIMARY KEY, person BIGINT NOT NULL, method TEXT NOT NULL, created BIGINT NOT NULL, last_seen BIGINT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS failures (
     id BIGINT PRIMARY KEY, kind TEXT NOT NULL, thing TEXT NOT NULL, name TEXT NOT NULL, outpost TEXT, seen_by TEXT,
     events BIGINT NOT NULL, standing TEXT NOT NULL

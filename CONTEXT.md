@@ -14,6 +14,10 @@ _Avoid_: platform, git host, provider, remote
 A person invited to the Factory, or named a Factory admin, who signs in with a passkey registered after a first sign-in with their Forge account. What a User may do in a Project is their Access there.
 _Avoid_: operator, member, account
 
+**Sign-in**:
+A person's signed-in browser: what the cookie of the UI API names, made by a Forge sign-in or a passkey, until it expires, is ended, or the passkeys of its User are dropped.
+_Avoid_: session (that is an Agent's conversation), login, token
+
 **Access**:
 What a User may do in one Project: read, write or admin.
 _Avoid_: role (that is a Step's), permission, membership
