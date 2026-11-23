@@ -292,13 +292,18 @@ pub mod jidoka_api {
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub enum Operation {
         ListCommands(super::Route),
+        ListForges(super::Route),
         Health(super::Route),
+        WhoAmI(super::Route),
         ReplyToMessage(super::Route),
         ListOutposts(super::Route),
         ListOutpostEvents(super::Route),
         ListOutpostInbox(super::Route),
         ListFailures(super::Route),
         ListInbox(super::Route),
+        FinishSignIn(super::Route),
+        StartSignIn(super::Route),
+        SignOut(super::Route),
     }
 
     impl Operation {
@@ -307,9 +312,19 @@ pub mod jidoka_api {
             path: "/api/commands",
             extensions: &[],
         });
+        pub const LIST_FORGES: Operation = Operation::ListForges(super::Route {
+            method: AxMethod::GET,
+            path: "/api/forges",
+            extensions: &[],
+        });
         pub const HEALTH: Operation = Operation::Health(super::Route {
             method: AxMethod::GET,
             path: "/api/health",
+            extensions: &[],
+        });
+        pub const WHO_AM_I: Operation = Operation::WhoAmI(super::Route {
+            method: AxMethod::GET,
+            path: "/api/me",
             extensions: &[],
         });
         pub const REPLY_TO_MESSAGE: Operation = Operation::ReplyToMessage(super::Route {
@@ -342,16 +357,36 @@ pub mod jidoka_api {
             path: "/api/projects/{project}/inboxes/{inbox}/messages",
             extensions: &[],
         });
+        pub const FINISH_SIGN_IN: Operation = Operation::FinishSignIn(super::Route {
+            method: AxMethod::GET,
+            path: "/api/sign-in/{forge}/callback",
+            extensions: &[],
+        });
+        pub const START_SIGN_IN: Operation = Operation::StartSignIn(super::Route {
+            method: AxMethod::GET,
+            path: "/api/sign-in/{forge}/start",
+            extensions: &[],
+        });
+        pub const SIGN_OUT: Operation = Operation::SignOut(super::Route {
+            method: AxMethod::POST,
+            path: "/api/sign-out",
+            extensions: &[],
+        });
 
-        pub const ALL: [Operation; 8] = [
+        pub const ALL: [Operation; 13] = [
             Self::LIST_COMMANDS,
+            Self::LIST_FORGES,
             Self::HEALTH,
+            Self::WHO_AM_I,
             Self::REPLY_TO_MESSAGE,
             Self::LIST_OUTPOSTS,
             Self::LIST_OUTPOST_EVENTS,
             Self::LIST_OUTPOST_INBOX,
             Self::LIST_FAILURES,
             Self::LIST_INBOX,
+            Self::FINISH_SIGN_IN,
+            Self::START_SIGN_IN,
+            Self::SIGN_OUT,
         ];
     }
 
@@ -359,13 +394,18 @@ pub mod jidoka_api {
         fn as_ref(&self) -> &super::Route {
             match self {
                 Self::ListCommands(route)
+                | Self::ListForges(route)
                 | Self::Health(route)
+                | Self::WhoAmI(route)
                 | Self::ReplyToMessage(route)
                 | Self::ListOutposts(route)
                 | Self::ListOutpostEvents(route)
                 | Self::ListOutpostInbox(route)
                 | Self::ListFailures(route)
-                | Self::ListInbox(route) => route,
+                | Self::ListInbox(route)
+                | Self::FinishSignIn(route)
+                | Self::StartSignIn(route)
+                | Self::SignOut(route) => route,
             }
         }
     }
@@ -453,6 +493,105 @@ pub mod jidoka_api {
             operation_id = "listCommands",
             description = "The Commands decided, in order.",
             responses((status = 200, description = "The request has succeeded.", body = inline(Vec<crate::types::CommandView>), content_type = "application/json")),
+        )]
+        pub(crate) async fn run(AxState(call): AxState<Call>, request: AxRequest) -> AxResponse {
+            let (mut parts, body) = request.into_parts();
+            if let Err(message) = query_within_bounds(&parts.uri) {
+                return reject(AxStatusCode::BAD_REQUEST, message);
+            }
+            let unknown =
+                form_urlencoded::parse(parts.uri.query().unwrap_or("").as_bytes()).count();
+            let input = Input { unknown };
+            match call(parts, input).await {
+                Ok(answer) => respond(answer),
+                Err(refused) => refused.into_response(),
+            }
+        }
+    }
+
+    pub trait ListForges: Send + Sync {
+        /// The handler of this operation, or `None` when this node cannot serve it, so the router does not mount the route. The handler
+        /// takes only what it needs from the node (`list_forges::call` boxes a function of the request).
+        fn list_forges_handler(&self) -> Option<list_forges::Call>;
+    }
+
+    pub mod list_forges {
+        use super::*;
+        use axum::extract::FromRequest as _;
+        use axum::response::IntoResponse as _;
+
+        pub const DESCRIPTION: &'static str = r#"The Forges that a person may sign in with."#;
+
+        #[derive(Debug)]
+        pub struct Input {
+            /// How many query pairs name a parameter this operation does not list.
+            pub unknown: usize,
+        }
+
+        pub type Answer = Vec<crate::types::ForgeView>;
+
+        fn respond(answer: Answer) -> AxResponse {
+            let mut response = AxJson(answer).into_response();
+            *response.status_mut() = AxStatusCode::from_u16(200).expect("contract status");
+            response
+        }
+
+        pub type Call = std::sync::Arc<
+            dyn std::ops::Fn(
+                    AxParts,
+                    Input,
+                ) -> std::pin::Pin<
+                    std::boxed::Box<
+                        dyn std::future::Future<Output = Result<Answer, super::super::Refused>>
+                            + Send,
+                    >,
+                > + Send
+                + Sync,
+        >;
+
+        /// A handler made of a function of the request: boxes the function's future.
+        pub fn call<F, Fut>(handler: F) -> Call
+        where
+            F: Fn(AxParts, Input) -> Fut + Send + Sync + 'static,
+            Fut: std::future::Future<Output = Result<Answer, super::super::Refused>>
+                + Send
+                + 'static,
+        {
+            std::sync::Arc::new(move |parts, input| std::boxed::Box::pin(handler(parts, input)))
+        }
+
+        /// A handler made of a function of a state and the request, such as `State::list_forges` for an `async fn list_forges(self: Arc<Self>, ..)`:
+        /// each request gets a clone of the `Arc`.
+        pub fn call_with_state<T, F, Fut>(state: std::sync::Arc<T>, handler: F) -> Call
+        where
+            T: Send + Sync + 'static,
+            F: Fn(std::sync::Arc<T>, AxParts, Input) -> Fut + Send + Sync + 'static,
+            Fut: std::future::Future<Output = Result<Answer, super::super::Refused>>
+                + Send
+                + 'static,
+        {
+            std::sync::Arc::new(move |parts, input| {
+                std::boxed::Box::pin(handler(state.clone(), parts, input))
+            })
+        }
+
+        /// Mounts this operation's route on `router` when the node has a handler for it, and leaves `router` as it is when not.
+        pub fn mount<S: ListForges>(router: AxRouter, api: &S) -> AxRouter {
+            match api.list_forges_handler() {
+                Some(call) => router.route(
+                    Operation::LIST_FORGES.as_ref().path,
+                    axum::routing::get(run).with_state(call),
+                ),
+                None => router,
+            }
+        }
+
+        #[utoipa::path(
+            get,
+            path = "/api/forges",
+            operation_id = "listForges",
+            description = "The Forges that a person may sign in with.",
+            responses((status = 200, description = "The request has succeeded.", body = inline(Vec<crate::types::ForgeView>), content_type = "application/json")),
         )]
         pub(crate) async fn run(AxState(call): AxState<Call>, request: AxRequest) -> AxResponse {
             let (mut parts, body) = request.into_parts();
@@ -557,6 +696,105 @@ pub mod jidoka_api {
             let (mut parts, body) = request.into_parts();
             if let Err(message) = query_within_bounds(&parts.uri) {
                 return reject(AxStatusCode::BAD_REQUEST, message);
+            }
+            let unknown =
+                form_urlencoded::parse(parts.uri.query().unwrap_or("").as_bytes()).count();
+            let input = Input { unknown };
+            match call(parts, input).await {
+                Ok(answer) => respond(answer),
+                Err(refused) => refused.into_response(),
+            }
+        }
+    }
+
+    pub trait WhoAmI: Send + Sync {
+        /// The handler of this operation, or `None` when this node cannot serve it, so the router does not mount the route. The handler
+        /// takes only what it needs from the node (`who_am_i::call` boxes a function of the request).
+        fn who_am_i_handler(&self) -> Option<who_am_i::Call>;
+    }
+
+    pub mod who_am_i {
+        use super::*;
+        use axum::extract::FromRequest as _;
+        use axum::response::IntoResponse as _;
+
+        pub const DESCRIPTION: &'static str = r#"The signed-in User."#;
+
+        #[derive(Debug)]
+        pub struct Input {
+            /// How many query pairs name a parameter this operation does not list.
+            pub unknown: usize,
+        }
+
+        pub type Answer = crate::types::Me;
+
+        fn respond(answer: Answer) -> AxResponse {
+            let mut response = AxJson(answer).into_response();
+            *response.status_mut() = AxStatusCode::from_u16(200).expect("contract status");
+            response
+        }
+
+        pub type Call = std::sync::Arc<
+            dyn std::ops::Fn(
+                    AxParts,
+                    Input,
+                ) -> std::pin::Pin<
+                    std::boxed::Box<
+                        dyn std::future::Future<Output = Result<Answer, super::super::Refused>>
+                            + Send,
+                    >,
+                > + Send
+                + Sync,
+        >;
+
+        /// A handler made of a function of the request: boxes the function's future.
+        pub fn call<F, Fut>(handler: F) -> Call
+        where
+            F: Fn(AxParts, Input) -> Fut + Send + Sync + 'static,
+            Fut: std::future::Future<Output = Result<Answer, super::super::Refused>>
+                + Send
+                + 'static,
+        {
+            std::sync::Arc::new(move |parts, input| std::boxed::Box::pin(handler(parts, input)))
+        }
+
+        /// A handler made of a function of a state and the request, such as `State::who_am_i` for an `async fn who_am_i(self: Arc<Self>, ..)`:
+        /// each request gets a clone of the `Arc`.
+        pub fn call_with_state<T, F, Fut>(state: std::sync::Arc<T>, handler: F) -> Call
+        where
+            T: Send + Sync + 'static,
+            F: Fn(std::sync::Arc<T>, AxParts, Input) -> Fut + Send + Sync + 'static,
+            Fut: std::future::Future<Output = Result<Answer, super::super::Refused>>
+                + Send
+                + 'static,
+        {
+            std::sync::Arc::new(move |parts, input| {
+                std::boxed::Box::pin(handler(state.clone(), parts, input))
+            })
+        }
+
+        /// Mounts this operation's route on `router` when the node has a handler for it, and leaves `router` as it is when not.
+        pub fn mount<S: WhoAmI>(router: AxRouter, api: &S) -> AxRouter {
+            match api.who_am_i_handler() {
+                Some(call) => router.route(
+                    Operation::WHO_AM_I.as_ref().path,
+                    axum::routing::get(run).with_state(call),
+                ),
+                None => router,
+            }
+        }
+
+        #[utoipa::path(
+            get,
+            path = "/api/me",
+            operation_id = "whoAmI",
+            description = "The signed-in User.",
+            responses((status = 200, description = "The request has succeeded.", body = crate::types::Me, content_type = "application/json"), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon16, content_type = "application/json")),
+        )]
+        pub(crate) async fn run(AxState(call): AxState<Call>, request: AxRequest) -> AxResponse {
+            let (mut parts, body) = request.into_parts();
+            if let Err(message) = query_within_bounds(&parts.uri) {
+                return reject(AxStatusCode::UNAUTHORIZED, message);
             }
             let unknown =
                 form_urlencoded::parse(parts.uri.query().unwrap_or("").as_bytes()).count();
@@ -1371,27 +1609,436 @@ pub mod jidoka_api {
         }
     }
 
+    pub trait FinishSignIn: Send + Sync {
+        /// The handler of this operation, or `None` when this node cannot serve it, so the router does not mount the route. The handler
+        /// takes only what it needs from the node (`finish_sign_in::call` boxes a function of the request).
+        fn finish_sign_in_handler(&self) -> Option<finish_sign_in::Call>;
+    }
+
+    pub mod finish_sign_in {
+        use super::*;
+        use axum::extract::FromRequest as _;
+        use axum::response::IntoResponse as _;
+
+        /// Where `forge` sits in `/api/sign-in/{forge}/callback`: its index among the path's `/`-separated texts, the empty text before the first `/` being 0.
+        const FORGE_SEGMENT: usize = 3;
+        pub const DESCRIPTION: &'static str = r#"The Forge sends the browser back with a code: if its account is invited, or is a configured Factory admin, and has no passkey yet, it is signed in."#;
+
+        #[derive(Debug)]
+        pub struct Input {
+            /// How many query pairs name a parameter this operation does not list.
+            pub unknown: usize,
+            pub forge: String,
+            pub state: Option<String>,
+            pub code: Option<String>,
+            pub error: Option<String>,
+        }
+
+        pub struct Answer {
+            pub location: String,
+            pub set_cookie: String,
+        }
+
+        fn respond(answer: Answer) -> AxResponse {
+            let mut response = ().into_response();
+            *response.status_mut() = AxStatusCode::from_u16(302).expect("contract status");
+            match header_value(&answer.location) {
+                Ok(value) => {
+                    response.headers_mut().insert("location", value);
+                }
+                Err(refused) => return refused,
+            }
+            match header_value(&answer.set_cookie) {
+                Ok(value) => {
+                    response.headers_mut().insert("set-cookie", value);
+                }
+                Err(refused) => return refused,
+            }
+            response
+        }
+
+        pub type Call = std::sync::Arc<
+            dyn std::ops::Fn(
+                    AxParts,
+                    Input,
+                ) -> std::pin::Pin<
+                    std::boxed::Box<
+                        dyn std::future::Future<Output = Result<Answer, super::super::Refused>>
+                            + Send,
+                    >,
+                > + Send
+                + Sync,
+        >;
+
+        /// A handler made of a function of the request: boxes the function's future.
+        pub fn call<F, Fut>(handler: F) -> Call
+        where
+            F: Fn(AxParts, Input) -> Fut + Send + Sync + 'static,
+            Fut: std::future::Future<Output = Result<Answer, super::super::Refused>>
+                + Send
+                + 'static,
+        {
+            std::sync::Arc::new(move |parts, input| std::boxed::Box::pin(handler(parts, input)))
+        }
+
+        /// A handler made of a function of a state and the request, such as `State::finish_sign_in` for an `async fn finish_sign_in(self: Arc<Self>, ..)`:
+        /// each request gets a clone of the `Arc`.
+        pub fn call_with_state<T, F, Fut>(state: std::sync::Arc<T>, handler: F) -> Call
+        where
+            T: Send + Sync + 'static,
+            F: Fn(std::sync::Arc<T>, AxParts, Input) -> Fut + Send + Sync + 'static,
+            Fut: std::future::Future<Output = Result<Answer, super::super::Refused>>
+                + Send
+                + 'static,
+        {
+            std::sync::Arc::new(move |parts, input| {
+                std::boxed::Box::pin(handler(state.clone(), parts, input))
+            })
+        }
+
+        /// Mounts this operation's route on `router` when the node has a handler for it, and leaves `router` as it is when not.
+        pub fn mount<S: FinishSignIn>(router: AxRouter, api: &S) -> AxRouter {
+            match api.finish_sign_in_handler() {
+                Some(call) => router.route(
+                    Operation::FINISH_SIGN_IN.as_ref().path,
+                    axum::routing::get(run).with_state(call),
+                ),
+                None => router,
+            }
+        }
+
+        #[utoipa::path(
+            get,
+            path = "/api/sign-in/{forge}/callback",
+            operation_id = "finishSignIn",
+            description = "The Forge sends the browser back with a code: if its account is invited, or is a configured Factory admin, and has no passkey yet, it is signed in.",
+            params(("forge" = String, Path), ("state" = Option<String>, Query), ("code" = Option<String>, Query), ("error" = Option<String>, Query)),
+            responses((status = 302, description = "The Forge's account is a User: the browser goes on to the Factory's page, signed in by a cookie.", headers(("location" = String), ("set-cookie" = String))), (status = 403, description = "The Forge's answer does not make the account a User: it is not invited, it has a passkey, or the attempt was not this browser's.", body = crate::types::Anon13, content_type = "application/json"), (status = 404, description = "There is no such Forge.", body = crate::types::Anon14, content_type = "application/json")),
+        )]
+        pub(crate) async fn run(AxState(call): AxState<Call>, request: AxRequest) -> AxResponse {
+            let (mut parts, body) = request.into_parts();
+            if let Err(message) = query_within_bounds(&parts.uri) {
+                return reject(AxStatusCode::BAD_REQUEST, message);
+            }
+            let mut path_param0: Option<String> = None;
+            for (index, segment) in parts.uri.path().split('/').enumerate() {
+                match index {
+                    FORGE_SEGMENT => {
+                        path_param0 = Some(match decode_segment(segment) {
+                            Ok(text) => text,
+                            Err(message) => return reject(AxStatusCode::BAD_REQUEST, message),
+                        })
+                    }
+                    _ => {}
+                }
+            }
+            let Some(path_param0) = path_param0 else {
+                return missing_segment();
+            };
+            let mut unknown = 0_usize;
+            let mut param0: Option<String> = None;
+            let mut param1: Option<String> = None;
+            let mut param2: Option<String> = None;
+            for pair in parts.uri.query().unwrap_or("").split('&') {
+                let Some((key, value)) = form_urlencoded::parse(pair.as_bytes()).next() else {
+                    continue;
+                };
+                match &*key {
+                    "state" => param0 = Some(value.into_owned()),
+                    "code" => param1 = Some(value.into_owned()),
+                    "error" => param2 = Some(value.into_owned()),
+                    _ => unknown += 1,
+                }
+            }
+            let input = Input {
+                unknown,
+                forge: path_param0,
+                state: param0,
+                code: param1,
+                error: param2,
+            };
+            match call(parts, input).await {
+                Ok(answer) => respond(answer),
+                Err(refused) => refused.into_response(),
+            }
+        }
+    }
+
+    pub trait StartSignIn: Send + Sync {
+        /// The handler of this operation, or `None` when this node cannot serve it, so the router does not mount the route. The handler
+        /// takes only what it needs from the node (`start_sign_in::call` boxes a function of the request).
+        fn start_sign_in_handler(&self) -> Option<start_sign_in::Call>;
+    }
+
+    pub mod start_sign_in {
+        use super::*;
+        use axum::extract::FromRequest as _;
+        use axum::response::IntoResponse as _;
+
+        /// Where `forge` sits in `/api/sign-in/{forge}/start`: its index among the path's `/`-separated texts, the empty text before the first `/` being 0.
+        const FORGE_SEGMENT: usize = 3;
+        pub const DESCRIPTION: &'static str =
+            r#"The first sign-in begins: the browser is sent to the Forge's authorization page."#;
+
+        #[derive(Debug)]
+        pub struct Input {
+            /// How many query pairs name a parameter this operation does not list.
+            pub unknown: usize,
+            pub forge: String,
+        }
+
+        pub struct Answer {
+            pub location: String,
+            pub set_cookie: String,
+        }
+
+        fn respond(answer: Answer) -> AxResponse {
+            let mut response = ().into_response();
+            *response.status_mut() = AxStatusCode::from_u16(302).expect("contract status");
+            match header_value(&answer.location) {
+                Ok(value) => {
+                    response.headers_mut().insert("location", value);
+                }
+                Err(refused) => return refused,
+            }
+            match header_value(&answer.set_cookie) {
+                Ok(value) => {
+                    response.headers_mut().insert("set-cookie", value);
+                }
+                Err(refused) => return refused,
+            }
+            response
+        }
+
+        pub type Call = std::sync::Arc<
+            dyn std::ops::Fn(
+                    AxParts,
+                    Input,
+                ) -> std::pin::Pin<
+                    std::boxed::Box<
+                        dyn std::future::Future<Output = Result<Answer, super::super::Refused>>
+                            + Send,
+                    >,
+                > + Send
+                + Sync,
+        >;
+
+        /// A handler made of a function of the request: boxes the function's future.
+        pub fn call<F, Fut>(handler: F) -> Call
+        where
+            F: Fn(AxParts, Input) -> Fut + Send + Sync + 'static,
+            Fut: std::future::Future<Output = Result<Answer, super::super::Refused>>
+                + Send
+                + 'static,
+        {
+            std::sync::Arc::new(move |parts, input| std::boxed::Box::pin(handler(parts, input)))
+        }
+
+        /// A handler made of a function of a state and the request, such as `State::start_sign_in` for an `async fn start_sign_in(self: Arc<Self>, ..)`:
+        /// each request gets a clone of the `Arc`.
+        pub fn call_with_state<T, F, Fut>(state: std::sync::Arc<T>, handler: F) -> Call
+        where
+            T: Send + Sync + 'static,
+            F: Fn(std::sync::Arc<T>, AxParts, Input) -> Fut + Send + Sync + 'static,
+            Fut: std::future::Future<Output = Result<Answer, super::super::Refused>>
+                + Send
+                + 'static,
+        {
+            std::sync::Arc::new(move |parts, input| {
+                std::boxed::Box::pin(handler(state.clone(), parts, input))
+            })
+        }
+
+        /// Mounts this operation's route on `router` when the node has a handler for it, and leaves `router` as it is when not.
+        pub fn mount<S: StartSignIn>(router: AxRouter, api: &S) -> AxRouter {
+            match api.start_sign_in_handler() {
+                Some(call) => router.route(
+                    Operation::START_SIGN_IN.as_ref().path,
+                    axum::routing::get(run).with_state(call),
+                ),
+                None => router,
+            }
+        }
+
+        #[utoipa::path(
+            get,
+            path = "/api/sign-in/{forge}/start",
+            operation_id = "startSignIn",
+            description = "The first sign-in begins: the browser is sent to the Forge's authorization page.",
+            params(("forge" = String, Path)),
+            responses((status = 302, description = "The browser goes to the Forge to sign in, with a cookie that holds the attempt.", headers(("location" = String), ("set-cookie" = String))), (status = 404, description = "There is no such Forge.", body = crate::types::Anon12, content_type = "application/json")),
+        )]
+        pub(crate) async fn run(AxState(call): AxState<Call>, request: AxRequest) -> AxResponse {
+            let (mut parts, body) = request.into_parts();
+            if let Err(message) = query_within_bounds(&parts.uri) {
+                return reject(AxStatusCode::BAD_REQUEST, message);
+            }
+            let mut path_param0: Option<String> = None;
+            for (index, segment) in parts.uri.path().split('/').enumerate() {
+                match index {
+                    FORGE_SEGMENT => {
+                        path_param0 = Some(match decode_segment(segment) {
+                            Ok(text) => text,
+                            Err(message) => return reject(AxStatusCode::BAD_REQUEST, message),
+                        })
+                    }
+                    _ => {}
+                }
+            }
+            let Some(path_param0) = path_param0 else {
+                return missing_segment();
+            };
+            let unknown =
+                form_urlencoded::parse(parts.uri.query().unwrap_or("").as_bytes()).count();
+            let input = Input {
+                unknown,
+                forge: path_param0,
+            };
+            match call(parts, input).await {
+                Ok(answer) => respond(answer),
+                Err(refused) => refused.into_response(),
+            }
+        }
+    }
+
+    pub trait SignOut: Send + Sync {
+        /// The handler of this operation, or `None` when this node cannot serve it, so the router does not mount the route. The handler
+        /// takes only what it needs from the node (`sign_out::call` boxes a function of the request).
+        fn sign_out_handler(&self) -> Option<sign_out::Call>;
+    }
+
+    pub mod sign_out {
+        use super::*;
+        use axum::extract::FromRequest as _;
+        use axum::response::IntoResponse as _;
+
+        pub const DESCRIPTION: &'static str = r#"The signed-in User ends their sign-in."#;
+
+        #[derive(Debug)]
+        pub struct Input {
+            /// How many query pairs name a parameter this operation does not list.
+            pub unknown: usize,
+        }
+
+        pub struct Answer {
+            pub set_cookie: String,
+        }
+
+        fn respond(answer: Answer) -> AxResponse {
+            let mut response = ().into_response();
+            *response.status_mut() = AxStatusCode::from_u16(204).expect("contract status");
+            match header_value(&answer.set_cookie) {
+                Ok(value) => {
+                    response.headers_mut().insert("set-cookie", value);
+                }
+                Err(refused) => return refused,
+            }
+            response
+        }
+
+        pub type Call = std::sync::Arc<
+            dyn std::ops::Fn(
+                    AxParts,
+                    Input,
+                ) -> std::pin::Pin<
+                    std::boxed::Box<
+                        dyn std::future::Future<Output = Result<Answer, super::super::Refused>>
+                            + Send,
+                    >,
+                > + Send
+                + Sync,
+        >;
+
+        /// A handler made of a function of the request: boxes the function's future.
+        pub fn call<F, Fut>(handler: F) -> Call
+        where
+            F: Fn(AxParts, Input) -> Fut + Send + Sync + 'static,
+            Fut: std::future::Future<Output = Result<Answer, super::super::Refused>>
+                + Send
+                + 'static,
+        {
+            std::sync::Arc::new(move |parts, input| std::boxed::Box::pin(handler(parts, input)))
+        }
+
+        /// A handler made of a function of a state and the request, such as `State::sign_out` for an `async fn sign_out(self: Arc<Self>, ..)`:
+        /// each request gets a clone of the `Arc`.
+        pub fn call_with_state<T, F, Fut>(state: std::sync::Arc<T>, handler: F) -> Call
+        where
+            T: Send + Sync + 'static,
+            F: Fn(std::sync::Arc<T>, AxParts, Input) -> Fut + Send + Sync + 'static,
+            Fut: std::future::Future<Output = Result<Answer, super::super::Refused>>
+                + Send
+                + 'static,
+        {
+            std::sync::Arc::new(move |parts, input| {
+                std::boxed::Box::pin(handler(state.clone(), parts, input))
+            })
+        }
+
+        /// Mounts this operation's route on `router` when the node has a handler for it, and leaves `router` as it is when not.
+        pub fn mount<S: SignOut>(router: AxRouter, api: &S) -> AxRouter {
+            match api.sign_out_handler() {
+                Some(call) => router.route(
+                    Operation::SIGN_OUT.as_ref().path,
+                    axum::routing::post(run).with_state(call),
+                ),
+                None => router,
+            }
+        }
+
+        #[utoipa::path(
+            post,
+            path = "/api/sign-out",
+            operation_id = "signOut",
+            description = "The signed-in User ends their sign-in.",
+            responses((status = 204, description = "The sign-in is ended: the cookie is taken from the browser.", headers(("set-cookie" = String))), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon15, content_type = "application/json")),
+        )]
+        pub(crate) async fn run(AxState(call): AxState<Call>, request: AxRequest) -> AxResponse {
+            let (mut parts, body) = request.into_parts();
+            if let Err(message) = query_within_bounds(&parts.uri) {
+                return reject(AxStatusCode::UNAUTHORIZED, message);
+            }
+            let unknown =
+                form_urlencoded::parse(parts.uri.query().unwrap_or("").as_bytes()).count();
+            let input = Input { unknown };
+            match call(parts, input).await {
+                Ok(answer) => respond(answer),
+                Err(refused) => refused.into_response(),
+            }
+        }
+    }
+
     /// Mounts every route of this contract that `api` can serve on `router`, which the caller starts as it likes.
     pub fn mount<S>(router: AxRouter, api: &S) -> AxRouter
     where
         S: Sized
             + ListCommands
+            + ListForges
             + Health
+            + WhoAmI
             + ReplyToMessage
             + ListOutposts
             + ListOutpostEvents
             + ListOutpostInbox
             + ListFailures
-            + ListInbox,
+            + ListInbox
+            + FinishSignIn
+            + StartSignIn
+            + SignOut,
     {
         let router = list_commands::mount(router, api);
+        let router = list_forges::mount(router, api);
         let router = health::mount(router, api);
+        let router = who_am_i::mount(router, api);
         let router = reply_to_message::mount(router, api);
         let router = list_outposts::mount(router, api);
         let router = list_outpost_events::mount(router, api);
         let router = list_outpost_inbox::mount(router, api);
         let router = list_failures::mount(router, api);
         let router = list_inbox::mount(router, api);
+        let router = finish_sign_in::mount(router, api);
+        let router = start_sign_in::mount(router, api);
+        let router = sign_out::mount(router, api);
         router
     }
 
@@ -1404,13 +2051,18 @@ pub mod jidoka_api {
         ),
         paths(
             list_commands::run,
+            list_forges::run,
             health::run,
+            who_am_i::run,
             reply_to_message::run,
             list_outposts::run,
             list_outpost_events::run,
             list_outpost_inbox::run,
             list_failures::run,
-            list_inbox::run
+            list_inbox::run,
+            finish_sign_in::run,
+            start_sign_in::run,
+            sign_out::run
         ),
         components(schemas(
             crate::types::Health,
@@ -1421,8 +2073,11 @@ pub mod jidoka_api {
             crate::types::FailureView,
             crate::types::Reply,
             crate::types::Replied,
+            crate::types::ForgeView,
+            crate::types::Me,
             crate::types::OutpostId,
             crate::types::Seq,
+            crate::types::Anon16,
             crate::types::Anon8,
             crate::types::Anon9,
             crate::types::Anon10,
@@ -1433,7 +2088,11 @@ pub mod jidoka_api {
             crate::types::Anon6,
             crate::types::Anon7,
             crate::types::Anon2,
-            crate::types::Anon3
+            crate::types::Anon3,
+            crate::types::Anon13,
+            crate::types::Anon14,
+            crate::types::Anon12,
+            crate::types::Anon15
         ))
     )]
     pub struct ApiDoc;
@@ -1447,13 +2106,18 @@ pub mod jidoka_api {
             &[],
             &[
                 ("listCommands", &[], false, None),
+                ("listForges", &[], false, None),
                 ("health", &[], false, None),
+                ("whoAmI", &[], false, None),
                 ("replyToMessage", &[], false, Some(true)),
                 ("listOutposts", &[], false, None),
                 ("listOutpostEvents", &[], false, None),
                 ("listOutpostInbox", &[], false, None),
                 ("listFailures", &[], false, None),
                 ("listInbox", &[], false, None),
+                ("finishSignIn", &[], false, None),
+                ("startSignIn", &[], false, None),
+                ("signOut", &[], false, None),
             ],
         );
         document

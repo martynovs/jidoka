@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use jidoka_auth::{Lifetime, SignInId};
+use jidoka_auth::{Lifetime, PendingId, SignInId};
 use jidoka_factory_store::SignIns;
 use sha2::{Digest as _, Sha256};
 
@@ -13,6 +13,12 @@ use crate::ui::{CallerFuture, Callers};
 
 /// The name of the cookie.
 pub const NAME: &str = "__Host-signin";
+
+/// The name of the cookie that holds an attempt to sign in with a Forge between the redirect to it and the redirect back.
+pub const ATTEMPT_NAME: &str = "__Host-signin-attempt";
+
+/// How long an attempt to sign in lives, in milliseconds: the time a person takes at the Forge's page.
+pub const ATTEMPT_LIFE: i64 = 10 * 60 * 1000;
 
 /// How long a sign-in lives: unused for half an hour, or a day whatever its use.
 pub const LIFETIME: Lifetime = Lifetime {
@@ -46,12 +52,28 @@ pub fn id_of(value: &str) -> SignInId {
     SignInId(hex(&digest))
 }
 
+/// What names the pending record of a cookie's value: the same hash, for a record instead of a sign-in.
+#[must_use]
+pub fn pending_id_of(value: &str) -> PendingId {
+    PendingId(id_of(value).0)
+}
+
 /// The `Set-Cookie` text that gives a browser the value.
 #[must_use]
 pub fn set(value: &str) -> String {
     format!(
         "{NAME}={value}; Secure; HttpOnly; SameSite=Strict; Path=/; Max-Age={}",
         LIFETIME.absolute / 1000
+    )
+}
+
+/// The `Set-Cookie` text that gives a browser an attempt to sign in. It is `Lax`, since the Forge's redirect back is a cross-site navigation,
+/// which `Strict` would not carry the cookie on; it does nothing but name the attempt, which is used once.
+#[must_use]
+pub fn set_attempt(value: &str) -> String {
+    format!(
+        "{ATTEMPT_NAME}={value}; Secure; HttpOnly; SameSite=Lax; Path=/; Max-Age={}",
+        ATTEMPT_LIFE / 1000
     )
 }
 
@@ -63,15 +85,21 @@ pub fn clear() -> String {
 
 /// The value of the cookie that a request carries: a cookie of exactly this name, whichever `Cookie` header it is in.
 #[must_use]
-pub fn value_of(headers: &http::HeaderMap) -> Option<String> {
+pub fn value_named(headers: &http::HeaderMap, name: &str) -> Option<String> {
     headers
         .get_all(http::header::COOKIE)
         .iter()
         .filter_map(|header| header.to_str().ok())
         .flat_map(|header| header.split(';'))
         .filter_map(|pair| pair.trim().split_once('='))
-        .find(|(name, value)| *name == NAME && !value.is_empty())
+        .find(|(found, value)| *found == name && !value.is_empty())
         .map(|(_, value)| value.to_owned())
+}
+
+/// The value of the cookie of a sign-in that a request carries.
+#[must_use]
+pub fn value_of(headers: &http::HeaderMap) -> Option<String> {
+    value_named(headers, NAME)
 }
 
 /// The sign-in of the cookie a request carries, as the store keeps it: a request is from the User of a sign-in that is alive, and uses it.

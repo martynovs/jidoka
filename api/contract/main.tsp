@@ -202,3 +202,90 @@ op listFailures(
 @route("/api/messages/{id}/reply")
 @post
 op replyToMessage(@path id: Seq, @body reply: Reply): Replied | NotSignedIn | Forbidden | MessageNotFound | MessageRefused;
+
+/** A Forge a person may sign in with, as the sign-in page lists it. */
+model ForgeView {
+  /** The name the Factory's configuration gives it. */
+  name: string;
+
+  /** `github`, `gitlab`, `forgejo` or `gitea`. */
+  kind: string;
+}
+
+/** The signed-in User. */
+model Me {
+  id: Seq;
+
+  /** The username of the Forge account they first signed in with. */
+  username: string;
+
+  /** The Forge of that account. */
+  forge: string;
+
+  /** Whether the deployment's configuration still names them a Factory admin. */
+  factoryAdmin: boolean;
+}
+
+/** The browser goes to the Forge to sign in, with a cookie that holds the attempt. */
+model SignInStarted {
+  @statusCode _: 302;
+  @header location: string;
+  @header("set-cookie") setCookie: string;
+}
+
+/** The Forge's account is a User: the browser goes on to the Factory's page, signed in by a cookie. */
+model SignedIn {
+  @statusCode _: 302;
+  @header location: string;
+  @header("set-cookie") setCookie: string;
+}
+
+/** The sign-in is ended: the cookie is taken from the browser. */
+model SignedOut {
+  @statusCode _: 204;
+  @header("set-cookie") setCookie: string;
+}
+
+/** There is no such Forge. */
+@error
+model ForgeNotFound {
+  @statusCode _: 404;
+  message: string;
+}
+
+/** The Forge's answer does not make the account a User: it is not invited, it has a passkey, or the attempt was not this browser's. */
+@error
+model SignInRefused {
+  @statusCode _: 403;
+  message: string;
+}
+
+/** The Forges that a person may sign in with. */
+@route("/api/forges")
+@get
+op listForges(): ForgeView[];
+
+/** The first sign-in begins: the browser is sent to the Forge's authorization page. */
+@route("/api/sign-in/{forge}/start")
+@get
+op startSignIn(@path forge: string): SignInStarted | ForgeNotFound;
+
+/** The Forge sends the browser back with a code: if its account is invited, or is a configured Factory admin, and has no passkey yet, it is signed in. */
+@route("/api/sign-in/{forge}/callback")
+@get
+op finishSignIn(
+  @path forge: string,
+  @query state?: string,
+  @query code?: string,
+  @query error?: string,
+): SignedIn | SignInRefused | ForgeNotFound;
+
+/** The signed-in User ends their sign-in. */
+@route("/api/sign-out")
+@post
+op signOut(): SignedOut | NotSignedIn;
+
+/** The signed-in User. */
+@route("/api/me")
+@get
+op whoAmI(): Me | NotSignedIn;

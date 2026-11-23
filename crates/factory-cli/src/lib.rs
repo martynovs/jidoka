@@ -8,6 +8,7 @@ pub mod drive;
 pub mod engine;
 pub mod faults;
 pub mod layers;
+pub mod login;
 pub mod pipelines;
 pub mod poll;
 pub mod roles;

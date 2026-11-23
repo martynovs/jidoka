@@ -15,8 +15,8 @@ use jidoka_auth::{ProjectId, UserId};
 use jidoka_contract::api::{Refused, jidoka_api};
 use jidoka_contract::types as wire;
 use jidoka_factory_store::{
-    Failure, FailureId, FailureRow, Failures, Inbox, Message, MessageId, Messages, People, Replier,
-    Store,
+    Failure, FailureId, FailureRow, Failures, Inbox, Message, MessageId, Messages, Pendings,
+    People, Replier, SignIns, Store,
 };
 
 use crate::clock;
@@ -43,6 +43,11 @@ impl Callers for Nobody {
     }
 }
 
+/// What the UI API asks of a store: the whole of the Factory's, which every engine is.
+pub trait Backing: Store + Messages + Failures + People + SignIns + Pendings {}
+
+impl<T: Store + Messages + Failures + People + SignIns + Pendings> Backing for T {}
+
 /// The UI API over a store and the Outposts registered with the Factory.
 pub struct Ui<S> {
     store: Arc<S>,
@@ -50,9 +55,10 @@ pub struct Ui<S> {
     callers: Arc<dyn Callers>,
     admins: Arc<Vec<(String, String)>>,
     origin: Option<Arc<str>>,
+    forges: Option<Arc<dyn jidoka_auth::ForgeLogin>>,
 }
 
-impl<S: Store + Messages + Failures + People + 'static> Ui<S> {
+impl<S: Backing + 'static> Ui<S> {
     /// The API over `store`, for the Outposts named by their endpoint ids. With no sign-in, what needs a User is refused.
     #[must_use]
     pub fn new(store: Arc<S>, outposts: BTreeSet<String>) -> Self {
@@ -62,7 +68,27 @@ impl<S: Store + Messages + Failures + People + 'static> Ui<S> {
             callers: Arc::new(Nobody),
             admins: Arc::new(Vec::new()),
             origin: None,
+            forges: None,
         }
+    }
+
+    /// The Forges a person may sign in with at the first sign-in, through the port to them. It needs the Factory's origin, which is where the
+    /// Forge sends the browser back to.
+    #[must_use]
+    pub fn forges_by(mut self, forges: Arc<dyn jidoka_auth::ForgeLogin>) -> Self {
+        self.forges = Some(forges);
+        self
+    }
+
+    /// The first sign-in, when there are Forges to sign in with and an origin to come back to.
+    fn login(&self) -> Option<Arc<crate::login::Login<S>>> {
+        let (forges, origin) = (self.forges.as_ref()?, self.origin.as_ref()?);
+        Some(Arc::new(crate::login::Login::new(
+            Arc::clone(&self.store),
+            Arc::clone(forges),
+            origin,
+            Arc::clone(&self.admins),
+        )))
     }
 
     /// The API served at `origin` (`https://host`): a request that may change something and says it comes from another is refused.
@@ -145,7 +171,7 @@ async fn blocking<S: Send + Sync + 'static, T: Send + 'static>(
         .map_err(|error| failure(&error.to_string()))
 }
 
-impl<S: Store + Messages + Failures + People + 'static> jidoka_api::Health for Ui<S> {
+impl<S: Backing + 'static> jidoka_api::Health for Ui<S> {
     fn health_handler(&self) -> Option<jidoka_api::health::Call> {
         Some(jidoka_api::health::call(|_, _| async {
             Ok(wire::Health {
@@ -155,7 +181,7 @@ impl<S: Store + Messages + Failures + People + 'static> jidoka_api::Health for U
     }
 }
 
-impl<S: Store + Messages + Failures + People + 'static> jidoka_api::ListOutposts for Ui<S> {
+impl<S: Backing + 'static> jidoka_api::ListOutposts for Ui<S> {
     fn list_outposts_handler(&self) -> Option<jidoka_api::list_outposts::Call> {
         let (store, outposts) = (Arc::clone(&self.store), Arc::clone(&self.outposts));
         Some(jidoka_api::list_outposts::call(move |_, _| {
@@ -176,7 +202,7 @@ impl<S: Store + Messages + Failures + People + 'static> jidoka_api::ListOutposts
     }
 }
 
-impl<S: Store + Messages + Failures + People + 'static> jidoka_api::ListCommands for Ui<S> {
+impl<S: Backing + 'static> jidoka_api::ListCommands for Ui<S> {
     fn list_commands_handler(&self) -> Option<jidoka_api::list_commands::Call> {
         let store = Arc::clone(&self.store);
         Some(jidoka_api::list_commands::call(move |_, _| {
@@ -210,7 +236,7 @@ impl<S: Store + Messages + Failures + People + 'static> jidoka_api::ListCommands
     }
 }
 
-impl<S: Store + Messages + Failures + People + 'static> jidoka_api::ListOutpostEvents for Ui<S> {
+impl<S: Backing + 'static> jidoka_api::ListOutpostEvents for Ui<S> {
     fn list_outpost_events_handler(&self) -> Option<jidoka_api::list_outpost_events::Call> {
         let (store, outposts) = (Arc::clone(&self.store), Arc::clone(&self.outposts));
         Some(jidoka_api::list_outpost_events::call(move |_, input| {
@@ -323,7 +349,7 @@ fn failure_view(id: FailureId, fault: &Failure) -> Result<wire::FailureView, Ref
     })
 }
 
-impl<S: Store + Messages + Failures + People + 'static> jidoka_api::ListInbox for Ui<S> {
+impl<S: Backing + 'static> jidoka_api::ListInbox for Ui<S> {
     fn list_inbox_handler(&self) -> Option<jidoka_api::list_inbox::Call> {
         let (store, callers, admins) = (
             Arc::clone(&self.store),
@@ -376,7 +402,7 @@ impl<S: Store + Messages + Failures + People + 'static> jidoka_api::ListInbox fo
     }
 }
 
-impl<S: Store + Messages + Failures + People + 'static> jidoka_api::ListOutpostInbox for Ui<S> {
+impl<S: Backing + 'static> jidoka_api::ListOutpostInbox for Ui<S> {
     fn list_outpost_inbox_handler(&self) -> Option<jidoka_api::list_outpost_inbox::Call> {
         let (store, callers, admins) = (
             Arc::clone(&self.store),
@@ -413,7 +439,7 @@ impl<S: Store + Messages + Failures + People + 'static> jidoka_api::ListOutpostI
     }
 }
 
-impl<S: Store + Messages + Failures + People + 'static> jidoka_api::ListFailures for Ui<S> {
+impl<S: Backing + 'static> jidoka_api::ListFailures for Ui<S> {
     fn list_failures_handler(&self) -> Option<jidoka_api::list_failures::Call> {
         let (store, callers, admins) = (
             Arc::clone(&self.store),
@@ -447,7 +473,7 @@ impl<S: Store + Messages + Failures + People + 'static> jidoka_api::ListFailures
     }
 }
 
-impl<S: Store + Messages + Failures + People + 'static> jidoka_api::ReplyToMessage for Ui<S> {
+impl<S: Backing + 'static> jidoka_api::ReplyToMessage for Ui<S> {
     fn reply_to_message_handler(&self) -> Option<jidoka_api::reply_to_message::Call> {
         let (store, callers, admins) = (
             Arc::clone(&self.store),
@@ -506,6 +532,144 @@ impl<S: Store + Messages + Failures + People + 'static> jidoka_api::ReplyToMessa
                     )),
                     Err(error) => Err(failure(&error.to_string())),
                 }
+            }
+        }))
+    }
+}
+
+impl<S: Backing + 'static> jidoka_api::ListForges for Ui<S> {
+    fn list_forges_handler(&self) -> Option<jidoka_api::list_forges::Call> {
+        let login = self.login();
+        Some(jidoka_api::list_forges::call(move |_, _| {
+            let login = login.clone();
+            async move {
+                Ok(login
+                    .map_or_else(Vec::new, |login| login.forges())
+                    .into_iter()
+                    .map(|(name, kind)| wire::ForgeView { name, kind })
+                    .collect())
+            }
+        }))
+    }
+}
+
+/// What a sign-in's operation answers: the work is blocking, so it runs on a thread of its own.
+async fn signing_in<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, crate::login::Refusal> + Send + 'static,
+) -> Result<T, Refused> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|error| failure(&error.to_string()))?
+        .map_err(|refusal| match refusal {
+            crate::login::Refusal::NoSuchForge => refuse(StatusCode::NOT_FOUND, "no such Forge"),
+            crate::login::Refusal::Refused(why) => refuse(StatusCode::FORBIDDEN, &why),
+            crate::login::Refusal::Failed(why) => failure(&why),
+        })
+}
+
+impl<S: Backing + 'static> jidoka_api::StartSignIn for Ui<S> {
+    fn start_sign_in_handler(&self) -> Option<jidoka_api::start_sign_in::Call> {
+        let login = self.login();
+        Some(jidoka_api::start_sign_in::call(move |_, input| {
+            let login = login.clone();
+            async move {
+                let login = login.ok_or_else(|| refuse(StatusCode::NOT_FOUND, "no such Forge"))?;
+                let started = signing_in(move || login.start(&input.forge)).await?;
+                Ok(jidoka_api::start_sign_in::Answer {
+                    location: started.location,
+                    set_cookie: started.set_cookie,
+                })
+            }
+        }))
+    }
+}
+
+impl<S: Backing + 'static> jidoka_api::FinishSignIn for Ui<S> {
+    fn finish_sign_in_handler(&self) -> Option<jidoka_api::finish_sign_in::Call> {
+        let login = self.login();
+        Some(jidoka_api::finish_sign_in::call(move |request, input| {
+            let login = login.clone();
+            async move {
+                let login = login.ok_or_else(|| refuse(StatusCode::NOT_FOUND, "no such Forge"))?;
+                let attempt =
+                    crate::cookie::value_named(&request.headers, crate::cookie::ATTEMPT_NAME);
+                let finished = signing_in(move || {
+                    login.finish(
+                        &input.forge,
+                        attempt.as_deref(),
+                        input.state.as_deref(),
+                        input.code.as_deref(),
+                        input.error.as_deref(),
+                    )
+                })
+                .await?;
+                Ok(jidoka_api::finish_sign_in::Answer {
+                    location: finished.location,
+                    set_cookie: finished.set_cookie,
+                })
+            }
+        }))
+    }
+}
+
+impl<S: Backing + 'static> jidoka_api::SignOut for Ui<S> {
+    fn sign_out_handler(&self) -> Option<jidoka_api::sign_out::Call> {
+        let (store, callers, admins) = (
+            Arc::clone(&self.store),
+            Arc::clone(&self.callers),
+            Arc::clone(&self.admins),
+        );
+        Some(jidoka_api::sign_out::call(move |request, _| {
+            let (store, callers, admins) = (
+                Arc::clone(&store),
+                Arc::clone(&callers),
+                Arc::clone(&admins),
+            );
+            async move {
+                caller(&store, &callers, &admins, &request).await?;
+                if let Some(value) = crate::cookie::value_of(&request.headers) {
+                    blocking(&store, move |store| {
+                        store
+                            .sign_out(&crate::cookie::id_of(&value), clock::now_ms())
+                            .map(drop)
+                    })
+                    .await?;
+                }
+                Ok(jidoka_api::sign_out::Answer {
+                    set_cookie: crate::cookie::clear(),
+                })
+            }
+        }))
+    }
+}
+
+impl<S: Backing + 'static> jidoka_api::WhoAmI for Ui<S> {
+    fn who_am_i_handler(&self) -> Option<jidoka_api::who_am_i::Call> {
+        let (store, callers, admins) = (
+            Arc::clone(&self.store),
+            Arc::clone(&self.callers),
+            Arc::clone(&self.admins),
+        );
+        Some(jidoka_api::who_am_i::call(move |request, _| {
+            let (store, callers, admins) = (
+                Arc::clone(&store),
+                Arc::clone(&callers),
+                Arc::clone(&admins),
+            );
+            async move {
+                let (user, directory) = caller(&store, &callers, &admins, &request).await?;
+                // A sign-in whose User the directory does not hold names no one.
+                let listed = directory
+                    .users()
+                    .into_iter()
+                    .find(|listed| listed.id == user)
+                    .ok_or_else(|| refuse(StatusCode::UNAUTHORIZED, "sign in first"))?;
+                Ok(wire::Me {
+                    id: number(user.0)?,
+                    username: listed.account.username,
+                    forge: listed.account.forge,
+                    factory_admin: directory.is_factory_admin(user),
+                })
             }
         }))
     }

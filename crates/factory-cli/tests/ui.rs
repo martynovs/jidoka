@@ -144,6 +144,27 @@ async fn an_unknown_outpost_a_bad_cursor_and_a_failing_store_are_answered_as_suc
 /// A store that fails every call, and one whose numbers do not fit the contract's.
 struct Unwell(bool);
 
+/// A Forge that is there, for what needs one.
+struct OneForge;
+
+impl jidoka_auth::ForgeLogin for OneForge {
+    fn forges(&self) -> Vec<(String, String)> {
+        vec![("gitlab".to_owned(), "gitlab".to_owned())]
+    }
+    fn authorize_url(&self, _: &str, _: &str, _: &jidoka_auth::Attempt) -> Option<String> {
+        Some("https://gitlab.example/authorize".to_owned())
+    }
+    fn identify(
+        &self,
+        _: &str,
+        _: &str,
+        _: &str,
+        _: &jidoka_auth::Attempt,
+    ) -> Result<jidoka_auth::Account, jidoka_auth::LoginFailure> {
+        Err(jidoka_auth::LoginFailure::Refused("none".to_owned()))
+    }
+}
+
 /// A sign-in that knows every request: the first User.
 struct Anyone;
 
@@ -305,7 +326,9 @@ impl Store for Unwell {
 async fn a_store_that_fails_or_does_not_fit_is_a_server_error() {
     for numbers in [false, true] {
         let ui = Ui::new(Arc::new(Unwell(numbers)), BTreeSet::from(["o1".to_owned()]))
-            .signed_in_by(Arc::new(Anyone), vec![]);
+            .signed_in_by(Arc::new(Anyone), vec![])
+            .at_origin("https://factory.example")
+            .forges_by(Arc::new(OneForge));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let router = ui.router();
@@ -318,6 +341,8 @@ async fn a_store_that_fails_or_does_not_fit_is_a_server_error() {
         assert_eq!(get(&base, "/api/health").await.0, 200);
         // A signed-in User whose Access cannot be looked up is a server error, whether the store fails or gives way.
         assert_eq!(get(&base, "/api/projects/p/failures").await.0, 500);
+        // A first sign-in whose attempt cannot be kept, or taken, is a server error too.
+        assert_eq!(get(&base, "/api/sign-in/gitlab/start").await.0, 500);
         task.abort();
     }
 }
@@ -576,4 +601,67 @@ async fn without_a_sign_in_nothing_that_needs_access_is_answered() {
         get(&served.base, "/api/outposts/o1/inbox/messages").await.0,
         401
     );
+}
+
+impl jidoka_factory_store::SignIns for Unwell {
+    fn sign_in(
+        &self,
+        _: &jidoka_auth::SignInId,
+        _: jidoka_auth::UserId,
+        _: jidoka_auth::Method,
+        _: i64,
+    ) -> Result<(), jidoka_factory_store::Error> {
+        Err(sick())
+    }
+    fn look_up_sign_in(
+        &self,
+        _: &jidoka_auth::SignInId,
+        _: i64,
+        _: jidoka_auth::Lifetime,
+    ) -> Result<Option<jidoka_auth::UserId>, jidoka_factory_store::Error> {
+        Err(sick())
+    }
+    fn sign_out(
+        &self,
+        _: &jidoka_auth::SignInId,
+        _: i64,
+    ) -> Result<bool, jidoka_factory_store::Error> {
+        Err(sick())
+    }
+    fn sweep_sign_ins(
+        &self,
+        _: i64,
+        _: jidoka_auth::Lifetime,
+    ) -> Result<usize, jidoka_factory_store::Error> {
+        Err(sick())
+    }
+    fn sign_ins_of(
+        &self,
+        _: jidoka_auth::UserId,
+    ) -> Result<Vec<(jidoka_auth::SignInId, jidoka_auth::SignIn)>, jidoka_factory_store::Error>
+    {
+        Err(sick())
+    }
+}
+
+impl jidoka_factory_store::Pendings for Unwell {
+    fn keep_pending(
+        &self,
+        _: &jidoka_auth::PendingId,
+        _: &jidoka_auth::Pending,
+    ) -> Result<(), jidoka_factory_store::Error> {
+        assert!(!self.0, "the store gave way");
+        Err(sick())
+    }
+    fn take_pending(
+        &self,
+        _: &jidoka_auth::PendingId,
+        _: &str,
+        _: i64,
+    ) -> Result<Option<String>, jidoka_factory_store::Error> {
+        Err(sick())
+    }
+    fn sweep_pendings(&self, _: i64) -> Result<usize, jidoka_factory_store::Error> {
+        Err(sick())
+    }
 }

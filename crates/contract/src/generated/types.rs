@@ -369,3 +369,76 @@ pub struct Reply {
 impl Reply {
     pub const DESCRIPTION: &'static str = r#"What a person says in reply to a Message."#;
 }
+
+/// A Forge a person may sign in with, as the sign-in page lists it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct ForgeView {
+    /// The name the Factory's configuration gives it.
+    #[serde(rename = "name")]
+    pub name: String,
+    /// `github`, `gitlab`, `forgejo` or `gitea`.
+    #[serde(rename = "kind")]
+    pub kind: String,
+}
+
+impl ForgeView {
+    pub const DESCRIPTION: &'static str =
+        r#"A Forge a person may sign in with, as the sign-in page lists it."#;
+    pub const NAME_DESCRIPTION: &'static str = r#"The name the Factory's configuration gives it."#;
+    pub const KIND_DESCRIPTION: &'static str = r#"`github`, `gitlab`, `forgejo` or `gitea`."#;
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Anon12 {
+    #[serde(rename = "message")]
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Anon13 {
+    #[serde(rename = "message")]
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Anon14 {
+    #[serde(rename = "message")]
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Anon15 {
+    #[serde(rename = "message")]
+    pub message: String,
+}
+
+/// The signed-in User.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Me {
+    #[serde(rename = "id")]
+    pub id: Seq,
+    /// The username of the Forge account they first signed in with.
+    #[serde(rename = "username")]
+    pub username: String,
+    /// The Forge of that account.
+    #[serde(rename = "forge")]
+    pub forge: String,
+    /// Whether the deployment's configuration still names them a Factory admin.
+    #[serde(rename = "factoryAdmin")]
+    pub factory_admin: bool,
+}
+
+impl Me {
+    pub const DESCRIPTION: &'static str = r#"The signed-in User."#;
+    pub const USERNAME_DESCRIPTION: &'static str =
+        r#"The username of the Forge account they first signed in with."#;
+    pub const FORGE_DESCRIPTION: &'static str = r#"The Forge of that account."#;
+    pub const FACTORY_ADMIN_DESCRIPTION: &'static str =
+        r#"Whether the deployment's configuration still names them a Factory admin."#;
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Anon16 {
+    #[serde(rename = "message")]
+    pub message: String,
+}

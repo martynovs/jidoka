@@ -2,10 +2,12 @@
 //! the invitation bound to a Forge account at the first sign-in, the passkeys that take over from it, the drop that reopens it, and the
 //! Access a User has in a Project. It decides; checking a Forge's answer or a passkey's signature is the shell's, which hands this the result.
 
+mod login;
 mod pending;
 mod rules;
 mod signin;
 
+pub use login::{Attempt, ForgeLogin, LoginFailure};
 pub use pending::{Pending, PendingBook, PendingId, Refusal as PendingRefusal};
 pub use rules::*;
 pub use signin::{
