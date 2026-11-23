@@ -383,3 +383,13 @@ op escalateRequest(@path id: WorkerId, @path message: Cursor, @body says: Coordi
 @route("/workers/{id}/notices")
 @post
 op sendNotice(@path id: WorkerId, @body says: CoordinatorSays): NoticeSent | NotACoordinator;
+
+/** Whether the optional Step that a request is about runs. */
+model CoordinatorDecides {
+  run: boolean;
+}
+
+/** The Coordinator decides whether the optional Step that a Decision request of the Factory is about runs: the Course follows, and the request is closed. */
+@route("/workers/{id}/requests/{message}/decide")
+@post
+op decideStep(@path id: WorkerId, @path message: Cursor, @body decides: CoordinatorDecides): RequestAnswered | NotACoordinator | RequestRefused;

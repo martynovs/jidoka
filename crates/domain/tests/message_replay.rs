@@ -53,7 +53,8 @@ impl State<Replay> for Observed {
                     };
                     let from = match message.from {
                         Some(Sender::Agent { .. }) => "agent",
-                        Some(Sender::Machine) => "machine",
+                        // A request about a Step is answered as the Factory's own: nothing is delivered.
+                        Some(Sender::Machine | Sender::Step { .. }) => "machine",
                         None => "none",
                     };
                     let by = match &message.state {

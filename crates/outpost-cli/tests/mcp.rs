@@ -483,6 +483,15 @@ impl Replies for Desk {
         Box::pin(async move { Ok(json!({"requests": [], "next": after})) })
     }
 
+    fn decide<'a>(
+        &'a self,
+        _: &'a WorkerId,
+        request: u64,
+        run: bool,
+    ) -> jidoka_outpost_cli::mcp::Told<'a> {
+        Box::pin(async move { Ok(json!({"decided": request, "run": run})) })
+    }
+
     fn answer<'a>(
         &'a self,
         _: &'a WorkerId,
@@ -527,7 +536,10 @@ async fn the_coordinators_tools_are_listed_and_check_what_they_are_given_before_
  {
     let (url, tokens, task) = coordinator_endpoint(Desk(Ok(()))).await;
     let bearer = tokens
-        .mint(&worker("c1"), &["requests", "answer", "escalate", "notice"])
+        .mint(
+            &worker("c1"),
+            &["requests", "answer", "decide", "escalate", "notice"],
+        )
         .unwrap();
     let (_, body) = post(
         &url,
@@ -542,7 +554,10 @@ async fn the_coordinators_tools_are_listed_and_check_what_they_are_given_before_
         .iter()
         .map(|tool| tool["name"].as_str().unwrap().to_owned())
         .collect();
-    assert_eq!(names, ["requests", "answer", "escalate", "notice"]);
+    assert_eq!(
+        names,
+        ["requests", "answer", "decide", "escalate", "notice"]
+    );
 
     let (answered, _) = call_tool(
         &url,
@@ -552,6 +567,10 @@ async fn the_coordinators_tools_are_listed_and_check_what_they_are_given_before_
     )
     .await;
     assert_eq!(answered["result"]["isError"], false);
+    let (decided, body) =
+        call_tool(&url, &bearer, "decide", json!({"request": 4, "run": false})).await;
+    assert_eq!(decided["result"]["isError"], false);
+    assert!(body.contains("decided"), "{body}");
     let (read, _) = call_tool(&url, &bearer, "requests", json!({"after": 3})).await;
     assert!(
         read["result"]["content"][0]["text"]
@@ -572,6 +591,9 @@ async fn the_coordinators_tools_are_listed_and_check_what_they_are_given_before_
         ("answer", json!({"request": 4, "answer": "a\u{0}b"})),
         ("answer", json!({"request": 4, "answer": "x".repeat(4097)})),
         ("answer", json!({"request": u64::MAX, "answer": "x"})),
+        ("decide", json!({"request": 4})),
+        ("decide", json!({"run": true})),
+        ("decide", json!({"request": 4, "run": "yes"})),
         ("escalate", json!({"request": 4})),
         ("notice", json!({})),
     ] {
@@ -635,11 +657,15 @@ async fn a_link_with_no_coordinator_calls_tells_the_coordinator_to_try_later() {
     let endpoint = endpoint().await;
     let bearer = endpoint
         .tokens
-        .mint(&worker("w1"), &["requests", "answer", "escalate", "notice"])
+        .mint(
+            &worker("w1"),
+            &["requests", "answer", "decide", "escalate", "notice"],
+        )
         .unwrap();
     for (name, arguments) in [
         ("requests", json!({})),
         ("answer", json!({"request": 1, "answer": "x"})),
+        ("decide", json!({"request": 1, "run": true})),
         ("escalate", json!({"request": 1, "reason": "x"})),
         ("notice", json!({"text": "x"})),
     ] {

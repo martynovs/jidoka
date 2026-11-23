@@ -6,6 +6,7 @@ pub mod brief;
 pub mod clock;
 pub mod cookie;
 pub mod coordinator;
+pub mod decisions;
 pub mod drive;
 pub mod engine;
 pub mod faults;

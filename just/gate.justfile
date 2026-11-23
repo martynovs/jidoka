@@ -6,8 +6,10 @@ cov_floor := "90"
 # Take the first integer only: digits in a trailing comment must not enter the threshold.
 crap_threshold := shell("v=$(sed -nE 's/^threshold[[:space:]]*=[[:space:]]*([0-9]+).*/\\1/p' .cargo-crap.toml 2>/dev/null | head -n1); echo ${v:-30}")
 
+# `tmp/` holds what the recipes generate (the API check's fresh copy) and `target/` the build scripts' output: a checkout with no `.git`, as
+# CI's, would not have them ignored.
 # Build scripts run outside the instrumented binary. Keep main.rs: integration tests cover the binary end to end.
-crap_excludes := "--exclude '**/tests/**' --exclude '**/examples/**' --exclude '**/benches/**' --exclude '**/build.rs' --exclude '**/generated/**' --exclude '**/factory-store-pg/**' --exclude '**/outpost-store-pg/**' --exclude '**/factory-cli/src/engine.rs' --exclude '**/outpost-cli/src/engine.rs'"
+crap_excludes := "--exclude '**/tmp/**' --exclude '**/target/**' --exclude '**/tests/**' --exclude '**/examples/**' --exclude '**/benches/**' --exclude '**/build.rs' --exclude '**/generated/**' --exclude '**/factory-store-pg/**' --exclude '**/outpost-store-pg/**' --exclude '**/factory-cli/src/engine.rs' --exclude '**/outpost-cli/src/engine.rs'"
 
 # Instrument and lint in one build: clippy alone only checks types and cannot supply the test build's objects.
 # The workspace wrapper limits clippy to our crates; RUSTFLAGS carries -D warnings into the instrumented build.

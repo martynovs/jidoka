@@ -491,6 +491,38 @@ impl<S: Backing + 'static> jidoka_api::ListFailures for Ui<S> {
     }
 }
 
+/// The User who may answer a Message, and the Message: one that is of a Project they can read, and they have write Access there. To whoever may
+/// not read it, a Message does not exist.
+async fn answerer<S: Backing + 'static>(
+    store: &Arc<S>,
+    callers: &Arc<dyn Callers>,
+    admins: &Arc<Vec<(String, String)>>,
+    request: &http::request::Parts,
+    id: MessageId,
+) -> Result<(UserId, Message), Refused> {
+    let (user, directory) = caller(store, callers, admins, request).await?;
+    let not_found = || refuse(StatusCode::NOT_FOUND, "no such Message");
+    let message = blocking(store, move |store| store.message(id))
+        .await?
+        .ok_or_else(not_found)?;
+    // A Message of an Outpost's Inbox is information and awaits no reply; to whoever may not read it, it does not exist.
+    let Some(project) = message.project.as_deref().map(str::to_owned) else {
+        return Err(if directory.is_factory_admin(user) {
+            refuse(StatusCode::CONFLICT, "this Message awaits no reply")
+        } else {
+            not_found()
+        });
+    };
+    let project = ProjectId(project);
+    if !directory.may_read(user, &project) {
+        return Err(not_found());
+    }
+    if !directory.may_answer(user, &project) {
+        return Err(forbidden("write Access to the Project is needed"));
+    }
+    Ok((user, message))
+}
+
 impl<S: Backing + 'static> jidoka_api::ReplyToMessage for Ui<S> {
     fn reply_to_message_handler(&self) -> Option<jidoka_api::reply_to_message::Call> {
         let (store, callers, admins) = (
@@ -505,26 +537,18 @@ impl<S: Backing + 'static> jidoka_api::ReplyToMessage for Ui<S> {
                 Arc::clone(&admins),
             );
             async move {
-                let (user, directory) = caller(&store, &callers, &admins, &request).await?;
                 let id = MessageId(cursor(Some(&input.id), "id")?);
-                let not_found = || refuse(StatusCode::NOT_FOUND, "no such Message");
-                let message = blocking(&store, move |store| store.message(id))
-                    .await?
-                    .ok_or_else(not_found)?;
-                // A Message of an Outpost's Inbox is information and awaits no reply; to whoever may not read it, it does not exist.
-                let Some(project) = message.project.as_deref().map(str::to_owned) else {
-                    return Err(if directory.is_factory_admin(user) {
-                        refuse(StatusCode::CONFLICT, "this Message awaits no reply")
-                    } else {
-                        not_found()
-                    });
-                };
-                let project = ProjectId(project);
-                if !directory.may_read(user, &project) {
-                    return Err(not_found());
-                }
-                if !directory.may_answer(user, &project) {
-                    return Err(forbidden("write Access to the Project is needed"));
+                let (user, _) = answerer(&store, &callers, &admins, &request, id).await?;
+                // What asks whether a Step runs is decided, not answered with text.
+                if blocking(&store, move |store| {
+                    crate::decisions::is_about_a_step(store, id)
+                })
+                .await?
+                {
+                    return Err(refuse(
+                        StatusCode::CONFLICT,
+                        "this Message asks whether a Step runs: decide it",
+                    ));
                 }
                 let said = input.body.body;
                 let replied = kept(&store, move |store| {
@@ -738,7 +762,7 @@ impl<S: Backing + 'static> jidoka_api::StartPasskeyRegistration for Ui<S> {
                         ceremony(ceremonies, move |passkey| passkey.start_registration(user))
                             .await?;
                     Ok(jidoka_api::start_passkey_registration::Answer {
-                        body: wire::Anon17 {
+                        body: wire::Anon21 {
                             challenge: started.challenge,
                         },
                         set_cookie: started.set_cookie,
@@ -792,7 +816,7 @@ impl<S: Backing + 'static> jidoka_api::StartPasskeySignIn for Ui<S> {
                 })
                 .await?;
                 Ok(jidoka_api::start_passkey_sign_in::Answer {
-                    body: wire::Anon22 {
+                    body: wire::Anon26 {
                         challenge: started.challenge,
                     },
                     set_cookie: started.set_cookie,
@@ -819,5 +843,55 @@ impl<S: Backing + 'static> jidoka_api::FinishPasskeySignIn for Ui<S> {
                 }
             },
         ))
+    }
+}
+
+impl<S: Backing + 'static> jidoka_api::DecideStep for Ui<S> {
+    fn decide_step_handler(&self) -> Option<jidoka_api::decide_step::Call> {
+        let (store, callers, admins) = (
+            Arc::clone(&self.store),
+            Arc::clone(&self.callers),
+            Arc::clone(&self.admins),
+        );
+        Some(jidoka_api::decide_step::call(move |request, input| {
+            let (store, callers, admins) = (
+                Arc::clone(&store),
+                Arc::clone(&callers),
+                Arc::clone(&admins),
+            );
+            async move {
+                let id = MessageId(cursor(Some(&input.id), "id")?);
+                let (user, message) = answerer(&store, &callers, &admins, &request, id).await?;
+                // The person sees the Escalation that passed the request to them, or the request: the decision is on the request.
+                let request_id = message.refers.unwrap_or(id);
+                let run = input.body.run;
+                let decided = kept(&store, move |store| {
+                    crate::decisions::decide(
+                        store,
+                        request_id,
+                        run,
+                        Replier::Person,
+                        Some(user),
+                        clock::now_ms(),
+                    )
+                })
+                .await?;
+                match decided {
+                    Ok(replied) => Ok(wire::Replied {
+                        closed: replied
+                            .closed
+                            .iter()
+                            .map(|closed| number(closed.0))
+                            .collect::<Result<_, _>>()?,
+                        delivered: None,
+                    }),
+                    Err(jidoka_factory_store::Error::Message(refusal)) => Err(refuse(
+                        StatusCode::CONFLICT,
+                        &format!("the Step cannot be decided: {refusal:?}"),
+                    )),
+                    Err(error) => Err(failure(&error.to_string())),
+                }
+            }
+        }))
     }
 }

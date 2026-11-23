@@ -1,0 +1,76 @@
+# The CI queue's jobs: the entry `[jobs.<recipe>]` is what `just ci <recipe>` submits to wrq (`just/ci/run.sh`), and its limits are the job's
+# only ones. A job is a Compose service of ci/compose.yml pinned to `cpus` whole CPU ids and `memory`; its sidecars declare nothing, so every
+# container of the run shares those CPU ids and the job's memory, which wrq holds the sum of them to. `JIDOKA_CI_CPUS` repeats `cpus` for the
+# tools that read the job's share, and `JIDOKA_CI_TAG` is the CI image (`just ci image`, ci/image.Dockerfile). `cargo-registry` and `sccache`
+# are the host's shared volumes; the cargo target is the job's own, in ci/compose.yml.
+#
+# A recipe needing no database runs the `job` service; the ones that do run `job-pg`, with a Postgres server as a sidecar.
+#
+# `timeout` bounds the run, never the wait in the queue. The models of `specs/` have their own `.wrq.toml` beside them (`just quint-wrq`).
+
+# The whole check: format, clippy, layers, the generated API, the suite under coverage, CRAP and the coverage floor.
+[jobs.gate]
+kind = "container"
+compose = "ci/compose.yml"
+service = "job"
+cpus = 8
+memory = "8g"
+timeout = "40m"
+command = ["gate"]
+volumes = ["cargo-registry", "sccache"]
+platforms = ["linux/amd64"]
+env = { JIDOKA_CI_TAG = "1.99.1-1-amd64", JIDOKA_CI_RUN = "${WRQ_JOB_ID}", JIDOKA_CI_CPUS = "8" }
+
+# Format check, then clippy.
+[jobs.check]
+kind = "container"
+compose = "ci/compose.yml"
+service = "job"
+cpus = 8
+memory = "8g"
+timeout = "20m"
+command = ["check"]
+volumes = ["cargo-registry", "sccache"]
+platforms = ["linux/amd64"]
+env = { JIDOKA_CI_TAG = "1.99.1-1-amd64", JIDOKA_CI_RUN = "${WRQ_JOB_ID}", JIDOKA_CI_CPUS = "8" }
+
+# Only the tests a nextest filterset selects: `just ci test '<filterset>'`.
+[jobs.test]
+kind = "container"
+compose = "ci/compose.yml"
+service = "job"
+cpus = 8
+memory = "8g"
+timeout = "30m"
+command = ["test", "-E"]
+volumes = ["cargo-registry", "sccache"]
+platforms = ["linux/amd64"]
+env = { JIDOKA_CI_TAG = "1.99.1-1-amd64", JIDOKA_CI_RUN = "${WRQ_JOB_ID}", JIDOKA_CI_CPUS = "8" }
+
+# The tests that need Postgres, and the replays against the Quint models, against a throwaway Postgres. The `hc` adapter's tests need the `hc`
+# of a machine and run on none of the CI's.
+[jobs.itest]
+kind = "container"
+compose = "ci/compose.yml"
+service = "job-pg"
+cpus = 8
+memory = "8g"
+timeout = "40m"
+command = ["itest-ci"]
+volumes = ["cargo-registry", "sccache"]
+platforms = ["linux/amd64"]
+env = { JIDOKA_CI_TAG = "1.99.1-1-amd64", JIDOKA_CI_RUN = "${WRQ_JOB_ID}", JIDOKA_CI_CPUS = "8" }
+[jobs.itest.sidecars.db]
+
+# Every model under `specs/` on Quint's simulator, with its mutants and its replay against the code.
+[jobs.quint]
+kind = "container"
+compose = "ci/compose.yml"
+service = "job"
+cpus = 8
+memory = "8g"
+timeout = "40m"
+command = ["quint"]
+volumes = ["cargo-registry", "sccache"]
+platforms = ["linux/amd64"]
+env = { JIDOKA_CI_TAG = "1.99.1-1-amd64", JIDOKA_CI_RUN = "${WRQ_JOB_ID}", JIDOKA_CI_CPUS = "8" }

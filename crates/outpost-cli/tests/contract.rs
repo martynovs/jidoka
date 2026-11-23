@@ -18,8 +18,9 @@ use jidoka_outpost_store::{Claim, CommandId, Event, Known, Outcome, OutpostStore
 use jidoka_outpost_store_sqlite::Sqlite;
 use jidoka_protocol::client::Error as LinkError;
 use jidoka_protocol::client::jidoka_link::{
-    Api, advertise, answer_request, claim, escalate_request, read_brief, read_commands, read_held,
-    read_replies, read_requests, read_superseded, report_events, send_notice,
+    Api, advertise, answer_request, claim, decide_step, escalate_request, read_brief,
+    read_commands, read_held, read_replies, read_requests, read_superseded, report_events,
+    send_notice,
 };
 use jidoka_protocol::types as wire;
 use jidoka_testkit::FakeDriver;
@@ -153,6 +154,13 @@ impl Api for Link {
         _: answer_request::Request,
     ) -> impl Future<Output = Result<answer_request::Answer, answer_request::Error>> + Send {
         ready(Err(LinkError::Refused(answer_request::Refusal::Status404)))
+    }
+
+    fn decide_step(
+        &self,
+        _: decide_step::Request,
+    ) -> impl Future<Output = Result<decide_step::Answer, decide_step::Error>> + Send {
+        ready(Err(LinkError::Refused(decide_step::Refusal::Status404)))
     }
 
     fn escalate_request(
@@ -875,4 +883,8 @@ async fn an_agent_that_runs_on_through_a_restart_gets_the_tools_the_factory_says
         Err(Trouble::Refused)
     ));
     assert!(matches!(over.notice(&w, "x").await, Err(Trouble::Refused)));
+    assert!(matches!(
+        over.decide(&w, 1, true).await,
+        Err(Trouble::Refused)
+    ));
 }

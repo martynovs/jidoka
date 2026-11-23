@@ -42,6 +42,32 @@ pub fn ensure<S: Store>(store: &S, project: &str, at: i64) -> Result<bool, Error
     }
 }
 
+/// Every Project that has a Worker and a Decision request waiting for its Coordinator has one: a request that was sent when the Coordinator
+/// could not be placed, or by a Course that reached an optional Step, is not left for ever. How many were placed.
+///
+/// # Errors
+/// [`Error`] when the store fails.
+pub fn ensure_where_waiting<S: Store + Messages>(store: &S, at: i64) -> Result<usize, Error> {
+    let current = store.current_workers()?;
+    let mut projects: Vec<&str> = current
+        .iter()
+        .filter_map(|one| crate::layers::project_of(&one.key.issue))
+        .collect();
+    projects.sort_unstable();
+    projects.dedup();
+    let mut placed = 0;
+    for project in projects {
+        let key = key_of(project);
+        if current.iter().any(|one| one.key == key) {
+            continue;
+        }
+        if !requests(store, project, MessageId(0), 1)?.is_empty() && ensure(store, project, at)? {
+            placed += 1;
+        }
+    }
+    Ok(placed)
+}
+
 /// A request arrives for a Coordinator that has been idle: it is heard now, so that it is silent only when it has not answered for a limit
 /// from the request, and not for the limit since it last had something to do.
 ///
@@ -146,7 +172,26 @@ pub fn answer<S: Messages>(
     at: i64,
 ) -> Result<Replied, Error> {
     own(store, project, id)?;
+    // What a Step request asks is decided, not answered with text.
+    if crate::decisions::is_about_a_step(store, id)? {
+        return Err(Error::Message(jidoka_domain::message::Refusal::NotARequest));
+    }
     store.reply(id, Replier::Coordinator, None, body, at)
+}
+
+/// The Coordinator decides whether the optional Step that a request of its own Project's Inbox is about runs.
+///
+/// # Errors
+/// As [`crate::decisions::decide`], and [`Error::Message`] when the request is not in the Project's Coordinator Inbox.
+pub fn decide<S: Store + Messages>(
+    store: &S,
+    project: &str,
+    id: MessageId,
+    run: bool,
+    at: i64,
+) -> Result<Replied, Error> {
+    own(store, project, id)?;
+    crate::decisions::decide(store, id, run, Replier::Coordinator, None, at)
 }
 
 /// The Coordinator passes a request of its own Project's Inbox to the people.

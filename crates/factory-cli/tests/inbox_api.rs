@@ -566,3 +566,180 @@ async fn an_outposts_alert_is_not_replied_to() {
             .contains("awaits no reply")
     );
 }
+
+/// The Course of `widgets#1` is at the optional Step `look` of the Pipeline `ui`, which asks the Coordinator whether it runs.
+fn deciding(served: &Served) -> jidoka_factory_store::MessageId {
+    use jidoka_factory_store::{Event, Inbox, Issue, MessageId, WorkerId};
+
+    served
+        .store
+        .adopt_issue(
+            &Issue {
+                project: "widgets".to_owned(),
+                number: 1,
+                title: "t".to_owned(),
+            },
+            "triage",
+            WorkerId("triage-widgets-1".to_owned()),
+            1,
+        )
+        .unwrap();
+    served
+        .store
+        .set_kinds("o1", &["claude-code".to_owned()])
+        .unwrap();
+    served
+        .store
+        .set_pipeline(
+            &jidoka_factory_store::project_scope("widgets"),
+            "ui",
+            Some(
+                r#"{"steps": [
+                    {"name": "write", "role": "writer", "routes": {"written": "look"}},
+                    {"name": "look", "role": "ui_reviewer", "optional": true,
+                     "routes": {"approved": null, "not_run": null}}
+                ]}"#,
+            ),
+        )
+        .unwrap();
+    let driver =
+        jidoka_factory_cli::drive::Driver::new(Arc::clone(&served.store), vec!["o1".to_owned()]);
+    let done = |seq: u64, worker: &str, outcome: &str| {
+        served
+            .store
+            .accept_events(
+                "o1",
+                &[Event {
+                    seq,
+                    at: 1,
+                    kind: "agent_done".to_owned(),
+                    body: json!({"worker": worker, "outcome": outcome}).to_string(),
+                }],
+            )
+            .unwrap();
+        assert!(driver.pass().1.is_none());
+    };
+    done(1, "triage-widgets-1", "ui");
+    let writer = served
+        .store
+        .current_workers()
+        .unwrap()
+        .into_iter()
+        .find(|one| one.key.role == "writer")
+        .unwrap()
+        .worker
+        .0;
+    done(2, &writer, "written");
+    let asked = served
+        .store
+        .inbox(Some("widgets"), &Inbox::Coordinator, true, MessageId(0), 10)
+        .unwrap();
+    asked.first().unwrap().0
+}
+
+#[tokio::test]
+async fn a_person_decides_a_step_once_it_was_passed_to_them_and_cannot_answer_it_with_text() {
+    let served = serve().await;
+    let request = deciding(&served);
+    let decide = format!("/api/messages/{}/decide", request.0);
+    let run = json!({"run": false});
+
+    // Before it was passed to them it is the Coordinator's; and it is decided, not answered with text.
+    let (status, refused) = call(&served.base, "POST", &decide, Some(DAN), Some(run.clone())).await;
+    assert_eq!(status, 409);
+    assert!(refused["message"].as_str().unwrap().contains("NotYours"));
+    let (status, refused) = call(
+        &served.base,
+        "POST",
+        &format!("/api/messages/{}/reply", request.0),
+        Some(DAN),
+        Some(json!({"body": "yes"})),
+    )
+    .await;
+    assert_eq!(status, 409);
+    assert!(refused["message"].as_str().unwrap().contains("decide it"));
+
+    let escalation = served
+        .store
+        .escalate(request, "A person must decide", 20)
+        .unwrap();
+    let on_the_escalation = format!("/api/messages/{}/decide", escalation.0);
+    let (status, refused) = call(
+        &served.base,
+        "POST",
+        &format!("/api/messages/{}/reply", escalation.0),
+        Some(DAN),
+        Some(json!({"body": "yes"})),
+    )
+    .await;
+    assert_eq!(
+        (
+            status,
+            refused["message"].as_str().unwrap().contains("decide it")
+        ),
+        (409, true)
+    );
+
+    // Access decides who: no one, a reader, one who cannot see the Project, and a writer.
+    assert_eq!(
+        call(
+            &served.base,
+            "POST",
+            &on_the_escalation,
+            None,
+            Some(run.clone())
+        )
+        .await
+        .0,
+        401
+    );
+    assert_eq!(
+        call(
+            &served.base,
+            "POST",
+            &on_the_escalation,
+            Some(EVE),
+            Some(run.clone())
+        )
+        .await
+        .0,
+        403
+    );
+    assert_eq!(
+        call(
+            &served.base,
+            "POST",
+            &on_the_escalation,
+            Some(MALLORY),
+            Some(run.clone())
+        )
+        .await
+        .0,
+        404
+    );
+    let (status, decided) = call(
+        &served.base,
+        "POST",
+        &on_the_escalation,
+        Some(DAN),
+        Some(run.clone()),
+    )
+    .await;
+    assert_eq!(status, 200, "{decided}");
+    assert_eq!(decided, json!({"closed": [request.0, escalation.0]}));
+
+    // The Course went on past the Step, and it is decided once.
+    let course = served.store.course("widgets#1").unwrap().unwrap().state;
+    assert!(course.contains("completed"), "{course}");
+    let (status, _) = call(&served.base, "POST", &decide, Some(DAN), Some(run)).await;
+    assert_eq!(status, 409);
+    let (status, _) = call(
+        &served.base,
+        "POST",
+        "/api/messages/9999/decide",
+        Some(DAN),
+        Some(json!({"run": true})),
+    )
+    .await;
+    assert_eq!(status, 404);
+}

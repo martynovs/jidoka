@@ -37,6 +37,8 @@ if [ "$status" -eq 0 ]; then
     exit 0
 fi
 echo "$name: FAILED (exit $status) in $took, log $log"
+# In a CI job the log is gone with the container: the whole of it goes to the output of the job, which `just ci` keeps in its own log.
+if [ -n "${JIDOKA_CI_RUN:-}" ]; then cat "$log"; [ ! -e tmp/nextest.log ] || cat tmp/nextest.log; exit "$status"; fi
 export LC_ALL=C
 # What says why, deduplicated and capped; the log's tail when nothing matches.
 errors="$(tr '\r' '\n' <"$log" | sed "s/$(printf '\033')\[[0-9;?]*[A-Za-z]//g" \

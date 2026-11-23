@@ -119,7 +119,7 @@ async fn serving(
             up = true;
             break;
         }
-        tokio::task::yield_now().await;
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     }
     assert!(up, "the UI API answers");
     (stop, serving)

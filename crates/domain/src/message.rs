@@ -56,6 +56,13 @@ pub enum Sender {
     },
     /// The Outpost or the Factory: there is no Agent to deliver to, and the answer is an action on the Factory.
     Machine,
+    /// The Factory, asking whether an optional Step of an issue's Course runs: the decision is the answer, and acts on the Course.
+    Step {
+        /// The Factory's id of the issue.
+        issue: String,
+        /// The Step.
+        step: String,
+    },
 }
 
 /// Who replies to a Message.

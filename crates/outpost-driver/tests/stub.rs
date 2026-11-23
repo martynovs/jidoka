@@ -243,8 +243,21 @@ fn a_terminal_lost_with_its_host_is_not_a_signal_that_was_never_sent() {
 
 #[test]
 fn the_program_is_started_for_each_call_and_what_it_says_is_read() {
-    // `echo` answers any call with success and its arguments; `false` fails every call.
-    let says = Hc::new("echo", "outpost-a").probe().unwrap();
+    // A program that answers any call with success and its arguments (`echo` itself prints its version for `--version`, on some systems);
+    // `false` fails every call.
+    let dir = std::env::temp_dir().join(format!("jidoka-stub-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let program = dir.join("says-its-arguments");
+    std::fs::write(&program, "#!/bin/sh\necho \"$@\"\n").unwrap();
+    std::fs::set_permissions(
+        &program,
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )
+    .unwrap();
+    let says = Hc::new(program.to_str().unwrap(), "outpost-a")
+        .probe()
+        .unwrap();
+    drop(std::fs::remove_dir_all(&dir));
     assert_eq!(says.version, "--version");
     assert!(matches!(
         Hc::new("false", "outpost-a").probe(),

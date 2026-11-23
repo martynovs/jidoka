@@ -370,24 +370,6 @@ impl Reply {
     pub const DESCRIPTION: &'static str = r#"What a person says in reply to a Message."#;
 }
 
-/// A Forge a person may sign in with, as the sign-in page lists it.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
-pub struct ForgeView {
-    /// The name the Factory's configuration gives it.
-    #[serde(rename = "name")]
-    pub name: String,
-    /// `github`, `gitlab`, `forgejo` or `gitea`.
-    #[serde(rename = "kind")]
-    pub kind: String,
-}
-
-impl ForgeView {
-    pub const DESCRIPTION: &'static str =
-        r#"A Forge a person may sign in with, as the sign-in page lists it."#;
-    pub const NAME_DESCRIPTION: &'static str = r#"The name the Factory's configuration gives it."#;
-    pub const KIND_DESCRIPTION: &'static str = r#"`github`, `gitlab`, `forgejo` or `gitea`."#;
-}
-
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct Anon12 {
     #[serde(rename = "message")]
@@ -408,6 +390,60 @@ pub struct Anon14 {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct Anon15 {
+    #[serde(rename = "message")]
+    pub message: String,
+}
+
+/// Whether the optional Step that a Message asks about runs.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct StepDecision {
+    #[serde(rename = "run")]
+    pub run: bool,
+}
+
+impl StepDecision {
+    pub const DESCRIPTION: &'static str =
+        r#"Whether the optional Step that a Message asks about runs."#;
+}
+
+/// A Forge a person may sign in with, as the sign-in page lists it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct ForgeView {
+    /// The name the Factory's configuration gives it.
+    #[serde(rename = "name")]
+    pub name: String,
+    /// `github`, `gitlab`, `forgejo` or `gitea`.
+    #[serde(rename = "kind")]
+    pub kind: String,
+}
+
+impl ForgeView {
+    pub const DESCRIPTION: &'static str =
+        r#"A Forge a person may sign in with, as the sign-in page lists it."#;
+    pub const NAME_DESCRIPTION: &'static str = r#"The name the Factory's configuration gives it."#;
+    pub const KIND_DESCRIPTION: &'static str = r#"`github`, `gitlab`, `forgejo` or `gitea`."#;
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Anon16 {
+    #[serde(rename = "message")]
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Anon17 {
+    #[serde(rename = "message")]
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Anon18 {
+    #[serde(rename = "message")]
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Anon19 {
     #[serde(rename = "message")]
     pub message: String,
 }
@@ -438,36 +474,6 @@ impl Me {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
-pub struct Anon16 {
-    #[serde(rename = "message")]
-    pub message: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
-pub struct Anon17 {
-    /// The options of `navigator.credentials.create` or `.get`, as JSON text.
-    #[serde(rename = "challenge")]
-    pub challenge: String,
-}
-
-impl Anon17 {
-    pub const CHALLENGE_DESCRIPTION: &'static str =
-        r#"The options of `navigator.credentials.create` or `.get`, as JSON text."#;
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
-pub struct Anon18 {
-    #[serde(rename = "message")]
-    pub message: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
-pub struct Anon19 {
-    #[serde(rename = "message")]
-    pub message: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct Anon20 {
     #[serde(rename = "message")]
     pub message: String,
@@ -475,6 +481,36 @@ pub struct Anon20 {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct Anon21 {
+    /// The options of `navigator.credentials.create` or `.get`, as JSON text.
+    #[serde(rename = "challenge")]
+    pub challenge: String,
+}
+
+impl Anon21 {
+    pub const CHALLENGE_DESCRIPTION: &'static str =
+        r#"The options of `navigator.credentials.create` or `.get`, as JSON text."#;
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Anon22 {
+    #[serde(rename = "message")]
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Anon23 {
+    #[serde(rename = "message")]
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Anon24 {
+    #[serde(rename = "message")]
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Anon25 {
     #[serde(rename = "message")]
     pub message: String,
 }
@@ -495,19 +531,19 @@ impl PasskeyAnswer {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
-pub struct Anon22 {
+pub struct Anon26 {
     /// The options of `navigator.credentials.create` or `.get`, as JSON text.
     #[serde(rename = "challenge")]
     pub challenge: String,
 }
 
-impl Anon22 {
+impl Anon26 {
     pub const CHALLENGE_DESCRIPTION: &'static str =
         r#"The options of `navigator.credentials.create` or `.get`, as JSON text."#;
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
-pub struct Anon23 {
+pub struct Anon27 {
     #[serde(rename = "message")]
     pub message: String,
 }
@@ -531,7 +567,7 @@ impl PasskeyAccount {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
-pub struct Anon24 {
+pub struct Anon28 {
     #[serde(rename = "message")]
     pub message: String,
 }

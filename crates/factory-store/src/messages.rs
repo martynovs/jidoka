@@ -50,6 +50,21 @@ pub trait Messages: Send + Sync {
         at: i64,
     ) -> Result<Replied, Error>;
 
+    /// A person or the Coordinator decides what a Step request asks, and the Course follows, all in one transaction: the request is replied to
+    /// (and closed, with what it is attached to), and `change` is written as a done is.
+    ///
+    /// # Errors
+    /// [`Error::Message`] when the rules refuse the reply, [`Error::Storage`] when the database fails.
+    fn decide(
+        &self,
+        id: MessageId,
+        change: &crate::Advance,
+        by: Replier,
+        user: Option<UserId>,
+        body: &str,
+        at: i64,
+    ) -> Result<Replied, Error>;
+
     /// A Message, `None` when there is none of that number.
     ///
     /// # Errors
@@ -128,6 +143,9 @@ impl From<&Message> for Row {
             Some(Sender::Agent { issue, role }) => {
                 (Some("agent"), Some(issue.clone()), Some(role.clone()))
             }
+            Some(Sender::Step { issue, step }) => {
+                (Some("step"), Some(issue.clone()), Some(step.clone()))
+            }
         };
         let (open, by, reply) = match &message.state {
             State::Open => (true, None, None),
@@ -192,6 +210,7 @@ fn sender_of(
         (None, None, None) => Ok(None),
         (Some("machine"), None, None) => Ok(Some(Sender::Machine)),
         (Some("agent"), Some(issue), Some(role)) => Ok(Some(Sender::Agent { issue, role })),
+        (Some("step"), Some(issue), Some(step)) => Ok(Some(Sender::Step { issue, step })),
         (other, _, _) => Err(format!("a Message from {other:?}")),
     }
 }

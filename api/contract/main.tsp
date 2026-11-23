@@ -203,6 +203,16 @@ op listFailures(
 @post
 op replyToMessage(@path id: Seq, @body reply: Reply): Replied | NotSignedIn | Forbidden | MessageNotFound | MessageRefused;
 
+/** Whether the optional Step that a Message asks about runs. */
+model StepDecision {
+  run: boolean;
+}
+
+/** A person decides whether the optional Step that a Decision request, or the Escalation that passed it to them, asks about runs: the Pipeline goes on as they decide. For a User with write Access to the Message's Project. */
+@route("/api/messages/{id}/decide")
+@post
+op decideStep(@path id: Seq, @body decision: StepDecision): Replied | NotSignedIn | Forbidden | MessageNotFound | MessageRefused;
+
 /** A Forge a person may sign in with, as the sign-in page lists it. */
 model ForgeView {
   /** The name the Factory's configuration gives it. */

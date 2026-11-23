@@ -1465,7 +1465,7 @@ async fn serving_without_a_program() -> (
                 tokens: Arc::clone(&tokens),
                 url: url.clone(),
                 tools: [
-                    "done", "ask", "inbox", "requests", "answer", "escalate", "notice",
+                    "done", "ask", "inbox", "requests", "answer", "decide", "escalate", "notice",
                 ]
                 .map(str::to_owned)
                 .to_vec(),
@@ -1520,7 +1520,7 @@ async fn a_question_places_the_projects_coordinator_which_answers_it_with_tools_
     let boss = bearer_of(&world, &coordinator);
     assert_eq!(
         tool_names(&url, &boss).await,
-        ["requests", "answer", "escalate", "notice"]
+        ["requests", "answer", "decide", "escalate", "notice"]
     );
     let brief =
         std::fs::read_to_string(world.work.join(format!("{}.brief.md", name(&coordinator))))

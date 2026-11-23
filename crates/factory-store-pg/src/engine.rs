@@ -746,7 +746,11 @@ impl Store for Postgres {
 }
 
 /// Write a Course and its Event, and make the Worker of the Step it stands at current, in the caller's transaction.
-fn write_course(transaction: &mut Transaction<'_>, change: &Advance, at: i64) -> Result<(), Error> {
+pub(crate) fn write_course(
+    transaction: &mut Transaction<'_>,
+    change: &Advance,
+    at: i64,
+) -> Result<(), Error> {
     transaction
         .execute(
             "INSERT INTO courses (issue, pipeline, state) VALUES ($1, $2, $3)
@@ -776,6 +780,9 @@ fn write_course(transaction: &mut Transaction<'_>, change: &Advance, at: i64) ->
     }
     if change.close {
         close_workers(transaction, &change.issue, at)?;
+    }
+    if let Some(decision) = &change.decision {
+        crate::messages::send_decision(transaction, &change.issue, decision, at)?;
     }
     Ok(())
 }

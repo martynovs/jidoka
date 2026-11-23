@@ -10,8 +10,9 @@ use jidoka_domain::message::Inbox;
 use jidoka_factory_store::{Answer, Event, MessageId, Messages, Sender, Status, Store, Stored};
 use jidoka_protocol::client::Error;
 use jidoka_protocol::client::jidoka_link::{
-    Api, advertise, answer_request, claim, escalate_request, read_brief, read_commands, read_held,
-    read_replies, read_requests, read_superseded, report_events, send_notice,
+    Api, advertise, answer_request, claim, decide_step, escalate_request, read_brief,
+    read_commands, read_held, read_replies, read_requests, read_superseded, report_events,
+    send_notice,
 };
 use jidoka_protocol::irpc::jidoka_link::{Protocol, handler};
 use jidoka_protocol::types as wire;
@@ -299,6 +300,7 @@ impl<S: Store + Messages + 'static> Api for Service<S> {
                         id: number(id.0)?,
                         from: match message.from {
                             Some(Sender::Agent { issue, role }) => format!("{issue} {role}"),
+                            Some(Sender::Step { issue, step }) => format!("{issue} step {step}"),
                             _ => "factory".to_owned(),
                         },
                         body: message.body,
@@ -330,6 +332,37 @@ impl<S: Store + Messages + 'static> Api for Service<S> {
             .map_err(|message| internal(&message))?
             .ok_or(Error::Refused(answer_request::Refusal::Status404))?
             .ok_or(Error::Refused(answer_request::Refusal::Status409))?;
+        Ok(wire::RequestAnswered {
+            closed: said
+                .closed
+                .iter()
+                .map(|id| number(id.0))
+                .collect::<Result<_, _>>()?,
+            delivered: said.delivered.map(|id| number(id.0)).transpose()?,
+        })
+    }
+
+    async fn decide_step(
+        &self,
+        request: decide_step::Request,
+    ) -> Result<decide_step::Answer, decide_step::Error> {
+        let worker = WorkerId(request.id);
+        let id = MessageId(cursor(Some(&request.message), "message")?);
+        let run = request.body.run;
+        let said = self
+            .call(move |store| {
+                let Some(project) = coordinator::project_of_coordinator(store, &worker)? else {
+                    return Ok(None);
+                };
+                match coordinator::decide(store, &project, id, run, clock::now_ms()) {
+                    Err(jidoka_factory_store::Error::Message(_)) => Ok(Some(None)),
+                    other => other.map(|replied| Some(Some(replied))),
+                }
+            })
+            .await
+            .map_err(|message| internal(&message))?
+            .ok_or(Error::Refused(decide_step::Refusal::Status404))?
+            .ok_or(Error::Refused(decide_step::Refusal::Status409))?;
         Ok(wire::RequestAnswered {
             closed: said
                 .closed

@@ -1093,6 +1093,17 @@ macro_rules! failing_messages {
             ) -> Result<jidoka_factory_store::Replied, jidoka_factory_store::Error> {
                 Err(storage())
             }
+            fn decide(
+                &self,
+                _: jidoka_factory_store::MessageId,
+                _: &jidoka_factory_store::Advance,
+                _: jidoka_factory_store::Replier,
+                _: Option<jidoka_auth::UserId>,
+                _: &str,
+                _: i64,
+            ) -> Result<jidoka_factory_store::Replied, jidoka_factory_store::Error> {
+                Err(storage())
+            }
             fn message(
                 &self,
                 _: jidoka_factory_store::MessageId,

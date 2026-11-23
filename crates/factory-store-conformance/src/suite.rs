@@ -65,6 +65,9 @@ pub fn conformance<S: Store + Messages + Failures + People + SignIns + Pendings>
     hosts_of_one_name_on_two_outposts_are_two_failures(&make());
     a_project_reads_the_failures_it_was_told_of(&make());
     the_directory_is_kept_whole(&make());
+    a_course_that_reaches_an_optional_step_asks_and_the_decision_moves_the_course_with_the_reply(
+        &make(),
+    );
     what_was_heard_of_the_current_workers_only_moves_forward(&make());
     an_outposts_last_call_only_moves_forward(&make());
     a_passkey_is_registered_with_its_record_and_the_record_goes_with_it(&make());
@@ -484,6 +487,7 @@ fn a_course_is_advanced_with_its_next_worker_and_the_place_looked_at(store: &imp
         },
         next: next.map(|(role, name)| (role.to_owned(), worker(name))),
         close: false,
+        decision: None,
     };
     store
         .advance("o1", 3, Some(&step("s1", Some(("planner", "w2")))), 10)
@@ -550,6 +554,7 @@ fn the_end_of_a_course_closes_the_workers_of_its_issue(store: &impl Store) {
         },
         next: next.map(|(role, name)| (role.to_owned(), worker(name))),
         close,
+        decision: None,
     };
     store
         .advance(
@@ -1135,6 +1140,101 @@ fn the_directory_is_kept_whole(store: &(impl Store + People)) {
         store.directory(&admins).unwrap().snapshot(),
         read.snapshot()
     );
+}
+
+fn a_course_that_reaches_an_optional_step_asks_and_the_decision_moves_the_course_with_the_reply(
+    store: &(impl Store + Messages),
+) {
+    use jidoka_factory_store::Decision;
+
+    let step = |state: &str, decision: bool| Advance {
+        issue: "p#1".to_owned(),
+        course: CourseRow {
+            pipeline: "ui".to_owned(),
+            state: state.to_owned(),
+        },
+        next: None,
+        close: false,
+        decision: decision.then(|| Decision {
+            project: "p".to_owned(),
+            step: "look".to_owned(),
+            body: "Does it run?".to_owned(),
+        }),
+    };
+    // The request is written with the Course, in one transaction, and is the Factory's own: nothing is delivered for its answer.
+    store
+        .advance("o1", 1, Some(&step("deciding", true)), 10)
+        .unwrap();
+    let asked = store
+        .inbox(Some("p"), &Inbox::Coordinator, true, MessageId(0), 10)
+        .unwrap();
+    assert_eq!(asked.len(), 1);
+    assert_eq!(asked[0].1.body, "Does it run?");
+    assert_eq!(
+        asked[0].1.from,
+        Some(Sender::Step {
+            issue: "p#1".to_owned(),
+            step: "look".to_owned()
+        })
+    );
+    assert_eq!(store.course("p#1").unwrap().unwrap().state, "deciding");
+    let id = asked[0].0;
+
+    // A reply the rules refuse (a person, before it was passed to them) changes neither the Message nor the Course.
+    assert!(matches!(
+        store.decide(id, &step("run", false), Replier::Person, None, "run", 11),
+        Err(Error::Message(MessageRefusal::NotYours))
+    ));
+    assert_eq!(store.course("p#1").unwrap().unwrap().state, "deciding");
+    assert_eq!(
+        store
+            .inbox(Some("p"), &Inbox::Coordinator, true, MessageId(0), 10)
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // The Coordinator's decision closes the request and writes the Course together, with one Event of each.
+    let before = store.events(0, 1000).unwrap().len();
+    let replied = store
+        .decide(
+            id,
+            &step("run", false),
+            Replier::Coordinator,
+            None,
+            "run",
+            12,
+        )
+        .unwrap();
+    assert_eq!(replied.closed, [id]);
+    assert_eq!(replied.delivered, None);
+    assert_eq!(store.course("p#1").unwrap().unwrap().state, "run");
+    assert_eq!(
+        store
+            .inbox(Some("p"), &Inbox::Coordinator, true, MessageId(0), 10)
+            .unwrap(),
+        []
+    );
+    let kinds: Vec<String> = store
+        .events(0, 1000)
+        .unwrap()
+        .into_iter()
+        .skip(before)
+        .map(|event| event.kind)
+        .collect();
+    assert_eq!(kinds, ["message_replied", "course_advanced"]);
+    assert!(matches!(
+        store.decide(
+            id,
+            &step("again", false),
+            Replier::Coordinator,
+            None,
+            "run",
+            13
+        ),
+        Err(Error::Message(MessageRefusal::NotOpen))
+    ));
+    assert_eq!(store.course("p#1").unwrap().unwrap().state, "run");
 }
 
 fn what_was_heard_of_the_current_workers_only_moves_forward(store: &impl Store) {

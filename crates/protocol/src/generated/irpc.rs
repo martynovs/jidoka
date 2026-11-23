@@ -256,6 +256,9 @@ pub mod jidoka_link {
         #[rpc(tx = oneshot::Sender<Reply<api::claim::Answer, api::claim::Refusal>>)]
         #[wrap(Claim)]
         Claim(Wire<api::claim::Request>, String),
+        #[rpc(tx = oneshot::Sender<Reply<api::decide_step::Answer, api::decide_step::Refusal>>)]
+        #[wrap(DecideStep)]
+        DecideStep(Wire<api::decide_step::Request>, String),
         #[rpc(tx = oneshot::Sender<Reply<api::escalate_request::Answer, api::escalate_request::Refusal>>)]
         #[wrap(EscalateRequest)]
         EscalateRequest(Wire<api::escalate_request::Request>, String),
@@ -328,6 +331,21 @@ pub mod jidoka_link {
             async move {
                 let reply: Reply<_, _> = client
                     .rpc(Claim(Wire(request), "claim".to_owned()))
+                    .await
+                    .map_err(|error| Error::Transport(TransportError::new(error)))?;
+                reply.into()
+            }
+        }
+
+        fn decide_step(
+            &self,
+            request: api::decide_step::Request,
+        ) -> impl Future<Output = Result<api::decide_step::Answer, api::decide_step::Error>> + Send
+        {
+            let client = self.0.clone();
+            async move {
+                let reply: Reply<_, _> = client
+                    .rpc(DecideStep(Wire(request), "decide_step".to_owned()))
                     .await
                     .map_err(|error| Error::Transport(TransportError::new(error)))?;
                 reply.into()
@@ -529,6 +547,23 @@ pub mod jidoka_link {
                             return;
                         }
                         tx.send(Reply::from(api.claim(request).await)).await.ok();
+                    });
+                }
+                Message::DecideStep(WithChannels { inner, tx, .. }) => {
+                    let DecideStep(Wire(request), operation) = inner;
+                    tokio::spawn(async move {
+                        if operation != "decide_step" {
+                            tx.send(Reply::Failed(Failure::Request(wrong_contract(
+                                &operation,
+                                "decide_step",
+                            ))))
+                            .await
+                            .ok();
+                            return;
+                        }
+                        tx.send(Reply::from(api.decide_step(request).await))
+                            .await
+                            .ok();
                     });
                 }
                 Message::EscalateRequest(WithChannels { inner, tx, .. }) => {

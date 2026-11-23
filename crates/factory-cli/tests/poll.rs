@@ -735,6 +735,7 @@ fn an_issue_whose_pipeline_completed_is_labelled_and_closed_on_the_forge() {
         },
         next: None,
         close: false,
+        decision: None,
     };
     store
         .advance(
@@ -808,6 +809,7 @@ fn what_could_not_be_written_to_the_forge_is_written_at_the_next_poll() {
                 },
                 next: None,
                 close: false,
+                decision: None,
             }),
             1,
         )
@@ -870,6 +872,7 @@ fn a_project_that_closes_no_issue_has_its_completed_issues_labelled_and_left_ope
                 },
                 next: None,
                 close: false,
+                decision: None,
             }),
             1,
         )

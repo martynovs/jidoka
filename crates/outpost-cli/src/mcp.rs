@@ -113,6 +113,11 @@ pub trait Replies: Send + Sync {
         no_coordination()
     }
 
+    /// The Coordinator `worker` decides whether the optional Step that a request is about runs.
+    fn decide<'a>(&'a self, _worker: &'a WorkerId, _request: u64, _run: bool) -> Told<'a> {
+        no_coordination()
+    }
+
     /// The Coordinator `worker` passes a request to the people.
     fn escalate<'a>(&'a self, _worker: &'a WorkerId, _request: u64, _body: &'a str) -> Told<'a> {
         no_coordination()
@@ -237,6 +242,20 @@ fn tool_list(granted: &BTreeSet<String>) -> Vec<Value> {
             },
         }));
     }
+    if granted.contains("decide") {
+        tools.push(json!({
+            "name": "decide",
+            "description": "Decide whether the optional Step that a Decision request of the Factory asks about runs. Such a request is decided, not answered: the Pipeline goes on as you decide.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "request": {"type": "integer", "minimum": 1, "description": "The number of the request."},
+                    "run": {"type": "boolean", "description": "true to run the Step, false to go past it."},
+                },
+                "required": ["request", "run"],
+            },
+        }));
+    }
     if granted.contains("escalate") {
         tools.push(json!({
             "name": "escalate",
@@ -338,7 +357,10 @@ async fn call<S: OutpostStore + 'static>(
     if name == "inbox" {
         return read_inbox(shared, grant, id, params).await;
     }
-    if matches!(name, "requests" | "answer" | "escalate" | "notice") {
+    if matches!(
+        name,
+        "requests" | "answer" | "decide" | "escalate" | "notice"
+    ) {
         return coordinate(shared, grant, id, params, name).await;
     }
     let (kind, field, longest, said) = match name {
@@ -410,6 +432,57 @@ async fn read_inbox<S>(shared: &Shared<S>, grant: &Grant, id: &Value, params: &V
     }
 }
 
+/// A call of a Coordinator's tool, its arguments checked.
+enum Call {
+    Requests(u64),
+    Answer(u64, String),
+    Decide(u64, bool),
+    Escalate(u64, String),
+    Notice(String),
+}
+
+/// The arguments of a Coordinator's tool as the call it makes, or what is wrong with them.
+fn parse(name: &str, arguments: &Value) -> Result<Call, &'static str> {
+    let number = |field: &str| {
+        arguments
+            .get(field)
+            .and_then(Value::as_u64)
+            .filter(|number| i64::try_from(*number).is_ok())
+    };
+    let text = |field: &str| {
+        arguments
+            .get(field)
+            .and_then(Value::as_str)
+            .filter(|text| {
+                !text.trim().is_empty() && text.len() <= MAX_QUESTION && !text.contains('\0')
+            })
+            .map(str::to_owned)
+    };
+    match name {
+        "requests" => match arguments.get("after") {
+            None | Some(Value::Null) => Ok(Call::Requests(0)),
+            Some(_) => number("after")
+                .map(Call::Requests)
+                .ok_or("after is a number, 0 or more"),
+        },
+        "answer" => number("request")
+            .zip(text("answer"))
+            .map(|(request, body)| Call::Answer(request, body))
+            .ok_or("request is a number, and answer is text with no NUL"),
+        "decide" => number("request")
+            .zip(arguments.get("run").and_then(Value::as_bool))
+            .map(|(request, run)| Call::Decide(request, run))
+            .ok_or("request is a number, and run is true or false"),
+        "escalate" => number("request")
+            .zip(text("reason"))
+            .map(|(request, body)| Call::Escalate(request, body))
+            .ok_or("request is a number, and reason is text with no NUL"),
+        _ => text("text")
+            .map(Call::Notice)
+            .ok_or("text is required, as text with no NUL"),
+    }
+}
+
 /// The tools of the Coordinator: they go to the Factory over the link, which says whether the Worker is the Coordinator and the request is its own.
 async fn coordinate<S>(
     shared: &Shared<S>,
@@ -418,51 +491,18 @@ async fn coordinate<S>(
     params: &Value,
     name: &str,
 ) -> Response {
-    let arguments = params.get("arguments").unwrap_or(&Value::Null);
-    let number = |field: &str| {
-        arguments
-            .get(field)
-            .and_then(Value::as_u64)
-            .filter(|number| i64::try_from(*number).is_ok())
-    };
-    let text = |field: &str| {
-        arguments.get(field).and_then(Value::as_str).filter(|text| {
-            !text.trim().is_empty() && text.len() <= MAX_QUESTION && !text.contains('\0')
-        })
+    let call = match parse(name, params.get("arguments").unwrap_or(&Value::Null)) {
+        Ok(call) => call,
+        Err(wrong) => return failure(id, -32602, wrong),
     };
     let worker = &grant.worker;
-    let told = match name {
-        "requests" => match arguments.get("after") {
-            None | Some(Value::Null) => shared.replies.requests(worker, 0).await,
-            Some(_) => match number("after") {
-                Some(after) => shared.replies.requests(worker, after).await,
-                None => return failure(id, -32602, "after is a number, 0 or more"),
-            },
-        },
-        "answer" => match (number("request"), text("answer")) {
-            (Some(request), Some(body)) => shared.replies.answer(worker, request, body).await,
-            _ => {
-                return failure(
-                    id,
-                    -32602,
-                    "request is a number, and answer is text with no NUL",
-                );
-            }
-        },
-        "escalate" => match (number("request"), text("reason")) {
-            (Some(request), Some(body)) => shared.replies.escalate(worker, request, body).await,
-            _ => {
-                return failure(
-                    id,
-                    -32602,
-                    "request is a number, and reason is text with no NUL",
-                );
-            }
-        },
-        _ => match text("text") {
-            Some(body) => shared.replies.notice(worker, body).await,
-            None => return failure(id, -32602, "text is required, as text with no NUL"),
-        },
+    let replies = &shared.replies;
+    let told = match &call {
+        Call::Requests(after) => replies.requests(worker, *after).await,
+        Call::Answer(request, body) => replies.answer(worker, *request, body).await,
+        Call::Decide(request, run) => replies.decide(worker, *request, *run).await,
+        Call::Escalate(request, body) => replies.escalate(worker, *request, body).await,
+        Call::Notice(body) => replies.notice(worker, body).await,
     };
     match told {
         Ok(value) => reply(
@@ -554,6 +594,23 @@ impl<A: jidoka_protocol::client::jidoka_link::Api + Send + Sync> Replies for Ove
                 .await
                 .map_err(trouble)?;
             Ok(json!({"answered": request, "delivered": said.delivered.map(|id| id.0)}))
+        })
+    }
+
+    fn decide<'a>(&'a self, worker: &'a WorkerId, request: u64, run: bool) -> Told<'a> {
+        Box::pin(async move {
+            let said = self
+                .0
+                .decide_step(jidoka_protocol::client::jidoka_link::decide_step::Request {
+                    id: worker.0.clone(),
+                    message: request.to_string(),
+                    body: jidoka_protocol::types::CoordinatorDecides { run },
+                })
+                .await
+                .map_err(trouble)?;
+            Ok(
+                json!({"decided": request, "run": run, "closed": said.closed.iter().map(|id| id.0).collect::<Vec<_>>()}),
+            )
         })
     }
 

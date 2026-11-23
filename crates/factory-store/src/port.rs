@@ -85,6 +85,19 @@ pub struct Advance {
     /// Whether the Course is over: every Worker that is current on the issue, of any Role, is closed, with an Event each, so that its Outpost
     /// stops its Agent when it reconciles.
     pub close: bool,
+    /// The Decision request that the Course reaching an optional Step makes, written with it.
+    pub decision: Option<Decision>,
+}
+
+/// A Decision request that the Factory sends the Project's Coordinator when a Course reaches an optional Step.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Decision {
+    /// The Project.
+    pub project: String,
+    /// The Step.
+    pub step: String,
+    /// What is asked.
+    pub body: String,
 }
 
 /// A Worker that is the current one for its Role on an issue, and when the Factory last heard it work.
@@ -519,6 +532,18 @@ impl Messages for Dynamic {
         at: i64,
     ) -> Result<Replied, Error> {
         self.0.reply(id, by, user, body, at)
+    }
+
+    fn decide(
+        &self,
+        id: MessageId,
+        change: &Advance,
+        by: Replier,
+        user: Option<UserId>,
+        body: &str,
+        at: i64,
+    ) -> Result<Replied, Error> {
+        self.0.decide(id, change, by, user, body, at)
     }
 
     fn message(&self, id: MessageId) -> Result<Option<Message>, Error> {

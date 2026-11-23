@@ -706,3 +706,15 @@ pub struct NoticeSent {
 impl NoticeSent {
     pub const DESCRIPTION: &'static str = r#"The Notice sent to the people."#;
 }
+
+/// Whether the optional Step that a request is about runs.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CoordinatorDecides {
+    #[serde(rename = "run")]
+    pub run: bool,
+}
+
+impl CoordinatorDecides {
+    pub const DESCRIPTION: &'static str =
+        r#"Whether the optional Step that a request is about runs."#;
+}

@@ -177,6 +177,7 @@ fn a_course_that_stands_nowhere_a_done_could_move_it_says_nothing_to_report() {
                     },
                     next: None,
                     close: false,
+                    decision: None,
                 }),
                 1,
             )

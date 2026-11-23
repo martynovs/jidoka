@@ -46,7 +46,7 @@ pub const COORDINATOR: &str = "coordinator";
 #[must_use]
 pub fn tools_of(coordinator: bool) -> &'static [&'static str] {
     if coordinator {
-        &["requests", "answer", "escalate", "notice"]
+        &["requests", "answer", "decide", "escalate", "notice"]
     } else {
         &["done", "ask", "inbox"]
     }

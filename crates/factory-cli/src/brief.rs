@@ -61,7 +61,7 @@ pub fn build<S: Store>(
     let mut sections = vec![if let Some(project) = coordinator::project_of_key(&key) {
         let project = quoted(project);
         format!(
-            "# Your Role: {role}\n\nYou are the Coordinator of the Project {project}.\n\n## What to do\n\n{what}\n\n## Your tools\n\nThe `jidoka` MCP server gives you `requests` (the Decision requests waiting for you, after the number of the last you read), `answer` (a request's number and your answer), `escalate` (a request's number and what you could not decide) and `notice` (what the people should know). Read the requests, answer or escalate each, and read again.\n",
+            "# Your Role: {role}\n\nYou are the Coordinator of the Project {project}.\n\n## What to do\n\n{what}\n\n## Your tools\n\nThe `jidoka` MCP server gives you `requests` (the Decision requests waiting for you, after the number of the last you read), `answer` (a request's number and your answer), `decide` (the number of a request that asks whether an optional Step runs, and whether it does: such a request is decided, not answered), `escalate` (a request's number and what you could not decide) and `notice` (what the people should know). Read the requests, answer or escalate each, and read again.\n",
             role = key.role,
             what = resolved.section,
         )

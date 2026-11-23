@@ -261,6 +261,7 @@ fn a_course_that_stands_where_no_done_moves_it_goes_past_the_done() {
         },
         next: None,
         close: false,
+        decision: None,
     };
     let say = |world: &mut World, row: &jidoka_factory_store::Advance| {
         world.store.advance("o1", world.seq, Some(row), 1).unwrap();
@@ -840,6 +841,8 @@ fn a_store_that_cannot_give_the_layers_stops_the_pass_and_the_event_waits() {
 /// A Pipeline of the Project whose second Step is optional: a UI review the Coordinator decides on.
 #[test]
 fn a_course_that_reaches_an_optional_step_waits_with_no_worker_for_a_decision() {
+    use jidoka_factory_store::Messages as _;
+
     let mut world = world();
     world
         .store
@@ -865,10 +868,24 @@ fn a_course_that_reaches_an_optional_step_waits_with_no_worker_for_a_decision() 
             .state(),
         State::Deciding(_)
     ));
+    // No Worker is placed for a Step that nothing has decided: the one Command is the Coordinator's, which is asked.
+    let after = world.store.commands_after(0, 100).unwrap();
+    assert_eq!(after.len(), before + 1);
+    assert_eq!(after.last().unwrap().key.role, "coordinator");
     assert_eq!(
-        world.store.commands_after(0, 100).unwrap().len(),
-        before,
-        "no Worker is placed for a Step that nothing has decided"
+        world
+            .store
+            .inbox(
+                Some("p"),
+                &jidoka_factory_store::Inbox::Coordinator,
+                true,
+                jidoka_factory_store::MessageId(0),
+                10
+            )
+            .unwrap()
+            .len(),
+        1,
+        "the Coordinator is asked whether the Step runs"
     );
 }
 
@@ -915,6 +932,17 @@ impl jidoka_factory_store::Messages for Panicking {
         _: i64,
     ) -> Result<jidoka_factory_store::Replied, StoreError> {
         panic!("reply")
+    }
+    fn decide(
+        &self,
+        _: jidoka_factory_store::MessageId,
+        _: &jidoka_factory_store::Advance,
+        _: jidoka_factory_store::Replier,
+        _: Option<jidoka_auth::UserId>,
+        _: &str,
+        _: i64,
+    ) -> Result<jidoka_factory_store::Replied, StoreError> {
+        panic!("decide")
     }
     fn message(
         &self,

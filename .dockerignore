@@ -1,0 +1,17 @@
+# What `just ci` leaves out of the checkout it copies into its image: the working tree as `git status` shows it, untracked files included,
+# and nothing else. Docker does not read .gitignore, so its entries are repeated here, with the repository itself.
+#
+# **No cargo output or cache travels with the checkout.** The container builds into the target volume of its own project and reads the
+# registry and sccache volumes: `target/` anywhere, `tmp` and the Node modules stay behind. ci/job.Dockerfile fails the build if any got in.
+.git
+**/target
+tmp
+work
+**/*.rs.bk
+**/.DS_Store
+.claude
+**/node_modules
+*.key
+*.db
+*.db-wal
+*.db-shm

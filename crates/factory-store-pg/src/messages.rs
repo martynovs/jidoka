@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use jidoka_domain::message::{Book, Refusal};
 use jidoka_factory_store::{
-    Error, Inbox, Message, MessageId, Messages, Replied, Replier, Row, Sender,
+    Advance, Decision, Error, Inbox, Message, MessageId, Messages, Replied, Replier, Row, Sender,
 };
 use postgres::{GenericClient, Transaction};
 
@@ -153,6 +153,35 @@ impl Postgres {
     }
 }
 
+/// A Decision request from the Factory about a Step, in the caller's transaction.
+pub(crate) fn send_decision(
+    transaction: &mut Transaction<'_>,
+    issue: &str,
+    decision: &Decision,
+    at: i64,
+) -> Result<(), Error> {
+    let before = book_around(transaction, None)?;
+    let mut after = before.clone();
+    let id = after.request(
+        &decision.project,
+        Sender::Step {
+            issue: issue.to_owned(),
+            step: decision.step.clone(),
+        },
+        &decision.body,
+    );
+    save(transaction, &before, &after)?;
+    let body = serde_json::json!({"id": id.0, "kind": "request", "project": decision.project, "step": decision.step}).to_string();
+    transaction
+        .execute(
+            "INSERT INTO events (seq, at, kind, body)
+             SELECT COALESCE(MAX(seq), 0) + 1, $1, $2, $3 FROM events",
+            &[&at, &"message_sent", &body],
+        )
+        .map_err(storage)?;
+    Ok(())
+}
+
 impl Messages for Postgres {
     fn send_request(
         &self,
@@ -222,6 +251,40 @@ impl Messages for Postgres {
                 })
             },
         )
+    }
+
+    fn decide(
+        &self,
+        id: MessageId,
+        change: &Advance,
+        by: Replier,
+        user: Option<jidoka_auth::UserId>,
+        body: &str,
+        at: i64,
+    ) -> Result<Replied, Error> {
+        self.transact(|transaction| {
+            let before = book_around(transaction, Some(id))?;
+            let mut after = before.clone();
+            let replied = after.reply(id, by, body).map_err(Error::Message)?;
+            save(transaction, &before, &after)?;
+            let event = serde_json::json!({
+                "id": id.0,
+                "user": user.map(|user| user.0),
+                "closed": replied.closed.iter().map(|closed| closed.0).collect::<Vec<_>>(),
+                "delivered": replied.delivered.map(|delivered| delivered.0),
+                "decided": change.issue,
+            })
+            .to_string();
+            transaction
+                .execute(
+                    "INSERT INTO events (seq, at, kind, body)
+                     SELECT COALESCE(MAX(seq), 0) + 1, $1, $2, $3 FROM events",
+                    &[&at, &"message_replied", &event],
+                )
+                .map_err(storage)?;
+            crate::engine::write_course(transaction, change, at)?;
+            Ok(replied)
+        })
     }
 
     fn message(&self, id: MessageId) -> Result<Option<Message>, Error> {

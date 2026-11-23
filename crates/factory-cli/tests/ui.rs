@@ -415,7 +415,7 @@ async fn serve_runs_the_ui_api_next_to_the_link_until_it_is_stopped() {
             up = true;
             break;
         }
-        tokio::task::yield_now().await;
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     }
     assert!(up, "the UI API answers");
     stop.send(()).unwrap();
@@ -504,6 +504,17 @@ impl jidoka_factory_store::Messages for Unwell {
     fn reply(
         &self,
         _: jidoka_factory_store::MessageId,
+        _: jidoka_factory_store::Replier,
+        _: Option<jidoka_auth::UserId>,
+        _: &str,
+        _: i64,
+    ) -> Result<jidoka_factory_store::Replied, jidoka_factory_store::Error> {
+        Err(sick())
+    }
+    fn decide(
+        &self,
+        _: jidoka_factory_store::MessageId,
+        _: &jidoka_factory_store::Advance,
         _: jidoka_factory_store::Replier,
         _: Option<jidoka_auth::UserId>,
         _: &str,

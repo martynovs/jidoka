@@ -93,7 +93,7 @@ fn the_first_request_of_a_project_places_its_coordinator_once_and_briefs_it() {
         .unwrap();
     assert_eq!(
         coordinator.tools,
-        ["requests", "answer", "escalate", "notice"]
+        ["requests", "answer", "decide", "escalate", "notice"]
     );
     assert!(
         coordinator.text.contains("Coordinator of the Project `p`"),
@@ -539,7 +539,7 @@ fn only_the_worker_of_the_reserved_issue_is_a_coordinator_whatever_a_role_is_cal
     };
     assert_eq!(
         coordinator::tools_of(&reserved),
-        ["requests", "answer", "escalate", "notice"]
+        ["requests", "answer", "decide", "escalate", "notice"]
     );
     assert_eq!(coordinator::tools_of(&step), ["done", "ask", "inbox"]);
     assert_eq!(coordinator::project_of_key(&reserved), Some("p"));

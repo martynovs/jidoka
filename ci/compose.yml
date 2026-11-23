@@ -1,0 +1,68 @@
+# The services of a `just ci` job and the database it needs, run by wrq, the CI queue, from the entry of `.wrq.toml` named for the recipe:
+# the entry sets the CPU ids and memory that the job and the database share, one quota for every container of the run, and the environment
+# this file reads (`${JIDOKA_CI_*}`).
+#
+# wrq names the project per run, so the network, the database, the target volume and the job's image of one run are never another's and are
+# removed with it. The shared volumes are `external`, so removing a run can never remove the build output the next run starts warm from.
+services:
+  # A throwaway Postgres for the tests of the Postgres engines (`JIDOKA_PG_URL`): durability off, since it is destroyed with the run.
+  db:
+    image: mirror.gcr.io/library/postgres:17-alpine
+    environment:
+      POSTGRES_PASSWORD: jidoka
+    command: >
+      postgres
+      -c fsync=off
+      -c synchronous_commit=off
+      -c full_page_writes=off
+      -c max_connections=200
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d postgres"]
+      interval: 1s
+      timeout: 3s
+      retries: 120
+      start_period: 2s
+
+  # `cpus` does not change what `nproc` reports, so cargo, nextest and the test harness are told their share.
+  job:
+    # The CI image with this checkout copied in (job.Dockerfile), named by the project. The context is the tree wrq uploads to the daemon, so
+    # it works the same on a remote one, where a bind mount would name a path on the wrong machine.
+    build:
+      context: ..
+      dockerfile: ci/job.Dockerfile
+      args: { TAG: "${JIDOKA_CI_TAG:?}", RUN: "${JIDOKA_CI_RUN:?}" }
+    working_dir: /work
+    # The tests that keep a database in a file keep it in memory here: the host's disk syncs too slowly for the gate's few seconds.
+    tmpfs: [/tmp]
+    entrypoint: [just]
+    environment:
+      CARGO_BUILD_JOBS: ${JIDOKA_CI_CPUS:?}
+      NEXTEST_TEST_THREADS: ${JIDOKA_CI_CPUS:?}
+      RUST_TEST_THREADS: ${JIDOKA_CI_CPUS:?}
+      # Set, it tells `just/scripts/quiet.sh` that this is a CI job: the log goes with the container, so a failed run prints all of it.
+      JIDOKA_CI_RUN: ${JIDOKA_CI_RUN:?}
+      RUSTC_WRAPPER: sccache
+      SCCACHE_DIR: /var/cache/sccache
+      SCCACHE_CACHE_SIZE: 40G
+      CARGO_INCREMENTAL: "0"
+      RUSTUP_AUTO_INSTALL: "0"
+      SOURCE_DATE_EPOCH: "0"
+    volumes:
+      - cargo-registry:/usr/local/cargo/registry
+      - sccache:/var/cache/sccache
+      - target:/work/target
+
+  # The job for the recipes that need the database: it starts once the server is healthy.
+  job-pg:
+    extends: job
+    depends_on:
+      db: { condition: service_healthy }
+    environment:
+      JIDOKA_PG_URL: postgres://postgres:jidoka@db:5432/postgres
+
+volumes:
+  # The host's, shared with every job.
+  cargo-registry: { external: true }
+  sccache: { external: true }
+  # The job's own cargo target, removed with its project.
+  target: {}

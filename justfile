@@ -1,6 +1,7 @@
 # The recipe arguments reach the shell as "$@", so a nextest filterset with parentheses is not parsed by it.
 set positional-arguments
 
+mod ci 'just/ci.justfile'
 import 'just/api.justfile'
 import 'just/gate.justfile'
 import 'just/layers.justfile'

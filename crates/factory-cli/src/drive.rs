@@ -8,10 +8,12 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use crate::layers::{Files, LayerError, NoFiles, resolve};
+use crate::layers::{Files, LayerError, NoFiles, project_of, resolve};
 use crate::pipelines;
 use jidoka_domain::pipeline::{Course, Outcome, Pipeline, State, StepName};
-use jidoka_factory_store::{Advance, CourseRow, Event, Failures, Messages, Store, WorkerId};
+use jidoka_factory_store::{
+    Advance, CourseRow, Decision, Event, Failures, Messages, Store, WorkerId,
+};
 use serde_json::{Value, json};
 
 use crate::clock;
@@ -88,6 +90,11 @@ impl<S: Store + Failures + Messages> Driver<S> {
             if let Err(error) = self.drive(outpost, &mut skipped) {
                 return (skipped, Some(error));
             }
+        }
+        // A Course that reached an optional Step has asked the Coordinator, which has a Worker from then on.
+        if let Err(error) = crate::coordinator::ensure_where_waiting(&*self.store, clock::now_ms())
+        {
+            return (skipped, Some(error));
         }
         // After the Events: what they said of the Workers is noted before the Workers are looked at.
         let looked = crate::silence::sweep(&*self.store, &self.outposts, clock::now_ms());
@@ -198,7 +205,15 @@ impl<S: Store + Failures + Messages> Driver<S> {
         change: Option<&Advance>,
         skipped: &mut Vec<Skipped>,
     ) -> Result<(), jidoka_factory_store::Error> {
-        match self.store.advance(outpost, seq, change, clock::now_ms()) {
+        let now = clock::now_ms();
+        let advanced = self.store.advance(outpost, seq, change, now);
+        // A Coordinator that was idle is asked: its time to answer starts now.
+        if advanced.is_ok()
+            && let Some(decision) = change.and_then(|change| change.decision.as_ref())
+        {
+            crate::coordinator::wake(&*self.store, &decision.project, now)?;
+        }
+        match advanced {
             Err(jidoka_factory_store::Error::Refused(refusal)) => {
                 skipped.push(Skipped {
                     outpost: outpost.to_owned(),
@@ -310,8 +325,20 @@ fn advance(
                 worker_for(issue, role, course.visits().len()),
             )
         }),
-        // Nothing decides an optional Step yet, and a completed Course has no Step: neither places a Worker.
+        // An optional Step waits for a decision, and a completed Course has no Step: neither places a Worker.
         State::Deciding(_) | State::Completed => None,
+    };
+    // The Coordinator of the Project is asked whether an optional Step runs, with the Course that reaches it.
+    let decision = match (course.state(), project_of(issue)) {
+        (State::Deciding(step), Some(project)) => Some(Decision {
+            project: project.to_owned(),
+            step: step.0.clone(),
+            body: format!(
+                "The Pipeline {pipeline_name} of the issue {issue} reached the optional Step {}. Decide whether it runs, with `decide`.",
+                step.0
+            ),
+        }),
+        _ => None,
     };
     Advance {
         issue: issue.to_owned(),
@@ -322,7 +349,26 @@ fn advance(
         next,
         // Every Worker of the issue ends with the Course.
         close: *course.state() == State::Completed,
+        decision,
     }
+}
+
+/// The Course of an issue after a decision on its optional Step: it runs, or the Course follows the Step's route for not being run.
+///
+/// # Errors
+/// What is wrong: the Course is not at that Step's decision, or is not one.
+pub fn decided(issue: &str, row: &CourseRow, step: &str, run: bool) -> Result<Advance, String> {
+    let pipeline = pipeline_of(row)
+        .ok_or_else(|| format!("a Course of {:?}, which is not a Pipeline", row.pipeline))?;
+    let mut course = from_json(&row.state)?;
+    if *course.state() != State::Deciding(StepName(step.to_owned())) {
+        return Err(format!("the Course is not deciding the Step {step}"));
+    }
+    course
+        .decide(&pipeline, run)
+        .map_err(|refusal| format!("{refusal:?}"))?;
+    let text = snapshot(&row.state).unwrap_or_else(|| pipelines::body(&pipeline));
+    Ok(advance(issue, &row.pipeline, &pipeline, &text, &course))
 }
 
 /// The Worker of the visit of a Step that a Course has reached: its id is the Factory's own, and each visit's is another.

@@ -82,6 +82,8 @@ naming a mechanism nothing invokes, reads exactly like one that is still true.
 
 `just --list` shows the recipes.
 
+**Rust is built, linted and tested on wrq and nowhere else.** Never run `cargo`, or a recipe below that does (`check`, `test`, `gate`, `itest`, `quint`, `api` and the rest), on your own machine: run `just ci check`, `just ci test '<nextest filterset>'`, `just ci gate`, `just ci itest` or `just ci quint`, which submit the entry of that name in `.wrq.toml` to wrq and run the recipe of the same name in CI's image (`ci/image.Dockerfile`, built with `just ci image <rust>-<revision>`, its tag in `.wrq.toml`). The recipes below are what those jobs run; their descriptions say what each does. A run's whole output is in `tmp/ci-<recipe>.log`.
+
 Tools the recipes call: `cargo-nextest` (0.9.99 or newer), `cargo-llvm-cov`, `cargo-crap`, `jq` and `bun` for `just gate` and `just api`; `quint` for `just quint`; Docker and `hc` for `just itest`; `wrq` for `just quint-wrq`.
 
 - `just check`, `test`, `gate` and `quint` write their whole output to `tmp/<recipe>.log` and print a result line and, on failure, the lines that say why (`just/scripts/quiet.sh`), so a run does not fill an agent's context; read the log for the rest.
@@ -98,7 +100,7 @@ Tools the recipes call: `cargo-nextest` (0.9.99 or newer), `cargo-llvm-cov`, `ca
 
 ## Conventions
 
-- Scratch files, logs and reference clones live in `./tmp/` (git-ignored), never `/tmp` or the repo root.
+- Scratch files, logs and reference clones live in `./tmp/` (git-ignored), never `/tmp` or the repo root. Empty it of what a task made when the task is done: a copy of the tree with its own `target/` is gigabytes, so review in place and never copy the tree to build it.
 - Tee operation logs into `./tmp/`: `set -o pipefail; <cmd> 2>&1 | tee ./tmp/<name>.log | tail -50`.
 - JSON through `jq`. Search with `rg -n`, spelling uncertain flags long.
 - Commit and push only when asked.
