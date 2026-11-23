@@ -306,6 +306,12 @@ pub mod jidoka_api {
         StartPasskeySignIn(super::Route),
         ListFailures(super::Route),
         ListInbox(super::Route),
+        ListPipelines(super::Route),
+        ClearPipeline(super::Route),
+        ReadPipeline(super::Route),
+        SetPipeline(super::Route),
+        ReadRole(super::Route),
+        SetRole(super::Route),
         FinishSignIn(super::Route),
         StartSignIn(super::Route),
         SignOut(super::Route),
@@ -390,6 +396,36 @@ pub mod jidoka_api {
             path: "/api/projects/{project}/inboxes/{inbox}/messages",
             extensions: &[],
         });
+        pub const LIST_PIPELINES: Operation = Operation::ListPipelines(super::Route {
+            method: AxMethod::GET,
+            path: "/api/projects/{project}/pipelines",
+            extensions: &[],
+        });
+        pub const CLEAR_PIPELINE: Operation = Operation::ClearPipeline(super::Route {
+            method: AxMethod::DELETE,
+            path: "/api/projects/{project}/pipelines/{name}",
+            extensions: &[],
+        });
+        pub const READ_PIPELINE: Operation = Operation::ReadPipeline(super::Route {
+            method: AxMethod::GET,
+            path: "/api/projects/{project}/pipelines/{name}",
+            extensions: &[],
+        });
+        pub const SET_PIPELINE: Operation = Operation::SetPipeline(super::Route {
+            method: AxMethod::PUT,
+            path: "/api/projects/{project}/pipelines/{name}",
+            extensions: &[],
+        });
+        pub const READ_ROLE: Operation = Operation::ReadRole(super::Route {
+            method: AxMethod::GET,
+            path: "/api/projects/{project}/roles/{role}",
+            extensions: &[],
+        });
+        pub const SET_ROLE: Operation = Operation::SetRole(super::Route {
+            method: AxMethod::PUT,
+            path: "/api/projects/{project}/roles/{role}",
+            extensions: &[],
+        });
         pub const FINISH_SIGN_IN: Operation = Operation::FinishSignIn(super::Route {
             method: AxMethod::GET,
             path: "/api/sign-in/{forge}/callback",
@@ -406,7 +442,7 @@ pub mod jidoka_api {
             extensions: &[],
         });
 
-        pub const ALL: [Operation; 18] = [
+        pub const ALL: [Operation; 24] = [
             Self::LIST_COMMANDS,
             Self::LIST_FORGES,
             Self::HEALTH,
@@ -422,6 +458,12 @@ pub mod jidoka_api {
             Self::START_PASSKEY_SIGN_IN,
             Self::LIST_FAILURES,
             Self::LIST_INBOX,
+            Self::LIST_PIPELINES,
+            Self::CLEAR_PIPELINE,
+            Self::READ_PIPELINE,
+            Self::SET_PIPELINE,
+            Self::READ_ROLE,
+            Self::SET_ROLE,
             Self::FINISH_SIGN_IN,
             Self::START_SIGN_IN,
             Self::SIGN_OUT,
@@ -446,6 +488,12 @@ pub mod jidoka_api {
                 | Self::StartPasskeySignIn(route)
                 | Self::ListFailures(route)
                 | Self::ListInbox(route)
+                | Self::ListPipelines(route)
+                | Self::ClearPipeline(route)
+                | Self::ReadPipeline(route)
+                | Self::SetPipeline(route)
+                | Self::ReadRole(route)
+                | Self::SetRole(route)
                 | Self::FinishSignIn(route)
                 | Self::StartSignIn(route)
                 | Self::SignOut(route) => route,
@@ -2311,6 +2359,877 @@ pub mod jidoka_api {
         }
     }
 
+    pub trait ListPipelines: Send + Sync {
+        /// The handler of this operation, or `None` when this node cannot serve it, so the router does not mount the route. The handler
+        /// takes only what it needs from the node (`list_pipelines::call` boxes a function of the request).
+        fn list_pipelines_handler(&self) -> Option<list_pipelines::Call>;
+    }
+
+    pub mod list_pipelines {
+        use super::*;
+        use axum::extract::FromRequest as _;
+        use axum::response::IntoResponse as _;
+
+        /// Where `project` sits in `/api/projects/{project}/pipelines`: its index among the path's `/`-separated texts, the empty text before the first `/` being 0.
+        const PROJECT_SEGMENT: usize = 3;
+        pub const DESCRIPTION: &'static str = r#"The names of the Pipelines the Project's own layer holds; for a User with read Access to the Project."#;
+
+        #[derive(Debug)]
+        pub struct Input {
+            /// How many query pairs name a parameter this operation does not list.
+            pub unknown: usize,
+            pub project: String,
+        }
+
+        pub type Answer = crate::types::PipelineNames;
+
+        fn respond(answer: Answer) -> AxResponse {
+            let mut response = AxJson(answer).into_response();
+            *response.status_mut() = AxStatusCode::from_u16(200).expect("contract status");
+            response
+        }
+
+        pub type Call = std::sync::Arc<
+            dyn std::ops::Fn(
+                    AxParts,
+                    Input,
+                ) -> std::pin::Pin<
+                    std::boxed::Box<
+                        dyn std::future::Future<Output = Result<Answer, super::super::Refused>>
+                            + Send,
+                    >,
+                > + Send
+                + Sync,
+        >;
+
+        /// A handler made of a function of the request: boxes the function's future.
+        pub fn call<F, Fut>(handler: F) -> Call
+        where
+            F: Fn(AxParts, Input) -> Fut + Send + Sync + 'static,
+            Fut: std::future::Future<Output = Result<Answer, super::super::Refused>>
+                + Send
+                + 'static,
+        {
+            std::sync::Arc::new(move |parts, input| std::boxed::Box::pin(handler(parts, input)))
+        }
+
+        /// A handler made of a function of a state and the request, such as `State::list_pipelines` for an `async fn list_pipelines(self: Arc<Self>, ..)`:
+        /// each request gets a clone of the `Arc`.
+        pub fn call_with_state<T, F, Fut>(state: std::sync::Arc<T>, handler: F) -> Call
+        where
+            T: Send + Sync + 'static,
+            F: Fn(std::sync::Arc<T>, AxParts, Input) -> Fut + Send + Sync + 'static,
+            Fut: std::future::Future<Output = Result<Answer, super::super::Refused>>
+                + Send
+                + 'static,
+        {
+            std::sync::Arc::new(move |parts, input| {
+                std::boxed::Box::pin(handler(state.clone(), parts, input))
+            })
+        }
+
+        /// Mounts this operation's route on `router` when the node has a handler for it, and leaves `router` as it is when not.
+        pub fn mount<S: ListPipelines>(router: AxRouter, api: &S) -> AxRouter {
+            match api.list_pipelines_handler() {
+                Some(call) => router.route(
+                    Operation::LIST_PIPELINES.as_ref().path,
+                    axum::routing::get(run).with_state(call),
+                ),
+                None => router,
+            }
+        }
+
+        #[utoipa::path(
+            get,
+            path = "/api/projects/{project}/pipelines",
+            operation_id = "listPipelines",
+            description = "The names of the Pipelines the Project's own layer holds; for a User with read Access to the Project.",
+            params(("project" = String, Path)),
+            responses((status = 200, description = "The request has succeeded.", body = crate::types::PipelineNames, content_type = "application/json"), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon34, content_type = "application/json"), (status = 403, description = "The signed-in User has not the Access that this needs.", body = crate::types::Anon35, content_type = "application/json")),
+        )]
+        pub(crate) async fn run(AxState(call): AxState<Call>, request: AxRequest) -> AxResponse {
+            let (mut parts, body) = request.into_parts();
+            if let Err(message) = query_within_bounds(&parts.uri) {
+                return reject(AxStatusCode::UNAUTHORIZED, message);
+            }
+            let mut path_param0: Option<String> = None;
+            for (index, segment) in parts.uri.path().split('/').enumerate() {
+                match index {
+                    PROJECT_SEGMENT => {
+                        path_param0 = Some(match decode_segment(segment) {
+                            Ok(text) => text,
+                            Err(message) => return reject(AxStatusCode::UNAUTHORIZED, message),
+                        })
+                    }
+                    _ => {}
+                }
+            }
+            let Some(path_param0) = path_param0 else {
+                return missing_segment();
+            };
+            let unknown =
+                form_urlencoded::parse(parts.uri.query().unwrap_or("").as_bytes()).count();
+            let input = Input {
+                unknown,
+                project: path_param0,
+            };
+            match call(parts, input).await {
+                Ok(answer) => respond(answer),
+                Err(refused) => refused.into_response(),
+            }
+        }
+    }
+
+    pub trait ClearPipeline: Send + Sync {
+        /// The handler of this operation, or `None` when this node cannot serve it, so the router does not mount the route. The handler
+        /// takes only what it needs from the node (`clear_pipeline::call` boxes a function of the request).
+        fn clear_pipeline_handler(&self) -> Option<clear_pipeline::Call>;
+    }
+
+    pub mod clear_pipeline {
+        use super::*;
+        use axum::extract::FromRequest as _;
+        use axum::response::IntoResponse as _;
+
+        /// Where `project` sits in `/api/projects/{project}/pipelines/{name}`: its index among the path's `/`-separated texts, the empty text before the first `/` being 0.
+        const PROJECT_SEGMENT: usize = 3;
+
+        /// Where `name` sits in `/api/projects/{project}/pipelines/{name}`: its index among the path's `/`-separated texts, the empty text before the first `/` being 0.
+        const NAME_SEGMENT: usize = 5;
+        pub const DESCRIPTION: &'static str = r#"The Project's own layer holds no Pipeline of that name; for a User with admin Access to the Project."#;
+
+        #[derive(Debug)]
+        pub struct Input {
+            /// How many query pairs name a parameter this operation does not list.
+            pub unknown: usize,
+            pub project: String,
+            pub name: String,
+        }
+
+        pub type Answer = ();
+
+        fn respond(answer: Answer) -> AxResponse {
+            let mut response = ().into_response();
+            *response.status_mut() = AxStatusCode::from_u16(204).expect("contract status");
+            response
+        }
+
+        pub type Call = std::sync::Arc<
+            dyn std::ops::Fn(
+                    AxParts,
+                    Input,
+                ) -> std::pin::Pin<
+                    std::boxed::Box<
+                        dyn std::future::Future<Output = Result<Answer, super::super::Refused>>
+                            + Send,
+                    >,
+                > + Send
+                + Sync,
+        >;
+
+        /// A handler made of a function of the request: boxes the function's future.
+        pub fn call<F, Fut>(handler: F) -> Call
+        where
+            F: Fn(AxParts, Input) -> Fut + Send + Sync + 'static,
+            Fut: std::future::Future<Output = Result<Answer, super::super::Refused>>
+                + Send
+                + 'static,
+        {
+            std::sync::Arc::new(move |parts, input| std::boxed::Box::pin(handler(parts, input)))
+        }
+
+        /// A handler made of a function of a state and the request, such as `State::clear_pipeline` for an `async fn clear_pipeline(self: Arc<Self>, ..)`:
+        /// each request gets a clone of the `Arc`.
+        pub fn call_with_state<T, F, Fut>(state: std::sync::Arc<T>, handler: F) -> Call
+        where
+            T: Send + Sync + 'static,
+            F: Fn(std::sync::Arc<T>, AxParts, Input) -> Fut + Send + Sync + 'static,
+            Fut: std::future::Future<Output = Result<Answer, super::super::Refused>>
+                + Send
+                + 'static,
+        {
+            std::sync::Arc::new(move |parts, input| {
+                std::boxed::Box::pin(handler(state.clone(), parts, input))
+            })
+        }
+
+        /// Mounts this operation's route on `router` when the node has a handler for it, and leaves `router` as it is when not.
+        pub fn mount<S: ClearPipeline>(router: AxRouter, api: &S) -> AxRouter {
+            match api.clear_pipeline_handler() {
+                Some(call) => router.route(
+                    Operation::CLEAR_PIPELINE.as_ref().path,
+                    axum::routing::delete(run).with_state(call),
+                ),
+                None => router,
+            }
+        }
+
+        #[utoipa::path(
+            delete,
+            path = "/api/projects/{project}/pipelines/{name}",
+            operation_id = "clearPipeline",
+            description = "The Project's own layer holds no Pipeline of that name; for a User with admin Access to the Project.",
+            params(("project" = String, Path), ("name" = String, Path)),
+            responses((status = 204, description = "The layer says nothing more: what it held is removed."), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon42, content_type = "application/json"), (status = 403, description = "The signed-in User has not the Access that this needs.", body = crate::types::Anon43, content_type = "application/json"), (status = 404, description = "There is no Pipeline of that name in the Project's layer.", body = crate::types::Anon44, content_type = "application/json")),
+        )]
+        pub(crate) async fn run(AxState(call): AxState<Call>, request: AxRequest) -> AxResponse {
+            let (mut parts, body) = request.into_parts();
+            if let Err(message) = query_within_bounds(&parts.uri) {
+                return reject(AxStatusCode::UNAUTHORIZED, message);
+            }
+            let mut path_param0: Option<String> = None;
+            let mut path_param1: Option<String> = None;
+            for (index, segment) in parts.uri.path().split('/').enumerate() {
+                match index {
+                    PROJECT_SEGMENT => {
+                        path_param0 = Some(match decode_segment(segment) {
+                            Ok(text) => text,
+                            Err(message) => return reject(AxStatusCode::UNAUTHORIZED, message),
+                        })
+                    }
+                    NAME_SEGMENT => {
+                        path_param1 = Some(match decode_segment(segment) {
+                            Ok(text) => text,
+                            Err(message) => return reject(AxStatusCode::UNAUTHORIZED, message),
+                        })
+                    }
+                    _ => {}
+                }
+            }
+            let Some(path_param0) = path_param0 else {
+                return missing_segment();
+            };
+            let Some(path_param1) = path_param1 else {
+                return missing_segment();
+            };
+            let unknown =
+                form_urlencoded::parse(parts.uri.query().unwrap_or("").as_bytes()).count();
+            let input = Input {
+                unknown,
+                project: path_param0,
+                name: path_param1,
+            };
+            match call(parts, input).await {
+                Ok(answer) => respond(answer),
+                Err(refused) => refused.into_response(),
+            }
+        }
+    }
+
+    pub trait ReadPipeline: Send + Sync {
+        /// The handler of this operation, or `None` when this node cannot serve it, so the router does not mount the route. The handler
+        /// takes only what it needs from the node (`read_pipeline::call` boxes a function of the request).
+        fn read_pipeline_handler(&self) -> Option<read_pipeline::Call>;
+    }
+
+    pub mod read_pipeline {
+        use super::*;
+        use axum::extract::FromRequest as _;
+        use axum::response::IntoResponse as _;
+
+        /// Where `project` sits in `/api/projects/{project}/pipelines/{name}`: its index among the path's `/`-separated texts, the empty text before the first `/` being 0.
+        const PROJECT_SEGMENT: usize = 3;
+
+        /// Where `name` sits in `/api/projects/{project}/pipelines/{name}`: its index among the path's `/`-separated texts, the empty text before the first `/` being 0.
+        const NAME_SEGMENT: usize = 5;
+        pub const DESCRIPTION: &'static str = r#"A Pipeline of the Project's own layer, as the text it was written in; for a User with read Access to the Project."#;
+
+        #[derive(Debug)]
+        pub struct Input {
+            /// How many query pairs name a parameter this operation does not list.
+            pub unknown: usize,
+            pub project: String,
+            pub name: String,
+        }
+
+        pub type Answer = crate::types::PipelineBody;
+
+        fn respond(answer: Answer) -> AxResponse {
+            let mut response = AxJson(answer).into_response();
+            *response.status_mut() = AxStatusCode::from_u16(200).expect("contract status");
+            response
+        }
+
+        pub type Call = std::sync::Arc<
+            dyn std::ops::Fn(
+                    AxParts,
+                    Input,
+                ) -> std::pin::Pin<
+                    std::boxed::Box<
+                        dyn std::future::Future<Output = Result<Answer, super::super::Refused>>
+                            + Send,
+                    >,
+                > + Send
+                + Sync,
+        >;
+
+        /// A handler made of a function of the request: boxes the function's future.
+        pub fn call<F, Fut>(handler: F) -> Call
+        where
+            F: Fn(AxParts, Input) -> Fut + Send + Sync + 'static,
+            Fut: std::future::Future<Output = Result<Answer, super::super::Refused>>
+                + Send
+                + 'static,
+        {
+            std::sync::Arc::new(move |parts, input| std::boxed::Box::pin(handler(parts, input)))
+        }
+
+        /// A handler made of a function of a state and the request, such as `State::read_pipeline` for an `async fn read_pipeline(self: Arc<Self>, ..)`:
+        /// each request gets a clone of the `Arc`.
+        pub fn call_with_state<T, F, Fut>(state: std::sync::Arc<T>, handler: F) -> Call
+        where
+            T: Send + Sync + 'static,
+            F: Fn(std::sync::Arc<T>, AxParts, Input) -> Fut + Send + Sync + 'static,
+            Fut: std::future::Future<Output = Result<Answer, super::super::Refused>>
+                + Send
+                + 'static,
+        {
+            std::sync::Arc::new(move |parts, input| {
+                std::boxed::Box::pin(handler(state.clone(), parts, input))
+            })
+        }
+
+        /// Mounts this operation's route on `router` when the node has a handler for it, and leaves `router` as it is when not.
+        pub fn mount<S: ReadPipeline>(router: AxRouter, api: &S) -> AxRouter {
+            match api.read_pipeline_handler() {
+                Some(call) => router.route(
+                    Operation::READ_PIPELINE.as_ref().path,
+                    axum::routing::get(run).with_state(call),
+                ),
+                None => router,
+            }
+        }
+
+        #[utoipa::path(
+            get,
+            path = "/api/projects/{project}/pipelines/{name}",
+            operation_id = "readPipeline",
+            description = "A Pipeline of the Project's own layer, as the text it was written in; for a User with read Access to the Project.",
+            params(("project" = String, Path), ("name" = String, Path)),
+            responses((status = 200, description = "The request has succeeded.", body = crate::types::PipelineBody, content_type = "application/json"), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon36, content_type = "application/json"), (status = 403, description = "The signed-in User has not the Access that this needs.", body = crate::types::Anon37, content_type = "application/json"), (status = 404, description = "There is no Pipeline of that name in the Project's layer.", body = crate::types::Anon38, content_type = "application/json")),
+        )]
+        pub(crate) async fn run(AxState(call): AxState<Call>, request: AxRequest) -> AxResponse {
+            let (mut parts, body) = request.into_parts();
+            if let Err(message) = query_within_bounds(&parts.uri) {
+                return reject(AxStatusCode::UNAUTHORIZED, message);
+            }
+            let mut path_param0: Option<String> = None;
+            let mut path_param1: Option<String> = None;
+            for (index, segment) in parts.uri.path().split('/').enumerate() {
+                match index {
+                    PROJECT_SEGMENT => {
+                        path_param0 = Some(match decode_segment(segment) {
+                            Ok(text) => text,
+                            Err(message) => return reject(AxStatusCode::UNAUTHORIZED, message),
+                        })
+                    }
+                    NAME_SEGMENT => {
+                        path_param1 = Some(match decode_segment(segment) {
+                            Ok(text) => text,
+                            Err(message) => return reject(AxStatusCode::UNAUTHORIZED, message),
+                        })
+                    }
+                    _ => {}
+                }
+            }
+            let Some(path_param0) = path_param0 else {
+                return missing_segment();
+            };
+            let Some(path_param1) = path_param1 else {
+                return missing_segment();
+            };
+            let unknown =
+                form_urlencoded::parse(parts.uri.query().unwrap_or("").as_bytes()).count();
+            let input = Input {
+                unknown,
+                project: path_param0,
+                name: path_param1,
+            };
+            match call(parts, input).await {
+                Ok(answer) => respond(answer),
+                Err(refused) => refused.into_response(),
+            }
+        }
+    }
+
+    pub trait SetPipeline: Send + Sync {
+        /// The handler of this operation, or `None` when this node cannot serve it, so the router does not mount the route. The handler
+        /// takes only what it needs from the node (`set_pipeline::call` boxes a function of the request).
+        fn set_pipeline_handler(&self) -> Option<set_pipeline::Call>;
+    }
+
+    pub mod set_pipeline {
+        use super::*;
+        use axum::extract::FromRequest as _;
+        use axum::response::IntoResponse as _;
+
+        /// Where `project` sits in `/api/projects/{project}/pipelines/{name}`: its index among the path's `/`-separated texts, the empty text before the first `/` being 0.
+        const PROJECT_SEGMENT: usize = 3;
+
+        /// Where `name` sits in `/api/projects/{project}/pipelines/{name}`: its index among the path's `/`-separated texts, the empty text before the first `/` being 0.
+        const NAME_SEGMENT: usize = 5;
+        pub const DESCRIPTION: &'static str = r#"The Project's own layer holds this Pipeline from now on, replacing one of the name; it must be a Pipeline. For a User with admin Access to the Project."#;
+
+        #[derive(Debug)]
+        pub struct Input {
+            /// How many query pairs name a parameter this operation does not list.
+            pub unknown: usize,
+            pub project: String,
+            pub name: String,
+            pub body: crate::types::PipelineBody,
+        }
+
+        pub type Answer = crate::types::PipelineBody;
+
+        fn respond(answer: Answer) -> AxResponse {
+            let mut response = AxJson(answer).into_response();
+            *response.status_mut() = AxStatusCode::from_u16(200).expect("contract status");
+            response
+        }
+
+        pub type Call = std::sync::Arc<
+            dyn std::ops::Fn(
+                    AxParts,
+                    Input,
+                ) -> std::pin::Pin<
+                    std::boxed::Box<
+                        dyn std::future::Future<Output = Result<Answer, super::super::Refused>>
+                            + Send,
+                    >,
+                > + Send
+                + Sync,
+        >;
+
+        /// A handler made of a function of the request: boxes the function's future.
+        pub fn call<F, Fut>(handler: F) -> Call
+        where
+            F: Fn(AxParts, Input) -> Fut + Send + Sync + 'static,
+            Fut: std::future::Future<Output = Result<Answer, super::super::Refused>>
+                + Send
+                + 'static,
+        {
+            std::sync::Arc::new(move |parts, input| std::boxed::Box::pin(handler(parts, input)))
+        }
+
+        /// A handler made of a function of a state and the request, such as `State::set_pipeline` for an `async fn set_pipeline(self: Arc<Self>, ..)`:
+        /// each request gets a clone of the `Arc`.
+        pub fn call_with_state<T, F, Fut>(state: std::sync::Arc<T>, handler: F) -> Call
+        where
+            T: Send + Sync + 'static,
+            F: Fn(std::sync::Arc<T>, AxParts, Input) -> Fut + Send + Sync + 'static,
+            Fut: std::future::Future<Output = Result<Answer, super::super::Refused>>
+                + Send
+                + 'static,
+        {
+            std::sync::Arc::new(move |parts, input| {
+                std::boxed::Box::pin(handler(state.clone(), parts, input))
+            })
+        }
+
+        /// Mounts this operation's route on `router` when the node has a handler for it, and leaves `router` as it is when not.
+        pub fn mount<S: SetPipeline>(router: AxRouter, api: &S) -> AxRouter {
+            match api.set_pipeline_handler() {
+                Some(call) => router.route(
+                    Operation::SET_PIPELINE.as_ref().path,
+                    axum::routing::put(run).with_state(call),
+                ),
+                None => router,
+            }
+        }
+
+        #[utoipa::path(
+            put,
+            path = "/api/projects/{project}/pipelines/{name}",
+            operation_id = "setPipeline",
+            description = "The Project's own layer holds this Pipeline from now on, replacing one of the name; it must be a Pipeline. For a User with admin Access to the Project.",
+            params(("project" = String, Path), ("name" = String, Path)),
+            request_body(content = crate::types::PipelineBody, content_type = "application/json"),
+            responses((status = 200, description = "The request has succeeded.", body = crate::types::PipelineBody, content_type = "application/json"), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon39, content_type = "application/json"), (status = 403, description = "The signed-in User has not the Access that this needs.", body = crate::types::Anon40, content_type = "application/json"), (status = 422, description = "What was sent is not a setting or a Pipeline the Factory can use.", body = crate::types::Anon41, content_type = "application/json")),
+        )]
+        pub(crate) async fn run(AxState(call): AxState<Call>, request: AxRequest) -> AxResponse {
+            let (mut parts, body) = request.into_parts();
+            if let Err(message) = query_within_bounds(&parts.uri) {
+                return reject(AxStatusCode::UNPROCESSABLE_ENTITY, message);
+            }
+            let mut path_param0: Option<String> = None;
+            let mut path_param1: Option<String> = None;
+            for (index, segment) in parts.uri.path().split('/').enumerate() {
+                match index {
+                    PROJECT_SEGMENT => {
+                        path_param0 = Some(match decode_segment(segment) {
+                            Ok(text) => text,
+                            Err(message) => {
+                                return reject(AxStatusCode::UNPROCESSABLE_ENTITY, message);
+                            }
+                        })
+                    }
+                    NAME_SEGMENT => {
+                        path_param1 = Some(match decode_segment(segment) {
+                            Ok(text) => text,
+                            Err(message) => {
+                                return reject(AxStatusCode::UNPROCESSABLE_ENTITY, message);
+                            }
+                        })
+                    }
+                    _ => {}
+                }
+            }
+            let Some(path_param0) = path_param0 else {
+                return missing_segment();
+            };
+            let Some(path_param1) = path_param1 else {
+                return missing_segment();
+            };
+            let unknown =
+                form_urlencoded::parse(parts.uri.query().unwrap_or("").as_bytes()).count();
+            let mut body_request = AxRequest::new(body);
+            *body_request.extensions_mut() = parts.extensions.clone();
+            let bytes = match AxBytes::from_request(body_request, &()).await {
+                Ok(bytes) => bytes,
+                // A body that cannot be read (too large, say) is axum's own answer, whatever the application refuses with.
+                Err(error) => return error.into_response(),
+            };
+            if !json_depth_within(&bytes, MAX_JSON_DEPTH) {
+                return reject(
+                    AxStatusCode::UNPROCESSABLE_ENTITY,
+                    "the request body nests deeper than this API accepts",
+                );
+            }
+            if !json_content_type(&parts.headers) {
+                return reject(
+                    AxStatusCode::UNSUPPORTED_MEDIA_TYPE,
+                    "the request body must be JSON",
+                );
+            }
+            let AxJson(body) = match AxJson::<crate::types::PipelineBody>::from_bytes(&bytes) {
+                Ok(body) => body,
+                Err(error) => {
+                    return reject(
+                        AxStatusCode::UNPROCESSABLE_ENTITY,
+                        "the request body does not match the API contract",
+                    );
+                }
+            };
+            let input = Input {
+                unknown,
+                project: path_param0,
+                name: path_param1,
+                body,
+            };
+            match call(parts, input).await {
+                Ok(answer) => respond(answer),
+                Err(refused) => refused.into_response(),
+            }
+        }
+    }
+
+    pub trait ReadRole: Send + Sync {
+        /// The handler of this operation, or `None` when this node cannot serve it, so the router does not mount the route. The handler
+        /// takes only what it needs from the node (`read_role::call` boxes a function of the request).
+        fn read_role_handler(&self) -> Option<read_role::Call>;
+    }
+
+    pub mod read_role {
+        use super::*;
+        use axum::extract::FromRequest as _;
+        use axum::response::IntoResponse as _;
+
+        /// Where `project` sits in `/api/projects/{project}/roles/{role}`: its index among the path's `/`-separated texts, the empty text before the first `/` being 0.
+        const PROJECT_SEGMENT: usize = 3;
+
+        /// Where `role` sits in `/api/projects/{project}/roles/{role}`: its index among the path's `/`-separated texts, the empty text before the first `/` being 0.
+        const ROLE_SEGMENT: usize = 5;
+        pub const DESCRIPTION: &'static str = r#"What the Project's own layer says of a Role; for a User with read Access to the Project."#;
+
+        #[derive(Debug)]
+        pub struct Input {
+            /// How many query pairs name a parameter this operation does not list.
+            pub unknown: usize,
+            pub project: String,
+            pub role: String,
+        }
+
+        pub type Answer = crate::types::RoleView;
+
+        fn respond(answer: Answer) -> AxResponse {
+            let mut response = AxJson(answer).into_response();
+            *response.status_mut() = AxStatusCode::from_u16(200).expect("contract status");
+            response
+        }
+
+        pub type Call = std::sync::Arc<
+            dyn std::ops::Fn(
+                    AxParts,
+                    Input,
+                ) -> std::pin::Pin<
+                    std::boxed::Box<
+                        dyn std::future::Future<Output = Result<Answer, super::super::Refused>>
+                            + Send,
+                    >,
+                > + Send
+                + Sync,
+        >;
+
+        /// A handler made of a function of the request: boxes the function's future.
+        pub fn call<F, Fut>(handler: F) -> Call
+        where
+            F: Fn(AxParts, Input) -> Fut + Send + Sync + 'static,
+            Fut: std::future::Future<Output = Result<Answer, super::super::Refused>>
+                + Send
+                + 'static,
+        {
+            std::sync::Arc::new(move |parts, input| std::boxed::Box::pin(handler(parts, input)))
+        }
+
+        /// A handler made of a function of a state and the request, such as `State::read_role` for an `async fn read_role(self: Arc<Self>, ..)`:
+        /// each request gets a clone of the `Arc`.
+        pub fn call_with_state<T, F, Fut>(state: std::sync::Arc<T>, handler: F) -> Call
+        where
+            T: Send + Sync + 'static,
+            F: Fn(std::sync::Arc<T>, AxParts, Input) -> Fut + Send + Sync + 'static,
+            Fut: std::future::Future<Output = Result<Answer, super::super::Refused>>
+                + Send
+                + 'static,
+        {
+            std::sync::Arc::new(move |parts, input| {
+                std::boxed::Box::pin(handler(state.clone(), parts, input))
+            })
+        }
+
+        /// Mounts this operation's route on `router` when the node has a handler for it, and leaves `router` as it is when not.
+        pub fn mount<S: ReadRole>(router: AxRouter, api: &S) -> AxRouter {
+            match api.read_role_handler() {
+                Some(call) => router.route(
+                    Operation::READ_ROLE.as_ref().path,
+                    axum::routing::get(run).with_state(call),
+                ),
+                None => router,
+            }
+        }
+
+        #[utoipa::path(
+            get,
+            path = "/api/projects/{project}/roles/{role}",
+            operation_id = "readRole",
+            description = "What the Project's own layer says of a Role; for a User with read Access to the Project.",
+            params(("project" = String, Path), ("role" = String, Path)),
+            responses((status = 200, description = "The request has succeeded.", body = crate::types::RoleView, content_type = "application/json"), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon29, content_type = "application/json"), (status = 403, description = "The signed-in User has not the Access that this needs.", body = crate::types::Anon30, content_type = "application/json")),
+        )]
+        pub(crate) async fn run(AxState(call): AxState<Call>, request: AxRequest) -> AxResponse {
+            let (mut parts, body) = request.into_parts();
+            if let Err(message) = query_within_bounds(&parts.uri) {
+                return reject(AxStatusCode::UNAUTHORIZED, message);
+            }
+            let mut path_param0: Option<String> = None;
+            let mut path_param1: Option<String> = None;
+            for (index, segment) in parts.uri.path().split('/').enumerate() {
+                match index {
+                    PROJECT_SEGMENT => {
+                        path_param0 = Some(match decode_segment(segment) {
+                            Ok(text) => text,
+                            Err(message) => return reject(AxStatusCode::UNAUTHORIZED, message),
+                        })
+                    }
+                    ROLE_SEGMENT => {
+                        path_param1 = Some(match decode_segment(segment) {
+                            Ok(text) => text,
+                            Err(message) => return reject(AxStatusCode::UNAUTHORIZED, message),
+                        })
+                    }
+                    _ => {}
+                }
+            }
+            let Some(path_param0) = path_param0 else {
+                return missing_segment();
+            };
+            let Some(path_param1) = path_param1 else {
+                return missing_segment();
+            };
+            let unknown =
+                form_urlencoded::parse(parts.uri.query().unwrap_or("").as_bytes()).count();
+            let input = Input {
+                unknown,
+                project: path_param0,
+                role: path_param1,
+            };
+            match call(parts, input).await {
+                Ok(answer) => respond(answer),
+                Err(refused) => refused.into_response(),
+            }
+        }
+    }
+
+    pub trait SetRole: Send + Sync {
+        /// The handler of this operation, or `None` when this node cannot serve it, so the router does not mount the route. The handler
+        /// takes only what it needs from the node (`set_role::call` boxes a function of the request).
+        fn set_role_handler(&self) -> Option<set_role::Call>;
+    }
+
+    pub mod set_role {
+        use super::*;
+        use axum::extract::FromRequest as _;
+        use axum::response::IntoResponse as _;
+
+        /// Where `project` sits in `/api/projects/{project}/roles/{role}`: its index among the path's `/`-separated texts, the empty text before the first `/` being 0.
+        const PROJECT_SEGMENT: usize = 3;
+
+        /// Where `role` sits in `/api/projects/{project}/roles/{role}`: its index among the path's `/`-separated texts, the empty text before the first `/` being 0.
+        const ROLE_SEGMENT: usize = 5;
+        pub const DESCRIPTION: &'static str = r#"The Project's own layer says this of the Role from now on, replacing what it said; for a User with admin Access to the Project. A body that says nothing removes what the layer said."#;
+
+        #[derive(Debug)]
+        pub struct Input {
+            /// How many query pairs name a parameter this operation does not list.
+            pub unknown: usize,
+            pub project: String,
+            pub role: String,
+            pub body: crate::types::RoleView,
+        }
+
+        pub type Answer = crate::types::RoleView;
+
+        fn respond(answer: Answer) -> AxResponse {
+            let mut response = AxJson(answer).into_response();
+            *response.status_mut() = AxStatusCode::from_u16(200).expect("contract status");
+            response
+        }
+
+        pub type Call = std::sync::Arc<
+            dyn std::ops::Fn(
+                    AxParts,
+                    Input,
+                ) -> std::pin::Pin<
+                    std::boxed::Box<
+                        dyn std::future::Future<Output = Result<Answer, super::super::Refused>>
+                            + Send,
+                    >,
+                > + Send
+                + Sync,
+        >;
+
+        /// A handler made of a function of the request: boxes the function's future.
+        pub fn call<F, Fut>(handler: F) -> Call
+        where
+            F: Fn(AxParts, Input) -> Fut + Send + Sync + 'static,
+            Fut: std::future::Future<Output = Result<Answer, super::super::Refused>>
+                + Send
+                + 'static,
+        {
+            std::sync::Arc::new(move |parts, input| std::boxed::Box::pin(handler(parts, input)))
+        }
+
+        /// A handler made of a function of a state and the request, such as `State::set_role` for an `async fn set_role(self: Arc<Self>, ..)`:
+        /// each request gets a clone of the `Arc`.
+        pub fn call_with_state<T, F, Fut>(state: std::sync::Arc<T>, handler: F) -> Call
+        where
+            T: Send + Sync + 'static,
+            F: Fn(std::sync::Arc<T>, AxParts, Input) -> Fut + Send + Sync + 'static,
+            Fut: std::future::Future<Output = Result<Answer, super::super::Refused>>
+                + Send
+                + 'static,
+        {
+            std::sync::Arc::new(move |parts, input| {
+                std::boxed::Box::pin(handler(state.clone(), parts, input))
+            })
+        }
+
+        /// Mounts this operation's route on `router` when the node has a handler for it, and leaves `router` as it is when not.
+        pub fn mount<S: SetRole>(router: AxRouter, api: &S) -> AxRouter {
+            match api.set_role_handler() {
+                Some(call) => router.route(
+                    Operation::SET_ROLE.as_ref().path,
+                    axum::routing::put(run).with_state(call),
+                ),
+                None => router,
+            }
+        }
+
+        #[utoipa::path(
+            put,
+            path = "/api/projects/{project}/roles/{role}",
+            operation_id = "setRole",
+            description = "The Project's own layer says this of the Role from now on, replacing what it said; for a User with admin Access to the Project. A body that says nothing removes what the layer said.",
+            params(("project" = String, Path), ("role" = String, Path)),
+            request_body(content = crate::types::RoleView, content_type = "application/json"),
+            responses((status = 200, description = "The request has succeeded.", body = crate::types::RoleView, content_type = "application/json"), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon31, content_type = "application/json"), (status = 403, description = "The signed-in User has not the Access that this needs.", body = crate::types::Anon32, content_type = "application/json"), (status = 422, description = "What was sent is not a setting or a Pipeline the Factory can use.", body = crate::types::Anon33, content_type = "application/json")),
+        )]
+        pub(crate) async fn run(AxState(call): AxState<Call>, request: AxRequest) -> AxResponse {
+            let (mut parts, body) = request.into_parts();
+            if let Err(message) = query_within_bounds(&parts.uri) {
+                return reject(AxStatusCode::UNPROCESSABLE_ENTITY, message);
+            }
+            let mut path_param0: Option<String> = None;
+            let mut path_param1: Option<String> = None;
+            for (index, segment) in parts.uri.path().split('/').enumerate() {
+                match index {
+                    PROJECT_SEGMENT => {
+                        path_param0 = Some(match decode_segment(segment) {
+                            Ok(text) => text,
+                            Err(message) => {
+                                return reject(AxStatusCode::UNPROCESSABLE_ENTITY, message);
+                            }
+                        })
+                    }
+                    ROLE_SEGMENT => {
+                        path_param1 = Some(match decode_segment(segment) {
+                            Ok(text) => text,
+                            Err(message) => {
+                                return reject(AxStatusCode::UNPROCESSABLE_ENTITY, message);
+                            }
+                        })
+                    }
+                    _ => {}
+                }
+            }
+            let Some(path_param0) = path_param0 else {
+                return missing_segment();
+            };
+            let Some(path_param1) = path_param1 else {
+                return missing_segment();
+            };
+            let unknown =
+                form_urlencoded::parse(parts.uri.query().unwrap_or("").as_bytes()).count();
+            let mut body_request = AxRequest::new(body);
+            *body_request.extensions_mut() = parts.extensions.clone();
+            let bytes = match AxBytes::from_request(body_request, &()).await {
+                Ok(bytes) => bytes,
+                // A body that cannot be read (too large, say) is axum's own answer, whatever the application refuses with.
+                Err(error) => return error.into_response(),
+            };
+            if !json_depth_within(&bytes, MAX_JSON_DEPTH) {
+                return reject(
+                    AxStatusCode::UNPROCESSABLE_ENTITY,
+                    "the request body nests deeper than this API accepts",
+                );
+            }
+            if !json_content_type(&parts.headers) {
+                return reject(
+                    AxStatusCode::UNSUPPORTED_MEDIA_TYPE,
+                    "the request body must be JSON",
+                );
+            }
+            let AxJson(body) = match AxJson::<crate::types::RoleView>::from_bytes(&bytes) {
+                Ok(body) => body,
+                Err(error) => {
+                    return reject(
+                        AxStatusCode::UNPROCESSABLE_ENTITY,
+                        "the request body does not match the API contract",
+                    );
+                }
+            };
+            let input = Input {
+                unknown,
+                project: path_param0,
+                role: path_param1,
+                body,
+            };
+            match call(parts, input).await {
+                Ok(answer) => respond(answer),
+                Err(refused) => refused.into_response(),
+            }
+        }
+    }
+
     pub trait FinishSignIn: Send + Sync {
         /// The handler of this operation, or `None` when this node cannot serve it, so the router does not mount the route. The handler
         /// takes only what it needs from the node (`finish_sign_in::call` boxes a function of the request).
@@ -2729,6 +3648,12 @@ pub mod jidoka_api {
             + StartPasskeySignIn
             + ListFailures
             + ListInbox
+            + ListPipelines
+            + ClearPipeline
+            + ReadPipeline
+            + SetPipeline
+            + ReadRole
+            + SetRole
             + FinishSignIn
             + StartSignIn
             + SignOut,
@@ -2748,6 +3673,12 @@ pub mod jidoka_api {
         let router = start_passkey_sign_in::mount(router, api);
         let router = list_failures::mount(router, api);
         let router = list_inbox::mount(router, api);
+        let router = list_pipelines::mount(router, api);
+        let router = clear_pipeline::mount(router, api);
+        let router = read_pipeline::mount(router, api);
+        let router = set_pipeline::mount(router, api);
+        let router = read_role::mount(router, api);
+        let router = set_role::mount(router, api);
         let router = finish_sign_in::mount(router, api);
         let router = start_sign_in::mount(router, api);
         let router = sign_out::mount(router, api);
@@ -2777,6 +3708,12 @@ pub mod jidoka_api {
             start_passkey_sign_in::run,
             list_failures::run,
             list_inbox::run,
+            list_pipelines::run,
+            clear_pipeline::run,
+            read_pipeline::run,
+            set_pipeline::run,
+            read_role::run,
+            set_role::run,
             finish_sign_in::run,
             start_sign_in::run,
             sign_out::run
@@ -2795,6 +3732,9 @@ pub mod jidoka_api {
             crate::types::Me,
             crate::types::PasskeyAnswer,
             crate::types::PasskeyAccount,
+            crate::types::RoleView,
+            crate::types::PipelineBody,
+            crate::types::PipelineNames,
             crate::types::OutpostId,
             crate::types::Seq,
             crate::types::Anon20,
@@ -2821,6 +3761,22 @@ pub mod jidoka_api {
             crate::types::Anon7,
             crate::types::Anon2,
             crate::types::Anon3,
+            crate::types::Anon34,
+            crate::types::Anon35,
+            crate::types::Anon42,
+            crate::types::Anon43,
+            crate::types::Anon44,
+            crate::types::Anon36,
+            crate::types::Anon37,
+            crate::types::Anon38,
+            crate::types::Anon39,
+            crate::types::Anon40,
+            crate::types::Anon41,
+            crate::types::Anon29,
+            crate::types::Anon30,
+            crate::types::Anon31,
+            crate::types::Anon32,
+            crate::types::Anon33,
             crate::types::Anon17,
             crate::types::Anon18,
             crate::types::Anon16,
@@ -2852,6 +3808,12 @@ pub mod jidoka_api {
                 ("startPasskeySignIn", &[], false, Some(true)),
                 ("listFailures", &[], false, None),
                 ("listInbox", &[], false, None),
+                ("listPipelines", &[], false, None),
+                ("clearPipeline", &[], false, None),
+                ("readPipeline", &[], false, None),
+                ("setPipeline", &[], false, Some(true)),
+                ("readRole", &[], false, None),
+                ("setRole", &[], false, Some(true)),
                 ("finishSignIn", &[], false, None),
                 ("startSignIn", &[], false, None),
                 ("signOut", &[], false, None),

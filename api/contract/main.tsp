@@ -360,3 +360,77 @@ op startPasskeySignIn(@body account: PasskeyAccount): PasskeyChallenge | Passkey
 @route("/api/passkeys/sign-in/finish")
 @post
 op finishPasskeySignIn(@body answer: PasskeyAnswer): PasskeySignedIn | PasskeyRefused;
+
+/** What a Project's own layer of the configuration says of a Role: each setting absent unless the Project sets it. */
+model RoleView {
+  /** The section of the Brief that says what the Role does. */
+  section?: string;
+
+  /** The kind of Agent its Workers are: `claude-code`, `codex` or `pi`. */
+  kind?: string;
+
+  /** How many minutes without an Event make a Worker of the Role silent, from 1 to a week. */
+  silentAfter?: int32;
+
+  /** How many minutes a Worker that asked for a decision waits for the answer before it can be silent, from 1 to a week. */
+  wait?: int32;
+}
+
+/** A Pipeline as a layer writes it: JSON text of its Steps. */
+model PipelineBody {
+  body: string;
+}
+
+/** The names of the Pipelines a Project's own layer holds. */
+model PipelineNames {
+  names: string[];
+}
+
+/** The layer says nothing more: what it held is removed. */
+model Removed {
+  @statusCode _: 204;
+}
+
+/** There is no Pipeline of that name in the Project's layer. */
+@error
+model PipelineNotFound {
+  @statusCode _: 404;
+  message: string;
+}
+
+/** What was sent is not a setting or a Pipeline the Factory can use. */
+@error
+model ConfigRefused {
+  @statusCode _: 422;
+  message: string;
+}
+
+/** What the Project's own layer says of a Role; for a User with read Access to the Project. */
+@route("/api/projects/{project}/roles/{role}")
+@get
+op readRole(@path project: string, @path role: string): RoleView | NotSignedIn | Forbidden;
+
+/** The Project's own layer says this of the Role from now on, replacing what it said; for a User with admin Access to the Project. A body that says nothing removes what the layer said. */
+@route("/api/projects/{project}/roles/{role}")
+@put
+op setRole(@path project: string, @path role: string, @body setting: RoleView): RoleView | NotSignedIn | Forbidden | ConfigRefused;
+
+/** The names of the Pipelines the Project's own layer holds; for a User with read Access to the Project. */
+@route("/api/projects/{project}/pipelines")
+@get
+op listPipelines(@path project: string): PipelineNames | NotSignedIn | Forbidden;
+
+/** A Pipeline of the Project's own layer, as the text it was written in; for a User with read Access to the Project. */
+@route("/api/projects/{project}/pipelines/{name}")
+@get
+op readPipeline(@path project: string, @path name: string): PipelineBody | NotSignedIn | Forbidden | PipelineNotFound;
+
+/** The Project's own layer holds this Pipeline from now on, replacing one of the name; it must be a Pipeline. For a User with admin Access to the Project. */
+@route("/api/projects/{project}/pipelines/{name}")
+@put
+op setPipeline(@path project: string, @path name: string, @body pipeline: PipelineBody): PipelineBody | NotSignedIn | Forbidden | ConfigRefused;
+
+/** The Project's own layer holds no Pipeline of that name; for a User with admin Access to the Project. */
+@route("/api/projects/{project}/pipelines/{name}")
+@delete
+op clearPipeline(@path project: string, @path name: string): Removed | NotSignedIn | Forbidden | PipelineNotFound;

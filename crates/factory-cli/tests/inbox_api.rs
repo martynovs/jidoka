@@ -743,3 +743,170 @@ async fn a_person_decides_a_step_once_it_was_passed_to_them_and_cannot_answer_it
     .await;
     assert_eq!(status, 404);
 }
+
+#[tokio::test]
+async fn a_projects_layer_says_of_a_role_what_an_admin_set_and_what_it_cannot_use_is_refused() {
+    let served = serve().await;
+    let path = "/api/projects/widgets/roles/developer";
+    let said = json!({"section": "Build it.", "kind": "codex", "silentAfter": 10, "wait": 90});
+
+    // Read Access reads, admin Access sets; no sign-in and no Access do neither.
+    assert_eq!(get(&served, path, None).await.0, 401);
+    assert_eq!(get(&served, path, Some(MALLORY)).await.0, 403);
+    assert_eq!(get(&served, path, Some(EVE)).await, (200, json!({})));
+    for user in [EVE, DAN, MALLORY] {
+        let (status, _) = call(&served.base, "PUT", path, Some(user), Some(said.clone())).await;
+        assert_eq!(status, 403, "{user}");
+    }
+    let (status, _) = call(&served.base, "PUT", path, None, Some(said.clone())).await;
+    assert_eq!(status, 401);
+
+    let (status, set) = call(&served.base, "PUT", path, Some(BOB), Some(said.clone())).await;
+    assert_eq!((status, &set), (200, &said));
+    assert_eq!(get(&served, path, Some(EVE)).await, (200, said.clone()));
+    // The layers read what was set, for that Project alone.
+    let resolved = jidoka_factory_cli::layers::resolve(
+        &*served.store,
+        &jidoka_factory_cli::layers::NoFiles,
+        "widgets#1",
+        "developer",
+    )
+    .unwrap();
+    assert_eq!(
+        (
+            resolved.section.as_str(),
+            resolved.silent_after,
+            resolved.wait
+        ),
+        ("Build it.", 10 * 60_000, 90 * 60_000)
+    );
+    assert_eq!(
+        jidoka_factory_cli::layers::resolve(
+            &*served.store,
+            &jidoka_factory_cli::layers::NoFiles,
+            "gadgets#1",
+            "developer"
+        )
+        .unwrap()
+        .silent_after,
+        jidoka_factory_cli::silence::LIMIT
+    );
+
+    // What the Factory cannot use is refused, and nothing of it is kept.
+    for wrong in [
+        json!({"kind": "gemini"}),
+        json!({"silentAfter": 0}),
+        json!({"silentAfter": 99999}),
+        json!({"wait": -5}),
+    ] {
+        let (status, refused) =
+            call(&served.base, "PUT", path, Some(BOB), Some(wrong.clone())).await;
+        assert_eq!(status, 422, "{wrong}");
+        assert!(refused["message"].as_str().is_some());
+    }
+    let (status, _) = call(
+        &served.base,
+        "PUT",
+        "/api/projects/widgets/roles/a%20b",
+        Some(BOB),
+        Some(json!({"section": "x"})),
+    )
+    .await;
+    assert_eq!(status, 422);
+    assert_eq!(get(&served, path, Some(EVE)).await, (200, said));
+
+    // Setting nothing removes what the layer said.
+    let (status, cleared) = call(
+        &served.base,
+        "PUT",
+        path,
+        Some(BOB),
+        Some(json!({"section": "  "})),
+    )
+    .await;
+    assert_eq!((status, cleared), (200, json!({})));
+    assert_eq!(
+        served
+            .store
+            .role_setting(&jidoka_factory_store::project_scope("widgets"), "developer")
+            .unwrap(),
+        None
+    );
+}
+
+#[tokio::test]
+async fn a_projects_layer_holds_the_pipelines_an_admin_set_and_only_what_is_a_pipeline() {
+    let served = serve().await;
+    let list = "/api/projects/widgets/pipelines";
+    let one = "/api/projects/widgets/pipelines/ui";
+    let pipeline =
+        json!({"steps": [{"name": "write", "role": "writer", "routes": {"written": null}}]})
+            .to_string();
+    let body = json!({"body": pipeline});
+
+    assert_eq!(get(&served, list, None).await.0, 401);
+    assert_eq!(get(&served, list, Some(MALLORY)).await.0, 403);
+    assert_eq!(
+        get(&served, list, Some(EVE)).await,
+        (200, json!({"names": []}))
+    );
+    assert_eq!(get(&served, one, Some(EVE)).await.0, 404);
+    for user in [EVE, DAN] {
+        let (status, _) = call(&served.base, "PUT", one, Some(user), Some(body.clone())).await;
+        assert_eq!(status, 403);
+        assert_eq!(
+            call(&served.base, "DELETE", one, Some(user), None).await.0,
+            403
+        );
+    }
+
+    let (status, set) = call(&served.base, "PUT", one, Some(BOB), Some(body.clone())).await;
+    assert_eq!((status, &set), (200, &body));
+    assert_eq!(
+        get(&served, list, Some(EVE)).await,
+        (200, json!({"names": ["ui"]}))
+    );
+    assert_eq!(get(&served, one, Some(EVE)).await, (200, body.clone()));
+
+    // What is not a Pipeline is refused, and the layer keeps the one it had.
+    for wrong in [
+        json!({"body": "not json"}),
+        json!({"body": "{\"steps\": []}"}),
+        json!({"body": json!({"steps": [{"name": "a", "role": "r", "routes": {}}]}).to_string()}),
+    ] {
+        let (status, refused) =
+            call(&served.base, "PUT", one, Some(BOB), Some(wrong.clone())).await;
+        assert_eq!(status, 422, "{wrong}");
+        assert!(
+            refused["message"]
+                .as_str()
+                .unwrap()
+                .contains("not a Pipeline")
+        );
+    }
+    let (status, _) = call(
+        &served.base,
+        "PUT",
+        "/api/projects/widgets/pipelines/a%20b",
+        Some(BOB),
+        Some(body.clone()),
+    )
+    .await;
+    assert_eq!(status, 422);
+    assert_eq!(get(&served, one, Some(EVE)).await, (200, body));
+
+    // It is removed once, and then it is not there.
+    assert_eq!(
+        call(&served.base, "DELETE", one, Some(BOB), None).await.0,
+        204
+    );
+    assert_eq!(get(&served, one, Some(EVE)).await.0, 404);
+    assert_eq!(
+        call(&served.base, "DELETE", one, Some(BOB), None).await.0,
+        404
+    );
+    assert_eq!(
+        get(&served, list, Some(EVE)).await,
+        (200, json!({"names": []}))
+    );
+}

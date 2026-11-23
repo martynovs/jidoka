@@ -571,3 +571,159 @@ pub struct Anon28 {
     #[serde(rename = "message")]
     pub message: String,
 }
+
+/// What a Project's own layer of the configuration says of a Role: each setting absent unless the Project sets it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct RoleView {
+    /// The section of the Brief that says what the Role does.
+    #[schema(value_type = String, required = false)]
+    #[serde(rename = "section", default, skip_serializing_if = "Option::is_none")]
+    pub section: Option<String>,
+    /// The kind of Agent its Workers are: `claude-code`, `codex` or `pi`.
+    #[schema(value_type = String, required = false)]
+    #[serde(rename = "kind", default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    /// How many minutes without an Event make a Worker of the Role silent, from 1 to a week.
+    #[schema(value_type = i32, required = false)]
+    #[serde(
+        rename = "silentAfter",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub silent_after: Option<i32>,
+    /// How many minutes a Worker that asked for a decision waits for the answer before it can be silent, from 1 to a week.
+    #[schema(value_type = i32, required = false)]
+    #[serde(rename = "wait", default, skip_serializing_if = "Option::is_none")]
+    pub wait: Option<i32>,
+}
+
+impl RoleView {
+    pub const DESCRIPTION: &'static str = r#"What a Project's own layer of the configuration says of a Role: each setting absent unless the Project sets it."#;
+    pub const SECTION_DESCRIPTION: &'static str =
+        r#"The section of the Brief that says what the Role does."#;
+    pub const KIND_DESCRIPTION: &'static str =
+        r#"The kind of Agent its Workers are: `claude-code`, `codex` or `pi`."#;
+    pub const SILENT_AFTER_DESCRIPTION: &'static str =
+        r#"How many minutes without an Event make a Worker of the Role silent, from 1 to a week."#;
+    pub const WAIT_DESCRIPTION: &'static str = r#"How many minutes a Worker that asked for a decision waits for the answer before it can be silent, from 1 to a week."#;
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Anon29 {
+    #[serde(rename = "message")]
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Anon30 {
+    #[serde(rename = "message")]
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Anon31 {
+    #[serde(rename = "message")]
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Anon32 {
+    #[serde(rename = "message")]
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Anon33 {
+    #[serde(rename = "message")]
+    pub message: String,
+}
+
+/// The names of the Pipelines a Project's own layer holds.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct PipelineNames {
+    #[serde(rename = "names")]
+    pub names: Vec<String>,
+}
+
+impl PipelineNames {
+    pub const DESCRIPTION: &'static str =
+        r#"The names of the Pipelines a Project's own layer holds."#;
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Anon34 {
+    #[serde(rename = "message")]
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Anon35 {
+    #[serde(rename = "message")]
+    pub message: String,
+}
+
+/// A Pipeline as a layer writes it: JSON text of its Steps.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct PipelineBody {
+    #[serde(rename = "body")]
+    pub body: String,
+}
+
+impl PipelineBody {
+    pub const DESCRIPTION: &'static str =
+        r#"A Pipeline as a layer writes it: JSON text of its Steps."#;
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Anon36 {
+    #[serde(rename = "message")]
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Anon37 {
+    #[serde(rename = "message")]
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Anon38 {
+    #[serde(rename = "message")]
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Anon39 {
+    #[serde(rename = "message")]
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Anon40 {
+    #[serde(rename = "message")]
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Anon41 {
+    #[serde(rename = "message")]
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Anon42 {
+    #[serde(rename = "message")]
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Anon43 {
+    #[serde(rename = "message")]
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Anon44 {
+    #[serde(rename = "message")]
+    pub message: String,
+}

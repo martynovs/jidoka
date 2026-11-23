@@ -21,6 +21,8 @@ use jidoka_factory_store::{
 
 use crate::clock;
 
+mod config;
+
 const PAGE: u32 = 1000;
 
 /// Who a request is from: the sign-in of the shell, which this API does not do itself. It says which User a request is from, if it names
