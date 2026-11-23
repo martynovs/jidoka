@@ -442,7 +442,7 @@ fn an_idle_coordinator_is_not_silent_and_one_with_a_request_waiting_is() {
             store.touch_outpost("o1", at, LINK).unwrap();
         }
         store.touch_outpost("o1", now, LINK).unwrap();
-        sweep(&*store, &outposts, now).unwrap();
+        sweep(&*store, &NoFiles, &outposts, now).unwrap();
     };
     let silent_names = || -> Vec<String> {
         store
@@ -477,13 +477,13 @@ fn an_idle_coordinator_is_not_silent_and_one_with_a_request_waiting_is() {
         .unwrap();
     let outposts = ["o1".to_owned()];
     store2.touch_outpost("o1", 0, LINK).unwrap();
-    sweep(&*store2, &outposts, 0).unwrap();
+    sweep(&*store2, &NoFiles, &outposts, 0).unwrap();
     let mut at = 0;
     while at < 10 * LIMIT {
         at += LINK / 2;
         store2.touch_outpost("o1", at, LINK).unwrap();
     }
-    sweep(&*store2, &outposts, at).unwrap();
+    sweep(&*store2, &NoFiles, &outposts, at).unwrap();
     let names: Vec<String> = store2
         .failures(Some("silent"), true, FailureId(0), 100)
         .unwrap()
@@ -563,7 +563,7 @@ fn a_request_that_comes_to_a_coordinator_idle_for_long_starts_its_clock_and_a_cu
             store.touch_outpost("o1", at, LINK).unwrap();
         }
         store.touch_outpost("o1", now, LINK).unwrap();
-        sweep(&*store, &outposts, now).unwrap();
+        sweep(&*store, &NoFiles, &outposts, now).unwrap();
     };
     let silent_names = || -> Vec<String> {
         store

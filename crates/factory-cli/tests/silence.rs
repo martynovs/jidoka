@@ -11,6 +11,7 @@ use std::sync::Arc;
 use jidoka_domain::failure::{Resolution, Standing, Thing};
 use jidoka_factory_cli::drive::Driver;
 use jidoka_factory_cli::faults::{self, LINK_QUIET, SILENT};
+use jidoka_factory_cli::layers::{Files, NoFiles};
 use jidoka_factory_cli::service::Service;
 use jidoka_factory_cli::silence::{LIMIT, LINK, Said, WAIT, heard, said_by, sweep};
 use jidoka_factory_store::{
@@ -48,6 +49,11 @@ fn store() -> Arc<Sqlite> {
 
 /// The Factory looks at `now`, the Outpost `o1` having called every so often since it last did: the link has been up.
 fn look(store: &Sqlite, now: i64) {
+    look_in(store, &NoFiles, now);
+}
+
+/// The same, the repositories being those of `files`.
+fn look_in(store: &Sqlite, files: &dyn Files, now: i64) {
     let mut at = store
         .outpost_contact("o1")
         .unwrap()
@@ -57,18 +63,19 @@ fn look(store: &Sqlite, now: i64) {
         store.touch_outpost("o1", at, LINK).unwrap();
     }
     store.touch_outpost("o1", now, LINK).unwrap();
-    sweep(store, &["o1".to_owned()], now).unwrap();
+    sweep(store, files, &["o1".to_owned()], now).unwrap();
 }
 
 /// The Factory looks at `now`, the Outpost `o1` having called only now, after a time out of reach.
 fn look_after_an_outage(store: &Sqlite, now: i64) {
     store.touch_outpost("o1", now, LINK).unwrap();
-    sweep(store, &["o1".to_owned()], now).unwrap();
+    sweep(store, &NoFiles, &["o1".to_owned()], now).unwrap();
 }
 
 fn say(store: &Sqlite, worker: &str, said: Said, now: i64) {
     heard(
         store,
+        &NoFiles,
         &serde_json::json!({"worker": worker}).to_string(),
         said,
         now,
@@ -173,9 +180,9 @@ fn a_quiet_link_opens_no_failure_and_ends_none_and_time_out_of_reach_is_not_held
 {
     // The link has never been up, or there is no Outpost to be up: no Worker is silent.
     let store = store();
-    sweep(&*store, &["o1".to_owned()], 0).unwrap();
-    sweep(&*store, &["o1".to_owned()], 5 * LIMIT).unwrap();
-    sweep(&*store, &[], 5 * LIMIT).unwrap();
+    sweep(&*store, &NoFiles, &["o1".to_owned()], 0).unwrap();
+    sweep(&*store, &NoFiles, &["o1".to_owned()], 5 * LIMIT).unwrap();
+    sweep(&*store, &NoFiles, &[], 5 * LIMIT).unwrap();
     assert_eq!(silent(&store, true), []);
 
     // The Failures that are open stay open when the link goes quiet: the Worker was not heard, and only hearing it ends one.
@@ -183,7 +190,7 @@ fn a_quiet_link_opens_no_failure_and_ends_none_and_time_out_of_reach_is_not_held
     look(&store, 0);
     look(&store, LIMIT + 1);
     assert_eq!(silent(&store, true).len(), 2);
-    sweep(&*store, &["o1".to_owned()], LIMIT + 1 + LINK + 1).unwrap();
+    sweep(&*store, &NoFiles, &["o1".to_owned()], LIMIT + 1 + LINK + 1).unwrap();
     assert_eq!(silent(&store, true).len(), 2);
 
     // After a time out of reach, every Worker is timed from when the link came back, since what it said meanwhile is on its way.
@@ -271,7 +278,7 @@ fn which_events_show_a_worker_working_and_which_name_no_current_worker() {
         "[]",
         r#"{"state": "working"}"#,
     ] {
-        heard(&*store, body, Said::Working, 5).unwrap();
+        heard(&*store, &NoFiles, body, Said::Working, 5).unwrap();
     }
     assert!(
         store
@@ -444,14 +451,14 @@ fn link_failures(store: &Sqlite, open: bool) -> Vec<Failure> {
 fn an_outpost_that_has_not_called_is_a_failure_of_its_own_until_it_calls_again() {
     // An Outpost that never called, with no Worker for it to start, may not be up yet.
     let empty = Arc::new(Sqlite::memory().unwrap());
-    sweep(&*empty, &["o1".to_owned()], 5 * LIMIT).unwrap();
+    sweep(&*empty, &NoFiles, &["o1".to_owned()], 5 * LIMIT).unwrap();
     assert_eq!(link_failures(&empty, true), []);
 
     // With Workers waiting for it, it is a Failure of the Outpost, told to its own Inbox and to the Coordinator of the Project, and once.
     let store = store();
     let outposts = ["o1".to_owned()];
     for at in [0, 1000, 2000] {
-        sweep(&*store, &outposts, at).unwrap();
+        sweep(&*store, &NoFiles, &outposts, at).unwrap();
     }
     let open = link_failures(&store, true);
     assert_eq!(open.len(), 1);
@@ -476,14 +483,14 @@ fn an_outpost_that_has_not_called_is_a_failure_of_its_own_until_it_calls_again()
 
     // It calls: the Failure is over, and a later silence of the link is another.
     store.touch_outpost("o1", 3000, LINK).unwrap();
-    sweep(&*store, &outposts, 3000).unwrap();
+    sweep(&*store, &NoFiles, &outposts, 3000).unwrap();
     assert_eq!(link_failures(&store, true), []);
     let ended = link_failures(&store, false);
     assert_eq!(ended.len(), 1);
     assert_eq!(ended[0].standing, Standing::Resolved(Resolution::Cleared));
-    sweep(&*store, &outposts, 3000 + LINK).unwrap();
+    sweep(&*store, &NoFiles, &outposts, 3000 + LINK).unwrap();
     assert_eq!(link_failures(&store, true), []);
-    sweep(&*store, &outposts, 3000 + LINK + 1).unwrap();
+    sweep(&*store, &NoFiles, &outposts, 3000 + LINK + 1).unwrap();
     assert_eq!(link_failures(&store, true).len(), 1);
     assert_eq!(link_failures(&store, false).len(), 2);
 }
@@ -537,4 +544,78 @@ fn a_role_says_how_long_its_workers_may_be_silent_and_how_long_they_wait() {
     assert_eq!(silent(&store, true), []);
     look(&store, 11 * minute + 1);
     assert_eq!(names(&silent(&store, true)), ["w1"]);
+}
+
+/// The repository of the Project `p`, which has the file of its Roles' configuration, or has not, or cannot be read.
+struct Repo(std::sync::Mutex<Result<Option<String>, String>>);
+
+impl Repo {
+    fn says(text: &str) -> Self {
+        Self(std::sync::Mutex::new(Ok(Some(text.to_owned()))))
+    }
+}
+
+impl Files for Repo {
+    fn read(&self, project: &str, path: &str) -> Result<Option<String>, String> {
+        if project == "p" && path == jidoka_factory_cli::layers::ROLES_FILE {
+            self.0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+        } else {
+            Ok(None)
+        }
+    }
+}
+
+#[test]
+fn the_limits_a_projects_repository_says_count_and_what_cannot_be_read_does_not_stop_the_look() {
+    let minute = 60_000;
+    let repo = Repo::says(r#"{"developer": {"silent_after": 5, "wait": 10}}"#);
+
+    let store = store();
+    look_in(&store, &repo, 0);
+    look_in(&store, &repo, 5 * minute);
+    assert_eq!(silent(&store, true), []);
+    look_in(&store, &repo, 5 * minute + 1);
+    assert_eq!(names(&silent(&store, true)), ["w1"]);
+
+    // It waits as long as the repository says for the answer to what it asked.
+    let store = self::store();
+    look_in(&store, &repo, 0);
+    heard(
+        &*store,
+        &repo,
+        &serde_json::json!({"worker": "w1"}).to_string(),
+        Said::Asked,
+        minute,
+    )
+    .unwrap();
+    let current = store.current_workers().unwrap();
+    let one = current.iter().find(|one| one.worker.0 == "w1").unwrap();
+    assert_eq!(one.waiting_until, Some(11 * minute));
+
+    // The repository cannot be read: the look goes on with the limits of the database and the code, and is not stopped.
+    let store = self::store();
+    *repo.0.lock().unwrap() = Err("the Forge did not answer".to_owned());
+    look_in(&store, &repo, 0);
+    look_in(&store, &repo, LIMIT);
+    assert_eq!(silent(&store, true), []);
+    look_in(&store, &repo, LIMIT + 1);
+    let failures = silent(&store, true);
+    let mut opened = names(&failures);
+    opened.sort_unstable();
+    assert_eq!(opened, ["c1", "w1"]);
+    // What is heard while it cannot be read waits as long as the database and the code say.
+    heard(
+        &*store,
+        &repo,
+        &serde_json::json!({"worker": "w1"}).to_string(),
+        Said::Asked,
+        LIMIT + 2,
+    )
+    .unwrap();
+    let current = store.current_workers().unwrap();
+    let one = current.iter().find(|one| one.worker.0 == "w1").unwrap();
+    assert_eq!(one.waiting_until, Some(LIMIT + 2 + WAIT));
 }

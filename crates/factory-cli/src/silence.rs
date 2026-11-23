@@ -12,7 +12,7 @@ use serde_json::Value;
 
 use crate::coordinator;
 use crate::faults::{self, LINK_QUIET, SILENT, START_FAILED};
-use crate::layers::{NoFiles, Resolved, project_of, resolve};
+use crate::layers::{Files, LayerError, NoFiles, Resolved, project_of, resolve};
 
 /// How long a Worker may go unheard before it is silent, in milliseconds, unless a layer of the configuration says another for its Role.
 pub const LIMIT: i64 = 30 * 60 * 1000;
@@ -20,10 +20,24 @@ pub const LIMIT: i64 = 30 * 60 * 1000;
 /// How long a Worker that asked for a decision is not silent while it waits, in milliseconds, unless a layer says another for its Role.
 pub const WAIT: i64 = 60 * 60 * 1000;
 
-/// The limits of a Role on an issue as the layers of the database say them: the repository's own file is not read here, since a look at the
-/// Workers is every second, and the Forge is not asked that often.
-fn resolved<S: Store>(store: &S, key: &Key) -> Result<Resolved, Error> {
-    Ok(resolve(store, &NoFiles, &key.issue, &key.role)?)
+/// The limits of a Role on an issue as all the layers say them. The Workers are looked at every second, so `files` is one that remembers
+/// what it read. When the repository cannot be read the limits are those of the database's layers and the code's defaults: a Worker's
+/// silence is looked at all the same.
+fn resolved<S: Store>(store: &S, files: &dyn Files, key: &Key) -> Result<Resolved, Error> {
+    match resolve(store, files, &key.issue, &key.role) {
+        Err(LayerError::Files(_)) => Ok(resolve(store, &NoFiles, &key.issue, &key.role)?),
+        other => Ok(other?),
+    }
+}
+
+/// How long the limits a Project's repository says are remembered, so that the Forge is asked about a Project once in that while and not at
+/// every look at its Workers.
+const REPO_KEPT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The files of the repositories as the silence of Workers reads them: those of `files`, remembered for a while.
+#[must_use]
+pub fn remembering(files: std::sync::Arc<dyn Files>) -> std::sync::Arc<dyn Files> {
+    std::sync::Arc::new(crate::layers::Remembered::new(files, REPO_KEPT))
 }
 
 /// What a Worker that is done waits until: for ever.
@@ -59,7 +73,13 @@ pub fn said_by(kind: &str) -> Option<Said> {
 ///
 /// # Errors
 /// [`Error`] when the store fails.
-pub fn heard<S: Store>(store: &S, body: &str, said: Said, now: i64) -> Result<(), Error> {
+pub fn heard<S: Store>(
+    store: &S,
+    files: &dyn Files,
+    body: &str,
+    said: Said,
+    now: i64,
+) -> Result<(), Error> {
     let Ok(Value::Object(fields)) = serde_json::from_str::<Value>(body) else {
         return Ok(());
     };
@@ -72,7 +92,7 @@ pub fn heard<S: Store>(store: &S, body: &str, said: Said, now: i64) -> Result<()
     };
     let waiting_until = match said {
         Said::Working => None,
-        Said::Asked => Some(now + resolved(store, &key)?.wait),
+        Said::Asked => Some(now + resolved(store, files, &key)?.wait),
         Said::Done => Some(FOREVER),
     };
     store.hear(&worker, now, waiting_until)
@@ -163,6 +183,7 @@ struct Looked {
 /// What the Factory knows of each current Worker for the look at `now`, and how long each may be unheard.
 fn watched<S: Store + Messages>(
     store: &S,
+    files: &dyn Files,
     current: &[Current],
     faulty: &BTreeSet<String>,
     up_since: i64,
@@ -178,7 +199,7 @@ fn watched<S: Store + Messages>(
             store.hear(&one.worker, now, None)?;
             now
         };
-        let limit = resolved(store, &one.key)?.silent_after;
+        let limit = resolved(store, files, &one.key)?.silent_after;
         limits.insert(one.worker.0.clone(), limit);
         workers.insert(
             one.worker.0.clone(),
@@ -234,6 +255,7 @@ fn silent<S: Failures>(store: &S, one: &Current, limit: i64, now: i64) -> Result
 /// [`Error`] when the store fails.
 pub fn sweep<S: Store + Failures + Messages>(
     store: &S,
+    files: &dyn Files,
     outposts: &[String],
     now: i64,
 ) -> Result<(), Error> {
@@ -247,7 +269,7 @@ pub fn sweep<S: Store + Failures + Messages>(
             .collect())
     };
     let Looked { workers, limits } =
-        watched(store, &current, &names(START_FAILED)?, up_since, now)?;
+        watched(store, files, &current, &names(START_FAILED)?, up_since, now)?;
     let swept = Watch::restore(workers, names(SILENT)?, quiet).sweep(now);
     for one in current
         .iter()

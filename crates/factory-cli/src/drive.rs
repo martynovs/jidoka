@@ -55,6 +55,8 @@ pub struct Driver<S> {
     store: Arc<S>,
     outposts: Vec<String>,
     files: Arc<dyn Files>,
+    /// The same files, remembered, for the limits of Workers that are looked at every pass.
+    limits_files: Arc<dyn Files>,
     /// Where each Outpost's stream waited at the last pass that did, and why.
     waiting: Mutex<BTreeMap<String, (u64, String)>>,
 }
@@ -67,6 +69,7 @@ impl<S: Store + Failures + Messages> Driver<S> {
             store,
             outposts,
             files: Arc::new(NoFiles),
+            limits_files: Arc::new(NoFiles),
             waiting: Mutex::new(BTreeMap::new()),
         }
     }
@@ -74,6 +77,7 @@ impl<S: Store + Failures + Messages> Driver<S> {
     /// The driver, reading the configuration of a Role that a Project keeps in its repository from `files`.
     #[must_use]
     pub fn with_files(mut self, files: Arc<dyn Files>) -> Self {
+        self.limits_files = crate::silence::remembering(Arc::clone(&files));
         self.files = files;
         self
     }
@@ -97,7 +101,12 @@ impl<S: Store + Failures + Messages> Driver<S> {
             return (skipped, Some(error));
         }
         // After the Events: what they said of the Workers is noted before the Workers are looked at.
-        let looked = crate::silence::sweep(&*self.store, &self.outposts, clock::now_ms());
+        let looked = crate::silence::sweep(
+            &*self.store,
+            &*self.limits_files,
+            &self.outposts,
+            clock::now_ms(),
+        );
         (skipped, looked.err())
     }
 

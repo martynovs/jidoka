@@ -29,6 +29,8 @@ pub struct Service<S> {
     store: Arc<S>,
     outpost: String,
     files: Arc<dyn Files>,
+    /// The same files, remembered, for the limits of Workers that Events are heard from.
+    limits_files: Arc<dyn Files>,
 }
 
 impl<S: Store + Messages + 'static> Service<S> {
@@ -39,12 +41,14 @@ impl<S: Store + Messages + 'static> Service<S> {
             store,
             outpost,
             files: Arc::new(NoFiles),
+            limits_files: Arc::new(NoFiles),
         }
     }
 
     /// The service, with the repositories of the Projects it can read the configuration of a Role from.
     #[must_use]
     pub fn with_files(mut self, files: Arc<dyn Files>) -> Self {
+        self.limits_files = crate::silence::remembering(Arc::clone(&files));
         self.files = files;
         self
     }
@@ -433,6 +437,7 @@ impl<S: Store + Messages + 'static> Api for Service<S> {
             .map(stored_event)
             .collect::<Result<Vec<_>, _>>()?;
         let outpost = self.outpost.clone();
+        let files = Arc::clone(&self.limits_files);
         let held = self
             .call(move |store| {
                 let held = store.accept_events(&outpost, &events)?;
@@ -441,7 +446,7 @@ impl<S: Store + Messages + 'static> Api for Service<S> {
                 let now = clock::now_ms();
                 for event in &events {
                     if let Some(said) = crate::silence::said_by(&event.kind) {
-                        crate::silence::heard(store, &event.body, said, now)?;
+                        crate::silence::heard(store, &*files, &event.body, said, now)?;
                     }
                 }
                 Ok(held)

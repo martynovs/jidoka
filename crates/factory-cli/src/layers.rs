@@ -3,6 +3,10 @@
 //! database, the Project's own file in its repository (`.jidoka/roles.json`) and the Project's override in the database. Each setting is
 //! the highest layer's that says anything: a layer need not say all of them.
 
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
 use jidoka_domain::agent::{AgentKind, default_kind};
 use jidoka_factory_store::{Error, GLOBAL, RoleSetting, Store, project_scope};
 use serde_json::Value;
@@ -25,6 +29,48 @@ pub struct NoFiles;
 impl Files for NoFiles {
     fn read(&self, _: &str, _: &str) -> Result<Option<String>, String> {
         Ok(None)
+    }
+}
+
+/// What was read of each file of each Project, and when.
+type Seen = BTreeMap<(String, String), (Instant, Option<String>)>;
+
+/// Files read through other [`Files`] and remembered for a while: what is asked often is asked of the Forge once in that while. What the
+/// Forge did not answer is not remembered, so it is asked again at once.
+pub struct Remembered {
+    files: Arc<dyn Files>,
+    kept: Duration,
+    seen: Mutex<Seen>,
+}
+
+impl Remembered {
+    /// The files of `files`, each remembered for `kept`.
+    #[must_use]
+    pub fn new(files: Arc<dyn Files>, kept: Duration) -> Self {
+        Self {
+            files,
+            kept,
+            seen: Mutex::new(BTreeMap::new()),
+        }
+    }
+}
+
+impl Files for Remembered {
+    fn read(&self, project: &str, path: &str) -> Result<Option<String>, String> {
+        let key = (project.to_owned(), path.to_owned());
+        let seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((at, text)) = seen.get(&key)
+            && at.elapsed() < self.kept
+        {
+            return Ok(text.clone());
+        }
+        drop(seen);
+        let text = self.files.read(project, path)?;
+        self.seen
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(key, (Instant::now(), text.clone()));
+        Ok(text)
     }
 }
 

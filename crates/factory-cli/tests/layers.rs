@@ -332,3 +332,68 @@ fn a_limit_that_is_not_from_a_minute_to_a_week_is_said_by_no_layer() {
         LIMIT
     );
 }
+
+/// A repository that counts how often it is asked, and whose file is what `says` holds.
+struct Asked {
+    times: std::sync::atomic::AtomicUsize,
+    says: Mutex<Result<Option<String>, String>>,
+}
+
+impl Files for Asked {
+    fn read(&self, _: &str, _: &str) -> Result<Option<String>, String> {
+        self.times.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.says
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+}
+
+#[test]
+fn a_file_is_asked_of_the_repository_once_in_the_while_it_is_remembered_and_what_failed_is_asked_again()
+ {
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    use jidoka_factory_cli::layers::Remembered;
+
+    let repo = Arc::new(Asked {
+        times: 0.into(),
+        says: Mutex::new(Err("the Forge did not answer".to_owned())),
+    });
+    let remembered = Remembered::new(
+        Arc::clone(&repo) as Arc<dyn Files>,
+        Duration::from_secs(600),
+    );
+    // What the Forge did not answer is not remembered.
+    assert_eq!(
+        remembered.read("widgets", ROLES_FILE),
+        Err("the Forge did not answer".to_owned())
+    );
+    assert_eq!(
+        remembered.read("widgets", ROLES_FILE),
+        Err("the Forge did not answer".to_owned())
+    );
+    assert_eq!(repo.times.load(Ordering::SeqCst), 2);
+    // What it answered is, even when there is no such file; each file of each Project on its own.
+    *repo.says.lock().unwrap() = Ok(None);
+    assert_eq!(remembered.read("widgets", ROLES_FILE), Ok(None));
+    *repo.says.lock().unwrap() = Ok(Some("{}".to_owned()));
+    assert_eq!(remembered.read("widgets", ROLES_FILE), Ok(None));
+    assert_eq!(repo.times.load(Ordering::SeqCst), 3);
+    assert_eq!(
+        remembered.read("gadgets", ROLES_FILE),
+        Ok(Some("{}".to_owned()))
+    );
+    assert_eq!(repo.times.load(Ordering::SeqCst), 4);
+
+    // For no time at all it remembers nothing.
+    let forgetful = Remembered::new(Arc::clone(&repo) as Arc<dyn Files>, Duration::ZERO);
+    forgetful.read("widgets", ROLES_FILE).unwrap();
+    assert_eq!(
+        forgetful.read("widgets", ROLES_FILE),
+        Ok(Some("{}".to_owned()))
+    );
+    assert_eq!(repo.times.load(Ordering::SeqCst), 6);
+}
