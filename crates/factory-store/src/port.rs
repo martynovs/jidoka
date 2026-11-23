@@ -5,7 +5,7 @@ pub use jidoka_domain::message::{
 };
 
 use crate::AccessRefusal;
-use crate::{Admins, Directory, Failures, Messages, People, SignIns};
+use crate::{Admins, Directory, Failures, Messages, Pendings, People, SignIns};
 
 /// The issue and Role that one record of Commands is for.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -121,6 +121,9 @@ pub enum Error {
     /// The rules of sign-ins refused the change.
     #[error("refused: {0:?}")]
     SignIn(jidoka_auth::SignInRefusal),
+    /// The rules of pending records refused the change.
+    #[error("refused: {0:?}")]
+    Pending(jidoka_auth::PendingRefusal),
     /// A batch of Events that is not one stretch of a stream, each Event one after the last.
     #[error("malformed: {0}")]
     Malformed(String),
@@ -284,16 +287,41 @@ pub trait Store: Send + Sync {
 /// A store of any engine, chosen when the Factory starts: it passes every call to the engine it holds.
 pub struct Dynamic(Box<dyn Engine>);
 
-/// What an engine is: a [`Store`] that also keeps the [`Messages`], the [`Failures`], the [`People`] and the [`SignIns`].
-trait Engine: Store + Messages + Failures + People + SignIns {}
+/// What an engine is: a [`Store`] that also keeps the [`Messages`], the [`Failures`], the [`People`], the [`SignIns`] and the [`Pendings`].
+trait Engine: Store + Messages + Failures + People + SignIns + Pendings {}
 
-impl<T: Store + Messages + Failures + People + SignIns> Engine for T {}
+impl<T: Store + Messages + Failures + People + SignIns + Pendings> Engine for T {}
 
 impl Dynamic {
     /// A store that is `engine`.
     #[must_use]
-    pub fn new(engine: impl Store + Messages + Failures + People + SignIns + 'static) -> Self {
+    pub fn new(
+        engine: impl Store + Messages + Failures + People + SignIns + Pendings + 'static,
+    ) -> Self {
         Self(Box::new(engine))
+    }
+}
+
+impl Pendings for Dynamic {
+    fn keep_pending(
+        &self,
+        id: &jidoka_auth::PendingId,
+        pending: &jidoka_auth::Pending,
+    ) -> Result<(), Error> {
+        self.0.keep_pending(id, pending)
+    }
+
+    fn take_pending(
+        &self,
+        id: &jidoka_auth::PendingId,
+        kind: &str,
+        at: i64,
+    ) -> Result<Option<String>, Error> {
+        self.0.take_pending(id, kind, at)
+    }
+
+    fn sweep_pendings(&self, at: i64) -> Result<usize, Error> {
+        self.0.sweep_pendings(at)
     }
 }
 

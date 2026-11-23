@@ -1,4 +1,4 @@
-use jidoka_factory_store::{AccessRefusal, Directory, People, SignIns};
+use jidoka_factory_store::{AccessRefusal, Directory, Pendings, People, SignIns};
 use jidoka_factory_store::{
     Advance, CommandId, CourseRow, Error, Event, FailureId, FailureRefusal, Failures, Inbox, Issue,
     Key, Kind, MessageId, MessageRefusal, Messages, Refusal, Replier, Resolution, RoleSetting,
@@ -38,7 +38,9 @@ fn kinds(store: &impl Store) -> Vec<String> {
 ///
 /// # Panics
 /// When the store answers differently from the port's contract.
-pub fn conformance<S: Store + Messages + Failures + People + SignIns>(make: impl Fn() -> S) {
+pub fn conformance<S: Store + Messages + Failures + People + SignIns + Pendings>(
+    make: impl Fn() -> S,
+) {
     placing_records_the_command_and_its_event(&make());
     a_refused_step_writes_nothing(&make());
     superseding_voids_and_refuses_the_old_claims(&make());
@@ -63,6 +65,7 @@ pub fn conformance<S: Store + Messages + Failures + People + SignIns>(make: impl
     hosts_of_one_name_on_two_outposts_are_two_failures(&make());
     a_project_reads_the_failures_it_was_told_of(&make());
     the_directory_is_kept_whole(&make());
+    what_a_first_request_kept_is_taken_once_before_it_ends(&make());
     sign_ins_are_made_used_ended_and_end_with_the_passkeys(&make());
     the_rules_hold_on_a_directory_that_was_kept_and_a_refused_change_keeps_nothing(&make());
     the_first_reply_closes_a_message_and_an_escalation_goes_with_its_request(&make());
@@ -1343,4 +1346,82 @@ fn sign_ins_are_made_used_ended_and_end_with_the_passkeys(store: &(impl Store + 
         })
         .unwrap();
     assert_eq!(store.sign_ins_of(UserId(1)).unwrap().len(), 1);
+}
+
+fn what_a_first_request_kept_is_taken_once_before_it_ends(store: &(impl Store + Pendings)) {
+    use jidoka_auth::{Pending, PendingId, PendingRefusal};
+
+    let id = |name: &str| PendingId(name.to_owned());
+    let pending = |kind: &str, payload: &str, expires: i64| Pending {
+        kind: kind.to_owned(),
+        payload: payload.to_owned(),
+        expires,
+    };
+    store
+        .keep_pending(&id("a"), &pending("forge-sign-in", "state-a", 100))
+        .unwrap();
+    store
+        .keep_pending(&id("b"), &pending("passkey", "challenge-b", 100))
+        .unwrap();
+    store
+        .keep_pending(&id("c"), &pending("forge-sign-in", "state-c", 50))
+        .unwrap();
+    assert!(matches!(
+        store.keep_pending(&id("a"), &pending("forge-sign-in", "other", 100)),
+        Err(Error::Pending(PendingRefusal::NameTaken))
+    ));
+
+    // The right kind is served once; another kind is not served and not used up; one that has ended is not served, and is gone.
+    assert_eq!(store.take_pending(&id("a"), "passkey", 10).unwrap(), None);
+    assert_eq!(
+        store
+            .take_pending(&id("a"), "forge-sign-in", 10)
+            .unwrap()
+            .as_deref(),
+        Some("state-a")
+    );
+    assert_eq!(
+        store.take_pending(&id("a"), "forge-sign-in", 11).unwrap(),
+        None
+    );
+    assert_eq!(
+        store
+            .take_pending(&id("nobody"), "forge-sign-in", 11)
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        store.take_pending(&id("c"), "forge-sign-in", 50).unwrap(),
+        None
+    );
+    assert_eq!(
+        store.take_pending(&id("c"), "forge-sign-in", 51).unwrap(),
+        None
+    );
+    assert_eq!(
+        store
+            .take_pending(&id("b"), "passkey", 60)
+            .unwrap()
+            .as_deref(),
+        Some("challenge-b")
+    );
+
+    // Sweeping removes what has ended and nothing else.
+    store
+        .keep_pending(&id("d"), &pending("passkey", "d", 70))
+        .unwrap();
+    store
+        .keep_pending(&id("e"), &pending("passkey", "e", 90))
+        .unwrap();
+    assert_eq!(store.sweep_pendings(80).unwrap(), 1);
+    assert_eq!(store.take_pending(&id("d"), "passkey", 60).unwrap(), None);
+    assert_eq!(
+        store
+            .take_pending(&id("e"), "passkey", 81)
+            .unwrap()
+            .as_deref(),
+        Some("e")
+    );
+    // No Event is written: a record is a step of a request.
+    assert_eq!(kinds(store).len(), 0);
 }

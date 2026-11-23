@@ -527,3 +527,42 @@ fn the_users_whose_passkeys_a_change_dropped_are_found_from_what_was_and_what_is
 fn directory_with_no_passkeys() -> jidoka_auth::Snapshot {
     jidoka_auth::Snapshot::default()
 }
+
+#[test]
+fn what_a_first_request_kept_is_taken_once_before_it_ends_and_by_the_request_it_is_for() {
+    use jidoka_auth::{Pending, PendingBook, PendingId, PendingRefusal};
+
+    let id = |name: &str| PendingId(name.to_owned());
+    let pending = |kind: &str, payload: &str, expires: i64| Pending {
+        kind: kind.to_owned(),
+        payload: payload.to_owned(),
+        expires,
+    };
+    let mut book = PendingBook::default();
+    book.put(id("a"), pending("forge-sign-in", "state-a", 100))
+        .unwrap();
+    assert_eq!(
+        book.put(id("a"), pending("forge-sign-in", "other", 100)),
+        Err(PendingRefusal::NameTaken)
+    );
+    book.put(id("b"), pending("passkey", "challenge-b", 100))
+        .unwrap();
+    book.put(id("c"), pending("forge-sign-in", "state-c", 50))
+        .unwrap();
+
+    // Another kind is not served and not used up; the right one is served once.
+    assert_eq!(book.take(&id("a"), "passkey", 10), None);
+    assert_eq!(
+        book.take(&id("a"), "forge-sign-in", 10),
+        Some("state-a".to_owned())
+    );
+    assert_eq!(book.take(&id("a"), "forge-sign-in", 11), None, "once");
+    assert_eq!(book.take(&id("nobody"), "forge-sign-in", 11), None);
+    // One that has ended is not served, and is gone.
+    assert_eq!(book.take(&id("c"), "forge-sign-in", 50), None);
+    assert!(!book.rows().contains_key(&id("c")));
+    // Sweeping removes what has ended, and not what has not.
+    assert_eq!(book.sweep(99), 0);
+    assert_eq!(book.sweep(100), 1);
+    assert_eq!(PendingBook::restore(book.rows().clone()), book);
+}

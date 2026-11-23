@@ -1154,3 +1154,24 @@ impl jidoka_factory_store::SignIns for Panicking {
         panic!("sign_ins_of")
     }
 }
+
+impl jidoka_factory_store::Pendings for Panicking {
+    fn keep_pending(
+        &self,
+        _: &jidoka_auth::PendingId,
+        _: &jidoka_auth::Pending,
+    ) -> Result<(), StoreError> {
+        panic!("keep_pending")
+    }
+    fn take_pending(
+        &self,
+        _: &jidoka_auth::PendingId,
+        _: &str,
+        _: i64,
+    ) -> Result<Option<String>, StoreError> {
+        panic!("take_pending")
+    }
+    fn sweep_pendings(&self, _: i64) -> Result<usize, StoreError> {
+        panic!("sweep_pendings")
+    }
+}

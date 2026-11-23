@@ -1,0 +1,8 @@
+[jobs.pending]
+kind = "quint"
+model = "pending.qnt"
+module = "pending"
+init = "init"
+step = "step"
+invariants = ["ServedOnce", "NothingEndedIsServed", "OnlyToTheRequestItIsFor"]
+size = "small"

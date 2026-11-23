@@ -1,0 +1,33 @@
+{
+  "spec": "pending.qnt",
+  "max_steps": 30,
+  "samples": 20000,
+  "invariants": [
+    "ServedOnce",
+    "NothingEndedIsServed",
+    "OnlyToTheRequestItIsFor"
+  ],
+  "witnesses": [
+    "NeverServed",
+    "NeverTwoRecords"
+  ],
+  "mutants": [
+    {
+      "knob": "SINGLE_USE",
+      "to": "false",
+      "violates": "ServedOnce"
+    },
+    {
+      "knob": "EXPIRY_CHECKED",
+      "to": "false",
+      "violates": "NothingEndedIsServed"
+    },
+    {
+      "knob": "KIND_CHECKED",
+      "to": "false",
+      "violates": "OnlyToTheRequestItIsFor"
+    }
+  ],
+  "crate": "jidoka-auth",
+  "replay": "pending_replay"
+}

@@ -6,11 +6,13 @@
 mod directory;
 mod failures;
 mod messages;
+mod pendings;
 mod port;
 mod signins;
 
 pub use directory::*;
 pub use failures::*;
 pub use messages::*;
+pub use pendings::*;
 pub use port::*;
 pub use signins::*;

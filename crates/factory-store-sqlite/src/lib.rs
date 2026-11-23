@@ -4,6 +4,7 @@ mod directory;
 mod engine;
 mod failures;
 mod messages;
+mod pendings;
 mod signins;
 
 pub use engine::*;
