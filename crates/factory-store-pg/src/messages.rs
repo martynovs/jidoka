@@ -200,7 +200,14 @@ impl Messages for Postgres {
         )
     }
 
-    fn reply(&self, id: MessageId, by: Replier, body: &str, at: i64) -> Result<Replied, Error> {
+    fn reply(
+        &self,
+        id: MessageId,
+        by: Replier,
+        user: Option<jidoka_auth::UserId>,
+        body: &str,
+        at: i64,
+    ) -> Result<Replied, Error> {
         self.edit(
             Some(id),
             at,
@@ -209,6 +216,7 @@ impl Messages for Postgres {
             |replied| {
                 serde_json::json!({
                     "id": id.0,
+                    "user": user.map(|user| user.0),
                     "closed": replied.closed.iter().map(|closed| closed.0).collect::<Vec<_>>(),
                     "delivered": replied.delivered.map(|delivered| delivered.0),
                 })

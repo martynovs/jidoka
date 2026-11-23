@@ -1,6 +1,8 @@
 //! The Factory's Messages and Inboxes, kept by the same store as the rest of its state: each change is written with its Event in one
 //! transaction, and the rules that decide it are those of [`jidoka_domain::message`].
 
+use jidoka_auth::UserId;
+
 use crate::{Error, FailureId, Inbox, Kind, Message, MessageId, Replied, Replier, Sender, State};
 
 /// The Messages of the Projects.
@@ -35,11 +37,18 @@ pub trait Messages: Send + Sync {
     /// [`Error::Message`] when the rules refuse, [`Error::Storage`] when the database fails.
     fn escalate(&self, id: MessageId, body: &str, at: i64) -> Result<MessageId, Error>;
 
-    /// Reply to a Message: the first reply closes it, and what goes with it.
+    /// Reply to a Message: the first reply closes it, and what goes with it. The Event says which User replied, when a person did.
     ///
     /// # Errors
     /// [`Error::Message`] when the rules refuse, [`Error::Storage`] when the database fails.
-    fn reply(&self, id: MessageId, by: Replier, body: &str, at: i64) -> Result<Replied, Error>;
+    fn reply(
+        &self,
+        id: MessageId,
+        by: Replier,
+        user: Option<UserId>,
+        body: &str,
+        at: i64,
+    ) -> Result<Replied, Error>;
 
     /// A Message, `None` when there is none of that number.
     ///

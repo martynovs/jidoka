@@ -855,14 +855,20 @@ fn the_first_reply_closes_a_message_and_an_escalation_goes_with_its_request(
         Err(Error::Message(MessageRefusal::AlreadyEscalated))
     ));
     assert!(matches!(
-        store.reply(asked, Replier::Coordinator, "after all", 13),
+        store.reply(asked, Replier::Coordinator, None, "after all", 13),
         Err(Error::Message(MessageRefusal::NotYours))
     ));
     let settled = kinds(store).len();
 
     // A person's reply to the Escalation answers the Agent's request and delivers the answer to its Inbox.
     let replied = store
-        .reply(escalation, Replier::Person, "the first", 14)
+        .reply(
+            escalation,
+            Replier::Person,
+            Some(jidoka_auth::UserId(7)),
+            "the first",
+            14,
+        )
         .unwrap();
     assert_eq!(replied.closed, [escalation, asked]);
     let delivered = replied.delivered.unwrap();
@@ -892,14 +898,17 @@ fn the_first_reply_closes_a_message_and_an_escalation_goes_with_its_request(
     assert_eq!(inbox.len(), 1);
     assert_eq!(inbox[0].0, delivered);
     assert_eq!(kinds(store)[settled..], ["message_replied"]);
+    // The Event says which User replied.
+    let event = store.events(0, 1000).unwrap().pop().unwrap();
+    assert!(event.body.contains("\"user\":7"), "{}", event.body);
 
     // The first reply closes it: a second is refused and writes nothing.
     assert!(matches!(
-        store.reply(asked, Replier::Person, "no", 15),
+        store.reply(asked, Replier::Person, None, "no", 15),
         Err(Error::Message(MessageRefusal::NotOpen))
     ));
     assert!(matches!(
-        store.reply(MessageId(99), Replier::Person, "no", 16),
+        store.reply(MessageId(99), Replier::Person, None, "no", 16),
         Err(Error::Message(MessageRefusal::NoSuchMessage))
     ));
     assert_eq!(kinds(store).len(), settled + 1);
@@ -909,7 +918,7 @@ fn the_first_reply_closes_a_message_and_an_escalation_goes_with_its_request(
         .send_request("p", Sender::Machine, "run it?", 17)
         .unwrap();
     let replied = store
-        .reply(machine, Replier::Coordinator, "run", 18)
+        .reply(machine, Replier::Coordinator, None, "run", 18)
         .unwrap();
     assert_eq!((replied.closed, replied.delivered), (vec![machine], None));
 }

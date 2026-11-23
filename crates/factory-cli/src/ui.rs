@@ -510,7 +510,7 @@ impl<S: Backing + 'static> jidoka_api::ReplyToMessage for Ui<S> {
                 }
                 let said = input.body.body;
                 let replied = kept(&store, move |store| {
-                    store.reply(id, Replier::Person, &said, clock::now_ms())
+                    store.reply(id, Replier::Person, Some(user), &said, clock::now_ms())
                 })
                 .await?;
                 match replied {

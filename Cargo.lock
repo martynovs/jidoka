@@ -1795,6 +1795,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "jidoka-auth-forge"
+version = "0.0.0"
+dependencies = [
+ "base64 0.22.1",
+ "form_urlencoded",
+ "jidoka-auth",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tiny_http",
+ "ureq",
+]
+
+[[package]]
 name = "jidoka-contract"
 version = "0.0.0"
 dependencies = [
@@ -1824,10 +1838,13 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "axum",
+ "base64 0.22.1",
  "clap",
+ "form_urlencoded",
  "getrandom 0.4.3",
  "http",
  "jidoka-auth",
+ "jidoka-auth-forge",
  "jidoka-contract",
  "jidoka-domain",
  "jidoka-factory-store",

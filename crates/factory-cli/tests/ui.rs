@@ -482,6 +482,7 @@ impl jidoka_factory_store::Messages for Unwell {
         &self,
         _: jidoka_factory_store::MessageId,
         _: jidoka_factory_store::Replier,
+        _: Option<jidoka_auth::UserId>,
         _: &str,
         _: i64,
     ) -> Result<jidoka_factory_store::Replied, jidoka_factory_store::Error> {
@@ -633,6 +634,7 @@ impl jidoka_factory_store::SignIns for Unwell {
         _: i64,
         _: jidoka_auth::Lifetime,
     ) -> Result<usize, jidoka_factory_store::Error> {
+        assert!(!self.0, "the store gave way");
         Err(sick())
     }
     fn sign_ins_of(
@@ -664,4 +666,51 @@ impl jidoka_factory_store::Pendings for Unwell {
     fn sweep_pendings(&self, _: i64) -> Result<usize, jidoka_factory_store::Error> {
         Err(sick())
     }
+}
+
+#[tokio::test]
+async fn what_has_ended_is_swept_and_a_sweep_that_fails_or_gives_way_is_logged_and_goes_on() {
+    use jidoka_auth::{Method, Pending, PendingId, SignInId, UserId};
+    use jidoka_factory_cli::app::sweep_once;
+    use jidoka_factory_store::{Dynamic, Pendings, SignIns};
+
+    let store = Arc::new(Dynamic::new(
+        jidoka_factory_store_sqlite::Sqlite::memory().unwrap(),
+    ));
+    // A sign-in that ended long ago and an attempt that did, and one of each that has not.
+    let now = jidoka_factory_cli::clock::now_ms();
+    store
+        .sign_in(&SignInId("old".into()), UserId(1), Method::Forge, 1)
+        .unwrap();
+    store
+        .sign_in(&SignInId("new".into()), UserId(1), Method::Forge, now)
+        .unwrap();
+    let pending = |expires| Pending {
+        kind: "forge-sign-in".into(),
+        payload: String::new(),
+        expires,
+    };
+    store
+        .keep_pending(&PendingId("old".into()), &pending(1))
+        .unwrap();
+    store
+        .keep_pending(&PendingId("new".into()), &pending(now + 1_000_000))
+        .unwrap();
+    sweep_once(&store).await;
+    assert_eq!(store.sign_ins_of(UserId(1)).unwrap().len(), 1);
+    assert_eq!(
+        store
+            .take_pending(&PendingId("old".into()), "forge-sign-in", 0)
+            .unwrap(),
+        None
+    );
+    assert!(
+        store
+            .take_pending(&PendingId("new".into()), "forge-sign-in", 0)
+            .unwrap()
+            .is_some()
+    );
+    // A store that fails, and one that gives way, are logged.
+    sweep_once(&Arc::new(Dynamic::new(Unwell(false)))).await;
+    sweep_once(&Arc::new(Dynamic::new(Unwell(true)))).await;
 }

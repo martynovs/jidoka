@@ -8,12 +8,12 @@ use std::sync::Arc;
 
 use anyhow::{Context as _, Result};
 use clap::{Args, Parser, Subcommand};
-use jidoka_factory_store::{Dynamic, Key, Store, WorkerId};
+use jidoka_factory_store::{Dynamic, Key, Pendings, SignIns, Store, WorkerId};
 use jidoka_transport::{ALPN, Config, EndpointId, bind, load_or_create_key};
 
 use crate::drive::Driver;
 use crate::layers::{Files, NoFiles};
-use crate::{clock, engine, poll, roles, service, ui};
+use crate::{clock, cookie, engine, poll, roles, service, ui};
 
 /// The Factory.
 #[derive(Debug, Parser)]
@@ -62,9 +62,21 @@ pub struct Serve {
     /// The local address to bind, `ip:port`.
     #[arg(long)]
     pub bind: Option<String>,
-    /// The address to serve the UI API on, `ip:port`; none means no HTTP. It has no authentication yet: bind loopback only.
+    /// The address to serve the UI API on, `ip:port`; none means no HTTP. A person is signed in by a cookie that only `https` keeps safe: put it
+    /// behind a TLS proxy, and give `--origin`.
     #[arg(long)]
     pub http: Option<String>,
+    /// The origin the UI API is served at, `https://host` (or `http://localhost:port`): where the Forges send a person back to, and the only
+    /// origin from which a request that changes something is taken.
+    #[arg(long)]
+    pub origin: Option<String>,
+    /// A JSON list of the Forges a person may sign in with: `{"name", "kind", "url", "client_id", "client_secret_file"}` each, and optionally
+    /// `issuer`, `api` and `pkce`; none means no one can sign in. It needs `--origin`.
+    #[arg(long)]
+    pub sign_in: Option<PathBuf>,
+    /// A Factory admin the deployment names, `forge:username` (repeatable): the first of them to sign in as that name is one.
+    #[arg(long)]
+    pub admin: Vec<String>,
     /// A JSON list of the Projects to track: `{"id", "forge", "url", "repo", "token_file"}` each; none means no Forge is polled.
     #[arg(long)]
     pub projects: Option<PathBuf>,
@@ -153,6 +165,7 @@ async fn serve(
         "one Outpost per Factory for now: every Command goes to the one that is registered"
     );
     let store = open_store(args.db.as_ref(), args.postgres.as_ref()).await?;
+    let signing = sign_in_of(&args)?;
     let registered = args
         .outpost
         .iter()
@@ -195,7 +208,7 @@ async fn serve(
         }
     };
     let api = match &args.http {
-        Some(address) => Some(http(address, &store, &registered, out).await?),
+        Some(address) => Some(http(address, &store, &registered, signing, out).await?),
         None => None,
     };
     let http_serving = async {
@@ -208,6 +221,7 @@ async fn serve(
         () = service::serve_with(endpoint.clone(), Arc::clone(&store), registered.clone(), Arc::clone(&files)) => {}
         () = http_serving => {}
         () = polling => {}
+        () = sweeping(Arc::clone(&store)) => {}
         () = driving(Arc::clone(&store), &registered, files) => {}
         () = shutdown => {}
     }
@@ -215,11 +229,93 @@ async fn serve(
     Ok(())
 }
 
+/// How a person signs in to the UI API.
+struct SignIn {
+    origin: Option<String>,
+    forges: Option<Arc<dyn jidoka_auth::ForgeLogin>>,
+    admins: Vec<(String, String)>,
+}
+
+/// What the command line says of signing in: the origin, the Forges, and the Factory admins by name.
+fn sign_in_of(args: &Serve) -> Result<SignIn> {
+    let admins = args
+        .admin
+        .iter()
+        .map(|admin| {
+            admin
+                .split_once(':')
+                .filter(|(forge, name)| !forge.is_empty() && !name.is_empty())
+                .map(|(forge, name)| (forge.to_owned(), name.to_owned()))
+                .with_context(|| format!("{admin}: an admin is forge:username"))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    // The origin is a scheme and a host, as a browser says it in `Origin`: no path, no trailing slash.
+    let origin = args
+        .origin
+        .as_deref()
+        .map(|origin| origin.trim_end_matches('/'));
+    if let Some(origin) = origin {
+        anyhow::ensure!(
+            jidoka_auth_forge::secure(origin)
+                && origin
+                    .split_once("://")
+                    .is_some_and(|(_, rest)| !rest.contains('/')),
+            "{origin}: the origin is https (or http to this machine), a scheme and a host"
+        );
+    }
+    let forges = match &args.sign_in {
+        Some(file) => {
+            anyhow::ensure!(
+                args.origin.is_some(),
+                "--sign-in needs --origin: it is where the Forges send a person back to"
+            );
+            let text = std::fs::read_to_string(file).with_context(|| file.display().to_string())?;
+            let configs =
+                jidoka_auth_forge::from_json(&text, |path| std::fs::read_to_string(path))?;
+            Some(Arc::new(jidoka_auth_forge::Forges::new(configs))
+                as Arc<dyn jidoka_auth::ForgeLogin>)
+        }
+        None => None,
+    };
+    Ok(SignIn {
+        origin: origin.map(str::to_owned),
+        forges,
+        admins,
+    })
+}
+
+/// Remove the sign-ins and the attempts that have ended, as long as the Factory serves: nothing else removes what no one uses again.
+async fn sweeping(store: Arc<Dynamic>) {
+    let mut ticks = tokio::time::interval(std::time::Duration::from_mins(10));
+    loop {
+        ticks.tick().await;
+        sweep_once(&store).await;
+    }
+}
+
+/// One sweep, on a thread of its own, with what it removed or what went wrong logged.
+pub async fn sweep_once(store: &Arc<Dynamic>) {
+    let worker = Arc::clone(store);
+    let swept = tokio::task::spawn_blocking(move || {
+        let now = clock::now_ms();
+        let ended = worker.sweep_sign_ins(now, cookie::LIFETIME)?;
+        let attempts = worker.sweep_pendings(now)?;
+        Ok::<_, jidoka_factory_store::Error>((ended, attempts))
+    })
+    .await;
+    match swept {
+        Ok(Ok((ended, attempts))) => tracing::debug!(ended, attempts, "swept what had ended"),
+        Ok(Err(error)) => tracing::warn!(%error, "could not sweep what had ended"),
+        Err(error) => tracing::warn!(%error, "a sweep did not finish"),
+    }
+}
+
 /// The UI API's listener and router.
 async fn http(
     address: &str,
     store: &Arc<Dynamic>,
     outposts: &BTreeSet<EndpointId>,
+    signing: SignIn,
     out: &mut (dyn Write + Send),
 ) -> Result<(tokio::net::TcpListener, axum::Router)> {
     let listener = tokio::net::TcpListener::bind(address)
@@ -228,8 +324,17 @@ async fn http(
     writeln!(out, "http address {}", listener.local_addr()?)?;
     // The Events are kept under the id as the link spells it, whatever spelling the command line used.
     let outposts = outposts.iter().map(ToString::to_string).collect();
-    let router = ui::Ui::new(Arc::clone(store), outposts).router();
-    Ok((listener, router))
+    let mut api = ui::Ui::new(Arc::clone(store), outposts).signed_in_by(
+        Arc::new(cookie::CookieCallers::new(Arc::clone(store))),
+        signing.admins,
+    );
+    if let Some(origin) = &signing.origin {
+        api = api.at_origin(origin);
+    }
+    if let Some(forges) = signing.forges {
+        api = api.forges_by(forges);
+    }
+    Ok((listener, api.router()))
 }
 
 /// Decide a Command on a thread of its own: the Postgres client runs a runtime of its own, which cannot start inside this one.

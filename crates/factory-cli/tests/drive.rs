@@ -879,6 +879,7 @@ impl jidoka_factory_store::Messages for Panicking {
         &self,
         _: jidoka_factory_store::MessageId,
         _: jidoka_factory_store::Replier,
+        _: Option<jidoka_auth::UserId>,
         _: &str,
         _: i64,
     ) -> Result<jidoka_factory_store::Replied, StoreError> {

@@ -441,8 +441,15 @@ impl Messages for Dynamic {
         self.0.escalate(id, body, at)
     }
 
-    fn reply(&self, id: MessageId, by: Replier, body: &str, at: i64) -> Result<Replied, Error> {
-        self.0.reply(id, by, body, at)
+    fn reply(
+        &self,
+        id: MessageId,
+        by: Replier,
+        user: Option<jidoka_auth::UserId>,
+        body: &str,
+        at: i64,
+    ) -> Result<Replied, Error> {
+        self.0.reply(id, by, user, body, at)
     }
 
     fn message(&self, id: MessageId) -> Result<Option<Message>, Error> {

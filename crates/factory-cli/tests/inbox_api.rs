@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use jidoka_auth::{Access, Account, ProjectId, UserId};
 use jidoka_factory_cli::ui::{Callers, Ui};
+use jidoka_factory_store::Store as _;
 use jidoka_factory_store::{Failures, Messages, People, Resolution, Sender, Subject, Thing};
 use jidoka_factory_store_sqlite::Sqlite;
 use serde_json::{Value, json};
@@ -467,6 +468,13 @@ async fn a_writers_reply_closes_a_message_once_and_an_agents_answer_is_delivered
     .await;
     assert_eq!(status, 200);
     assert_eq!(replied, json!({"closed": [machine.0, escalation.0]}));
+    // The Event says who replied: Dan, the User who writes.
+    let events = served.store.events(0, 1000).unwrap();
+    let event = events
+        .iter()
+        .rfind(|event| event.kind == "message_replied")
+        .unwrap();
+    assert!(event.body.contains("\"user\":4"), "{}", event.body);
     let (_, closed) = get(
         &served,
         "/api/projects/widgets/inboxes/coordinator/messages?open=true",
