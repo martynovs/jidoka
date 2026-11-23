@@ -261,9 +261,12 @@ model Advertised {
 @post
 op advertise(@body advertised: Advertised): Advertised;
 
-/** What an Outpost needs to start the Agent of a Worker whose start it was granted: the kind of Agent and its Brief. */
+/** What an Outpost needs to start the Agent of a Worker whose start it was granted: the kind of Agent, its Brief and the tools of its Role. */
 model Brief {
   kind: AgentKind;
+
+  /** The MCP tools the Agent is granted: the Factory decides them per Role, and the Outpost grants those it serves. */
+  tools: string[];
 
   /** The Brief as text: the fixed sections the Factory supplies and the configured ones. */
   text: string;
@@ -307,3 +310,76 @@ model WorkerNotFound {
 @route("/workers/{id}/replies")
 @get
 op readReplies(@path id: WorkerId, @query after: Cursor, @query limit?: int32 = 100): ReplyPage | WorkerNotFound;
+
+/** A Decision request waiting in the Inbox of the Project's Coordinator. */
+model RequestView {
+  /** Its number, which is what a cursor counts. */
+  id: Cursor;
+
+  /** Who asked: the issue and Role of an Agent, or `factory` for the Factory or an Outpost. */
+  from: string;
+
+  /** What is asked. */
+  body: string;
+}
+
+/** A stretch of the Decision requests that the Coordinator may answer: those no one has answered or passed to a person. */
+model RequestPage {
+  requests: RequestView[];
+
+  /** Where to read on: the `id` of the last request in `requests`, or the `after` asked for when there is none. */
+  next: Cursor;
+}
+
+/** What the Coordinator says in a reply, an escalation or a notice. */
+model CoordinatorSays {
+  body: string;
+}
+
+/** The Messages a reply closed, and the Reply delivered to the Agent that asked, if one did. */
+model RequestAnswered {
+  closed: Cursor[];
+  delivered?: Cursor;
+}
+
+/** The Escalation that passes a request to the people. */
+model RequestEscalated {
+  id: Cursor;
+}
+
+/** The Notice sent to the people. */
+model NoticeSent {
+  id: Cursor;
+}
+
+/** The Factory has no current Coordinator Worker of that id. */
+@error
+model NotACoordinator {
+  @statusCode _: 404;
+}
+
+/** The request is not there, or is not the Coordinator's to answer or escalate (it was, or is). */
+@error
+model RequestRefused {
+  @statusCode _: 409;
+}
+
+/** Read the Decision requests that the Project's Coordinator may answer, after a cursor, up to `limit`. */
+@route("/workers/{id}/requests")
+@get
+op readRequests(@path id: WorkerId, @query after: Cursor, @query limit?: int32 = 100): RequestPage | NotACoordinator;
+
+/** The Coordinator answers a Decision request: the first reply closes it, and an Agent that asked finds the Reply in its Inbox. */
+@route("/workers/{id}/requests/{message}/reply")
+@post
+op answerRequest(@path id: WorkerId, @path message: Cursor, @body says: CoordinatorSays): RequestAnswered | NotACoordinator | RequestRefused;
+
+/** The Coordinator passes a Decision request it cannot resolve to the people, with the request attached. */
+@route("/workers/{id}/requests/{message}/escalate")
+@post
+op escalateRequest(@path id: WorkerId, @path message: Cursor, @body says: CoordinatorSays): RequestEscalated | NotACoordinator | RequestRefused;
+
+/** The Coordinator tells the people a decision that really matters: it awaits no reply. */
+@route("/workers/{id}/notices")
+@post
+op sendNotice(@path id: WorkerId, @body says: CoordinatorSays): NoticeSent | NotACoordinator;

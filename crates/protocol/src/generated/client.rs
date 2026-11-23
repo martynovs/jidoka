@@ -931,6 +931,95 @@ pub mod jidoka_link {
         }
     }
 
+    pub mod send_notice {
+        use super::*;
+
+        /// What the operation is called with: its parameters, as text, and its body.
+        #[derive(Debug, serde::Serialize, serde::Deserialize)]
+        pub struct Request {
+            pub id: String,
+            pub body: crate::types::CoordinatorSays,
+        }
+
+        pub type Answer = crate::types::NoticeSent;
+
+        /// The refusals this operation lists, by status, with the body each carries.
+        #[derive(Debug, serde::Serialize, serde::Deserialize)]
+        pub enum Refusal {
+            Status404,
+        }
+
+        pub type Error = super::super::Error<Refusal>;
+
+        /// The HTTP request for this operation, to send as it is or to change first (sign it, say).
+        pub fn request(base: &str, input: &Request) -> Result<http::Request<Bytes>, Error> {
+            if base.contains(['?', '#']) {
+                return Err(Error::Request(
+                    "the base address has a query or a fragment: give it as scheme://host[/prefix]"
+                        .to_owned(),
+                ));
+            }
+            let mut uri = String::from(base.trim_end_matches('/'));
+            uri.push_str("/workers");
+            push_segment(&mut uri, &input.id).map_err(Error::Request)?;
+            uri.push_str("/notices");
+            let mut query = String::new();
+
+            if !query.is_empty() {
+                uri.push('?');
+                uri.push_str(&query);
+            }
+            let mut builder = http::Request::builder()
+                .method(http::Method::POST)
+                .uri(uri)
+                .header(http::header::ACCEPT, "application/json");
+
+            let body = &input.body;
+            builder = builder.header(http::header::CONTENT_TYPE, "application/json");
+            let payload = Bytes::from(
+                serde_json::to_vec(body).map_err(|error| Error::Request(error.to_string()))?,
+            );
+            builder
+                .body(payload)
+                .map_err(|error| Error::Request(error.to_string()))
+        }
+
+        /// Reads the response to this operation into its answer, or the way it failed.
+        pub async fn response(response: http::Response<ByteStream>) -> Result<Answer, Error> {
+            let (parts, body) = response.into_parts();
+            match parts.status.as_u16() {
+                200 => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    let value = serde_json::from_slice::<crate::types::NoticeSent>(&bytes)
+                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
+                    Ok(value)
+                }
+                404 => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    Err(Error::Refused(Refusal::Status404))
+                }
+                _ => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    Err(Error::Unlisted {
+                        status: parts.status,
+                        body: bytes,
+                    })
+                }
+            }
+        }
+
+        /// Sends the request through the transport and reads the response.
+        pub async fn send<T: Transport>(
+            transport: &T,
+            base: &str,
+            input: &Request,
+        ) -> Result<Answer, Error> {
+            let request = request(base, input)?;
+            let response = transport.send(request).await.map_err(Error::Transport)?;
+            self::response(response).await
+        }
+    }
+
     pub mod read_replies {
         use super::*;
 
@@ -1022,6 +1111,291 @@ pub mod jidoka_link {
         }
     }
 
+    pub mod read_requests {
+        use super::*;
+
+        /// What the operation is called with: its parameters, as text, and its body.
+        #[derive(Debug, serde::Serialize, serde::Deserialize)]
+        pub struct Request {
+            pub id: String,
+            pub after: Option<String>,
+            pub limit: Option<String>,
+        }
+
+        pub type Answer = crate::types::RequestPage;
+
+        /// The refusals this operation lists, by status, with the body each carries.
+        #[derive(Debug, serde::Serialize, serde::Deserialize)]
+        pub enum Refusal {
+            Status404,
+        }
+
+        pub type Error = super::super::Error<Refusal>;
+
+        /// The HTTP request for this operation, to send as it is or to change first (sign it, say).
+        pub fn request(base: &str, input: &Request) -> Result<http::Request<Bytes>, Error> {
+            if base.contains(['?', '#']) {
+                return Err(Error::Request(
+                    "the base address has a query or a fragment: give it as scheme://host[/prefix]"
+                        .to_owned(),
+                ));
+            }
+            let mut uri = String::from(base.trim_end_matches('/'));
+            uri.push_str("/workers");
+            push_segment(&mut uri, &input.id).map_err(Error::Request)?;
+            uri.push_str("/requests");
+            let mut query = String::new();
+            if let Some(value) = &input.after {
+                push_pair(&mut query, "after", &encode_query(value));
+            }
+            if let Some(value) = &input.limit {
+                push_pair(&mut query, "limit", &encode_query(value));
+            }
+            if !query.is_empty() {
+                uri.push('?');
+                uri.push_str(&query);
+            }
+            let mut builder = http::Request::builder()
+                .method(http::Method::GET)
+                .uri(uri)
+                .header(http::header::ACCEPT, "application/json");
+
+            let payload = Bytes::new();
+            builder
+                .body(payload)
+                .map_err(|error| Error::Request(error.to_string()))
+        }
+
+        /// Reads the response to this operation into its answer, or the way it failed.
+        pub async fn response(response: http::Response<ByteStream>) -> Result<Answer, Error> {
+            let (parts, body) = response.into_parts();
+            match parts.status.as_u16() {
+                200 => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    let value = serde_json::from_slice::<crate::types::RequestPage>(&bytes)
+                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
+                    Ok(value)
+                }
+                404 => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    Err(Error::Refused(Refusal::Status404))
+                }
+                _ => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    Err(Error::Unlisted {
+                        status: parts.status,
+                        body: bytes,
+                    })
+                }
+            }
+        }
+
+        /// Sends the request through the transport and reads the response.
+        pub async fn send<T: Transport>(
+            transport: &T,
+            base: &str,
+            input: &Request,
+        ) -> Result<Answer, Error> {
+            let request = request(base, input)?;
+            let response = transport.send(request).await.map_err(Error::Transport)?;
+            self::response(response).await
+        }
+    }
+
+    pub mod escalate_request {
+        use super::*;
+
+        /// What the operation is called with: its parameters, as text, and its body.
+        #[derive(Debug, serde::Serialize, serde::Deserialize)]
+        pub struct Request {
+            pub id: String,
+            pub message: String,
+            pub body: crate::types::CoordinatorSays,
+        }
+
+        pub type Answer = crate::types::RequestEscalated;
+
+        /// The refusals this operation lists, by status, with the body each carries.
+        #[derive(Debug, serde::Serialize, serde::Deserialize)]
+        pub enum Refusal {
+            Status404,
+            Status409,
+        }
+
+        pub type Error = super::super::Error<Refusal>;
+
+        /// The HTTP request for this operation, to send as it is or to change first (sign it, say).
+        pub fn request(base: &str, input: &Request) -> Result<http::Request<Bytes>, Error> {
+            if base.contains(['?', '#']) {
+                return Err(Error::Request(
+                    "the base address has a query or a fragment: give it as scheme://host[/prefix]"
+                        .to_owned(),
+                ));
+            }
+            let mut uri = String::from(base.trim_end_matches('/'));
+            uri.push_str("/workers");
+            push_segment(&mut uri, &input.id).map_err(Error::Request)?;
+            uri.push_str("/requests");
+            push_segment(&mut uri, &input.message).map_err(Error::Request)?;
+            uri.push_str("/escalate");
+            let mut query = String::new();
+
+            if !query.is_empty() {
+                uri.push('?');
+                uri.push_str(&query);
+            }
+            let mut builder = http::Request::builder()
+                .method(http::Method::POST)
+                .uri(uri)
+                .header(http::header::ACCEPT, "application/json");
+
+            let body = &input.body;
+            builder = builder.header(http::header::CONTENT_TYPE, "application/json");
+            let payload = Bytes::from(
+                serde_json::to_vec(body).map_err(|error| Error::Request(error.to_string()))?,
+            );
+            builder
+                .body(payload)
+                .map_err(|error| Error::Request(error.to_string()))
+        }
+
+        /// Reads the response to this operation into its answer, or the way it failed.
+        pub async fn response(response: http::Response<ByteStream>) -> Result<Answer, Error> {
+            let (parts, body) = response.into_parts();
+            match parts.status.as_u16() {
+                200 => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    let value = serde_json::from_slice::<crate::types::RequestEscalated>(&bytes)
+                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
+                    Ok(value)
+                }
+                404 => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    Err(Error::Refused(Refusal::Status404))
+                }
+                409 => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    Err(Error::Refused(Refusal::Status409))
+                }
+                _ => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    Err(Error::Unlisted {
+                        status: parts.status,
+                        body: bytes,
+                    })
+                }
+            }
+        }
+
+        /// Sends the request through the transport and reads the response.
+        pub async fn send<T: Transport>(
+            transport: &T,
+            base: &str,
+            input: &Request,
+        ) -> Result<Answer, Error> {
+            let request = request(base, input)?;
+            let response = transport.send(request).await.map_err(Error::Transport)?;
+            self::response(response).await
+        }
+    }
+
+    pub mod answer_request {
+        use super::*;
+
+        /// What the operation is called with: its parameters, as text, and its body.
+        #[derive(Debug, serde::Serialize, serde::Deserialize)]
+        pub struct Request {
+            pub id: String,
+            pub message: String,
+            pub body: crate::types::CoordinatorSays,
+        }
+
+        pub type Answer = crate::types::RequestAnswered;
+
+        /// The refusals this operation lists, by status, with the body each carries.
+        #[derive(Debug, serde::Serialize, serde::Deserialize)]
+        pub enum Refusal {
+            Status404,
+            Status409,
+        }
+
+        pub type Error = super::super::Error<Refusal>;
+
+        /// The HTTP request for this operation, to send as it is or to change first (sign it, say).
+        pub fn request(base: &str, input: &Request) -> Result<http::Request<Bytes>, Error> {
+            if base.contains(['?', '#']) {
+                return Err(Error::Request(
+                    "the base address has a query or a fragment: give it as scheme://host[/prefix]"
+                        .to_owned(),
+                ));
+            }
+            let mut uri = String::from(base.trim_end_matches('/'));
+            uri.push_str("/workers");
+            push_segment(&mut uri, &input.id).map_err(Error::Request)?;
+            uri.push_str("/requests");
+            push_segment(&mut uri, &input.message).map_err(Error::Request)?;
+            uri.push_str("/reply");
+            let mut query = String::new();
+
+            if !query.is_empty() {
+                uri.push('?');
+                uri.push_str(&query);
+            }
+            let mut builder = http::Request::builder()
+                .method(http::Method::POST)
+                .uri(uri)
+                .header(http::header::ACCEPT, "application/json");
+
+            let body = &input.body;
+            builder = builder.header(http::header::CONTENT_TYPE, "application/json");
+            let payload = Bytes::from(
+                serde_json::to_vec(body).map_err(|error| Error::Request(error.to_string()))?,
+            );
+            builder
+                .body(payload)
+                .map_err(|error| Error::Request(error.to_string()))
+        }
+
+        /// Reads the response to this operation into its answer, or the way it failed.
+        pub async fn response(response: http::Response<ByteStream>) -> Result<Answer, Error> {
+            let (parts, body) = response.into_parts();
+            match parts.status.as_u16() {
+                200 => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    let value = serde_json::from_slice::<crate::types::RequestAnswered>(&bytes)
+                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
+                    Ok(value)
+                }
+                404 => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    Err(Error::Refused(Refusal::Status404))
+                }
+                409 => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    Err(Error::Refused(Refusal::Status409))
+                }
+                _ => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    Err(Error::Unlisted {
+                        status: parts.status,
+                        body: bytes,
+                    })
+                }
+            }
+        }
+
+        /// Sends the request through the transport and reads the response.
+        pub async fn send<T: Transport>(
+            transport: &T,
+            base: &str,
+            input: &Request,
+        ) -> Result<Answer, Error> {
+            let request = request(base, input)?;
+            let response = transport.send(request).await.map_err(Error::Transport)?;
+            self::response(response).await
+        }
+    }
+
     /// A service of this contract: what `Client` is over HTTP. Program against it to swap the transport, or to serve in process.
     pub trait Api: Send + Sync {
         fn advertise(
@@ -1052,10 +1426,26 @@ pub mod jidoka_link {
             &self,
             request: read_brief::Request,
         ) -> impl Future<Output = Result<read_brief::Answer, read_brief::Error>> + Send;
+        fn send_notice(
+            &self,
+            request: send_notice::Request,
+        ) -> impl Future<Output = Result<send_notice::Answer, send_notice::Error>> + Send;
         fn read_replies(
             &self,
             request: read_replies::Request,
         ) -> impl Future<Output = Result<read_replies::Answer, read_replies::Error>> + Send;
+        fn read_requests(
+            &self,
+            request: read_requests::Request,
+        ) -> impl Future<Output = Result<read_requests::Answer, read_requests::Error>> + Send;
+        fn escalate_request(
+            &self,
+            request: escalate_request::Request,
+        ) -> impl Future<Output = Result<escalate_request::Answer, escalate_request::Error>> + Send;
+        fn answer_request(
+            &self,
+            request: answer_request::Request,
+        ) -> impl Future<Output = Result<answer_request::Answer, answer_request::Error>> + Send;
     }
 
     impl<T: Transport> Api for Client<T> {
@@ -1104,12 +1494,39 @@ pub mod jidoka_link {
         ) -> impl Future<Output = Result<read_brief::Answer, read_brief::Error>> + Send {
             async move { read_brief::send(&self.transport, &self.base, &request).await }
         }
+        fn send_notice(
+            &self,
+            request: send_notice::Request,
+        ) -> impl Future<Output = Result<send_notice::Answer, send_notice::Error>> + Send {
+            async move { send_notice::send(&self.transport, &self.base, &request).await }
+        }
         fn read_replies(
             &self,
             request: read_replies::Request,
         ) -> impl Future<Output = Result<read_replies::Answer, read_replies::Error>> + Send
         {
             async move { read_replies::send(&self.transport, &self.base, &request).await }
+        }
+        fn read_requests(
+            &self,
+            request: read_requests::Request,
+        ) -> impl Future<Output = Result<read_requests::Answer, read_requests::Error>> + Send
+        {
+            async move { read_requests::send(&self.transport, &self.base, &request).await }
+        }
+        fn escalate_request(
+            &self,
+            request: escalate_request::Request,
+        ) -> impl Future<Output = Result<escalate_request::Answer, escalate_request::Error>> + Send
+        {
+            async move { escalate_request::send(&self.transport, &self.base, &request).await }
+        }
+        fn answer_request(
+            &self,
+            request: answer_request::Request,
+        ) -> impl Future<Output = Result<answer_request::Answer, answer_request::Error>> + Send
+        {
+            async move { answer_request::send(&self.transport, &self.base, &request).await }
         }
     }
 
@@ -1182,11 +1599,39 @@ pub mod jidoka_link {
             read_brief::send(&self.transport, &self.base, &request).await
         }
 
+        pub async fn send_notice(
+            &self,
+            request: send_notice::Request,
+        ) -> Result<send_notice::Answer, send_notice::Error> {
+            send_notice::send(&self.transport, &self.base, &request).await
+        }
+
         pub async fn read_replies(
             &self,
             request: read_replies::Request,
         ) -> Result<read_replies::Answer, read_replies::Error> {
             read_replies::send(&self.transport, &self.base, &request).await
+        }
+
+        pub async fn read_requests(
+            &self,
+            request: read_requests::Request,
+        ) -> Result<read_requests::Answer, read_requests::Error> {
+            read_requests::send(&self.transport, &self.base, &request).await
+        }
+
+        pub async fn escalate_request(
+            &self,
+            request: escalate_request::Request,
+        ) -> Result<escalate_request::Answer, escalate_request::Error> {
+            escalate_request::send(&self.transport, &self.base, &request).await
+        }
+
+        pub async fn answer_request(
+            &self,
+            request: answer_request::Request,
+        ) -> Result<answer_request::Answer, answer_request::Error> {
+            answer_request::send(&self.transport, &self.base, &request).await
         }
     }
 }

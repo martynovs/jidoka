@@ -465,3 +465,187 @@ async fn an_agent_reads_the_answers_after_the_last_it_read_and_a_failing_read_is
     assert!(!body.contains("link is down"), "{body}");
     task.abort();
 }
+
+/// A Factory that answers what the Coordinator asks as the test says.
+struct Desk(Result<(), bool>);
+
+impl Replies for Desk {
+    fn read<'a>(&'a self, _: &'a WorkerId, after: u64) -> ReadFuture<'a> {
+        Box::pin(async move {
+            Ok(Read {
+                replies: vec![],
+                next: after,
+            })
+        })
+    }
+
+    fn requests<'a>(&'a self, _: &'a WorkerId, after: u64) -> jidoka_outpost_cli::mcp::Told<'a> {
+        Box::pin(async move { Ok(json!({"requests": [], "next": after})) })
+    }
+
+    fn answer<'a>(
+        &'a self,
+        _: &'a WorkerId,
+        request: u64,
+        body: &'a str,
+    ) -> jidoka_outpost_cli::mcp::Told<'a> {
+        Box::pin(async move {
+            match self.0 {
+                Ok(()) => Ok(json!({"answered": request, "body": body})),
+                Err(true) => Err(jidoka_outpost_cli::mcp::Trouble::Refused),
+                Err(false) => Err(jidoka_outpost_cli::mcp::Trouble::Down(
+                    "the link is down".to_owned(),
+                )),
+            }
+        })
+    }
+}
+
+async fn coordinator_endpoint(desk: Desk) -> (String, Arc<Tokens>, tokio::task::JoinHandle<()>) {
+    let tokens = Arc::new(Tokens::default());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    let app = router(
+        Arc::clone(&tokens),
+        Arc::new(Sqlite::memory().unwrap()),
+        Arc::new(desk),
+    );
+    let task = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    (url, tokens, task)
+}
+
+async fn call_tool(url: &str, bearer: &str, name: &str, arguments: Value) -> (Value, String) {
+    let request = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": arguments}});
+    let (_, body) = post(url, Some(bearer), &request.to_string()).await;
+    (serde_json::from_str(&body).unwrap(), body)
+}
+
+#[tokio::test]
+async fn the_coordinators_tools_are_listed_and_check_what_they_are_given_before_the_factory_is_asked()
+ {
+    let (url, tokens, task) = coordinator_endpoint(Desk(Ok(()))).await;
+    let bearer = tokens
+        .mint(&worker("c1"), &["requests", "answer", "escalate", "notice"])
+        .unwrap();
+    let (_, body) = post(
+        &url,
+        Some(&bearer),
+        &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}).to_string(),
+    )
+    .await;
+    let listed: Value = serde_json::from_str(&body).unwrap();
+    let names: Vec<_> = listed["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(names, ["requests", "answer", "escalate", "notice"]);
+
+    let (answered, _) = call_tool(
+        &url,
+        &bearer,
+        "answer",
+        json!({"request": 4, "answer": "Postgres"}),
+    )
+    .await;
+    assert_eq!(answered["result"]["isError"], false);
+    let (read, _) = call_tool(&url, &bearer, "requests", json!({"after": 3})).await;
+    assert!(
+        read["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("\"next\":3")
+    );
+    assert_eq!(
+        call_tool(&url, &bearer, "requests", json!({})).await.0["result"]["isError"],
+        false
+    );
+    for (name, arguments) in [
+        ("requests", json!({"after": "x"})),
+        ("requests", json!({"after": -1})),
+        ("answer", json!({"answer": "x"})),
+        ("answer", json!({"request": 4})),
+        ("answer", json!({"request": 4, "answer": "  "})),
+        ("answer", json!({"request": 4, "answer": "a\u{0}b"})),
+        ("answer", json!({"request": 4, "answer": "x".repeat(4097)})),
+        ("answer", json!({"request": u64::MAX, "answer": "x"})),
+        ("escalate", json!({"request": 4})),
+        ("notice", json!({})),
+    ] {
+        assert_eq!(
+            call_tool(&url, &bearer, name, arguments.clone()).await.0["error"]["code"],
+            -32602,
+            "{name} {arguments}"
+        );
+    }
+    // The Factory has no Coordinator calls of its own here for these: it says it cannot, and the Agent is told to try later.
+    let (escalated, body) = call_tool(
+        &url,
+        &bearer,
+        "escalate",
+        json!({"request": 4, "reason": "a person"}),
+    )
+    .await;
+    assert_eq!(escalated["result"]["isError"], true);
+    assert!(!body.contains("no Coordinator calls"), "{body}");
+    let (noticed, _) = call_tool(&url, &bearer, "notice", json!({"text": "x"})).await;
+    assert_eq!(noticed["result"]["isError"], true);
+    task.abort();
+}
+
+#[tokio::test]
+async fn a_refusal_of_the_factory_and_a_link_that_is_down_are_told_to_the_coordinator_differently()
+{
+    let (url, tokens, task) = coordinator_endpoint(Desk(Err(true))).await;
+    let bearer = tokens.mint(&worker("c1"), &["answer"]).unwrap();
+    let (refused, body) = call_tool(
+        &url,
+        &bearer,
+        "answer",
+        json!({"request": 4, "answer": "x"}),
+    )
+    .await;
+    assert_eq!(refused["result"]["isError"], true);
+    assert!(body.contains("refused it"), "{body}");
+    task.abort();
+
+    let (url, tokens, task) = coordinator_endpoint(Desk(Err(false))).await;
+    let bearer = tokens.mint(&worker("c1"), &["answer"]).unwrap();
+    let (down, body) = call_tool(
+        &url,
+        &bearer,
+        "answer",
+        json!({"request": 4, "answer": "x"}),
+    )
+    .await;
+    assert_eq!(down["result"]["isError"], true);
+    assert!(body.contains("try again later"), "{body}");
+    assert!(
+        !body.contains("the link is down"),
+        "the reason is kept out of the Agent's sight: {body}"
+    );
+    task.abort();
+}
+
+#[tokio::test]
+async fn a_link_with_no_coordinator_calls_tells_the_coordinator_to_try_later() {
+    let endpoint = endpoint().await;
+    let bearer = endpoint
+        .tokens
+        .mint(&worker("w1"), &["requests", "answer", "escalate", "notice"])
+        .unwrap();
+    for (name, arguments) in [
+        ("requests", json!({})),
+        ("answer", json!({"request": 1, "answer": "x"})),
+        ("escalate", json!({"request": 1, "reason": "x"})),
+        ("notice", json!({"text": "x"})),
+    ] {
+        let (answered, body) = call_tool(&endpoint.url, &bearer, name, arguments).await;
+        assert_eq!(answered["result"]["isError"], true, "{name}");
+        assert!(body.contains("try again later"), "{body}");
+    }
+    endpoint.task.abort();
+}

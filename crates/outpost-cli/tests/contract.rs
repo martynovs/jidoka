@@ -18,8 +18,8 @@ use jidoka_outpost_store::{Claim, CommandId, Event, Known, Outcome, OutpostStore
 use jidoka_outpost_store_sqlite::Sqlite;
 use jidoka_protocol::client::Error as LinkError;
 use jidoka_protocol::client::jidoka_link::{
-    Api, advertise, claim, read_brief, read_commands, read_held, read_replies, read_superseded,
-    report_events,
+    Api, advertise, answer_request, claim, escalate_request, read_brief, read_commands, read_held,
+    read_replies, read_requests, read_superseded, report_events, send_notice,
 };
 use jidoka_protocol::types as wire;
 use jidoka_testkit::FakeDriver;
@@ -139,6 +139,37 @@ impl Api for Link {
         request: advertise::Request,
     ) -> impl Future<Output = Result<advertise::Answer, advertise::Error>> + Send {
         ready((self.advertise)(&request))
+    }
+
+    fn read_requests(
+        &self,
+        _: read_requests::Request,
+    ) -> impl Future<Output = Result<read_requests::Answer, read_requests::Error>> + Send {
+        ready(Err(LinkError::Request("the link is down".to_owned())))
+    }
+
+    fn answer_request(
+        &self,
+        _: answer_request::Request,
+    ) -> impl Future<Output = Result<answer_request::Answer, answer_request::Error>> + Send {
+        ready(Err(LinkError::Refused(answer_request::Refusal::Status404)))
+    }
+
+    fn escalate_request(
+        &self,
+        _: escalate_request::Request,
+    ) -> impl Future<Output = Result<escalate_request::Answer, escalate_request::Error>> + Send
+    {
+        ready(Err(LinkError::Refused(
+            escalate_request::Refusal::Status404,
+        )))
+    }
+
+    fn send_notice(
+        &self,
+        _: send_notice::Request,
+    ) -> impl Future<Output = Result<send_notice::Answer, send_notice::Error>> + Send {
+        ready(Err(LinkError::Refused(send_notice::Refusal::Status404)))
     }
 
     fn read_replies(
@@ -760,6 +791,7 @@ fn granting(read_brief: fn() -> Result<read_brief::Answer, read_brief::Error>) -
 
 fn brief_of(kind: &str) -> wire::Brief {
     wire::Brief {
+        tools: vec!["done".to_owned()],
         kind: wire::AgentKind(kind.to_owned()),
         text: "Do it.".to_owned(),
     }
@@ -777,4 +809,70 @@ async fn a_kind_of_agent_this_outpost_does_not_run_is_not_started() {
     }
     let refused = kinds_outpost(granting(|| Err(LinkError::Request("down".to_owned()))));
     assert!(matches!(refused.pass().await, Err(Error::Link(_))));
+}
+
+#[tokio::test]
+async fn an_agent_that_runs_on_through_a_restart_gets_the_tools_the_factory_says_or_none() {
+    use jidoka_outpost_cli::mcp::{Replies as _, Tokens, Trouble};
+    use jidoka_outpost_cli::sync::Mcp;
+
+    let store = Arc::new(Sqlite::memory().unwrap());
+    let driver = Arc::new(FakeDriver::default());
+    let process = |link: Link, tokens: &Arc<Tokens>| {
+        Outpost::new(
+            link,
+            Arc::clone(&store),
+            Arc::clone(&driver),
+            Settings {
+                agent: vec![],
+                mcp: Some(Mcp {
+                    tokens: Arc::clone(tokens),
+                    url: "http://127.0.0.1:1/mcp".to_owned(),
+                    tools: vec!["done".to_owned(), "requests".to_owned()],
+                }),
+                ..settings()
+            },
+        )
+    };
+    let tokens = Arc::new(Tokens::default());
+    process(granting(|| Ok(brief_of("claude-code"))), &tokens)
+        .pass()
+        .await
+        .unwrap();
+    assert!(tokens.has(&jidoka_domain::command::WorkerId("w1".to_owned())));
+
+    // The Outpost starts again with no bearers: the Factory says the Worker is no longer the current one, and it has none.
+    let tokens = Arc::new(Tokens::default());
+    process(
+        granting(|| Err(LinkError::Refused(read_brief::Refusal::Status404))),
+        &tokens,
+    )
+    .pass()
+    .await
+    .unwrap();
+    assert!(tokens.has(&jidoka_domain::command::WorkerId("w1".to_owned())));
+    // Or the Factory cannot be asked: the pass goes on, and the Agent has no bearer until it can be.
+    let tokens = Arc::new(Tokens::default());
+    process(
+        granting(|| Err(LinkError::Request("down".to_owned()))),
+        &tokens,
+    )
+    .pass()
+    .await
+    .unwrap();
+    assert!(!tokens.has(&jidoka_domain::command::WorkerId("w1".to_owned())));
+
+    // The Coordinator's calls over a link that is down are not a refusal, and over one that refuses are.
+    let over = jidoka_outpost_cli::mcp::OverLink(silent());
+    let w = jidoka_domain::command::WorkerId("c1".to_owned());
+    assert!(matches!(over.requests(&w, 0).await, Err(Trouble::Down(_))));
+    assert!(matches!(
+        over.answer(&w, 1, "x").await,
+        Err(Trouble::Refused)
+    ));
+    assert!(matches!(
+        over.escalate(&w, 1, "x").await,
+        Err(Trouble::Refused)
+    ));
+    assert!(matches!(over.notice(&w, "x").await, Err(Trouble::Refused)));
 }

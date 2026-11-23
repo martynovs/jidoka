@@ -7,9 +7,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use jidoka_domain::failure::{Resolution, Subject, Thing};
 use jidoka_domain::silence::{Watch, Watched};
-use jidoka_factory_store::{Error, Failures, Store, WorkerId};
+use jidoka_factory_store::{Error, Failures, MessageId, Messages, Store, WorkerId};
 use serde_json::Value;
 
+use crate::coordinator;
 use crate::faults::{self, LINK_QUIET, SILENT, START_FAILED};
 use crate::layers::project_of;
 
@@ -25,9 +26,6 @@ const FOREVER: i64 = i64::MAX;
 
 /// How long an Outpost may go without calling the Factory before the link is quiet, in milliseconds: a pass is seconds apart.
 pub const LINK: i64 = 5 * 60 * 1000;
-
-/// The Role of the Coordinator, whose Worker's Failure only the people are told of.
-const COORDINATOR: &str = "coordinator";
 
 /// What an Event says of a Worker that makes it heard.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -143,11 +141,26 @@ fn outposts<S: Store + Failures>(
     Ok(())
 }
 
+/// Whether a Worker is a Coordinator with nothing to answer: it is silent only when requests wait for it, which it does not answer.
+fn idle_coordinator<S: Store + Messages>(
+    store: &S,
+    one: &jidoka_factory_store::Current,
+) -> Result<bool, Error> {
+    let Some(project) = coordinator::project_of_key(&one.key) else {
+        return Ok(false);
+    };
+    Ok(coordinator::requests(store, project, MessageId(0), 1)?.is_empty())
+}
+
 /// Look at every current Worker at `now`.
 ///
 /// # Errors
 /// [`Error`] when the store fails.
-pub fn sweep<S: Store + Failures>(store: &S, outposts: &[String], now: i64) -> Result<(), Error> {
+pub fn sweep<S: Store + Failures + Messages>(
+    store: &S,
+    outposts: &[String],
+    now: i64,
+) -> Result<(), Error> {
     let current = store.current_workers()?;
     let (quiet, up_since) = link(store, outposts, now)?;
     self::outposts(store, outposts, &current, now)?;
@@ -173,7 +186,11 @@ pub fn sweep<S: Store + Failures>(store: &S, outposts: &[String], now: i64) -> R
             Watched {
                 // After a time out of reach every Worker is timed from when the link came back: what it did meanwhile is on its way.
                 heard: heard.max(up_since),
-                waiting_until: one.waiting_until.unwrap_or(0),
+                waiting_until: if idle_coordinator(store, one)? {
+                    FOREVER
+                } else {
+                    one.waiting_until.unwrap_or(0)
+                },
                 faulty: faulty.contains(&one.worker.0),
             },
         );
@@ -184,7 +201,7 @@ pub fn sweep<S: Store + Failures>(store: &S, outposts: &[String], now: i64) -> R
             continue;
         };
         let subject = Subject {
-            thing: if one.key.role == COORDINATOR {
+            thing: if coordinator::project_of_key(&one.key).is_some() {
                 Thing::Coordinator
             } else {
                 Thing::Worker

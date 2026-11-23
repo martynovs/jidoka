@@ -7,6 +7,7 @@ use jidoka_factory_store::{Error, MessageId, Messages, Store, WorkerId};
 use serde_json::Value;
 
 use crate::clock;
+use crate::coordinator;
 use crate::layers::project_of;
 
 /// Messages are read this many at a time.
@@ -65,10 +66,16 @@ pub fn asked<S: Store + Messages>(store: &S, body: &str) -> Result<Option<Messag
         issue: key.issue.clone(),
         role: key.role.clone(),
     };
-    if waiting(store, project, &from, question)? {
-        return Ok(None);
+    let now = clock::now_ms();
+    let asked = if waiting(store, project, &from, question)? {
+        None
+    } else {
+        Some(store.send_request(project, from, question, now)?)
+    };
+    // A request waits for the Project's Coordinator, which has a Worker from then on.
+    coordinator::ensure(store, project, now)?;
+    if asked.is_some() {
+        coordinator::wake(store, project, now)?;
     }
-    store
-        .send_request(project, from, question, clock::now_ms())
-        .map(Some)
+    Ok(asked)
 }

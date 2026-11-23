@@ -238,7 +238,8 @@ impl<S: Store + Failures> Poller<S> {
             // What the layers say of the Triage Role is the Project's, so it is asked once, for the first issue the Factory has no record of.
             let mut runs: Option<Result<(), String>> = None;
             let mut waiting: BTreeMap<String, Vec<u64>> = BTreeMap::new();
-            for issue in issues {
+            // Number 0 is the Project's own, where its Coordinator works: no issue of a Forge has it.
+            for issue in issues.into_iter().filter(|issue| issue.number != 0) {
                 let id = format!("{}#{}", project.id, issue.number);
                 match self.to_register(&id, &mut runs) {
                     Ok(true) => {}

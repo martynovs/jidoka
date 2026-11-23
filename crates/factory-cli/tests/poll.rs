@@ -1142,3 +1142,30 @@ fn a_project_the_forge_refuses_does_not_make_the_failure_flap_for_the_others_on_
         "it concerns the Project that was refused"
     );
 }
+
+#[test]
+fn an_issue_numbered_zero_is_no_issue_of_the_project_whose_own_number_it_is() {
+    let dir = Dir::new("zero");
+    let stub = Stub::start(forgejo);
+    {
+        let mut model = stub.model();
+        model.issues.insert(0, issue("zero", true));
+        model.add(issue("one", true));
+    }
+    let store = Arc::new(Sqlite::memory().unwrap());
+    let list = json!([config(
+        &dir,
+        "forgejo",
+        stub.url(),
+        "acme/widgets",
+        "widgets"
+    )])
+    .to_string();
+    let poller = Poller::new(Arc::clone(&store), projects(&list).unwrap());
+    let (registered, _) = poller.poll();
+    assert_eq!(
+        registered.iter().map(|r| r.number).collect::<Vec<_>>(),
+        [1],
+        "number 0 is the Coordinator's"
+    );
+}

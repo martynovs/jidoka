@@ -1,0 +1,180 @@
+//! A Project's Coordinator ([events](../../../docs/events.md#who-handles)): an Agent like any other, one for each Project, that answers the
+//! Decision requests of its Agents or passes them to the people. Its Worker is current for the Role `coordinator` on the Project's reserved
+//! issue `<project>#0`, is placed when a Decision request is sent and none is current, and has the tools to read the requests, answer them,
+//! escalate them and send a notice, which every other Role has not.
+
+use jidoka_domain::message::{Inbox, Kind, State};
+use jidoka_factory_store::{Error, Key, MessageId, Messages, Replied, Replier, Store, WorkerId};
+
+pub use jidoka_domain::agent::COORDINATOR as ROLE;
+
+/// The MCP tools the Agent of a Worker is granted: the Coordinator's are its own, and every other Worker's are the common ones. A Step of
+/// a Pipeline whose Role is named `coordinator` is no Coordinator: only the one on the Project's reserved issue is.
+#[must_use]
+pub fn tools_of(key: &Key) -> Vec<String> {
+    jidoka_domain::agent::tools_of(project_of_key(key).is_some())
+        .iter()
+        .map(|tool| (*tool).to_owned())
+        .collect()
+}
+
+/// The issue and Role of a Project's Coordinator.
+#[must_use]
+pub fn key_of(project: &str) -> Key {
+    Key {
+        issue: format!("{project}#0"),
+        role: ROLE.to_owned(),
+    }
+}
+
+/// A Decision request is waiting for the Project's Coordinator: it has a Worker, placed now if none is current. Whether one was placed.
+///
+/// # Errors
+/// [`Error`] when the store fails.
+pub fn ensure<S: Store>(store: &S, project: &str, at: i64) -> Result<bool, Error> {
+    let key = key_of(project);
+    let worker = WorkerId(format!("{ROLE}-{project}-{at}"));
+    match store.place(&key, worker, at) {
+        Ok(_) => Ok(true),
+        // One is current already: the Coordinator is there.
+        Err(Error::Refused(jidoka_factory_store::Refusal::HasCurrent)) => Ok(false),
+        Err(other) => Err(other),
+    }
+}
+
+/// A request arrives for a Coordinator that has been idle: it is heard now, so that it is silent only when it has not answered for a limit
+/// from the request, and not for the limit since it last had something to do.
+///
+/// # Errors
+/// [`Error`] when the store fails.
+pub fn wake<S: Store>(store: &S, project: &str, at: i64) -> Result<(), Error> {
+    let key = key_of(project);
+    for one in store.current_workers()? {
+        if one.key == key {
+            store.hear(&one.worker, at, None)?;
+        }
+    }
+    Ok(())
+}
+
+/// The Project of the Coordinator that `worker` is: it is the Worker now current for the Role on its Project's reserved issue.
+///
+/// # Errors
+/// [`Error`] when the store fails.
+pub fn project_of_coordinator<S: Store>(
+    store: &S,
+    worker: &WorkerId,
+) -> Result<Option<String>, Error> {
+    let Some((key, true)) = store.worker_standing(worker)? else {
+        return Ok(None);
+    };
+    Ok(project_of_key(&key).map(str::to_owned))
+}
+
+/// The Project whose Coordinator a Role on an issue is, when it is the Coordinator's.
+#[must_use]
+pub fn project_of_key(key: &Key) -> Option<&str> {
+    key.issue.strip_suffix("#0").filter(|_| key.role == ROLE)
+}
+
+/// The Decision requests that the Coordinator of `project` may answer after `after`: open, and not passed to the people.
+///
+/// # Errors
+/// [`Error`] when the store fails.
+pub fn requests<S: Messages>(
+    store: &S,
+    project: &str,
+    after: MessageId,
+    limit: u32,
+) -> Result<Vec<(MessageId, jidoka_factory_store::Message)>, Error> {
+    let mut escalated: Option<std::collections::BTreeSet<MessageId>> = None;
+    let mut found = Vec::new();
+    let mut cursor = after;
+    while found.len() < limit as usize {
+        let page = store.inbox(Some(project), &Inbox::Coordinator, true, cursor, 100)?;
+        let Some((last, _)) = page.last() else {
+            break;
+        };
+        cursor = *last;
+        for (id, message) in page {
+            if message.kind != Kind::DecisionRequest || message.state != State::Open {
+                continue;
+            }
+            // The people are asked about what was passed to them only when there is something that may have been.
+            if escalated.is_none() {
+                escalated = Some(escalations(store, project)?);
+            }
+            if !escalated.as_ref().is_some_and(|set| set.contains(&id)) {
+                found.push((id, message));
+            }
+        }
+    }
+    found.truncate(limit as usize);
+    Ok(found)
+}
+
+/// The requests that were passed to the people and have not been answered.
+fn escalations<S: Messages>(
+    store: &S,
+    project: &str,
+) -> Result<std::collections::BTreeSet<MessageId>, Error> {
+    let mut escalated = std::collections::BTreeSet::new();
+    let mut cursor = MessageId(0);
+    loop {
+        let page = store.inbox(Some(project), &Inbox::Human, true, cursor, 100)?;
+        let Some((last, _)) = page.last() else {
+            return Ok(escalated);
+        };
+        cursor = *last;
+        escalated.extend(
+            page.iter()
+                .filter(|(_, message)| message.kind == Kind::Escalation)
+                .filter_map(|(_, message)| message.refers),
+        );
+    }
+}
+
+/// The Coordinator answers a request of its own Project's Inbox.
+///
+/// # Errors
+/// [`Error::Message`] when the rules refuse, [`Error::Storage`] when the database fails.
+pub fn answer<S: Messages>(
+    store: &S,
+    project: &str,
+    id: MessageId,
+    body: &str,
+    at: i64,
+) -> Result<Replied, Error> {
+    own(store, project, id)?;
+    store.reply(id, Replier::Coordinator, None, body, at)
+}
+
+/// The Coordinator passes a request of its own Project's Inbox to the people.
+///
+/// # Errors
+/// [`Error::Message`] when the rules refuse, [`Error::Storage`] when the database fails.
+pub fn escalate<S: Messages>(
+    store: &S,
+    project: &str,
+    id: MessageId,
+    body: &str,
+    at: i64,
+) -> Result<MessageId, Error> {
+    own(store, project, id)?;
+    store.escalate(id, body, at)
+}
+
+/// The request is in the Coordinator's Inbox of this Project: the Coordinator of one Project does not answer another's.
+fn own<S: Messages>(store: &S, project: &str, id: MessageId) -> Result<(), Error> {
+    match store.message(id)? {
+        Some(message)
+            if message.project.as_deref() == Some(project)
+                && message.inbox == Inbox::Coordinator =>
+        {
+            Ok(())
+        }
+        _ => Err(Error::Message(
+            jidoka_domain::message::Refusal::NoSuchMessage,
+        )),
+    }
+}

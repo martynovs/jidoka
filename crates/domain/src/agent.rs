@@ -38,3 +38,16 @@ impl AgentKind {
 pub fn default_kind(_role: &str) -> AgentKind {
     AgentKind::ClaudeCode
 }
+
+/// The Role of a Project's Coordinator.
+pub const COORDINATOR: &str = "coordinator";
+
+/// The MCP tools the Agent of a Role is granted: the Coordinator's are its own, and every other Role's are the common ones.
+#[must_use]
+pub fn tools_of(coordinator: bool) -> &'static [&'static str] {
+    if coordinator {
+        &["requests", "answer", "escalate", "notice"]
+    } else {
+        &["done", "ask", "inbox"]
+    }
+}

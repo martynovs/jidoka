@@ -227,7 +227,11 @@ async fn serve_mcp(
         Mcp {
             tokens,
             url,
-            tools: vec!["done".to_owned(), "ask".to_owned(), "inbox".to_owned()],
+            tools: [
+                "done", "ask", "inbox", "requests", "answer", "escalate", "notice",
+            ]
+            .map(str::to_owned)
+            .to_vec(),
         },
         task,
     ))

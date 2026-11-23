@@ -20,9 +20,6 @@ pub const UNREACHABLE: &str = "unreachable";
 /// The kind of a Failure of a Forge that answered, and refused or said what the Factory cannot read.
 pub const REFUSED: &str = "refused";
 
-/// The Role of the Coordinator, whose Worker's Failure only the people are told of.
-const COORDINATOR: &str = "coordinator";
-
 /// The open Failures of a kind, with their numbers.
 pub(crate) fn open_of<S: Failures>(
     store: &S,
@@ -58,7 +55,7 @@ pub fn start_failed<S: Store + Failures>(store: &S, body: &str) -> Result<(), Er
     let Some((key, _)) = store.worker_standing(&WorkerId(worker.to_owned()))? else {
         return Ok(());
     };
-    let thing = if key.role == COORDINATOR {
+    let thing = if crate::coordinator::project_of_key(&key).is_some() {
         Thing::Coordinator
     } else {
         Thing::Worker

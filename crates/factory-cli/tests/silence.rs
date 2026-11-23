@@ -22,18 +22,27 @@ use jidoka_protocol::types as wire;
 
 fn store() -> Arc<Sqlite> {
     let store = Arc::new(Sqlite::memory().unwrap());
-    for (role, worker) in [("developer", "w1"), ("coordinator", "c1")] {
-        store
-            .place(
-                &Key {
-                    issue: "p#1".to_owned(),
-                    role: role.to_owned(),
-                },
-                WorkerId(worker.to_owned()),
-                1,
-            )
-            .unwrap();
-    }
+    store
+        .place(
+            &Key {
+                issue: "p#1".to_owned(),
+                role: "developer".to_owned(),
+            },
+            WorkerId("w1".to_owned()),
+            1,
+        )
+        .unwrap();
+    // The Project's Coordinator, with a request waiting for it: an idle one is not silent.
+    store
+        .place(
+            &jidoka_factory_cli::coordinator::key_of("p"),
+            WorkerId("c1".to_owned()),
+            1,
+        )
+        .unwrap();
+    store
+        .send_request("p", jidoka_factory_store::Sender::Machine, "A question", 1)
+        .unwrap();
     store
 }
 
@@ -456,7 +465,9 @@ fn an_outpost_that_has_not_called_is_a_failure_of_its_own_until_it_calls_again()
         store
             .inbox(project, inbox, false, MessageId(0), 100)
             .unwrap()
-            .len()
+            .iter()
+            .filter(|(_, message)| message.kind == jidoka_factory_store::Kind::Alert)
+            .count()
     };
     assert_eq!(told(&Inbox::Outpost("o1".to_owned()), None), 1);
     assert_eq!(told(&Inbox::Coordinator, Some("p")), 1);

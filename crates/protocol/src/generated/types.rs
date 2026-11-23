@@ -569,18 +569,22 @@ impl AgentKind {
         r#"The name of a kind of Agent: `claude-code`, `codex` or `pi`."#;
 }
 
-/// What an Outpost needs to start the Agent of a Worker whose start it was granted: the kind of Agent and its Brief.
+/// What an Outpost needs to start the Agent of a Worker whose start it was granted: the kind of Agent, its Brief and the tools of its Role.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Brief {
     #[serde(rename = "kind")]
     pub kind: AgentKind,
+    /// The MCP tools the Agent is granted: the Factory decides them per Role, and the Outpost grants those it serves.
+    #[serde(rename = "tools")]
+    pub tools: Vec<String>,
     /// The Brief as text: the fixed sections the Factory supplies and the configured ones.
     #[serde(rename = "text")]
     pub text: String,
 }
 
 impl Brief {
-    pub const DESCRIPTION: &'static str = r#"What an Outpost needs to start the Agent of a Worker whose start it was granted: the kind of Agent and its Brief."#;
+    pub const DESCRIPTION: &'static str = r#"What an Outpost needs to start the Agent of a Worker whose start it was granted: the kind of Agent, its Brief and the tools of its Role."#;
+    pub const TOOLS_DESCRIPTION: &'static str = r#"The MCP tools the Agent is granted: the Factory decides them per Role, and the Outpost grants those it serves."#;
     pub const TEXT_DESCRIPTION: &'static str =
         r#"The Brief as text: the fixed sections the Factory supplies and the configured ones."#;
 }
@@ -616,4 +620,89 @@ impl ReplyView {
         r#"A Reply delivered to the Inbox of an Agent: the answer to a Decision request it sent."#;
     pub const ID_DESCRIPTION: &'static str = r#"Its number, which is what a cursor counts."#;
     pub const BODY_DESCRIPTION: &'static str = r#"What the answer says."#;
+}
+
+/// A stretch of the Decision requests that the Coordinator may answer: those no one has answered or passed to a person.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RequestPage {
+    #[serde(rename = "requests")]
+    pub requests: Vec<RequestView>,
+    /// Where to read on: the `id` of the last request in `requests`, or the `after` asked for when there is none.
+    #[serde(rename = "next")]
+    pub next: Cursor,
+}
+
+impl RequestPage {
+    pub const DESCRIPTION: &'static str = r#"A stretch of the Decision requests that the Coordinator may answer: those no one has answered or passed to a person."#;
+    pub const NEXT_DESCRIPTION: &'static str = r#"Where to read on: the `id` of the last request in `requests`, or the `after` asked for when there is none."#;
+}
+
+/// A Decision request waiting in the Inbox of the Project's Coordinator.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RequestView {
+    /// Its number, which is what a cursor counts.
+    #[serde(rename = "id")]
+    pub id: Cursor,
+    /// Who asked: the issue and Role of an Agent, or `factory` for the Factory or an Outpost.
+    #[serde(rename = "from")]
+    pub from: String,
+    /// What is asked.
+    #[serde(rename = "body")]
+    pub body: String,
+}
+
+impl RequestView {
+    pub const DESCRIPTION: &'static str =
+        r#"A Decision request waiting in the Inbox of the Project's Coordinator."#;
+    pub const ID_DESCRIPTION: &'static str = r#"Its number, which is what a cursor counts."#;
+    pub const FROM_DESCRIPTION: &'static str =
+        r#"Who asked: the issue and Role of an Agent, or `factory` for the Factory or an Outpost."#;
+    pub const BODY_DESCRIPTION: &'static str = r#"What is asked."#;
+}
+
+/// The Messages a reply closed, and the Reply delivered to the Agent that asked, if one did.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RequestAnswered {
+    #[serde(rename = "closed")]
+    pub closed: Vec<Cursor>,
+    #[serde(rename = "delivered", default, skip_serializing_if = "Option::is_none")]
+    pub delivered: Option<Cursor>,
+}
+
+impl RequestAnswered {
+    pub const DESCRIPTION: &'static str = r#"The Messages a reply closed, and the Reply delivered to the Agent that asked, if one did."#;
+}
+
+/// What the Coordinator says in a reply, an escalation or a notice.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CoordinatorSays {
+    #[serde(rename = "body")]
+    pub body: String,
+}
+
+impl CoordinatorSays {
+    pub const DESCRIPTION: &'static str =
+        r#"What the Coordinator says in a reply, an escalation or a notice."#;
+}
+
+/// The Escalation that passes a request to the people.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RequestEscalated {
+    #[serde(rename = "id")]
+    pub id: Cursor,
+}
+
+impl RequestEscalated {
+    pub const DESCRIPTION: &'static str = r#"The Escalation that passes a request to the people."#;
+}
+
+/// The Notice sent to the people.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NoticeSent {
+    #[serde(rename = "id")]
+    pub id: Cursor,
+}
+
+impl NoticeSent {
+    pub const DESCRIPTION: &'static str = r#"The Notice sent to the people."#;
 }

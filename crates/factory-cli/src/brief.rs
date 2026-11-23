@@ -6,6 +6,7 @@ use jidoka_domain::agent::AgentKind;
 use jidoka_domain::pipeline::State;
 use jidoka_factory_store::{Error, Store, WorkerId};
 
+use crate::coordinator;
 use crate::drive::{from_json, pipeline_of};
 use crate::layers::{Files, resolve};
 use crate::pipelines;
@@ -18,6 +19,8 @@ pub struct Brief {
     pub kind: AgentKind,
     /// The Brief as text.
     pub text: String,
+    /// The MCP tools the Agent is granted.
+    pub tools: Vec<String>,
 }
 
 /// A name between backticks; one that holds a backtick or a control character, which could end the quotation or the line, as a JSON string.
@@ -54,15 +57,25 @@ pub fn build<S: Store>(
         return Ok(None);
     };
     let resolved = resolve(store, files, &key.issue, &key.role)?;
-    let issue = store.issue(&key.issue)?.map_or_else(
-        || key.issue.clone(),
-        |issue| format!("{} (#{} of {})", issue.title, issue.number, issue.project),
-    );
-    let mut sections = vec![format!(
-        "# Your Role: {role}\n\nYou are the {role} Worker on the issue {issue}.\n\n## What to do\n\n{what}\n",
-        role = key.role,
-        what = resolved.section,
-    )];
+    let tools = coordinator::tools_of(&key);
+    let mut sections = vec![if let Some(project) = coordinator::project_of_key(&key) {
+        let project = quoted(project);
+        format!(
+            "# Your Role: {role}\n\nYou are the Coordinator of the Project {project}.\n\n## What to do\n\n{what}\n\n## Your tools\n\nThe `jidoka` MCP server gives you `requests` (the Decision requests waiting for you, after the number of the last you read), `answer` (a request's number and your answer), `escalate` (a request's number and what you could not decide) and `notice` (what the people should know). Read the requests, answer or escalate each, and read again.\n",
+            role = key.role,
+            what = resolved.section,
+        )
+    } else {
+        let issue = store.issue(&key.issue)?.map_or_else(
+            || key.issue.clone(),
+            |issue| format!("{} (#{} of {})", issue.title, issue.number, issue.project),
+        );
+        format!(
+            "# Your Role: {role}\n\nYou are the {role} Worker on the issue {issue}.\n\n## What to do\n\n{what}\n",
+            role = key.role,
+            what = resolved.section,
+        )
+    }];
     // Triage's done begins the Course, by naming a Pipeline; a Step of this Role in a Course is done by its outcomes like any other.
     let outcomes = if key.role == TRIAGE && store.course(&key.issue)?.is_none() {
         pipelines::names(store, files, &key.issue)?
@@ -75,6 +88,7 @@ pub fn build<S: Store>(
     Ok(Some(Brief {
         kind: resolved.kind,
         text: sections.join("\n"),
+        tools,
     }))
 }
 

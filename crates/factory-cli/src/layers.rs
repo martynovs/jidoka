@@ -115,6 +115,9 @@ fn built_in(role: &str) -> &'static str {
         "merger" => {
             "Merge the approved change into the Project's main branch, and say when it is merged."
         }
+        crate::coordinator::ROLE => {
+            "Answer the Decision requests that Agents and the Factory send your Project: read them, decide what you can from the Project's plans, code and earlier decisions, and answer with what the asker needs. A request that needs a person, or a decision that is not yours, you pass on with an escalation that says what you could not decide and why; a decision that really matters, you also tell the people in a notice."
+        }
         _ => "Do the work of your Role on this issue.",
     }
 }

@@ -250,9 +250,15 @@ pub mod jidoka_link {
         #[rpc(tx = oneshot::Sender<Reply<api::advertise::Answer, api::advertise::Refusal>>)]
         #[wrap(Advertise)]
         Advertise(Wire<api::advertise::Request>, String),
+        #[rpc(tx = oneshot::Sender<Reply<api::answer_request::Answer, api::answer_request::Refusal>>)]
+        #[wrap(AnswerRequest)]
+        AnswerRequest(Wire<api::answer_request::Request>, String),
         #[rpc(tx = oneshot::Sender<Reply<api::claim::Answer, api::claim::Refusal>>)]
         #[wrap(Claim)]
         Claim(Wire<api::claim::Request>, String),
+        #[rpc(tx = oneshot::Sender<Reply<api::escalate_request::Answer, api::escalate_request::Refusal>>)]
+        #[wrap(EscalateRequest)]
+        EscalateRequest(Wire<api::escalate_request::Request>, String),
         #[rpc(tx = oneshot::Sender<Reply<api::read_brief::Answer, api::read_brief::Refusal>>)]
         #[wrap(ReadBrief)]
         ReadBrief(Wire<api::read_brief::Request>, String),
@@ -265,12 +271,18 @@ pub mod jidoka_link {
         #[rpc(tx = oneshot::Sender<Reply<api::read_replies::Answer, api::read_replies::Refusal>>)]
         #[wrap(ReadReplies)]
         ReadReplies(Wire<api::read_replies::Request>, String),
+        #[rpc(tx = oneshot::Sender<Reply<api::read_requests::Answer, api::read_requests::Refusal>>)]
+        #[wrap(ReadRequests)]
+        ReadRequests(Wire<api::read_requests::Request>, String),
         #[rpc(tx = oneshot::Sender<Reply<api::read_superseded::Answer, api::read_superseded::Refusal>>)]
         #[wrap(ReadSuperseded)]
         ReadSuperseded(Wire<api::read_superseded::Request>, String),
         #[rpc(tx = oneshot::Sender<Reply<api::report_events::Answer, api::report_events::Refusal>>)]
         #[wrap(ReportEvents)]
         ReportEvents(Wire<api::report_events::Request>, String),
+        #[rpc(tx = oneshot::Sender<Reply<api::send_notice::Answer, api::send_notice::Refusal>>)]
+        #[wrap(SendNotice)]
+        SendNotice(Wire<api::send_notice::Request>, String),
     }
 
     /// A service of this contract on the other side of an irpc client (in process or remote), called as any `Api`.
@@ -293,6 +305,21 @@ pub mod jidoka_link {
             }
         }
 
+        fn answer_request(
+            &self,
+            request: api::answer_request::Request,
+        ) -> impl Future<Output = Result<api::answer_request::Answer, api::answer_request::Error>> + Send
+        {
+            let client = self.0.clone();
+            async move {
+                let reply: Reply<_, _> = client
+                    .rpc(AnswerRequest(Wire(request), "answer_request".to_owned()))
+                    .await
+                    .map_err(|error| Error::Transport(TransportError::new(error)))?;
+                reply.into()
+            }
+        }
+
         fn claim(
             &self,
             request: api::claim::Request,
@@ -301,6 +328,25 @@ pub mod jidoka_link {
             async move {
                 let reply: Reply<_, _> = client
                     .rpc(Claim(Wire(request), "claim".to_owned()))
+                    .await
+                    .map_err(|error| Error::Transport(TransportError::new(error)))?;
+                reply.into()
+            }
+        }
+
+        fn escalate_request(
+            &self,
+            request: api::escalate_request::Request,
+        ) -> impl Future<
+            Output = Result<api::escalate_request::Answer, api::escalate_request::Error>,
+        > + Send {
+            let client = self.0.clone();
+            async move {
+                let reply: Reply<_, _> = client
+                    .rpc(EscalateRequest(
+                        Wire(request),
+                        "escalate_request".to_owned(),
+                    ))
                     .await
                     .map_err(|error| Error::Transport(TransportError::new(error)))?;
                 reply.into()
@@ -367,6 +413,21 @@ pub mod jidoka_link {
             }
         }
 
+        fn read_requests(
+            &self,
+            request: api::read_requests::Request,
+        ) -> impl Future<Output = Result<api::read_requests::Answer, api::read_requests::Error>> + Send
+        {
+            let client = self.0.clone();
+            async move {
+                let reply: Reply<_, _> = client
+                    .rpc(ReadRequests(Wire(request), "read_requests".to_owned()))
+                    .await
+                    .map_err(|error| Error::Transport(TransportError::new(error)))?;
+                reply.into()
+            }
+        }
+
         fn read_superseded(
             &self,
             request: api::read_superseded::Request,
@@ -391,6 +452,21 @@ pub mod jidoka_link {
             async move {
                 let reply: Reply<_, _> = client
                     .rpc(ReportEvents(Wire(request), "report_events".to_owned()))
+                    .await
+                    .map_err(|error| Error::Transport(TransportError::new(error)))?;
+                reply.into()
+            }
+        }
+
+        fn send_notice(
+            &self,
+            request: api::send_notice::Request,
+        ) -> impl Future<Output = Result<api::send_notice::Answer, api::send_notice::Error>> + Send
+        {
+            let client = self.0.clone();
+            async move {
+                let reply: Reply<_, _> = client
+                    .rpc(SendNotice(Wire(request), "send_notice".to_owned()))
                     .await
                     .map_err(|error| Error::Transport(TransportError::new(error)))?;
                 reply.into()
@@ -424,6 +500,23 @@ pub mod jidoka_link {
                             .ok();
                     });
                 }
+                Message::AnswerRequest(WithChannels { inner, tx, .. }) => {
+                    let AnswerRequest(Wire(request), operation) = inner;
+                    tokio::spawn(async move {
+                        if operation != "answer_request" {
+                            tx.send(Reply::Failed(Failure::Request(wrong_contract(
+                                &operation,
+                                "answer_request",
+                            ))))
+                            .await
+                            .ok();
+                            return;
+                        }
+                        tx.send(Reply::from(api.answer_request(request).await))
+                            .await
+                            .ok();
+                    });
+                }
                 Message::Claim(WithChannels { inner, tx, .. }) => {
                     let Claim(Wire(request), operation) = inner;
                     tokio::spawn(async move {
@@ -436,6 +529,23 @@ pub mod jidoka_link {
                             return;
                         }
                         tx.send(Reply::from(api.claim(request).await)).await.ok();
+                    });
+                }
+                Message::EscalateRequest(WithChannels { inner, tx, .. }) => {
+                    let EscalateRequest(Wire(request), operation) = inner;
+                    tokio::spawn(async move {
+                        if operation != "escalate_request" {
+                            tx.send(Reply::Failed(Failure::Request(wrong_contract(
+                                &operation,
+                                "escalate_request",
+                            ))))
+                            .await
+                            .ok();
+                            return;
+                        }
+                        tx.send(Reply::from(api.escalate_request(request).await))
+                            .await
+                            .ok();
                     });
                 }
                 Message::ReadBrief(WithChannels { inner, tx, .. }) => {
@@ -506,6 +616,23 @@ pub mod jidoka_link {
                             .ok();
                     });
                 }
+                Message::ReadRequests(WithChannels { inner, tx, .. }) => {
+                    let ReadRequests(Wire(request), operation) = inner;
+                    tokio::spawn(async move {
+                        if operation != "read_requests" {
+                            tx.send(Reply::Failed(Failure::Request(wrong_contract(
+                                &operation,
+                                "read_requests",
+                            ))))
+                            .await
+                            .ok();
+                            return;
+                        }
+                        tx.send(Reply::from(api.read_requests(request).await))
+                            .await
+                            .ok();
+                    });
+                }
                 Message::ReadSuperseded(WithChannels { inner, tx, .. }) => {
                     let ReadSuperseded(Wire(request), operation) = inner;
                     tokio::spawn(async move {
@@ -536,6 +663,23 @@ pub mod jidoka_link {
                             return;
                         }
                         tx.send(Reply::from(api.report_events(request).await))
+                            .await
+                            .ok();
+                    });
+                }
+                Message::SendNotice(WithChannels { inner, tx, .. }) => {
+                    let SendNotice(Wire(request), operation) = inner;
+                    tokio::spawn(async move {
+                        if operation != "send_notice" {
+                            tx.send(Reply::Failed(Failure::Request(wrong_contract(
+                                &operation,
+                                "send_notice",
+                            ))))
+                            .await
+                            .ok();
+                            return;
+                        }
+                        tx.send(Reply::from(api.send_notice(request).await))
                             .await
                             .ok();
                     });

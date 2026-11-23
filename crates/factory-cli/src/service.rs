@@ -7,18 +7,18 @@ use std::sync::Arc;
 use jidoka_domain::agent::AgentKind;
 use jidoka_domain::command::{CommandId, WorkerId};
 use jidoka_domain::message::Inbox;
-use jidoka_factory_store::{Answer, Event, MessageId, Messages, Status, Store, Stored};
+use jidoka_factory_store::{Answer, Event, MessageId, Messages, Sender, Status, Store, Stored};
 use jidoka_protocol::client::Error;
 use jidoka_protocol::client::jidoka_link::{
-    Api, advertise, claim, read_brief, read_commands, read_held, read_replies, read_superseded,
-    report_events,
+    Api, advertise, answer_request, claim, escalate_request, read_brief, read_commands, read_held,
+    read_replies, read_requests, read_superseded, report_events, send_notice,
 };
 use jidoka_protocol::irpc::jidoka_link::{Protocol, handler};
 use jidoka_protocol::types as wire;
 use jidoka_transport::{Endpoint, EndpointId};
 
 use crate::layers::{Files, NoFiles};
-use crate::{brief, clock};
+use crate::{brief, clock, coordinator};
 
 const DEFAULT_PAGE: u32 = 100;
 const MAX_PAGE: u32 = 1000;
@@ -227,6 +227,7 @@ impl<S: Store + Messages + 'static> Api for Service<S> {
         built
             .map(|built| wire::Brief {
                 kind: wire::AgentKind(built.kind.name().to_owned()),
+                tools: built.tools,
                 text: built.text,
             })
             .ok_or(Error::Refused(read_brief::Refusal::Status404))
@@ -269,6 +270,122 @@ impl<S: Store + Messages + 'static> Api for Service<S> {
                 })
                 .collect::<Result<_, Error<_>>>()?,
             next: number(next)?,
+        })
+    }
+
+    async fn read_requests(
+        &self,
+        request: read_requests::Request,
+    ) -> Result<read_requests::Answer, read_requests::Error> {
+        let worker = WorkerId(request.id);
+        let after = cursor(request.after.as_ref(), "after")?;
+        let limit = page(request.limit.as_ref())?;
+        let found = self
+            .call(move |store| {
+                let Some(project) = coordinator::project_of_coordinator(store, &worker)? else {
+                    return Ok(None);
+                };
+                coordinator::requests(store, &project, MessageId(after), limit).map(Some)
+            })
+            .await
+            .map_err(|message| internal(&message))?
+            .ok_or(Error::Refused(read_requests::Refusal::Status404))?;
+        let next = found.last().map_or(after, |(id, _)| id.0);
+        Ok(wire::RequestPage {
+            requests: found
+                .into_iter()
+                .map(|(id, message)| {
+                    Ok(wire::RequestView {
+                        id: number(id.0)?,
+                        from: match message.from {
+                            Some(Sender::Agent { issue, role }) => format!("{issue} {role}"),
+                            _ => "factory".to_owned(),
+                        },
+                        body: message.body,
+                    })
+                })
+                .collect::<Result<_, Error<_>>>()?,
+            next: number(next)?,
+        })
+    }
+
+    async fn answer_request(
+        &self,
+        request: answer_request::Request,
+    ) -> Result<answer_request::Answer, answer_request::Error> {
+        let worker = WorkerId(request.id);
+        let id = MessageId(cursor(Some(&request.message), "message")?);
+        let body = request.body.body;
+        let said = self
+            .call(move |store| {
+                let Some(project) = coordinator::project_of_coordinator(store, &worker)? else {
+                    return Ok(None);
+                };
+                match coordinator::answer(store, &project, id, &body, clock::now_ms()) {
+                    Err(jidoka_factory_store::Error::Message(_)) => Ok(Some(None)),
+                    other => other.map(|replied| Some(Some(replied))),
+                }
+            })
+            .await
+            .map_err(|message| internal(&message))?
+            .ok_or(Error::Refused(answer_request::Refusal::Status404))?
+            .ok_or(Error::Refused(answer_request::Refusal::Status409))?;
+        Ok(wire::RequestAnswered {
+            closed: said
+                .closed
+                .iter()
+                .map(|id| number(id.0))
+                .collect::<Result<_, _>>()?,
+            delivered: said.delivered.map(|id| number(id.0)).transpose()?,
+        })
+    }
+
+    async fn escalate_request(
+        &self,
+        request: escalate_request::Request,
+    ) -> Result<escalate_request::Answer, escalate_request::Error> {
+        let worker = WorkerId(request.id);
+        let id = MessageId(cursor(Some(&request.message), "message")?);
+        let body = request.body.body;
+        let made = self
+            .call(move |store| {
+                let Some(project) = coordinator::project_of_coordinator(store, &worker)? else {
+                    return Ok(None);
+                };
+                match coordinator::escalate(store, &project, id, &body, clock::now_ms()) {
+                    Err(jidoka_factory_store::Error::Message(_)) => Ok(Some(None)),
+                    other => other.map(|made| Some(Some(made))),
+                }
+            })
+            .await
+            .map_err(|message| internal(&message))?
+            .ok_or(Error::Refused(escalate_request::Refusal::Status404))?
+            .ok_or(Error::Refused(escalate_request::Refusal::Status409))?;
+        Ok(wire::RequestEscalated {
+            id: number(made.0)?,
+        })
+    }
+
+    async fn send_notice(
+        &self,
+        request: send_notice::Request,
+    ) -> Result<send_notice::Answer, send_notice::Error> {
+        let worker = WorkerId(request.id);
+        let body = request.body.body;
+        let made = self
+            .call(move |store| {
+                let Some(project) = coordinator::project_of_coordinator(store, &worker)? else {
+                    return Ok(None);
+                };
+                store
+                    .send_notice(&project, &body, clock::now_ms())
+                    .map(Some)
+            })
+            .await
+            .map_err(|message| internal(&message))?
+            .ok_or(Error::Refused(send_notice::Refusal::Status404))?;
+        Ok(wire::NoticeSent {
+            id: number(made.0)?,
         })
     }
 

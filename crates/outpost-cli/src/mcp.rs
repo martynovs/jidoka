@@ -102,6 +102,46 @@ pub type ReadFuture<'a> = Pin<Box<dyn Future<Output = Result<Read, String>> + Se
 pub trait Replies: Send + Sync {
     /// The Replies in the Inbox of the Agent of `worker` after `after`, each with its number, in order, and the number to read on from.
     fn read<'a>(&'a self, worker: &'a WorkerId, after: u64) -> ReadFuture<'a>;
+
+    /// The Decision requests that the Coordinator `worker` may answer, after `after`, as JSON for the Agent.
+    fn requests<'a>(&'a self, _worker: &'a WorkerId, _after: u64) -> Told<'a> {
+        no_coordination()
+    }
+
+    /// The Coordinator `worker` answers a request.
+    fn answer<'a>(&'a self, _worker: &'a WorkerId, _request: u64, _body: &'a str) -> Told<'a> {
+        no_coordination()
+    }
+
+    /// The Coordinator `worker` passes a request to the people.
+    fn escalate<'a>(&'a self, _worker: &'a WorkerId, _request: u64, _body: &'a str) -> Told<'a> {
+        no_coordination()
+    }
+
+    /// The Coordinator `worker` tells the people.
+    fn notice<'a>(&'a self, _worker: &'a WorkerId, _body: &'a str) -> Told<'a> {
+        no_coordination()
+    }
+}
+
+/// Why the Factory did not do what a Coordinator asked.
+#[derive(Debug)]
+pub enum Trouble {
+    /// It refused: the request is not the Coordinator's, or was answered already.
+    Refused,
+    /// It could not be done now: the link or the Factory failed.
+    Down(String),
+}
+
+/// What a Coordinator's call answers: what the Agent is told, as JSON.
+pub type Told<'a> = Pin<Box<dyn Future<Output = Result<Value, Trouble>> + Send + 'a>>;
+
+fn no_coordination<'a>() -> Told<'a> {
+    Box::pin(async {
+        Err(Trouble::Down(
+            "this link has no Coordinator calls".to_owned(),
+        ))
+    })
 }
 
 struct Shared<S> {
@@ -170,6 +210,55 @@ fn tool_list(granted: &BTreeSet<String>) -> Vec<Value> {
                 "type": "object",
                 "properties": {"question": {"type": "string", "description": "What is needed, and what it is needed for."}},
                 "required": ["question"],
+            },
+        }));
+    }
+    if granted.contains("requests") {
+        tools.push(json!({
+            "name": "requests",
+            "description": "Read the Decision requests waiting for you, after the number of the last you read; pass the `next` of the last result as `after`. Each has a number, who asked and what is asked.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"after": {"type": "integer", "minimum": 0, "description": "The number of the last request you read; 0 for all."}},
+            },
+        }));
+    }
+    if granted.contains("answer") {
+        tools.push(json!({
+            "name": "answer",
+            "description": "Answer a Decision request: the Agent that asked finds the answer in its inbox. The first answer closes the request.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "request": {"type": "integer", "minimum": 1, "description": "The number of the request."},
+                    "answer": {"type": "string", "description": "What the asker needs to go on."},
+                },
+                "required": ["request", "answer"],
+            },
+        }));
+    }
+    if granted.contains("escalate") {
+        tools.push(json!({
+            "name": "escalate",
+            "description": "Pass a Decision request that you cannot or may not decide to the people, with what you could not decide and why. A person answers it.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "request": {"type": "integer", "minimum": 1, "description": "The number of the request."},
+                    "reason": {"type": "string", "description": "What could not be decided, and why."},
+                },
+                "required": ["request", "reason"],
+            },
+        }));
+    }
+    if granted.contains("notice") {
+        tools.push(json!({
+            "name": "notice",
+            "description": "Tell the people a decision that really matters. Nothing awaits an answer to it.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"text": {"type": "string", "description": "What the people should know."}},
+                "required": ["text"],
             },
         }));
     }
@@ -249,6 +338,9 @@ async fn call<S: OutpostStore + 'static>(
     if name == "inbox" {
         return read_inbox(shared, grant, id, params).await;
     }
+    if matches!(name, "requests" | "answer" | "escalate" | "notice") {
+        return coordinate(shared, grant, id, params, name).await;
+    }
     let (kind, field, longest, said) = match name {
         "done" => ("agent_done", "outcome", MAX_OUTCOME, "outcome"),
         "ask" => ("agent_asked", "question", MAX_QUESTION, "question"),
@@ -318,6 +410,79 @@ async fn read_inbox<S>(shared: &Shared<S>, grant: &Grant, id: &Value, params: &V
     }
 }
 
+/// The tools of the Coordinator: they go to the Factory over the link, which says whether the Worker is the Coordinator and the request is its own.
+async fn coordinate<S>(
+    shared: &Shared<S>,
+    grant: &Grant,
+    id: &Value,
+    params: &Value,
+    name: &str,
+) -> Response {
+    let arguments = params.get("arguments").unwrap_or(&Value::Null);
+    let number = |field: &str| {
+        arguments
+            .get(field)
+            .and_then(Value::as_u64)
+            .filter(|number| i64::try_from(*number).is_ok())
+    };
+    let text = |field: &str| {
+        arguments.get(field).and_then(Value::as_str).filter(|text| {
+            !text.trim().is_empty() && text.len() <= MAX_QUESTION && !text.contains('\0')
+        })
+    };
+    let worker = &grant.worker;
+    let told = match name {
+        "requests" => match arguments.get("after") {
+            None | Some(Value::Null) => shared.replies.requests(worker, 0).await,
+            Some(_) => match number("after") {
+                Some(after) => shared.replies.requests(worker, after).await,
+                None => return failure(id, -32602, "after is a number, 0 or more"),
+            },
+        },
+        "answer" => match (number("request"), text("answer")) {
+            (Some(request), Some(body)) => shared.replies.answer(worker, request, body).await,
+            _ => {
+                return failure(
+                    id,
+                    -32602,
+                    "request is a number, and answer is text with no NUL",
+                );
+            }
+        },
+        "escalate" => match (number("request"), text("reason")) {
+            (Some(request), Some(body)) => shared.replies.escalate(worker, request, body).await,
+            _ => {
+                return failure(
+                    id,
+                    -32602,
+                    "request is a number, and reason is text with no NUL",
+                );
+            }
+        },
+        _ => match text("text") {
+            Some(body) => shared.replies.notice(worker, body).await,
+            None => return failure(id, -32602, "text is required, as text with no NUL"),
+        },
+    };
+    match told {
+        Ok(value) => reply(
+            id,
+            json!({"content": [{"type": "text", "text": value.to_string()}], "isError": false}),
+        ),
+        Err(Trouble::Refused) => reply(
+            id,
+            json!({"content": [{"type": "text", "text": "the Factory refused it: you are not this Project's Coordinator, or the request is not yours to answer, or it was answered or passed on already"}], "isError": true}),
+        ),
+        Err(Trouble::Down(why)) => {
+            tracing::warn!(worker = %worker.0, tool = name, %why, "a Coordinator's call could not be made");
+            reply(
+                id,
+                json!({"content": [{"type": "text", "text": "it could not be done now; try again later"}], "isError": true}),
+            )
+        }
+    }
+}
+
 /// How many Replies one read asks for: an Agent reads on from the last it got.
 const REPLIES_AT_A_TIME: u32 = 20;
 
@@ -349,5 +514,89 @@ impl<A: jidoka_protocol::client::jidoka_link::Api + Send + Sync> Replies for Ove
                 next: number(page.next.0)?,
             })
         })
+    }
+
+    fn requests<'a>(&'a self, worker: &'a WorkerId, after: u64) -> Told<'a> {
+        Box::pin(async move {
+            let page = self
+                .0
+                .read_requests(
+                    jidoka_protocol::client::jidoka_link::read_requests::Request {
+                        id: worker.0.clone(),
+                        after: Some(after.to_string()),
+                        limit: Some(REPLIES_AT_A_TIME.to_string()),
+                    },
+                )
+                .await
+                .map_err(trouble)?;
+            let requests: Vec<Value> = page
+                .requests
+                .into_iter()
+                .map(|request| json!({"id": request.id.0, "from": request.from, "body": request.body}))
+                .collect();
+            Ok(json!({"requests": requests, "next": page.next.0}))
+        })
+    }
+
+    fn answer<'a>(&'a self, worker: &'a WorkerId, request: u64, body: &'a str) -> Told<'a> {
+        Box::pin(async move {
+            let said = self
+                .0
+                .answer_request(
+                    jidoka_protocol::client::jidoka_link::answer_request::Request {
+                        id: worker.0.clone(),
+                        message: request.to_string(),
+                        body: jidoka_protocol::types::CoordinatorSays {
+                            body: body.to_owned(),
+                        },
+                    },
+                )
+                .await
+                .map_err(trouble)?;
+            Ok(json!({"answered": request, "delivered": said.delivered.map(|id| id.0)}))
+        })
+    }
+
+    fn escalate<'a>(&'a self, worker: &'a WorkerId, request: u64, body: &'a str) -> Told<'a> {
+        Box::pin(async move {
+            let made = self
+                .0
+                .escalate_request(
+                    jidoka_protocol::client::jidoka_link::escalate_request::Request {
+                        id: worker.0.clone(),
+                        message: request.to_string(),
+                        body: jidoka_protocol::types::CoordinatorSays {
+                            body: body.to_owned(),
+                        },
+                    },
+                )
+                .await
+                .map_err(trouble)?;
+            Ok(json!({"escalated": request, "escalation": made.id.0}))
+        })
+    }
+
+    fn notice<'a>(&'a self, worker: &'a WorkerId, body: &'a str) -> Told<'a> {
+        Box::pin(async move {
+            let made = self
+                .0
+                .send_notice(jidoka_protocol::client::jidoka_link::send_notice::Request {
+                    id: worker.0.clone(),
+                    body: jidoka_protocol::types::CoordinatorSays {
+                        body: body.to_owned(),
+                    },
+                })
+                .await
+                .map_err(trouble)?;
+            Ok(json!({"notice": made.id.0}))
+        })
+    }
+}
+
+/// What a link failure is to the Coordinator: a refusal that is the Factory's answer, or the link not working.
+fn trouble<R: std::fmt::Debug>(error: jidoka_protocol::client::Error<R>) -> Trouble {
+    match error {
+        jidoka_protocol::client::Error::Refused(_) => Trouble::Refused,
+        other => Trouble::Down(other.to_string()),
     }
 }

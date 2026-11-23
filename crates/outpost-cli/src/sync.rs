@@ -93,6 +93,13 @@ fn cut(text: &str, longest: usize) -> &str {
     text.get(..end).unwrap_or_default()
 }
 
+/// What an Agent is started with: the program and its environment, and the tools the Factory says its Role has, when the Outpost read them.
+struct Launched {
+    argv: Vec<String>,
+    env: BTreeMap<String, String>,
+    tools: Option<Vec<String>>,
+}
+
 /// What lives only as long as the process: claims already refused are not asked for again, and the driver's changes are read once.
 #[derive(Default)]
 struct Local {
@@ -268,8 +275,9 @@ impl<A: Api, S: OutpostStore + 'static, D: Driver + 'static> Outpost<A, S, D> {
             env.insert("JIDOKA_ROLE".to_owned(), known.role.clone());
             labels.insert("command".to_owned(), known.id.0.to_string());
         }
-        let (argv, kind_env) = self.launch(worker).await?;
-        env.extend(kind_env);
+        let launched = self.launch(worker).await?;
+        let argv = launched.argv;
+        env.extend(launched.env);
         let open = Open {
             name: terminal_name(worker),
             argv,
@@ -283,7 +291,11 @@ impl<A: Api, S: OutpostStore + 'static, D: Driver + 'static> Outpost<A, S, D> {
         if let Some(mcp) = &self.settings.mcp {
             // Each run of an Agent has a bearer of its own: those of an earlier run are over with it.
             mcp.tokens.revoke(worker);
-            let file = self.give_bearer(worker, mcp)?;
+            let tools = match launched.tools {
+                Some(said) => served(said, mcp),
+                None => by_role(known, mcp),
+            };
+            let file = self.give_bearer(worker, mcp, &tools)?;
             open.env
                 .insert("JIDOKA_MCP_URL".to_owned(), mcp.url.clone());
             open.env
@@ -298,12 +310,13 @@ impl<A: Api, S: OutpostStore + 'static, D: Driver + 'static> Outpost<A, S, D> {
 
     /// The program of the Agent of a Worker, with its arguments and environment: the program the Outpost was given, or, when it was given
     /// none, the Agent of the kind the Factory says the Worker is, started with its Brief and the Outpost's MCP endpoint.
-    async fn launch(
-        &self,
-        worker: &WorkerId,
-    ) -> Result<(Vec<String>, BTreeMap<String, String>), Error> {
+    async fn launch(&self, worker: &WorkerId) -> Result<Launched, Error> {
         if !self.settings.agent.is_empty() {
-            return Ok((self.settings.agent.clone(), BTreeMap::new()));
+            return Ok(Launched {
+                argv: self.settings.agent.clone(),
+                env: BTreeMap::new(),
+                tools: None,
+            });
         }
         let Some(mcp) = &self.settings.mcp else {
             return Err(Error::Driver(
@@ -342,7 +355,7 @@ impl<A: Api, S: OutpostStore + 'static, D: Driver + 'static> Outpost<A, S, D> {
             quoted(&program.display().to_string()),
             quoted(&self.bearer_file(worker).display().to_string())
         );
-        agent::command(
+        let (argv, env) = agent::command(
             kind,
             &Launch {
                 mcp_url: &mcp.url,
@@ -352,6 +365,11 @@ impl<A: Api, S: OutpostStore + 'static, D: Driver + 'static> Outpost<A, S, D> {
         )
         .map_err(|unsupported| {
             Error::Driver(format!("this Outpost cannot run {}", unsupported.0.name()))
+        })?;
+        Ok(Launched {
+            argv,
+            env,
+            tools: Some(brief.tools),
         })
     }
 
@@ -652,10 +670,38 @@ impl<A: Api, S: OutpostStore + 'static, D: Driver + 'static> Outpost<A, S, D> {
             .join(format!("{}.bearer", terminal_name(worker)))
     }
 
+    /// The tools of a running Agent whose bearer is lost: those its Role has, according to the Factory, that this endpoint serves, or, for a
+    /// program the Outpost was given, those of the Role as the Outpost knows it. `None` when the Factory could not be asked.
+    async fn tools_for(&self, known: &Known, mcp: &Mcp) -> Option<Vec<String>> {
+        if !self.settings.agent.is_empty() {
+            return Some(by_role(Some(known), mcp));
+        }
+        match self
+            .link
+            .read_brief(read_brief::Request {
+                id: known.worker.0.clone(),
+            })
+            .await
+        {
+            Ok(brief) => Some(served(brief.tools, mcp)),
+            // The Factory has no current Worker of that id: a Worker that was replaced runs on until the Outpost stops it, with no tools.
+            Err(LinkError::Refused(_)) => Some(Vec::new()),
+            Err(error) => {
+                tracing::warn!(worker = %known.worker.0, %error, "the tools of a running Agent could not be read: it has no bearer until they can");
+                None
+            }
+        }
+    }
+
     /// Mint a bearer for the Agent of `worker` and put it in a file only its user reads, outside the directory it works in: the file a
     /// header helper prints from, read again whenever the Agent connects.
-    fn give_bearer(&self, worker: &WorkerId, mcp: &Mcp) -> Result<PathBuf, Error> {
-        let tools: Vec<&str> = mcp.tools.iter().map(String::as_str).collect();
+    fn give_bearer(
+        &self,
+        worker: &WorkerId,
+        mcp: &Mcp,
+        tools: &[String],
+    ) -> Result<PathBuf, Error> {
+        let tools: Vec<&str> = tools.iter().map(String::as_str).collect();
         let bearer = mcp.tokens.mint(worker, &tools).map_err(Error::Driver)?;
         let file = self.bearer_file(worker);
         write_private(&file, &bearer)
@@ -671,7 +717,10 @@ impl<A: Api, S: OutpostStore + 'static, D: Driver + 'static> Outpost<A, S, D> {
         let exited = self.store(S::exited).await?;
         for known in self.store(S::running).await? {
             if !exited.contains(&known.worker) && !mcp.tokens.has(&known.worker) {
-                self.give_bearer(&known.worker, mcp)?;
+                // The next pass tries again for an Agent whose tools could not be read.
+                if let Some(tools) = self.tools_for(&known, mcp).await {
+                    self.give_bearer(&known.worker, mcp, &tools)?;
+                }
             }
         }
         Ok(())
@@ -729,4 +778,27 @@ fn write_private(path: &std::path::Path, text: &str) -> std::io::Result<()> {
 /// A word for a shell, in single quotes.
 fn quoted(text: &str) -> String {
     format!("'{}'", text.replace('\'', r"'\''"))
+}
+
+/// The tools that this endpoint serves out of those named.
+fn served(named: Vec<String>, mcp: &Mcp) -> Vec<String> {
+    named
+        .into_iter()
+        .filter(|tool| mcp.tools.contains(tool))
+        .collect()
+}
+
+/// The tools of a Role that the Outpost works out itself, for a program it was given: the Coordinator's of the Project's reserved issue, and
+/// the common ones of every other.
+fn by_role(known: Option<&Known>, mcp: &Mcp) -> Vec<String> {
+    let coordinator = known.is_some_and(|known| {
+        known.role == jidoka_domain::agent::COORDINATOR && known.issue.ends_with("#0")
+    });
+    served(
+        jidoka_domain::agent::tools_of(coordinator)
+            .iter()
+            .map(|tool| (*tool).to_owned())
+            .collect(),
+        mcp,
+    )
 }

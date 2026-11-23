@@ -1385,6 +1385,250 @@ async fn an_agent_asks_and_the_answer_reaches_its_inbox_over_the_link() {
     drop(std::fs::remove_dir_all(&world.work));
 }
 
+/// The bearer of an Agent's Worker, as the Outpost wrote it for the Agent.
+fn bearer_of(world: &World, worker_name: &str) -> String {
+    std::fs::read_to_string(world.work.join(format!("{}.bearer", name(worker_name)))).unwrap()
+}
+
+/// The names of the tools the endpoint lists for a bearer.
+async fn tool_names(url: &str, bearer: &str) -> Vec<String> {
+    let (url, bearer) = (url.to_owned(), bearer.to_owned());
+    tokio::task::spawn_blocking(move || {
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .build()
+            .into();
+        let listed: serde_json::Value = agent
+            .post(&url)
+            .header("Authorization", &format!("Bearer {bearer}"))
+            .send(
+                serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}).to_string(),
+            )
+            .unwrap()
+            .into_body()
+            .read_json()
+            .unwrap();
+        listed
+            .get("result")
+            .and_then(|result| result.get("tools"))
+            .and_then(serde_json::Value::as_array)
+            .unwrap()
+            .iter()
+            .map(|tool| {
+                tool.get("name")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect()
+    })
+    .await
+    .unwrap()
+}
+
+/// An Outpost given no program, which serves its MCP endpoint and has the Worker of a developer placed for it.
+async fn serving_without_a_program() -> (
+    World,
+    Outpost<Remote, OutpostDb, FakeDriver>,
+    String,
+    tokio::task::JoinHandle<()>,
+) {
+    use jidoka_outpost_cli::mcp::{Tokens, router};
+    use jidoka_outpost_cli::sync::Mcp;
+
+    let world = world(true).await;
+    let tokens = Arc::new(Tokens::default());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    let app = router(
+        Arc::clone(&tokens),
+        Arc::clone(&world.outpost_store),
+        replies_of(&world),
+    );
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    // No program is given: each Agent is of the kind the Factory says, and has the tools of its Role.
+    let outpost = Outpost::new(
+        Remote(client::<Protocol>(
+            world.outpost_endpoint.clone(),
+            world.factory_endpoint.addr(),
+            ALPN,
+        )),
+        Arc::clone(&world.outpost_store),
+        Arc::clone(&world.driver),
+        Settings {
+            agent: vec![],
+            work_dir: world.work.clone(),
+            page: 10,
+            mcp: Some(Mcp {
+                tokens: Arc::clone(&tokens),
+                url: url.clone(),
+                tools: [
+                    "done", "ask", "inbox", "requests", "answer", "escalate", "notice",
+                ]
+                .map(str::to_owned)
+                .to_vec(),
+            }),
+        },
+    );
+    let developer = Key {
+        issue: "p#1".to_owned(),
+        role: "developer".to_owned(),
+    };
+    world
+        .factory
+        .place(&developer, worker("dev-p-1"), 1)
+        .unwrap();
+    outpost.pass().await.unwrap();
+    (world, outpost, url, server)
+}
+
+#[tokio::test]
+async fn a_question_places_the_projects_coordinator_which_answers_it_with_tools_of_its_own() {
+    use jidoka_factory_cli::drive::Driver;
+
+    let (world, outpost, url, server) = serving_without_a_program().await;
+    let dev = bearer_of(&world, "dev-p-1");
+    assert_eq!(tool_names(&url, &dev).await, ["done", "ask", "inbox"]);
+
+    // The Agent asks; the Factory sends the Decision request and places the Coordinator; the Outpost starts its Agent.
+    let asked = tool(
+        &url,
+        &dev,
+        "ask",
+        serde_json::json!({"question": "Which database?"}),
+    )
+    .await;
+    assert_eq!(asked["result"]["isError"], false, "{asked}");
+    outpost.pass().await.unwrap();
+    let factory = Driver::new(
+        Arc::clone(&world.factory),
+        vec![world.outpost_endpoint.id().to_string()],
+    );
+    assert!(factory.pass().1.is_none());
+    outpost.pass().await.unwrap();
+    let coordinator = world
+        .factory
+        .current_workers()
+        .unwrap()
+        .into_iter()
+        .find(|one| one.key.role == "coordinator")
+        .unwrap()
+        .worker
+        .0;
+    let boss = bearer_of(&world, &coordinator);
+    assert_eq!(
+        tool_names(&url, &boss).await,
+        ["requests", "answer", "escalate", "notice"]
+    );
+    let brief =
+        std::fs::read_to_string(world.work.join(format!("{}.brief.md", name(&coordinator))))
+            .unwrap();
+    assert!(brief.contains("Coordinator of the Project `p`"), "{brief}");
+
+    // Each has only its own tools.
+    let wrong = tool(&url, &dev, "requests", serde_json::json!({})).await;
+    assert_eq!(wrong["error"]["code"], -32602);
+    let wrong = tool(&url, &boss, "ask", serde_json::json!({"question": "x"})).await;
+    assert_eq!(wrong["error"]["code"], -32602);
+
+    // The Coordinator reads the request and answers it; the Agent that asked reads the answer.
+    let text = |answer: &serde_json::Value| -> serde_json::Value {
+        serde_json::from_str(answer["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+    };
+    let read = tool(&url, &boss, "requests", serde_json::json!({})).await;
+    let read = text(&read);
+    assert_eq!(read["requests"][0]["body"], "Which database?");
+    assert_eq!(read["requests"][0]["from"], "p#1 developer");
+    let request = read["requests"][0]["id"].clone();
+    let answered = tool(
+        &url,
+        &boss,
+        "answer",
+        serde_json::json!({"request": request, "answer": "Postgres"}),
+    )
+    .await;
+    assert_eq!(answered["result"]["isError"], false, "{answered}");
+    let inbox = tool(&url, &dev, "inbox", serde_json::json!({})).await;
+    assert_eq!(text(&inbox)["replies"][0]["body"], "Postgres");
+
+    // Answered, it is not the Coordinator's to answer again; and a notice reaches the people.
+    let again = tool(
+        &url,
+        &boss,
+        "answer",
+        serde_json::json!({"request": request, "answer": "MySQL"}),
+    )
+    .await;
+    assert_eq!(again["result"]["isError"], true);
+    let notice = tool(
+        &url,
+        &boss,
+        "notice",
+        serde_json::json!({"text": "Chose Postgres"}),
+    )
+    .await;
+    assert_eq!(notice["result"]["isError"], false, "{notice}");
+    server.abort();
+    drop(std::fs::remove_dir_all(&world.work));
+}
+
+#[tokio::test]
+async fn what_the_coordinator_cannot_decide_it_passes_to_the_people() {
+    use jidoka_factory_cli::drive::Driver;
+    use jidoka_factory_store::{Inbox, MessageId, Messages};
+
+    let (world, outpost, url, server) = serving_without_a_program().await;
+    let dev = bearer_of(&world, "dev-p-1");
+    tool(
+        &url,
+        &dev,
+        "ask",
+        serde_json::json!({"question": "Which cache?"}),
+    )
+    .await;
+    outpost.pass().await.unwrap();
+    let factory = Driver::new(
+        Arc::clone(&world.factory),
+        vec![world.outpost_endpoint.id().to_string()],
+    );
+    assert!(factory.pass().1.is_none());
+    outpost.pass().await.unwrap();
+    let coordinator = world
+        .factory
+        .current_workers()
+        .unwrap()
+        .into_iter()
+        .find(|one| one.key.role == "coordinator")
+        .unwrap()
+        .worker
+        .0;
+    let boss = bearer_of(&world, &coordinator);
+    let read = tool(&url, &boss, "requests", serde_json::json!({})).await;
+    let read: serde_json::Value =
+        serde_json::from_str(read["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let escalated = tool(
+        &url,
+        &boss,
+        "escalate",
+        serde_json::json!({"request": read["requests"][0]["id"], "reason": "A person must choose"}),
+    )
+    .await;
+    assert_eq!(escalated["result"]["isError"], false, "{escalated}");
+    let human = world
+        .factory
+        .inbox(Some("p"), &Inbox::Human, false, MessageId(0), 10)
+        .unwrap();
+    assert!(
+        human
+            .iter()
+            .any(|(_, message)| message.body == "A person must choose")
+    );
+    server.abort();
+    drop(std::fs::remove_dir_all(&world.work));
+}
+
 #[tokio::test]
 async fn an_outpost_given_no_program_starts_the_agent_of_the_kind_the_factory_says_with_its_brief()
 {
