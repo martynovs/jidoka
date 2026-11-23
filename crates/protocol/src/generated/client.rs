@@ -931,6 +931,97 @@ pub mod jidoka_link {
         }
     }
 
+    pub mod read_replies {
+        use super::*;
+
+        /// What the operation is called with: its parameters, as text, and its body.
+        #[derive(Debug, serde::Serialize, serde::Deserialize)]
+        pub struct Request {
+            pub id: String,
+            pub after: Option<String>,
+            pub limit: Option<String>,
+        }
+
+        pub type Answer = crate::types::ReplyPage;
+
+        /// The refusals this operation lists, by status, with the body each carries.
+        #[derive(Debug, serde::Serialize, serde::Deserialize)]
+        pub enum Refusal {
+            Status404,
+        }
+
+        pub type Error = super::super::Error<Refusal>;
+
+        /// The HTTP request for this operation, to send as it is or to change first (sign it, say).
+        pub fn request(base: &str, input: &Request) -> Result<http::Request<Bytes>, Error> {
+            if base.contains(['?', '#']) {
+                return Err(Error::Request(
+                    "the base address has a query or a fragment: give it as scheme://host[/prefix]"
+                        .to_owned(),
+                ));
+            }
+            let mut uri = String::from(base.trim_end_matches('/'));
+            uri.push_str("/workers");
+            push_segment(&mut uri, &input.id).map_err(Error::Request)?;
+            uri.push_str("/replies");
+            let mut query = String::new();
+            if let Some(value) = &input.after {
+                push_pair(&mut query, "after", &encode_query(value));
+            }
+            if let Some(value) = &input.limit {
+                push_pair(&mut query, "limit", &encode_query(value));
+            }
+            if !query.is_empty() {
+                uri.push('?');
+                uri.push_str(&query);
+            }
+            let mut builder = http::Request::builder()
+                .method(http::Method::GET)
+                .uri(uri)
+                .header(http::header::ACCEPT, "application/json");
+
+            let payload = Bytes::new();
+            builder
+                .body(payload)
+                .map_err(|error| Error::Request(error.to_string()))
+        }
+
+        /// Reads the response to this operation into its answer, or the way it failed.
+        pub async fn response(response: http::Response<ByteStream>) -> Result<Answer, Error> {
+            let (parts, body) = response.into_parts();
+            match parts.status.as_u16() {
+                200 => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    let value = serde_json::from_slice::<crate::types::ReplyPage>(&bytes)
+                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
+                    Ok(value)
+                }
+                404 => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    Err(Error::Refused(Refusal::Status404))
+                }
+                _ => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    Err(Error::Unlisted {
+                        status: parts.status,
+                        body: bytes,
+                    })
+                }
+            }
+        }
+
+        /// Sends the request through the transport and reads the response.
+        pub async fn send<T: Transport>(
+            transport: &T,
+            base: &str,
+            input: &Request,
+        ) -> Result<Answer, Error> {
+            let request = request(base, input)?;
+            let response = transport.send(request).await.map_err(Error::Transport)?;
+            self::response(response).await
+        }
+    }
+
     /// A service of this contract: what `Client` is over HTTP. Program against it to swap the transport, or to serve in process.
     pub trait Api: Send + Sync {
         fn advertise(
@@ -961,6 +1052,10 @@ pub mod jidoka_link {
             &self,
             request: read_brief::Request,
         ) -> impl Future<Output = Result<read_brief::Answer, read_brief::Error>> + Send;
+        fn read_replies(
+            &self,
+            request: read_replies::Request,
+        ) -> impl Future<Output = Result<read_replies::Answer, read_replies::Error>> + Send;
     }
 
     impl<T: Transport> Api for Client<T> {
@@ -1008,6 +1103,13 @@ pub mod jidoka_link {
             request: read_brief::Request,
         ) -> impl Future<Output = Result<read_brief::Answer, read_brief::Error>> + Send {
             async move { read_brief::send(&self.transport, &self.base, &request).await }
+        }
+        fn read_replies(
+            &self,
+            request: read_replies::Request,
+        ) -> impl Future<Output = Result<read_replies::Answer, read_replies::Error>> + Send
+        {
+            async move { read_replies::send(&self.transport, &self.base, &request).await }
         }
     }
 
@@ -1078,6 +1180,13 @@ pub mod jidoka_link {
             request: read_brief::Request,
         ) -> Result<read_brief::Answer, read_brief::Error> {
             read_brief::send(&self.transport, &self.base, &request).await
+        }
+
+        pub async fn read_replies(
+            &self,
+            request: read_replies::Request,
+        ) -> Result<read_replies::Answer, read_replies::Error> {
+            read_replies::send(&self.transport, &self.base, &request).await
         }
     }
 }

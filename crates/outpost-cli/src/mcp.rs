@@ -5,6 +5,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use axum::Router;
@@ -84,9 +86,28 @@ impl Tokens {
     }
 }
 
+/// What a read of an Agent's Inbox gave: the Replies, each with its number, and the number to read on from.
+pub struct Read {
+    /// The Replies in order.
+    pub replies: Vec<(u64, String)>,
+    /// Where to read on.
+    pub next: u64,
+}
+
+/// What [`Replies::read`] answers.
+pub type ReadFuture<'a> = Pin<Box<dyn Future<Output = Result<Read, String>> + Send + 'a>>;
+
+/// The Replies to what an Agent asked, which the Factory holds in the Agent's Inbox: the Outpost reads them over its link when the Agent
+/// looks.
+pub trait Replies: Send + Sync {
+    /// The Replies in the Inbox of the Agent of `worker` after `after`, each with its number, in order, and the number to read on from.
+    fn read<'a>(&'a self, worker: &'a WorkerId, after: u64) -> ReadFuture<'a>;
+}
+
 struct Shared<S> {
     tokens: Arc<Tokens>,
     store: Arc<S>,
+    replies: Arc<dyn Replies>,
 }
 
 impl<S> Clone for Shared<S> {
@@ -94,15 +115,24 @@ impl<S> Clone for Shared<S> {
         Self {
             tokens: Arc::clone(&self.tokens),
             store: Arc::clone(&self.store),
+            replies: Arc::clone(&self.replies),
         }
     }
 }
 
 /// The router of the endpoint, at `/mcp`.
-pub fn router<S: OutpostStore + 'static>(tokens: Arc<Tokens>, store: Arc<S>) -> Router {
+pub fn router<S: OutpostStore + 'static>(
+    tokens: Arc<Tokens>,
+    store: Arc<S>,
+    replies: Arc<dyn Replies>,
+) -> Router {
     Router::new()
         .route("/mcp", post(rpc::<S>))
-        .with_state(Shared { tokens, store })
+        .with_state(Shared {
+            tokens,
+            store,
+            replies,
+        })
 }
 
 #[expect(
@@ -129,6 +159,27 @@ fn tool_list(granted: &BTreeSet<String>) -> Vec<Value> {
                 "type": "object",
                 "properties": {"outcome": {"type": "string", "description": "How the Step ended, as its Pipeline names it."}},
                 "required": ["outcome"],
+            },
+        }));
+    }
+    if granted.contains("ask") {
+        tools.push(json!({
+            "name": "ask",
+            "description": "Ask for a decision or for data that this Step cannot go on without. The Project's Coordinator answers, or passes it to a person. The answer is not part of this call's result.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"question": {"type": "string", "description": "What is needed, and what it is needed for."}},
+                "required": ["question"],
+            },
+        }));
+    }
+    if granted.contains("inbox") {
+        tools.push(json!({
+            "name": "inbox",
+            "description": "Read the answers to what this Step asked, after the last one you read. Each has a number; pass the `next` of the last result as `after` to read only what is new. An answer that is not here yet has not been given.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"after": {"type": "integer", "minimum": 0, "description": "The number of the last answer you read; 0 for all."}},
             },
         }));
     }
@@ -179,6 +230,9 @@ async fn rpc<S: OutpostStore + 'static>(
 /// The longest outcome an Agent may name: an Event travels in a message of bounded size, and one Agent must not be able to fill it.
 const MAX_OUTCOME: usize = 256;
 
+/// The longest question an Agent may ask, for the same reason.
+const MAX_QUESTION: usize = 4096;
+
 async fn call<S: OutpostStore + 'static>(
     shared: &Shared<S>,
     grant: &Grant,
@@ -192,26 +246,33 @@ async fn call<S: OutpostStore + 'static>(
     if !grant.tools.contains(name) {
         return failure(id, -32602, &format!("this Agent has no tool {name}"));
     }
-    let Some(outcome) = params
-        .get("arguments")
-        .and_then(|arguments| arguments.get("outcome"))
-        .and_then(Value::as_str)
-    else {
-        return failure(id, -32602, "outcome is required");
+    if name == "inbox" {
+        return read_inbox(shared, grant, id, params).await;
+    }
+    let (kind, field, longest, said) = match name {
+        "done" => ("agent_done", "outcome", MAX_OUTCOME, "outcome"),
+        "ask" => ("agent_asked", "question", MAX_QUESTION, "question"),
+        other => return failure(id, -32602, &format!("this Agent has no tool {other}")),
     };
-    if outcome.len() > MAX_OUTCOME {
+    let Some(text) = params
+        .get("arguments")
+        .and_then(|arguments| arguments.get(field))
+        .and_then(Value::as_str)
+        .filter(|text| !text.trim().is_empty() && !text.contains('\0'))
+    else {
         return failure(
             id,
             -32602,
-            &format!("outcome is at most {MAX_OUTCOME} bytes"),
+            &format!("{said} is required, as text with no NUL"),
         );
+    };
+    if text.len() > longest {
+        return failure(id, -32602, &format!("{said} is at most {longest} bytes"));
     }
-    let body = json!({"worker": grant.worker.0, "outcome": outcome}).to_string();
+    let body = json!({"worker": grant.worker.0, field: text}).to_string();
     let store = Arc::clone(&shared.store);
-    let recorded = tokio::task::spawn_blocking(move || {
-        store.record_event("agent_done", &body, clock::now_ms())
-    })
-    .await;
+    let recorded =
+        tokio::task::spawn_blocking(move || store.record_event(kind, &body, clock::now_ms())).await;
     match recorded {
         Ok(Ok(seq)) => reply(
             id,
@@ -221,5 +282,72 @@ async fn call<S: OutpostStore + 'static>(
             id,
             json!({"content": [{"type": "text", "text": "not recorded"}], "isError": true}),
         ),
+    }
+}
+
+/// The tool `inbox`: the Replies after the number the Agent names, as JSON text.
+async fn read_inbox<S>(shared: &Shared<S>, grant: &Grant, id: &Value, params: &Value) -> Response {
+    let after = match params
+        .get("arguments")
+        .and_then(|arguments| arguments.get("after"))
+    {
+        None | Some(Value::Null) => 0,
+        Some(value) => match value.as_u64().filter(|after| i64::try_from(*after).is_ok()) {
+            Some(after) => after,
+            None => return failure(id, -32602, "after is a number, 0 or more"),
+        },
+    };
+    match shared.replies.read(&grant.worker, after).await {
+        Ok(Read { replies, next }) => {
+            let replies: Vec<Value> = replies
+                .into_iter()
+                .map(|(number, body)| json!({"id": number, "body": body}))
+                .collect();
+            reply(
+                id,
+                json!({"content": [{"type": "text", "text": json!({"replies": replies, "next": next}).to_string()}], "isError": false}),
+            )
+        }
+        Err(why) => {
+            tracing::warn!(worker = %grant.worker.0, %why, "the Replies of an Agent could not be read");
+            reply(
+                id,
+                json!({"content": [{"type": "text", "text": "the answers could not be read now; ask again later"}], "isError": true}),
+            )
+        }
+    }
+}
+
+/// How many Replies one read asks for: an Agent reads on from the last it got.
+const REPLIES_AT_A_TIME: u32 = 20;
+
+/// The Replies of the Factory, read over the Outpost's link.
+pub struct OverLink<A>(pub A);
+
+impl<A: jidoka_protocol::client::jidoka_link::Api + Send + Sync> Replies for OverLink<A> {
+    fn read<'a>(&'a self, worker: &'a WorkerId, after: u64) -> ReadFuture<'a> {
+        Box::pin(async move {
+            let page = self
+                .0
+                .read_replies(
+                    jidoka_protocol::client::jidoka_link::read_replies::Request {
+                        id: worker.0.clone(),
+                        after: Some(after.to_string()),
+                        limit: Some(REPLIES_AT_A_TIME.to_string()),
+                    },
+                )
+                .await
+                .map_err(|error| error.to_string())?;
+            let number = |value: i64| u64::try_from(value).map_err(|error| error.to_string());
+            let replies = page
+                .replies
+                .into_iter()
+                .map(|reply| Ok((number(reply.id.0)?, reply.body)))
+                .collect::<Result<Vec<_>, String>>()?;
+            Ok(Read {
+                replies,
+                next: number(page.next.0)?,
+            })
+        })
     }
 }

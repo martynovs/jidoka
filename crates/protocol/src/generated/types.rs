@@ -350,6 +350,7 @@ pub enum EventBody {
     WorkerStopped(WorkerStopped),
     GrantDropped(GrantDropped),
     AgentDone(AgentDone),
+    AgentAsked(AgentAsked),
 }
 impl EventBody {
     pub const DESCRIPTION: &'static str = r#"What happened."#;
@@ -492,6 +493,27 @@ fn literal_agentdone_kind<'de, D: serde::Deserializer<'de>>(
     one_of(deserializer, &["agent_done"])
 }
 
+/// An Agent asked, through the Outpost's MCP endpoint, for a decision or for data it cannot go on without: a Decision request.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AgentAsked {
+    #[serde(rename = "kind", deserialize_with = "literal_agentasked_kind")]
+    pub kind: String,
+    #[serde(rename = "worker")]
+    pub worker: WorkerId,
+    #[serde(rename = "question")]
+    pub question: String,
+}
+
+impl AgentAsked {
+    pub const DESCRIPTION: &'static str = r#"An Agent asked, through the Outpost's MCP endpoint, for a decision or for data it cannot go on without: a Decision request."#;
+}
+
+fn literal_agentasked_kind<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<String, D::Error> {
+    one_of(deserializer, &["agent_asked"])
+}
+
 /// The kinds of Agent an Outpost can run.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Advertised {
@@ -534,4 +556,37 @@ impl Brief {
     pub const DESCRIPTION: &'static str = r#"What an Outpost needs to start the Agent of a Worker whose start it was granted: the kind of Agent and its Brief."#;
     pub const TEXT_DESCRIPTION: &'static str =
         r#"The Brief as text: the fixed sections the Factory supplies and the configured ones."#;
+}
+
+/// A stretch of an Agent's Inbox.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReplyPage {
+    #[serde(rename = "replies")]
+    pub replies: Vec<ReplyView>,
+    /// Where to read on: the `id` of the last Reply in `replies`, or the `after` asked for when there is none.
+    #[serde(rename = "next")]
+    pub next: Cursor,
+}
+
+impl ReplyPage {
+    pub const DESCRIPTION: &'static str = r#"A stretch of an Agent's Inbox."#;
+    pub const NEXT_DESCRIPTION: &'static str = r#"Where to read on: the `id` of the last Reply in `replies`, or the `after` asked for when there is none."#;
+}
+
+/// A Reply delivered to the Inbox of an Agent: the answer to a Decision request it sent.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReplyView {
+    /// Its number, which is what a cursor counts.
+    #[serde(rename = "id")]
+    pub id: Cursor,
+    /// What the answer says.
+    #[serde(rename = "body")]
+    pub body: String,
+}
+
+impl ReplyView {
+    pub const DESCRIPTION: &'static str =
+        r#"A Reply delivered to the Inbox of an Agent: the answer to a Decision request it sent."#;
+    pub const ID_DESCRIPTION: &'static str = r#"Its number, which is what a cursor counts."#;
+    pub const BODY_DESCRIPTION: &'static str = r#"What the answer says."#;
 }

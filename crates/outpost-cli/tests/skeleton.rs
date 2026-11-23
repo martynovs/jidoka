@@ -715,7 +715,11 @@ async fn an_agent_says_done_through_the_outposts_mcp_endpoint_and_the_factory_he
     let tokens = Arc::new(Tokens::default());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/mcp", listener.local_addr().unwrap());
-    let app = router(Arc::clone(&tokens), Arc::clone(&world.outpost_store));
+    let app = router(
+        Arc::clone(&tokens),
+        Arc::clone(&world.outpost_store),
+        replies_of(&world),
+    );
     let server = tokio::spawn(async move {
         axum::serve(listener, app).await.unwrap();
     });
@@ -827,6 +831,17 @@ async fn status_of(url: &str, bearer: &str) -> u16 {
 }
 
 /// An Outpost process with an MCP endpoint of its own on loopback, sharing the world's stores and driver, as a restart does.
+/// The Replies of the Factory, read over the Outpost's link as the endpoint reads them.
+fn replies_of(world: &World) -> Arc<dyn jidoka_outpost_cli::mcp::Replies> {
+    Arc::new(jidoka_outpost_cli::mcp::OverLink(Remote(
+        client::<Protocol>(
+            world.outpost_endpoint.clone(),
+            world.factory_endpoint.addr(),
+            ALPN,
+        ),
+    )))
+}
+
 async fn mcp_process(
     world: &World,
 ) -> (
@@ -840,7 +855,11 @@ async fn mcp_process(
     let tokens = Arc::new(Tokens::default());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/mcp", listener.local_addr().unwrap());
-    let app = router(Arc::clone(&tokens), Arc::clone(&world.outpost_store));
+    let app = router(
+        Arc::clone(&tokens),
+        Arc::clone(&world.outpost_store),
+        replies_of(world),
+    );
     let server = tokio::spawn(async move {
         axum::serve(listener, app).await.unwrap();
     });
@@ -1180,6 +1199,131 @@ async fn a_done_through_the_outpost_moves_the_course_and_starts_the_next_steps_a
             .contains(&terminal_name(&jidoka_domain::command::WorkerId(planner.0))),
         "the Agent of the Plan Step runs"
     );
+}
+
+/// One call of the Outpost's MCP endpoint, as an Agent makes it: the JSON-RPC answer.
+async fn tool(
+    url: &str,
+    bearer: &str,
+    name: &str,
+    arguments: serde_json::Value,
+) -> serde_json::Value {
+    let (url, bearer, name) = (url.to_owned(), bearer.to_owned(), name.to_owned());
+    tokio::task::spawn_blocking(move || {
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .build()
+            .into();
+        let call = serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": name, "arguments": arguments}});
+        agent
+            .post(&url)
+            .header("Authorization", &format!("Bearer {bearer}"))
+            .send(call.to_string())
+            .unwrap()
+            .into_body()
+            .read_json()
+            .unwrap()
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn an_agent_asks_and_the_answer_reaches_its_inbox_over_the_link() {
+    use jidoka_factory_cli::drive::Driver;
+    use jidoka_factory_store::{Inbox, MessageId, Messages, Replier};
+    use jidoka_outpost_cli::mcp::{Tokens, router};
+    use jidoka_outpost_cli::sync::Mcp;
+
+    let world = world(true).await;
+    let tokens = Arc::new(Tokens::default());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    let app = router(
+        Arc::clone(&tokens),
+        Arc::clone(&world.outpost_store),
+        replies_of(&world),
+    );
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let outpost = Outpost::new(
+        Remote(client::<Protocol>(
+            world.outpost_endpoint.clone(),
+            world.factory_endpoint.addr(),
+            ALPN,
+        )),
+        Arc::clone(&world.outpost_store),
+        Arc::clone(&world.driver),
+        Settings {
+            agent: vec!["agent".to_owned()],
+            work_dir: world.work.clone(),
+            page: 10,
+            mcp: Some(Mcp {
+                tokens: Arc::clone(&tokens),
+                url: url.clone(),
+                tools: vec!["done".to_owned(), "ask".to_owned(), "inbox".to_owned()],
+            }),
+        },
+    );
+    let issue = Key {
+        issue: "p#1".to_owned(),
+        role: "developer".to_owned(),
+    };
+    world.factory.place(&issue, worker("w1"), 1).unwrap();
+    outpost.pass().await.unwrap();
+    let bearer =
+        std::fs::read_to_string(world.work.join(format!("{}.bearer", name("w1")))).unwrap();
+
+    // The Agent asks; the Outpost reports it; the Factory sends the Coordinator a Decision request in the Agent's name.
+    let asked = tool(
+        &url,
+        &bearer,
+        "ask",
+        serde_json::json!({"question": "Which database?"}),
+    )
+    .await;
+    assert_eq!(asked["result"]["isError"], false, "{asked}");
+    outpost.pass().await.unwrap();
+    let factory = Driver::new(
+        Arc::clone(&world.factory),
+        vec![world.outpost_endpoint.id().to_string()],
+    );
+    let (_, failure) = factory.pass();
+    assert!(failure.is_none());
+    let waiting = world
+        .factory
+        .inbox(Some("p"), &Inbox::Coordinator, true, MessageId(0), 10)
+        .unwrap();
+    assert_eq!(waiting.len(), 1);
+
+    // Nothing is in the Agent's Inbox until it is answered.
+    let empty = tool(&url, &bearer, "inbox", serde_json::json!({})).await;
+    assert_eq!(empty["result"]["isError"], false, "{empty}");
+    let text = |answer: &serde_json::Value| -> serde_json::Value {
+        serde_json::from_str(answer["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+    };
+    assert_eq!(text(&empty)["replies"], serde_json::json!([]));
+
+    // The Coordinator answers, and the Agent reads the answer over the link, once.
+    world
+        .factory
+        .reply(waiting[0].0, Replier::Coordinator, None, "Postgres", 9)
+        .unwrap();
+    let read = tool(&url, &bearer, "inbox", serde_json::json!({})).await;
+    let read = text(&read);
+    assert_eq!(read["replies"][0]["body"], "Postgres");
+    let after = read["next"].clone();
+    let newer = tool(&url, &bearer, "inbox", serde_json::json!({"after": after})).await;
+    assert_eq!(text(&newer)["replies"], serde_json::json!([]));
+
+    // A Worker that is no longer the current one for its Role has no Inbox to read.
+    world.factory.supersede(&issue, worker("w2"), 10).unwrap();
+    let gone = tool(&url, &bearer, "inbox", serde_json::json!({})).await;
+    assert_eq!(gone["result"]["isError"], true, "{gone}");
+    server.abort();
+    drop(std::fs::remove_dir_all(&world.work));
 }
 
 #[tokio::test]

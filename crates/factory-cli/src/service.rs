@@ -6,10 +6,12 @@ use std::sync::Arc;
 
 use jidoka_domain::agent::AgentKind;
 use jidoka_domain::command::{CommandId, WorkerId};
-use jidoka_factory_store::{Answer, Event, Status, Store, Stored};
+use jidoka_domain::message::Inbox;
+use jidoka_factory_store::{Answer, Event, MessageId, Messages, Status, Store, Stored};
 use jidoka_protocol::client::Error;
 use jidoka_protocol::client::jidoka_link::{
-    Api, advertise, claim, read_brief, read_commands, read_held, read_superseded, report_events,
+    Api, advertise, claim, read_brief, read_commands, read_held, read_replies, read_superseded,
+    report_events,
 };
 use jidoka_protocol::irpc::jidoka_link::{Protocol, handler};
 use jidoka_protocol::types as wire;
@@ -28,7 +30,7 @@ pub struct Service<S> {
     files: Arc<dyn Files>,
 }
 
-impl<S: Store + 'static> Service<S> {
+impl<S: Store + Messages + 'static> Service<S> {
     /// The service for the Outpost with endpoint id `outpost`.
     #[must_use]
     pub fn new(store: Arc<S>, outpost: String) -> Self {
@@ -107,6 +109,7 @@ fn kind(body: &wire::EventBody) -> &'static str {
         wire::EventBody::WorkerStopped(_) => "worker_stopped",
         wire::EventBody::GrantDropped(_) => "grant_dropped",
         wire::EventBody::AgentDone(_) => "agent_done",
+        wire::EventBody::AgentAsked(_) => "agent_asked",
     }
 }
 
@@ -124,7 +127,7 @@ fn stored_event<R>(event: &wire::Event) -> Result<Event, Error<R>> {
     })
 }
 
-impl<S: Store + 'static> Api for Service<S> {
+impl<S: Store + Messages + 'static> Api for Service<S> {
     async fn read_commands(
         &self,
         request: read_commands::Request,
@@ -223,6 +226,46 @@ impl<S: Store + 'static> Api for Service<S> {
             .ok_or(Error::Refused(read_brief::Refusal::Status404))
     }
 
+    async fn read_replies(
+        &self,
+        request: read_replies::Request,
+    ) -> Result<read_replies::Answer, read_replies::Error> {
+        let worker = WorkerId(request.id);
+        let after = cursor(request.after.as_ref(), "after")?;
+        let limit = page(request.limit.as_ref())?;
+        let read = self
+            .call(move |store| {
+                // Only the Worker now current for its Role on the issue has an Inbox: one that was superseded has no Agent to answer.
+                let Some((key, true)) = store.worker_standing(&worker)? else {
+                    return Ok(None);
+                };
+                let project = crate::layers::project_of(&key.issue).map(str::to_owned);
+                let inbox = Inbox::Agent {
+                    issue: key.issue,
+                    role: key.role,
+                };
+                store
+                    .inbox(project.as_deref(), &inbox, false, MessageId(after), limit)
+                    .map(Some)
+            })
+            .await
+            .map_err(|message| internal(&message))?
+            .ok_or(Error::Refused(read_replies::Refusal::Status404))?;
+        let next = read.last().map_or(after, |(id, _)| id.0);
+        Ok(wire::ReplyPage {
+            replies: read
+                .into_iter()
+                .map(|(id, message)| {
+                    Ok(wire::ReplyView {
+                        id: number(id.0)?,
+                        body: message.body,
+                    })
+                })
+                .collect::<Result<_, Error<_>>>()?,
+            next: number(next)?,
+        })
+    }
+
     async fn report_events(
         &self,
         request: report_events::Request,
@@ -284,7 +327,7 @@ impl<S: Store + 'static> Api for Service<S> {
 }
 
 /// Serve the link on `endpoint` to the registered Outposts, each with its own service over the one store.
-pub fn serve<S: Store + 'static>(
+pub fn serve<S: Store + Messages + 'static>(
     endpoint: Endpoint,
     store: Arc<S>,
     registered: BTreeSet<EndpointId>,
@@ -293,7 +336,7 @@ pub fn serve<S: Store + 'static>(
 }
 
 /// [`serve`], with the repositories of the Projects, for the configuration of a Role that a Project keeps in its own.
-pub async fn serve_with<S: Store + 'static>(
+pub async fn serve_with<S: Store + Messages + 'static>(
     endpoint: Endpoint,
     store: Arc<S>,
     registered: BTreeSet<EndpointId>,

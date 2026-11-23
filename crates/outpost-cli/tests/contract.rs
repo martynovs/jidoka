@@ -18,7 +18,8 @@ use jidoka_outpost_store::{Claim, CommandId, Event, Known, Outcome, OutpostStore
 use jidoka_outpost_store_sqlite::Sqlite;
 use jidoka_protocol::client::Error as LinkError;
 use jidoka_protocol::client::jidoka_link::{
-    Api, advertise, claim, read_brief, read_commands, read_held, read_superseded, report_events,
+    Api, advertise, claim, read_brief, read_commands, read_held, read_replies, read_superseded,
+    report_events,
 };
 use jidoka_protocol::types as wire;
 use jidoka_testkit::FakeDriver;
@@ -33,6 +34,7 @@ struct Link {
     read_superseded: fn() -> Result<read_superseded::Answer, read_superseded::Error>,
     advertise: fn(&advertise::Request) -> Result<advertise::Answer, advertise::Error>,
     read_brief: fn() -> Result<read_brief::Answer, read_brief::Error>,
+    read_replies: fn() -> Result<read_replies::Answer, read_replies::Error>,
 }
 
 fn cursor(value: i64) -> wire::Cursor {
@@ -87,6 +89,12 @@ fn silent() -> Link {
             })
         },
         read_brief: || Err(LinkError::Refused(read_brief::Refusal::Status404)),
+        read_replies: || {
+            Ok(wire::ReplyPage {
+                replies: vec![],
+                next: cursor(0),
+            })
+        },
     }
 }
 
@@ -131,6 +139,13 @@ impl Api for Link {
         request: advertise::Request,
     ) -> impl Future<Output = Result<advertise::Answer, advertise::Error>> + Send {
         ready((self.advertise)(&request))
+    }
+
+    fn read_replies(
+        &self,
+        _: read_replies::Request,
+    ) -> impl Future<Output = Result<read_replies::Answer, read_replies::Error>> + Send {
+        ready((self.read_replies)())
     }
 
     fn read_brief(

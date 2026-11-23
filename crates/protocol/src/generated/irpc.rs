@@ -262,6 +262,9 @@ pub mod jidoka_link {
         #[rpc(tx = oneshot::Sender<Reply<api::read_held::Answer, api::read_held::Refusal>>)]
         #[wrap(ReadHeld)]
         ReadHeld(Wire<api::read_held::Request>, String),
+        #[rpc(tx = oneshot::Sender<Reply<api::read_replies::Answer, api::read_replies::Refusal>>)]
+        #[wrap(ReadReplies)]
+        ReadReplies(Wire<api::read_replies::Request>, String),
         #[rpc(tx = oneshot::Sender<Reply<api::read_superseded::Answer, api::read_superseded::Refusal>>)]
         #[wrap(ReadSuperseded)]
         ReadSuperseded(Wire<api::read_superseded::Request>, String),
@@ -343,6 +346,21 @@ pub mod jidoka_link {
             async move {
                 let reply: Reply<_, _> = client
                     .rpc(ReadHeld(Wire(request), "read_held".to_owned()))
+                    .await
+                    .map_err(|error| Error::Transport(TransportError::new(error)))?;
+                reply.into()
+            }
+        }
+
+        fn read_replies(
+            &self,
+            request: api::read_replies::Request,
+        ) -> impl Future<Output = Result<api::read_replies::Answer, api::read_replies::Error>> + Send
+        {
+            let client = self.0.clone();
+            async move {
+                let reply: Reply<_, _> = client
+                    .rpc(ReadReplies(Wire(request), "read_replies".to_owned()))
                     .await
                     .map_err(|error| Error::Transport(TransportError::new(error)))?;
                 reply.into()
@@ -467,6 +485,23 @@ pub mod jidoka_link {
                             return;
                         }
                         tx.send(Reply::from(api.read_held(request).await))
+                            .await
+                            .ok();
+                    });
+                }
+                Message::ReadReplies(WithChannels { inner, tx, .. }) => {
+                    let ReadReplies(Wire(request), operation) = inner;
+                    tokio::spawn(async move {
+                        if operation != "read_replies" {
+                            tx.send(Reply::Failed(Failure::Request(wrong_contract(
+                                &operation,
+                                "read_replies",
+                            ))))
+                            .await
+                            .ok();
+                            return;
+                        }
+                        tx.send(Reply::from(api.read_replies(request).await))
                             .await
                             .ok();
                     });

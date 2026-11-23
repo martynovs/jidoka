@@ -8,10 +8,29 @@
 use std::sync::Arc;
 
 use jidoka_domain::command::WorkerId;
-use jidoka_outpost_cli::mcp::{Tokens, router};
+use jidoka_outpost_cli::mcp::{Read, ReadFuture, Replies, Tokens, router};
 use jidoka_outpost_store::OutpostStore;
 use jidoka_outpost_store_sqlite::Sqlite;
 use serde_json::{Value, json};
+
+/// The Replies in an Agent's Inbox, or why they cannot be read.
+struct Inbox(Result<Vec<(u64, String)>, String>);
+
+impl Replies for Inbox {
+    fn read<'a>(&'a self, worker: &'a WorkerId, after: u64) -> ReadFuture<'a> {
+        Box::pin(async move {
+            assert_eq!(worker.0, "w1", "only the Agent's own Inbox is read");
+            let all = self.0.clone()?;
+            let replies: Vec<_> = all.into_iter().filter(|(id, _)| *id > after).collect();
+            let next = replies.last().map_or(after, |(id, _)| *id);
+            Ok(Read { replies, next })
+        })
+    }
+}
+
+fn no_replies() -> Arc<dyn Replies> {
+    Arc::new(Inbox(Ok(Vec::new())))
+}
 
 struct Endpoint {
     url: String,
@@ -25,7 +44,14 @@ async fn endpoint() -> Endpoint {
     let store = Arc::new(Sqlite::memory().unwrap());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/mcp", listener.local_addr().unwrap());
-    let app = router(Arc::clone(&tokens), Arc::clone(&store));
+    let app = router(
+        Arc::clone(&tokens),
+        Arc::clone(&store),
+        Arc::new(Inbox(Ok(vec![
+            (3, "Postgres".to_owned()),
+            (5, "Yes".to_owned()),
+        ]))),
+    );
     let task = tokio::spawn(async move {
         axum::serve(listener, app).await.unwrap();
     });
@@ -300,7 +326,7 @@ async fn a_failing_store_is_a_tool_error_and_not_a_lost_call() {
     let tokens = Arc::new(Tokens::default());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/mcp", listener.local_addr().unwrap());
-    let app = router(Arc::clone(&tokens), Arc::new(Failing));
+    let app = router(Arc::clone(&tokens), Arc::new(Failing), no_replies());
     let task = tokio::spawn(async move {
         axum::serve(listener, app).await.unwrap();
     });
@@ -316,5 +342,126 @@ async fn a_failing_store_is_a_tool_error_and_not_a_lost_call() {
         answered["result"]["isError"], true,
         "the Agent is told, so it can say it again"
     );
+    task.abort();
+}
+
+#[tokio::test]
+async fn an_agent_that_may_ask_lists_the_tool_and_a_question_is_recorded_as_an_event() {
+    let endpoint = endpoint().await;
+    let bearer = endpoint
+        .tokens
+        .mint(&worker("w1"), &["done", "ask"])
+        .unwrap();
+    let listed = rpc(
+        &endpoint,
+        &bearer,
+        &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
+    )
+    .await;
+    assert_eq!(listed["result"]["tools"][1]["name"], "ask");
+    assert_eq!(
+        listed["result"]["tools"][1]["inputSchema"]["required"],
+        json!(["question"])
+    );
+    let ask = |question: Value| json!({"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": "ask", "arguments": {"question": question}}});
+    let asked = rpc(&endpoint, &bearer, &ask(json!("Which database?"))).await;
+    assert_eq!(asked["result"]["isError"], false);
+    let events = endpoint.store.events_after(0, 10).unwrap();
+    assert_eq!(events[0].kind, "agent_asked");
+    assert_eq!(
+        serde_json::from_str::<Value>(&events[0].body).unwrap(),
+        json!({"worker": "w1", "question": "Which database?"})
+    );
+    // What is not a question, and one that could fill a message, is refused and records nothing.
+    for bad in [
+        json!(7),
+        json!(""),
+        json!("  "),
+        json!("a\u{0}b"),
+        json!("x".repeat(4097)),
+    ] {
+        assert_eq!(
+            rpc(&endpoint, &bearer, &ask(bad)).await["error"]["code"],
+            -32602
+        );
+    }
+    assert_eq!(endpoint.store.events_after(0, 10).unwrap().len(), 1);
+    assert_eq!(
+        rpc(&endpoint, &bearer, &ask(json!("x".repeat(4096)))).await["result"]["isError"],
+        false
+    );
+
+    // A Role that was not granted it has no such tool.
+    let done_only = endpoint.tokens.mint(&worker("w2"), &["done"]).unwrap();
+    assert_eq!(
+        rpc(&endpoint, &done_only, &ask(json!("Why?"))).await["error"]["code"],
+        -32602
+    );
+    endpoint.task.abort();
+}
+
+#[tokio::test]
+async fn an_agent_reads_the_answers_after_the_last_it_read_and_a_failing_read_is_a_tool_error() {
+    let endpoint = endpoint().await;
+    let bearer = endpoint
+        .tokens
+        .mint(&worker("w1"), &["done", "inbox"])
+        .unwrap();
+    let listed = rpc(
+        &endpoint,
+        &bearer,
+        &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
+    )
+    .await;
+    assert_eq!(listed["result"]["tools"][1]["name"], "inbox");
+    let read = |arguments: Value| json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "inbox", "arguments": arguments}});
+    let text = |answer: &Value| {
+        serde_json::from_str::<Value>(answer["result"]["content"][0]["text"].as_str().unwrap())
+            .unwrap()
+    };
+    let all = rpc(&endpoint, &bearer, &read(json!({}))).await;
+    assert_eq!(all["result"]["isError"], false);
+    assert_eq!(
+        text(&all),
+        json!({"replies": [{"id": 3, "body": "Postgres"}, {"id": 5, "body": "Yes"}], "next": 5})
+    );
+    let newer = rpc(&endpoint, &bearer, &read(json!({"after": 3}))).await;
+    assert_eq!(
+        text(&newer),
+        json!({"replies": [{"id": 5, "body": "Yes"}], "next": 5})
+    );
+    let none = rpc(&endpoint, &bearer, &read(json!({"after": 5}))).await;
+    assert_eq!(text(&none), json!({"replies": [], "next": 5}));
+    for bad in [json!("x"), json!(-1), json!(1.5), json!(u64::MAX)] {
+        assert_eq!(
+            rpc(&endpoint, &bearer, &read(json!({"after": bad}))).await["error"]["code"],
+            -32602
+        );
+    }
+    // An Agent that was not granted it has no such tool.
+    let done_only = endpoint.tokens.mint(&worker("w1"), &["done"]).unwrap();
+    assert_eq!(
+        rpc(&endpoint, &done_only, &read(json!({}))).await["error"]["code"],
+        -32602
+    );
+    endpoint.task.abort();
+
+    // A Factory that cannot be reached is a tool error that says to ask later, with the reason kept out of the Agent's sight.
+    let tokens = Arc::new(Tokens::default());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    let app = router(
+        Arc::clone(&tokens),
+        Arc::new(Sqlite::memory().unwrap()),
+        Arc::new(Inbox(Err("the link is down".to_owned()))),
+    );
+    let task = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let bearer = tokens.mint(&worker("w1"), &["inbox"]).unwrap();
+    let (_, body) = post(&url, Some(&bearer), &read(json!({})).to_string()).await;
+    let answer: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(answer["result"]["isError"], true);
+    assert!(!body.contains("link is down"), "{body}");
     task.abort();
 }

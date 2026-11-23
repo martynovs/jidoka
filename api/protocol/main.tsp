@@ -156,6 +156,13 @@ model AgentDone {
   outcome: string;
 }
 
+/** An Agent asked, through the Outpost's MCP endpoint, for a decision or for data it cannot go on without: a Decision request. */
+model AgentAsked {
+  kind: "agent_asked";
+  worker: WorkerId;
+  question: string;
+}
+
 /** What happened. */
 union EventBody {
   worker_started: WorkerStarted,
@@ -164,6 +171,7 @@ union EventBody {
   worker_stopped: WorkerStopped,
   grant_dropped: GrantDropped,
   agent_done: AgentDone,
+  agent_asked: AgentAsked,
 }
 
 /** A recorded change the Outpost observed, with the time it happened on the Host. */
@@ -260,3 +268,31 @@ model BriefNotFound {
 @route("/workers/{id}/brief")
 @get
 op readBrief(@path id: WorkerId): Brief | BriefNotFound;
+
+/** A Reply delivered to the Inbox of an Agent: the answer to a Decision request it sent. */
+model ReplyView {
+  /** Its number, which is what a cursor counts. */
+  id: Cursor;
+
+  /** What the answer says. */
+  body: string;
+}
+
+/** A stretch of an Agent's Inbox. */
+model ReplyPage {
+  replies: ReplyView[];
+
+  /** Where to read on: the `id` of the last Reply in `replies`, or the `after` asked for when there is none. */
+  next: Cursor;
+}
+
+/** The Factory has no current Worker of that id. */
+@error
+model WorkerNotFound {
+  @statusCode _: 404;
+}
+
+/** Read the Replies in the Inbox of the Agent of a Worker after a cursor, up to `limit`. Only the Worker now current for its Role on the issue has an Inbox. */
+@route("/workers/{id}/replies")
+@get
+op readReplies(@path id: WorkerId, @query after: Cursor, @query limit?: int32 = 100): ReplyPage | WorkerNotFound;

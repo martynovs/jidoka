@@ -13,7 +13,8 @@ use jidoka_factory_store::{Answer, CommandId, Event, Key, Store, Stored, WorkerI
 use jidoka_factory_store_sqlite::Sqlite;
 use jidoka_protocol::client::Error;
 use jidoka_protocol::client::jidoka_link::{
-    Api, advertise, claim, read_brief, read_commands, read_held, read_superseded, report_events,
+    Api, advertise, claim, read_brief, read_commands, read_held, read_replies, read_superseded,
+    report_events,
 };
 use jidoka_protocol::types as wire;
 
@@ -36,6 +37,14 @@ fn service() -> (Arc<Sqlite>, Service<Sqlite>) {
 fn commands(after: &str, limit: Option<&str>) -> read_commands::Request {
     read_commands::Request {
         after: Some(after.to_owned()),
+        limit: limit.map(str::to_owned),
+    }
+}
+
+fn replies(id: &str, after: Option<&str>, limit: Option<&str>) -> read_replies::Request {
+    read_replies::Request {
+        id: id.to_owned(),
+        after: after.map(str::to_owned),
         limit: limit.map(str::to_owned),
     }
 }
@@ -491,6 +500,12 @@ async fn a_store_that_fails_is_a_server_error_on_every_operation() {
             .map(drop)
     ));
     assert!(is_server_error(
+        &service
+            .read_replies(replies("w", Some("0"), None))
+            .await
+            .map(drop)
+    ));
+    assert!(is_server_error(
         &service.read_commands(commands("0", None)).await.map(drop)
     ));
     assert!(is_server_error(
@@ -792,3 +807,267 @@ async fn the_brief_of_the_current_worker_is_built_on_request_and_a_stranger_or_a
         .await
         .unwrap();
 }
+
+#[tokio::test]
+async fn the_replies_in_the_inbox_of_the_current_worker_are_read_by_cursor_and_no_one_else_has_any()
+{
+    use jidoka_factory_store::{Inbox, Messages, Replier, Sender};
+    let (store, service) = service();
+    store
+        .place(
+            &Key {
+                issue: "p#1".to_owned(),
+                role: "developer".to_owned(),
+            },
+            worker("w1"),
+            1,
+        )
+        .unwrap();
+    let asker = || Sender::Agent {
+        issue: "p#1".to_owned(),
+        role: "developer".to_owned(),
+    };
+    for (question, answer) in [("a?", "A"), ("b?", "B"), ("c?", "C")] {
+        let id = store.send_request("p", asker(), question, 2).unwrap();
+        store
+            .reply(id, Replier::Coordinator, None, answer, 3)
+            .unwrap();
+    }
+    // Another Agent's answer is not this one's.
+    let other = store
+        .send_request(
+            "p",
+            Sender::Agent {
+                issue: "p#2".to_owned(),
+                role: "developer".to_owned(),
+            },
+            "x?",
+            2,
+        )
+        .unwrap();
+    store
+        .reply(other, Replier::Coordinator, None, "X", 3)
+        .unwrap();
+    assert_eq!(
+        store
+            .inbox(
+                Some("p"),
+                &Inbox::Agent {
+                    issue: "p#2".to_owned(),
+                    role: "developer".to_owned()
+                },
+                false,
+                jidoka_factory_store::MessageId(0),
+                10
+            )
+            .unwrap()
+            .len(),
+        1
+    );
+
+    let first = service
+        .read_replies(replies("w1", Some("0"), Some("2")))
+        .await
+        .unwrap();
+    let bodies: Vec<_> = first
+        .replies
+        .iter()
+        .map(|reply| reply.body.as_str())
+        .collect();
+    assert_eq!(bodies, ["A", "B"]);
+    let rest = service
+        .read_replies(replies("w1", Some(&first.next.0.to_string()), None))
+        .await
+        .unwrap();
+    let bodies: Vec<_> = rest
+        .replies
+        .iter()
+        .map(|reply| reply.body.as_str())
+        .collect();
+    assert_eq!(bodies, ["C"]);
+    let none = service
+        .read_replies(replies("w1", Some(&rest.next.0.to_string()), None))
+        .await
+        .unwrap();
+    assert_eq!(none.replies.len(), 0);
+    assert_eq!(
+        none.next, rest.next,
+        "no Reply leaves the cursor where it was"
+    );
+}
+
+#[tokio::test]
+async fn a_worker_that_was_replaced_or_never_placed_has_no_inbox_and_the_request_must_be_well_formed()
+ {
+    use jidoka_factory_store::{Inbox, Messages, Replier, Sender};
+    let (store, service) = service();
+    let issue = Key {
+        issue: "p#1".to_owned(),
+        role: "developer".to_owned(),
+    };
+    store.place(&issue, worker("w1"), 1).unwrap();
+    let id = store
+        .send_request(
+            "p",
+            Sender::Agent {
+                issue: "p#1".to_owned(),
+                role: "developer".to_owned(),
+            },
+            "a?",
+            2,
+        )
+        .unwrap();
+    store.reply(id, Replier::Coordinator, None, "A", 3).unwrap();
+    assert_eq!(
+        store
+            .inbox(
+                Some("p"),
+                &Inbox::Agent {
+                    issue: "p#1".to_owned(),
+                    role: "developer".to_owned()
+                },
+                false,
+                jidoka_factory_store::MessageId(0),
+                10
+            )
+            .unwrap()
+            .len(),
+        1
+    );
+    // A Worker the Factory never placed, or that another replaced, has no Inbox; a request that is not well formed is refused as one.
+    for id in ["nobody", "w1-again"] {
+        assert!(matches!(
+            service
+                .read_replies(replies(id, Some("0"), None))
+                .await
+                .unwrap_err(),
+            Error::Refused(read_replies::Refusal::Status404)
+        ));
+    }
+    store
+        .supersede(
+            &Key {
+                issue: "p#1".to_owned(),
+                role: "developer".to_owned(),
+            },
+            worker("w1-again"),
+            4,
+        )
+        .unwrap();
+    assert!(matches!(
+        service
+            .read_replies(replies("w1", Some("0"), None))
+            .await
+            .unwrap_err(),
+        Error::Refused(read_replies::Refusal::Status404)
+    ));
+    // The Inbox is the Role's on the issue, not the Worker's: the Worker that replaces it reads what was answered.
+    assert_eq!(
+        service
+            .read_replies(replies("w1-again", Some("0"), None))
+            .await
+            .unwrap()
+            .replies
+            .len(),
+        1
+    );
+    assert!(
+        request_message(
+            service
+                .read_replies(replies("w1", None, None))
+                .await
+                .unwrap_err()
+        )
+        .contains("after")
+    );
+    assert!(
+        request_message(
+            service
+                .read_replies(replies("w1", Some("x"), None))
+                .await
+                .unwrap_err()
+        )
+        .contains("after")
+    );
+    assert!(
+        request_message(
+            service
+                .read_replies(replies("w1", Some("0"), Some("y")))
+                .await
+                .unwrap_err()
+        )
+        .contains("limit")
+    );
+}
+
+/// A store whose every Message call fails, as the rest of it does.
+macro_rules! failing_messages {
+    ($($store:ty),*) => {$(
+        impl jidoka_factory_store::Messages for $store {
+            fn send_request(
+                &self,
+                _: &str,
+                _: jidoka_factory_store::Sender,
+                _: &str,
+                _: i64,
+            ) -> Result<jidoka_factory_store::MessageId, jidoka_factory_store::Error> {
+                Err(storage())
+            }
+            fn send_handoff(
+                &self,
+                _: &str,
+                _: &str,
+                _: i64,
+            ) -> Result<jidoka_factory_store::MessageId, jidoka_factory_store::Error> {
+                Err(storage())
+            }
+            fn send_notice(
+                &self,
+                _: &str,
+                _: &str,
+                _: i64,
+            ) -> Result<jidoka_factory_store::MessageId, jidoka_factory_store::Error> {
+                Err(storage())
+            }
+            fn escalate(
+                &self,
+                _: jidoka_factory_store::MessageId,
+                _: &str,
+                _: i64,
+            ) -> Result<jidoka_factory_store::MessageId, jidoka_factory_store::Error> {
+                Err(storage())
+            }
+            fn reply(
+                &self,
+                _: jidoka_factory_store::MessageId,
+                _: jidoka_factory_store::Replier,
+                _: Option<jidoka_auth::UserId>,
+                _: &str,
+                _: i64,
+            ) -> Result<jidoka_factory_store::Replied, jidoka_factory_store::Error> {
+                Err(storage())
+            }
+            fn message(
+                &self,
+                _: jidoka_factory_store::MessageId,
+            ) -> Result<Option<jidoka_factory_store::Message>, jidoka_factory_store::Error> {
+                Err(storage())
+            }
+            fn inbox(
+                &self,
+                _: Option<&str>,
+                _: &jidoka_factory_store::Inbox,
+                _: bool,
+                _: jidoka_factory_store::MessageId,
+                _: u32,
+            ) -> Result<
+                Vec<(jidoka_factory_store::MessageId, jidoka_factory_store::Message)>,
+                jidoka_factory_store::Error,
+            > {
+                Err(storage())
+            }
+        }
+    )*};
+}
+
+failing_messages!(Broken, Huge);

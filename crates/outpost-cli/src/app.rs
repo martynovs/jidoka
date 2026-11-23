@@ -174,7 +174,7 @@ async fn run_agents<D: Driver + 'static>(
         .with_context(|| args.work_dir.display().to_string())?;
     let (mcp, endpoint_task) = match &args.mcp_bind {
         Some(address) => {
-            let (mcp, task) = serve_mcp(address, &store, out).await?;
+            let (mcp, task) = serve_mcp(address, &store, link.clone(), out).await?;
             (Some(mcp), Some(task))
         }
         None => (None, None),
@@ -202,6 +202,7 @@ async fn run_agents<D: Driver + 'static>(
 async fn serve_mcp(
     address: &str,
     store: &Arc<Dynamic>,
+    link: impl Api + 'static,
     out: &mut (dyn Write + Send),
 ) -> Result<(Mcp, tokio::task::JoinHandle<()>)> {
     // An Agent keeps the URL it was started with, and runs on through an Outpost restart: a port chosen anew would leave it with a dead one.
@@ -216,13 +217,17 @@ async fn serve_mcp(
         .with_context(|| format!("the MCP address {address}"))?;
     let url = format!("http://{}/mcp", listener.local_addr()?);
     writeln!(out, "mcp address {url}")?;
-    let router = mcp::router(Arc::clone(&tokens), Arc::clone(store));
+    let router = mcp::router(
+        Arc::clone(&tokens),
+        Arc::clone(store),
+        Arc::new(mcp::OverLink(link)),
+    );
     let task = tokio::spawn(async move { drop(axum::serve(listener, router).await) });
     Ok((
         Mcp {
             tokens,
             url,
-            tools: vec!["done".to_owned()],
+            tools: vec!["done".to_owned(), "ask".to_owned(), "inbox".to_owned()],
         },
         task,
     ))
