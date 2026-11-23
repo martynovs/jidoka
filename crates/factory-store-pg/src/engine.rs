@@ -534,6 +534,19 @@ impl Store for Postgres {
         row.map_or(Ok(0), |row| unsigned(row.get(0)))
     }
 
+    fn record_change(&self, kind: &str, body: &str, at: i64) -> Result<(), Error> {
+        self.transact(|transaction| {
+            transaction
+                .execute(
+                    "INSERT INTO events (seq, at, kind, body)
+                     SELECT COALESCE(MAX(seq), 0) + 1, $1, $2, $3 FROM events",
+                    &[&at, &kind, &body],
+                )
+                .map(drop)
+                .map_err(storage)
+        })
+    }
+
     fn hear(&self, worker: &WorkerId, at: i64, waiting_until: Option<i64>) -> Result<(), Error> {
         self.lock()?
             .execute(

@@ -910,3 +910,148 @@ async fn a_projects_layer_holds_the_pipelines_an_admin_set_and_only_what_is_a_pi
         (200, json!({"names": []}))
     );
 }
+
+const GLOBAL_ROLE: &str = "/api/global/roles/developer";
+const GLOBAL_PIPELINES: &str = "/api/global/pipelines";
+const GLOBAL_PIPELINE: &str = "/api/global/pipelines/ui";
+
+fn a_pipeline() -> Value {
+    let pipeline =
+        json!({"steps": [{"name": "write", "role": "writer", "routes": {"written": null}}]});
+    json!({"body": pipeline.to_string()})
+}
+
+#[tokio::test]
+async fn the_global_layer_is_a_factory_admins_alone() {
+    let served = serve().await;
+    let said = json!({"section": "Everywhere.", "silentAfter": 20});
+    // A Project's admin is not a Factory admin; no one signed in is no one.
+    for (method, path, sent) in [
+        ("GET", GLOBAL_ROLE, None),
+        ("PUT", GLOBAL_ROLE, Some(said)),
+        ("GET", GLOBAL_PIPELINES, None),
+        ("GET", GLOBAL_PIPELINE, None),
+        ("PUT", GLOBAL_PIPELINE, Some(a_pipeline())),
+        ("DELETE", GLOBAL_PIPELINE, None),
+    ] {
+        assert_eq!(
+            call(&served.base, method, path, None, sent.clone()).await.0,
+            401,
+            "{path}"
+        );
+        for user in [BOB, EVE, DAN, MALLORY] {
+            assert_eq!(
+                call(&served.base, method, path, Some(user), sent.clone())
+                    .await
+                    .0,
+                403,
+                "{method} {path} {user}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_factory_admin_sets_the_global_layer_and_every_change_of_a_layer_is_an_event() {
+    let served = serve().await;
+    let said = json!({"section": "Everywhere.", "silentAfter": 20});
+    let body = a_pipeline();
+
+    // What the Factory admin sets is what every Project falls back to.
+    let (status, set) = call(
+        &served.base,
+        "PUT",
+        GLOBAL_ROLE,
+        Some(ROOT),
+        Some(said.clone()),
+    )
+    .await;
+    assert_eq!((status, &set), (200, &said));
+    assert_eq!(
+        get(&served, GLOBAL_ROLE, Some(ROOT)).await,
+        (200, said.clone())
+    );
+    let resolved = jidoka_factory_cli::layers::resolve(
+        &*served.store,
+        &jidoka_factory_cli::layers::NoFiles,
+        "widgets#1",
+        "developer",
+    )
+    .unwrap();
+    assert_eq!(resolved.silent_after, 20 * 60_000);
+    let (status, _) = call(
+        &served.base,
+        "PUT",
+        GLOBAL_ROLE,
+        Some(ROOT),
+        Some(json!({"kind": "gemini"})),
+    )
+    .await;
+    assert_eq!(status, 422);
+    let (status, _) = call(
+        &served.base,
+        "PUT",
+        "/api/global/roles/a%20b",
+        Some(ROOT),
+        Some(said),
+    )
+    .await;
+    assert_eq!(status, 422);
+    assert_eq!(
+        call(
+            &served.base,
+            "PUT",
+            GLOBAL_PIPELINE,
+            Some(ROOT),
+            Some(body.clone())
+        )
+        .await
+        .0,
+        200
+    );
+    assert_eq!(
+        get(&served, GLOBAL_PIPELINES, Some(ROOT)).await,
+        (200, json!({"names": ["ui"]}))
+    );
+    assert_eq!(get(&served, GLOBAL_PIPELINE, Some(ROOT)).await, (200, body));
+    assert_eq!(
+        call(&served.base, "DELETE", GLOBAL_PIPELINE, Some(ROOT), None)
+            .await
+            .0,
+        204
+    );
+    assert_eq!(
+        call(&served.base, "DELETE", GLOBAL_PIPELINE, Some(ROOT), None)
+            .await
+            .0,
+        404
+    );
+    assert_eq!(get(&served, GLOBAL_PIPELINE, Some(ROOT)).await.0, 404);
+
+    // Each change that was made is an Event naming the layer and who made it; one that changed nothing, and one refused, are none.
+    let changes: Vec<(String, Value)> = served
+        .store
+        .events(0, 100)
+        .unwrap()
+        .into_iter()
+        .filter(|event| matches!(event.kind.as_str(), "role_changed" | "pipeline_changed"))
+        .map(|event| (event.kind, serde_json::from_str(&event.body).unwrap()))
+        .collect();
+    assert_eq!(
+        changes,
+        [
+            (
+                "role_changed".to_owned(),
+                json!({"scope": "global", "role": "developer", "by": ROOT, "set": true})
+            ),
+            (
+                "pipeline_changed".to_owned(),
+                json!({"scope": "global", "pipeline": "ui", "by": ROOT, "set": true})
+            ),
+            (
+                "pipeline_changed".to_owned(),
+                json!({"scope": "global", "pipeline": "ui", "by": ROOT, "set": false})
+            ),
+        ]
+    );
+}

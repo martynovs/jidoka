@@ -430,6 +430,9 @@ impl Store for Broken {
         Err(storage())
     }
 
+    fn record_change(&self, _: &str, _: &str, _: i64) -> Result<(), jidoka_factory_store::Error> {
+        Ok(())
+    }
     fn hear(
         &self,
         _: &WorkerId,
@@ -650,6 +653,9 @@ impl Store for Huge {
         Ok(())
     }
 
+    fn record_change(&self, _: &str, _: &str, _: i64) -> Result<(), jidoka_factory_store::Error> {
+        Err(storage())
+    }
     fn hear(
         &self,
         _: &WorkerId,

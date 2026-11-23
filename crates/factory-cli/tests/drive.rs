@@ -388,6 +388,9 @@ impl Store for Panicking {
         panic!("advance")
     }
 
+    fn record_change(&self, _: &str, _: &str, _: i64) -> Result<(), jidoka_factory_store::Error> {
+        panic!("record_change")
+    }
     fn hear(
         &self,
         _: &WorkerId,

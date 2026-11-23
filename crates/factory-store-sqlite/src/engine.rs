@@ -563,6 +563,16 @@ impl Store for Sqlite {
         seq.map_or(Ok(0), unsigned)
     }
 
+    fn record_change(&self, kind: &str, body: &str, at: i64) -> Result<(), Error> {
+        self.lock()?
+            .execute(
+                "INSERT INTO events (at, kind, body) VALUES (?1, ?2, ?3)",
+                params![at, kind, body],
+            )
+            .map(drop)
+            .map_err(storage)
+    }
+
     fn hear(&self, worker: &WorkerId, at: i64, waiting_until: Option<i64>) -> Result<(), Error> {
         self.lock()?
             .execute(

@@ -434,3 +434,33 @@ op setPipeline(@path project: string, @path name: string, @body pipeline: Pipeli
 @route("/api/projects/{project}/pipelines/{name}")
 @delete
 op clearPipeline(@path project: string, @path name: string): Removed | NotSignedIn | Forbidden | PipelineNotFound;
+
+/** What the Factory's global layer says of a Role: the default under every Project's own; for a Factory admin. */
+@route("/api/global/roles/{role}")
+@get
+op readGlobalRole(@path role: string): RoleView | NotSignedIn | Forbidden;
+
+/** The global layer says this of the Role from now on, replacing what it said; a body that says nothing removes what it said. For a Factory admin. */
+@route("/api/global/roles/{role}")
+@put
+op setGlobalRole(@path role: string, @body setting: RoleView): RoleView | NotSignedIn | Forbidden | ConfigRefused;
+
+/** The names of the Pipelines the global layer holds; for a Factory admin. */
+@route("/api/global/pipelines")
+@get
+op listGlobalPipelines(): PipelineNames | NotSignedIn | Forbidden;
+
+/** A Pipeline of the global layer, as the text it was written in; for a Factory admin. */
+@route("/api/global/pipelines/{name}")
+@get
+op readGlobalPipeline(@path name: string): PipelineBody | NotSignedIn | Forbidden | PipelineNotFound;
+
+/** The global layer holds this Pipeline from now on, replacing one of the name; it must be a Pipeline. For a Factory admin. */
+@route("/api/global/pipelines/{name}")
+@put
+op setGlobalPipeline(@path name: string, @body pipeline: PipelineBody): PipelineBody | NotSignedIn | Forbidden | ConfigRefused;
+
+/** The global layer holds no Pipeline of that name; for a Factory admin. */
+@route("/api/global/pipelines/{name}")
+@delete
+op clearGlobalPipeline(@path name: string): Removed | NotSignedIn | Forbidden | PipelineNotFound;

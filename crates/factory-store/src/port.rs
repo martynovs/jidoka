@@ -311,6 +311,13 @@ pub trait Store: Send + Sync {
     /// [`Error::Storage`] when the database fails.
     fn kinds(&self, outpost: &str) -> Result<Vec<String>, Error>;
 
+    /// Record a change of the configuration or of what the Factory holds that no other call records, as an Event of `kind` with `body` as
+    /// JSON text.
+    ///
+    /// # Errors
+    /// [`Error::Storage`] when the database fails.
+    fn record_change(&self, kind: &str, body: &str, at: i64) -> Result<(), Error>;
+
     /// An Event showed the Worker working at `at`, and, when it asked for a decision, that it is waiting for the answer until `waiting_until`.
     /// What is noted is never moved back: the later of what was and what is.
     ///
@@ -661,6 +668,10 @@ impl Store for Dynamic {
 
     fn kinds(&self, outpost: &str) -> Result<Vec<String>, Error> {
         self.0.kinds(outpost)
+    }
+
+    fn record_change(&self, kind: &str, body: &str, at: i64) -> Result<(), Error> {
+        self.0.record_change(kind, body, at)
     }
 
     fn hear(&self, worker: &WorkerId, at: i64, waiting_until: Option<i64>) -> Result<(), Error> {

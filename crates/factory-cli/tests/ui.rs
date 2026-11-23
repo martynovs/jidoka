@@ -276,6 +276,9 @@ impl Store for Unwell {
         Err(sick())
     }
 
+    fn record_change(&self, _: &str, _: &str, _: i64) -> Result<(), jidoka_factory_store::Error> {
+        Err(sick())
+    }
     fn hear(
         &self,
         _: &WorkerId,

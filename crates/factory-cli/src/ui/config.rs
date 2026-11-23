@@ -9,9 +9,10 @@ use jidoka_auth::{Access, ProjectId, UserId};
 use jidoka_contract::api::{Refused, jidoka_api};
 use jidoka_contract::types as wire;
 use jidoka_domain::agent::AgentKind;
-use jidoka_factory_store::{RoleSetting, project_scope};
+use jidoka_factory_store::{GLOBAL, RoleSetting, project_scope};
 
 use super::{Backing, Ui, blocking, caller, forbidden, refuse};
+use crate::clock;
 use crate::layers::{MAX_FILE, MAX_MINUTES};
 use crate::pipelines;
 
@@ -109,6 +110,123 @@ fn setting_of(said: wire::RoleView) -> Result<RoleSetting, Refused> {
     })
 }
 
+/// The User, once they are a Factory admin: the global layer is theirs alone.
+async fn factory_admin<S: Backing + 'static>(
+    ui: &Shared<S>,
+    request: &http::request::Parts,
+) -> Result<UserId, Refused> {
+    let (user, directory) = caller(&ui.store, &ui.callers, &ui.admins, request).await?;
+    if directory.is_factory_admin(user) {
+        Ok(user)
+    } else {
+        Err(forbidden("a Factory admin is needed"))
+    }
+}
+
+/// What a layer says of a Role.
+async fn role_in<S: Backing + 'static>(
+    ui: &Shared<S>,
+    scope: String,
+    role: String,
+) -> Result<wire::RoleView, Refused> {
+    name_ok(&role)?;
+    Ok(view(
+        blocking(&ui.store, move |store| store.role_setting(&scope, &role)).await?,
+    ))
+}
+
+/// A layer says this of a Role from now on, and the change is recorded as an Event.
+async fn set_role_in<S: Backing + 'static>(
+    ui: &Shared<S>,
+    user: UserId,
+    scope: String,
+    role: String,
+    said: wire::RoleView,
+) -> Result<wire::RoleView, Refused> {
+    name_ok(&role)?;
+    let setting = setting_of(said)?;
+    let changed = serde_json::json!({"scope": scope, "role": role, "by": user.0, "set": setting != RoleSetting::default()});
+    blocking(&ui.store, move |store| {
+        store.set_role_setting(&scope, &role, &setting)?;
+        store.record_change("role_changed", &changed.to_string(), clock::now_ms())?;
+        store.role_setting(&scope, &role)
+    })
+    .await
+    .map(view)
+}
+
+/// The names of the Pipelines a layer holds.
+async fn pipelines_in<S: Backing + 'static>(
+    ui: &Shared<S>,
+    scope: String,
+) -> Result<wire::PipelineNames, Refused> {
+    let names = blocking(&ui.store, move |store| store.pipeline_names(&scope)).await?;
+    Ok(wire::PipelineNames { names })
+}
+
+/// A Pipeline a layer holds.
+async fn pipeline_in<S: Backing + 'static>(
+    ui: &Shared<S>,
+    scope: String,
+    name: String,
+) -> Result<wire::PipelineBody, Refused> {
+    name_ok(&name)?;
+    let held = blocking(&ui.store, move |store| store.pipeline(&scope, &name)).await?;
+    held.map(|body| wire::PipelineBody { body })
+        .ok_or_else(|| refuse(StatusCode::NOT_FOUND, "the layer holds no such Pipeline"))
+}
+
+/// A layer holds this Pipeline from now on, if it is one, and the change is recorded as an Event.
+async fn set_pipeline_in<S: Backing + 'static>(
+    ui: &Shared<S>,
+    user: UserId,
+    scope: String,
+    name: String,
+    text: String,
+) -> Result<wire::PipelineBody, Refused> {
+    name_ok(&name)?;
+    if text.len() > MAX_FILE {
+        return Err(refused("the Pipeline is too long"));
+    }
+    pipelines::parse(&text).map_err(|why| refused(&format!("not a Pipeline: {why}")))?;
+    let changed = serde_json::json!({"scope": scope, "pipeline": name, "by": user.0, "set": true});
+    let kept = text.clone();
+    blocking(&ui.store, move |store| {
+        store.set_pipeline(&scope, &name, Some(&kept))?;
+        store.record_change("pipeline_changed", &changed.to_string(), clock::now_ms())
+    })
+    .await?;
+    Ok(wire::PipelineBody { body: text })
+}
+
+/// A layer holds no Pipeline of the name, and the change is recorded as an Event.
+async fn clear_pipeline_in<S: Backing + 'static>(
+    ui: &Shared<S>,
+    user: UserId,
+    scope: String,
+    name: String,
+) -> Result<(), Refused> {
+    name_ok(&name)?;
+    let changed = serde_json::json!({"scope": scope, "pipeline": name, "by": user.0, "set": false});
+    let removed = blocking(&ui.store, move |store| {
+        let held = store.pipeline(&scope, &name)?;
+        if held.is_some() {
+            store.set_pipeline(&scope, &name, None)?;
+            store.record_change("pipeline_changed", &changed.to_string(), clock::now_ms())?;
+        }
+        Ok(held.is_some())
+    })
+    .await?;
+    if removed {
+        Ok(())
+    } else {
+        Err(refuse(
+            StatusCode::NOT_FOUND,
+            "the layer holds no such Pipeline",
+        ))
+    }
+}
+
 impl<S: Backing + 'static> jidoka_api::ReadRole for Ui<S> {
     fn read_role_handler(&self) -> Option<jidoka_api::read_role::Call> {
         let ui = self.shared();
@@ -116,13 +234,7 @@ impl<S: Backing + 'static> jidoka_api::ReadRole for Ui<S> {
             let ui = ui.clone();
             async move {
                 allowed(&ui, &request, &input.project, Need::Read).await?;
-                name_ok(&input.role)?;
-                let scope = project_scope(&input.project);
-                let setting = blocking(&ui.store, move |store| {
-                    store.role_setting(&scope, &input.role)
-                })
-                .await?;
-                Ok(view(setting))
+                role_in(&ui, project_scope(&input.project), input.role).await
             }
         }))
     }
@@ -134,17 +246,15 @@ impl<S: Backing + 'static> jidoka_api::SetRole for Ui<S> {
         Some(jidoka_api::set_role::call(move |request, input| {
             let ui = ui.clone();
             async move {
-                allowed(&ui, &request, &input.project, Need::Admin).await?;
-                name_ok(&input.role)?;
-                let setting = setting_of(input.body)?;
-                let scope = project_scope(&input.project);
-                let role = input.role;
-                blocking(&ui.store, move |store| {
-                    store.set_role_setting(&scope, &role, &setting)?;
-                    store.role_setting(&scope, &role)
-                })
+                let user = allowed(&ui, &request, &input.project, Need::Admin).await?;
+                set_role_in(
+                    &ui,
+                    user,
+                    project_scope(&input.project),
+                    input.role,
+                    input.body,
+                )
                 .await
-                .map(view)
             }
         }))
     }
@@ -157,9 +267,7 @@ impl<S: Backing + 'static> jidoka_api::ListPipelines for Ui<S> {
             let ui = ui.clone();
             async move {
                 allowed(&ui, &request, &input.project, Need::Read).await?;
-                let scope = project_scope(&input.project);
-                let names = blocking(&ui.store, move |store| store.pipeline_names(&scope)).await?;
-                Ok(wire::PipelineNames { names })
+                pipelines_in(&ui, project_scope(&input.project)).await
             }
         }))
     }
@@ -172,13 +280,7 @@ impl<S: Backing + 'static> jidoka_api::ReadPipeline for Ui<S> {
             let ui = ui.clone();
             async move {
                 allowed(&ui, &request, &input.project, Need::Read).await?;
-                name_ok(&input.name)?;
-                let scope = project_scope(&input.project);
-                let name = input.name;
-                let held = blocking(&ui.store, move |store| store.pipeline(&scope, &name)).await?;
-                held.map(|body| wire::PipelineBody { body }).ok_or_else(|| {
-                    refuse(StatusCode::NOT_FOUND, "the layer holds no such Pipeline")
-                })
+                pipeline_in(&ui, project_scope(&input.project), input.name).await
             }
         }))
     }
@@ -190,22 +292,15 @@ impl<S: Backing + 'static> jidoka_api::SetPipeline for Ui<S> {
         Some(jidoka_api::set_pipeline::call(move |request, input| {
             let ui = ui.clone();
             async move {
-                allowed(&ui, &request, &input.project, Need::Admin).await?;
-                name_ok(&input.name)?;
-                let text = input.body.body;
-                if text.len() > MAX_FILE {
-                    return Err(refused("the Pipeline is too long"));
-                }
-                pipelines::parse(&text)
-                    .map_err(|why| refused(&format!("not a Pipeline: {why}")))?;
-                let scope = project_scope(&input.project);
-                let name = input.name;
-                let kept = text.clone();
-                blocking(&ui.store, move |store| {
-                    store.set_pipeline(&scope, &name, Some(&kept))
-                })
-                .await?;
-                Ok(wire::PipelineBody { body: text })
+                let user = allowed(&ui, &request, &input.project, Need::Admin).await?;
+                set_pipeline_in(
+                    &ui,
+                    user,
+                    project_scope(&input.project),
+                    input.name,
+                    input.body.body,
+                )
+                .await
             }
         }))
     }
@@ -217,28 +312,96 @@ impl<S: Backing + 'static> jidoka_api::ClearPipeline for Ui<S> {
         Some(jidoka_api::clear_pipeline::call(move |request, input| {
             let ui = ui.clone();
             async move {
-                allowed(&ui, &request, &input.project, Need::Admin).await?;
-                name_ok(&input.name)?;
-                let scope = project_scope(&input.project);
-                let name = input.name;
-                let removed = blocking(&ui.store, move |store| {
-                    let held = store.pipeline(&scope, &name)?;
-                    if held.is_some() {
-                        store.set_pipeline(&scope, &name, None)?;
-                    }
-                    Ok(held.is_some())
-                })
-                .await?;
-                if removed {
-                    Ok(())
-                } else {
-                    Err(refuse(
-                        StatusCode::NOT_FOUND,
-                        "the layer holds no such Pipeline",
-                    ))
-                }
+                let user = allowed(&ui, &request, &input.project, Need::Admin).await?;
+                clear_pipeline_in(&ui, user, project_scope(&input.project), input.name).await
             }
         }))
+    }
+}
+
+impl<S: Backing + 'static> jidoka_api::ReadGlobalRole for Ui<S> {
+    fn read_global_role_handler(&self) -> Option<jidoka_api::read_global_role::Call> {
+        let ui = self.shared();
+        Some(jidoka_api::read_global_role::call(move |request, input| {
+            let ui = ui.clone();
+            async move {
+                factory_admin(&ui, &request).await?;
+                role_in(&ui, GLOBAL.to_owned(), input.role).await
+            }
+        }))
+    }
+}
+
+impl<S: Backing + 'static> jidoka_api::SetGlobalRole for Ui<S> {
+    fn set_global_role_handler(&self) -> Option<jidoka_api::set_global_role::Call> {
+        let ui = self.shared();
+        Some(jidoka_api::set_global_role::call(move |request, input| {
+            let ui = ui.clone();
+            async move {
+                let user = factory_admin(&ui, &request).await?;
+                set_role_in(&ui, user, GLOBAL.to_owned(), input.role, input.body).await
+            }
+        }))
+    }
+}
+
+impl<S: Backing + 'static> jidoka_api::ListGlobalPipelines for Ui<S> {
+    fn list_global_pipelines_handler(&self) -> Option<jidoka_api::list_global_pipelines::Call> {
+        let ui = self.shared();
+        Some(jidoka_api::list_global_pipelines::call(
+            move |request, _| {
+                let ui = ui.clone();
+                async move {
+                    factory_admin(&ui, &request).await?;
+                    pipelines_in(&ui, GLOBAL.to_owned()).await
+                }
+            },
+        ))
+    }
+}
+
+impl<S: Backing + 'static> jidoka_api::ReadGlobalPipeline for Ui<S> {
+    fn read_global_pipeline_handler(&self) -> Option<jidoka_api::read_global_pipeline::Call> {
+        let ui = self.shared();
+        Some(jidoka_api::read_global_pipeline::call(
+            move |request, input| {
+                let ui = ui.clone();
+                async move {
+                    factory_admin(&ui, &request).await?;
+                    pipeline_in(&ui, GLOBAL.to_owned(), input.name).await
+                }
+            },
+        ))
+    }
+}
+
+impl<S: Backing + 'static> jidoka_api::SetGlobalPipeline for Ui<S> {
+    fn set_global_pipeline_handler(&self) -> Option<jidoka_api::set_global_pipeline::Call> {
+        let ui = self.shared();
+        Some(jidoka_api::set_global_pipeline::call(
+            move |request, input| {
+                let ui = ui.clone();
+                async move {
+                    let user = factory_admin(&ui, &request).await?;
+                    set_pipeline_in(&ui, user, GLOBAL.to_owned(), input.name, input.body.body).await
+                }
+            },
+        ))
+    }
+}
+
+impl<S: Backing + 'static> jidoka_api::ClearGlobalPipeline for Ui<S> {
+    fn clear_global_pipeline_handler(&self) -> Option<jidoka_api::clear_global_pipeline::Call> {
+        let ui = self.shared();
+        Some(jidoka_api::clear_global_pipeline::call(
+            move |request, input| {
+                let ui = ui.clone();
+                async move {
+                    let user = factory_admin(&ui, &request).await?;
+                    clear_pipeline_in(&ui, user, GLOBAL.to_owned(), input.name).await
+                }
+            },
+        ))
     }
 }
 

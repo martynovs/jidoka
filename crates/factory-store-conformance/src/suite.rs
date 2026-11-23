@@ -69,6 +69,7 @@ pub fn conformance<S: Store + Messages + Failures + People + SignIns + Pendings>
         &make(),
     );
     what_was_heard_of_the_current_workers_only_moves_forward(&make());
+    a_change_is_recorded_as_an_event_of_its_kind(&make());
     an_outposts_last_call_only_moves_forward(&make());
     a_passkey_is_registered_with_its_record_and_the_record_goes_with_it(&make());
     what_a_first_request_kept_is_taken_once_before_it_ends(&make());
@@ -1335,6 +1336,20 @@ fn what_was_heard_of_the_current_workers_only_moves_forward(store: &impl Store) 
         .map(|current| current.worker.0)
         .collect();
     assert_eq!(after, ["w1-again", "w2", "w3"]);
+}
+
+fn a_change_is_recorded_as_an_event_of_its_kind(store: &impl Store) {
+    let before = store.events(0, 1000).unwrap().len();
+    store
+        .record_change("config_changed", r#"{"what":"role"}"#, 77)
+        .unwrap();
+    let events = store.events(0, 1000).unwrap();
+    assert_eq!(events.len(), before + 1);
+    let last = events.last().unwrap();
+    assert_eq!(
+        (last.kind.as_str(), last.body.as_str(), last.at),
+        ("config_changed", r#"{"what":"role"}"#, 77)
+    );
 }
 
 fn an_outposts_last_call_only_moves_forward(store: &impl Store) {
