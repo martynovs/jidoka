@@ -5,6 +5,7 @@ pub use jidoka_domain::message::{
 };
 
 use jidoka_auth::UserId;
+use jidoka_domain::pipeline::Pipeline;
 
 use crate::AccessRefusal;
 use crate::{Admins, Directory, Failures, Messages, Pendings, People, SignIns};
@@ -261,18 +262,23 @@ pub trait Store: Send + Sync {
     /// [`Error::Storage`] when the database fails.
     fn driven(&self, outpost: &str) -> Result<u64, Error>;
 
-    /// Make a layer of the configuration hold a Pipeline of a name, as the JSON text it is written in, replacing what it held; `None` removes
-    /// the Pipeline from the layer. The store does not read the text.
+    /// Make a layer of the configuration hold a Pipeline of a name, replacing what it held, as columns of its Steps and routes; `None` removes
+    /// the Pipeline from the layer.
     ///
     /// # Errors
     /// [`Error::Storage`] when the database fails.
-    fn set_pipeline(&self, scope: &str, name: &str, body: Option<&str>) -> Result<(), Error>;
+    fn set_pipeline(
+        &self,
+        scope: &str,
+        name: &str,
+        pipeline: Option<&Pipeline>,
+    ) -> Result<(), Error>;
 
-    /// The Pipeline of a name a layer holds, as the text it was written in; `None` when it holds none.
+    /// The Pipeline of a name a layer holds; `None` when it holds none.
     ///
     /// # Errors
     /// [`Error::Storage`] when the database fails.
-    fn pipeline(&self, scope: &str, name: &str) -> Result<Option<String>, Error>;
+    fn pipeline(&self, scope: &str, name: &str) -> Result<Option<Pipeline>, Error>;
 
     /// The names of the Pipelines a layer holds, sorted.
     ///
@@ -633,11 +639,16 @@ impl Store for Dynamic {
         self.0.driven(outpost)
     }
 
-    fn set_pipeline(&self, scope: &str, name: &str, body: Option<&str>) -> Result<(), Error> {
-        self.0.set_pipeline(scope, name, body)
+    fn set_pipeline(
+        &self,
+        scope: &str,
+        name: &str,
+        pipeline: Option<&Pipeline>,
+    ) -> Result<(), Error> {
+        self.0.set_pipeline(scope, name, pipeline)
     }
 
-    fn pipeline(&self, scope: &str, name: &str) -> Result<Option<String>, Error> {
+    fn pipeline(&self, scope: &str, name: &str) -> Result<Option<Pipeline>, Error> {
         self.0.pipeline(scope, name)
     }
 

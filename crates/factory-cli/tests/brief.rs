@@ -247,9 +247,7 @@ fn triage_is_told_every_pipeline_the_layers_give_the_project() {
         .set_pipeline(
             &jidoka_factory_store::project_scope("widgets"),
             "docs",
-            Some(
-                r#"{"steps": [{"name": "write", "role": "writer", "routes": {"written": null}}]}"#,
-            ),
+            Some(&jidoka_factory_cli::pipelines::parse(r#"{"steps": [{"name": "write", "role": "writer", "routes": {"written": null}}]}"#).unwrap()),
         )
         .unwrap();
     let brief = build(&*store, &NoFiles, &WorkerId("triage-widgets-12".into()))
@@ -266,9 +264,7 @@ fn a_name_that_could_end_its_quotation_is_a_json_string_in_the_brief() {
         .set_pipeline(
             &jidoka_factory_store::project_scope("widgets"),
             nasty,
-            Some(
-                r#"{"steps": [{"name": "write", "role": "writer", "routes": {"written": null}}]}"#,
-            ),
+            Some(&jidoka_factory_cli::pipelines::parse(r#"{"steps": [{"name": "write", "role": "writer", "routes": {"written": null}}]}"#).unwrap()),
         )
         .unwrap();
     let brief = build(&*store, &NoFiles, &WorkerId("triage-widgets-12".into()))
@@ -290,9 +286,12 @@ fn a_triage_step_of_a_course_is_done_by_its_outcomes_and_names_no_pipeline() {
             &jidoka_factory_store::project_scope("widgets"),
             "screened",
             Some(
-                r#"{"steps": [
+                &jidoka_factory_cli::pipelines::parse(
+                    r#"{"steps": [
                     {"name": "screen", "role": "triage", "routes": {"fine": null, "unfit": null}}
                 ]}"#,
+                )
+                .unwrap(),
             ),
         )
         .unwrap();

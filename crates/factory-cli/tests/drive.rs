@@ -445,11 +445,15 @@ impl Store for Panicking {
         &self,
         _: &str,
         _: &str,
-        _: Option<&str>,
+        _: Option<&jidoka_domain::pipeline::Pipeline>,
     ) -> Result<(), jidoka_factory_store::Error> {
         panic!("set_pipeline")
     }
-    fn pipeline(&self, _: &str, _: &str) -> Result<Option<String>, jidoka_factory_store::Error> {
+    fn pipeline(
+        &self,
+        _: &str,
+        _: &str,
+    ) -> Result<Option<jidoka_domain::pipeline::Pipeline>, jidoka_factory_store::Error> {
         panic!("pipeline")
     }
     fn pipeline_names(&self, _: &str) -> Result<Vec<String>, jidoka_factory_store::Error> {
@@ -714,7 +718,11 @@ fn triage_names_a_pipeline_the_layers_define_and_the_course_follows_it() {
     let mut world = world();
     world
         .store
-        .set_pipeline(jidoka_factory_store::GLOBAL, "docs", Some(DOCS))
+        .set_pipeline(
+            jidoka_factory_store::GLOBAL,
+            "docs",
+            Some(&jidoka_factory_cli::pipelines::parse(DOCS).unwrap()),
+        )
         .unwrap();
     assert_eq!(world.done("triage-p-1", "docs"), Vec::<String>::new());
     assert_eq!(world.store.course("p#1").unwrap().unwrap().pipeline, "docs");
@@ -735,7 +743,11 @@ fn a_course_keeps_the_pipeline_it_began_with_when_a_layer_changes_it() {
     // The default `dev` is replaced by a Pipeline with no `develop` Step while this Course is on it.
     world
         .store
-        .set_pipeline(jidoka_factory_store::GLOBAL, "dev", Some(DOCS))
+        .set_pipeline(
+            jidoka_factory_store::GLOBAL,
+            "dev",
+            Some(&jidoka_factory_cli::pipelines::parse(DOCS).unwrap()),
+        )
         .unwrap();
     world.done(&planner, "planned");
     assert_eq!(
@@ -855,11 +867,14 @@ fn a_course_that_reaches_an_optional_step_waits_with_no_worker_for_a_decision() 
             &jidoka_factory_store::project_scope("p"),
             "ui",
             Some(
-                r#"{"steps": [
+                &jidoka_factory_cli::pipelines::parse(
+                    r#"{"steps": [
                     {"name": "write", "role": "writer", "routes": {"written": "look"}},
                     {"name": "look", "role": "ui_reviewer", "optional": true,
                      "routes": {"approved": null, "not_run": null}}
                 ]}"#,
+                )
+                .unwrap(),
             ),
         )
         .unwrap();

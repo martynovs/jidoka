@@ -4,6 +4,7 @@ use std::sync::{Mutex, MutexGuard};
 
 use jidoka_domain::command::{CommandId, Factory, Record, Refusal, Status, WorkerId};
 use jidoka_domain::cursor::{Batch, Held};
+use jidoka_domain::pipeline::{Next, Outcome, Pipeline, Step, StepName};
 use jidoka_factory_store::{
     Advance, Answer, Contact, CourseRow, Current, Error, Event, Issue, Key, RoleSetting, Store,
     Stored,
@@ -84,8 +85,16 @@ CREATE TABLE IF NOT EXISTS role_limits (
     PRIMARY KEY (scope, role)
 );
 CREATE TABLE IF NOT EXISTS pipelines (
-    scope TEXT NOT NULL, name TEXT NOT NULL, body TEXT NOT NULL,
+    scope TEXT NOT NULL, name TEXT NOT NULL,
     PRIMARY KEY (scope, name)
+);
+CREATE TABLE IF NOT EXISTS pipeline_steps (
+    scope TEXT NOT NULL, name TEXT NOT NULL, position INTEGER NOT NULL, step TEXT NOT NULL, role TEXT NOT NULL, optional BOOLEAN NOT NULL,
+    PRIMARY KEY (scope, name, position)
+);
+CREATE TABLE IF NOT EXISTS pipeline_routes (
+    scope TEXT NOT NULL, name TEXT NOT NULL, step TEXT NOT NULL, outcome TEXT NOT NULL, next TEXT,
+    PRIMARY KEY (scope, name, step, outcome)
 );
 CREATE TABLE IF NOT EXISTS kinds (
     outpost TEXT PRIMARY KEY, names TEXT NOT NULL
@@ -778,32 +787,117 @@ impl Store for Sqlite {
         }))
     }
 
-    fn set_pipeline(&self, scope: &str, name: &str, body: Option<&str>) -> Result<(), Error> {
-        let connection = self.lock()?;
-        match body {
-            Some(text) => connection.execute(
-                "INSERT INTO pipelines (scope, name, body) VALUES (?1, ?2, ?3)
-                 ON CONFLICT (scope, name) DO UPDATE SET body = excluded.body",
-                params![scope, name, text],
-            ),
-            None => connection.execute(
-                "DELETE FROM pipelines WHERE scope = ?1 AND name = ?2",
-                params![scope, name],
-            ),
+    fn set_pipeline(
+        &self,
+        scope: &str,
+        name: &str,
+        pipeline: Option<&Pipeline>,
+    ) -> Result<(), Error> {
+        let mut connection = self.lock()?;
+        let transaction = connection.transaction().map_err(storage)?;
+        for table in ["pipeline_routes", "pipeline_steps", "pipelines"] {
+            transaction
+                .execute(
+                    &format!("DELETE FROM {table} WHERE scope = ?1 AND name = ?2"),
+                    params![scope, name],
+                )
+                .map_err(storage)?;
         }
-        .map_err(storage)?;
-        Ok(())
+        if let Some(pipeline) = pipeline {
+            transaction
+                .execute(
+                    "INSERT INTO pipelines (scope, name) VALUES (?1, ?2)",
+                    params![scope, name],
+                )
+                .map_err(storage)?;
+            for (position, step) in pipeline.steps().enumerate() {
+                let position =
+                    i64::try_from(position).map_err(|error| Error::Storage(error.to_string()))?;
+                transaction
+                    .execute(
+                        "INSERT INTO pipeline_steps (scope, name, position, step, role, optional)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                        params![scope, name, position, step.name.0, step.role, step.optional],
+                    )
+                    .map_err(storage)?;
+                for (outcome, next) in &step.routes {
+                    let next = match next {
+                        Next::Step(target) => Some(target.0.as_str()),
+                        Next::End => None,
+                    };
+                    transaction
+                        .execute(
+                            "INSERT INTO pipeline_routes (scope, name, step, outcome, next)
+                             VALUES (?1, ?2, ?3, ?4, ?5)",
+                            params![scope, name, step.name.0, outcome.0, next],
+                        )
+                        .map_err(storage)?;
+                }
+            }
+        }
+        transaction.commit().map_err(storage)
     }
 
-    fn pipeline(&self, scope: &str, name: &str) -> Result<Option<String>, Error> {
-        self.lock()?
+    fn pipeline(&self, scope: &str, name: &str) -> Result<Option<Pipeline>, Error> {
+        let connection = self.lock()?;
+        let held: Option<i64> = connection
             .query_row(
-                "SELECT body FROM pipelines WHERE scope = ?1 AND name = ?2",
+                "SELECT 1 FROM pipelines WHERE scope = ?1 AND name = ?2",
                 params![scope, name],
                 |row| row.get(0),
             )
             .optional()
-            .map_err(storage)
+            .map_err(storage)?;
+        if held.is_none() {
+            return Ok(None);
+        }
+        let mut steps = connection
+            .prepare(
+                "SELECT step, role, optional FROM pipeline_steps
+                 WHERE scope = ?1 AND name = ?2 ORDER BY position",
+            )
+            .map_err(storage)?;
+        let mut routes = connection
+            .prepare(
+                "SELECT outcome, next FROM pipeline_routes
+                 WHERE scope = ?1 AND name = ?2 AND step = ?3",
+            )
+            .map_err(storage)?;
+        let rows = steps
+            .query_map(params![scope, name], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, bool>(2)?,
+                ))
+            })
+            .map_err(storage)?;
+        let mut held_steps = Vec::new();
+        for row in rows {
+            let (step, role, optional) = row.map_err(storage)?;
+            let to = routes
+                .query_map(params![scope, name, step], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+                })
+                .map_err(storage)?;
+            let mut held_routes = BTreeMap::new();
+            for route in to {
+                let (outcome, next) = route.map_err(storage)?;
+                held_routes.insert(
+                    Outcome(outcome),
+                    next.map_or(Next::End, |target| Next::Step(StepName(target))),
+                );
+            }
+            held_steps.push(Step {
+                name: StepName(step),
+                role,
+                optional,
+                routes: held_routes,
+            });
+        }
+        Pipeline::new(held_steps)
+            .map(Some)
+            .map_err(|invalid| Error::Storage(format!("a stored Pipeline is not one: {invalid:?}")))
     }
 
     fn pipeline_names(&self, scope: &str) -> Result<Vec<String>, Error> {

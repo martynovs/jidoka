@@ -594,11 +594,14 @@ fn deciding(served: &Served) -> jidoka_factory_store::MessageId {
             &jidoka_factory_store::project_scope("widgets"),
             "ui",
             Some(
-                r#"{"steps": [
+                &jidoka_factory_cli::pipelines::parse(
+                    r#"{"steps": [
                     {"name": "write", "role": "writer", "routes": {"written": "look"}},
                     {"name": "look", "role": "ui_reviewer", "optional": true,
                      "routes": {"approved": null, "not_run": null}}
                 ]}"#,
+                )
+                .unwrap(),
             ),
         )
         .unwrap();
@@ -840,7 +843,7 @@ async fn a_projects_layer_holds_the_pipelines_an_admin_set_and_only_what_is_a_pi
     let list = "/api/projects/widgets/pipelines";
     let one = "/api/projects/widgets/pipelines/ui";
     let pipeline =
-        json!({"steps": [{"name": "write", "role": "writer", "routes": {"written": null}}]})
+        json!({"steps": [{"name": "write", "optional": false, "role": "writer", "routes": {"written": null}}]})
             .to_string();
     let body = json!({"body": pipeline});
 
@@ -916,8 +919,7 @@ const GLOBAL_PIPELINES: &str = "/api/global/pipelines";
 const GLOBAL_PIPELINE: &str = "/api/global/pipelines/ui";
 
 fn a_pipeline() -> Value {
-    let pipeline =
-        json!({"steps": [{"name": "write", "role": "writer", "routes": {"written": null}}]});
+    let pipeline = json!({"steps": [{"name": "write", "optional": false, "role": "writer", "routes": {"written": null}}]});
     json!({"body": pipeline.to_string()})
 }
 

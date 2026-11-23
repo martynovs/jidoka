@@ -336,11 +336,15 @@ impl Store for Unwell {
         &self,
         _: &str,
         _: &str,
-        _: Option<&str>,
+        _: Option<&jidoka_domain::pipeline::Pipeline>,
     ) -> Result<(), jidoka_factory_store::Error> {
         Err(sick())
     }
-    fn pipeline(&self, _: &str, _: &str) -> Result<Option<String>, jidoka_factory_store::Error> {
+    fn pipeline(
+        &self,
+        _: &str,
+        _: &str,
+    ) -> Result<Option<jidoka_domain::pipeline::Pipeline>, jidoka_factory_store::Error> {
         Err(sick())
     }
     fn pipeline_names(&self, _: &str) -> Result<Vec<String>, jidoka_factory_store::Error> {

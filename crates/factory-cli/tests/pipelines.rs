@@ -72,10 +72,14 @@ fn each_layer_wins_over_the_ones_below_it_by_name() {
         "the code has no such Pipeline"
     );
 
-    store.set_pipeline(GLOBAL, "docs", Some(DOCS)).unwrap();
+    store
+        .set_pipeline(GLOBAL, "docs", Some(&parse(DOCS).unwrap()))
+        .unwrap();
     assert_eq!(first_role(&store, &repo, "docs").as_deref(), Some("writer"));
     // The global default replaces the Pipeline of the code of the same name, whole.
-    store.set_pipeline(GLOBAL, "dev", Some(DOCS)).unwrap();
+    store
+        .set_pipeline(GLOBAL, "dev", Some(&parse(DOCS).unwrap()))
+        .unwrap();
     assert_eq!(first_role(&store, &repo, "dev").as_deref(), Some("writer"));
 
     let own = DOCS.replace("writer", "author");
@@ -87,7 +91,11 @@ fn each_layer_wins_over_the_ones_below_it_by_name() {
     );
     let override_ = DOCS.replace("writer", "scribe");
     store
-        .set_pipeline(&project_scope("widgets"), "docs", Some(&override_))
+        .set_pipeline(
+            &project_scope("widgets"),
+            "docs",
+            Some(&parse(&override_).unwrap()),
+        )
         .unwrap();
     assert_eq!(
         first_role(&store, &repo, "docs").as_deref(),
@@ -105,11 +113,10 @@ fn each_layer_wins_over_the_ones_below_it_by_name() {
 }
 
 #[test]
-fn a_layer_whose_pipeline_is_not_one_says_nothing_and_the_next_layer_does() {
+fn a_file_whose_pipeline_is_not_one_says_nothing_and_the_next_layer_does() {
     let store = Sqlite::memory().unwrap();
-    store.set_pipeline(GLOBAL, "docs", Some(DOCS)).unwrap();
     store
-        .set_pipeline(&project_scope("widgets"), "docs", Some("garbage"))
+        .set_pipeline(GLOBAL, "docs", Some(&parse(DOCS).unwrap()))
         .unwrap();
     let repo = Repo(Mutex::new(Some(
         r#"{"docs": {"steps": []}, "other": "text", "ok": {"steps": [{"name": "a", "role": "r", "routes": {"x": null}}]}}"#.to_owned(),
@@ -183,7 +190,9 @@ impl Files for Unreadable {
 fn a_file_that_could_not_be_read_is_not_a_file_that_says_nothing() {
     use jidoka_factory_cli::layers::{LayerError, MAX_FILE};
     let store = Sqlite::memory().unwrap();
-    store.set_pipeline(GLOBAL, "docs", Some(DOCS)).unwrap();
+    store
+        .set_pipeline(GLOBAL, "docs", Some(&parse(DOCS).unwrap()))
+        .unwrap();
     let down = Unreadable(Err("the Forge did not answer".to_owned()));
     assert!(matches!(
         resolve(&store, &down, "widgets#1", "docs"),

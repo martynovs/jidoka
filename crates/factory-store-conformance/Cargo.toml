@@ -10,6 +10,7 @@ layer = "tooling"
 
 [dependencies]
 jidoka-auth = { path = "../auth" }
+jidoka-domain = { path = "../domain" }
 jidoka-factory-store = { path = "../factory-store" }
 
 [lints]

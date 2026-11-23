@@ -52,11 +52,14 @@ fn world() -> World {
             &jidoka_factory_store::project_scope("p"),
             "ui",
             Some(
-                r#"{"steps": [
+                &jidoka_factory_cli::pipelines::parse(
+                    r#"{"steps": [
                     {"name": "write", "role": "writer", "routes": {"written": "look"}},
                     {"name": "look", "role": "ui_reviewer", "optional": true,
                      "routes": {"approved": null, "not_run": null}}
                 ]}"#,
+                )
+                .unwrap(),
             ),
         )
         .unwrap();

@@ -1,3 +1,4 @@
+use jidoka_domain::pipeline::{Next, Outcome, Pipeline, Step, StepName};
 use jidoka_factory_store::{AccessRefusal, Directory, Pendings, People, SignIns};
 use jidoka_factory_store::{
     Advance, CommandId, CourseRow, Error, Event, FailureId, FailureRefusal, Failures, Inbox, Issue,
@@ -746,24 +747,55 @@ fn a_layer_says_of_a_role_what_it_was_last_told(store: &impl Store) {
     );
 }
 
+/// A Pipeline with an optional Step, a route that ends it and one that goes back.
+fn docs() -> Pipeline {
+    let step = |name: &str, role: &str, optional: bool, routes: &[(&str, Option<&str>)]| Step {
+        name: StepName(name.to_owned()),
+        role: role.to_owned(),
+        optional,
+        routes: routes
+            .iter()
+            .map(|(outcome, next)| {
+                (
+                    Outcome((*outcome).to_owned()),
+                    next.map_or(Next::End, |target| Next::Step(StepName(target.to_owned()))),
+                )
+            })
+            .collect(),
+    };
+    Pipeline::new(vec![
+        step("write", "writer", false, &[("written", Some("polish"))]),
+        step(
+            "polish",
+            "designer",
+            true,
+            &[("polished", Some("review")), ("not_run", Some("review"))],
+        ),
+        step(
+            "review",
+            "reviewer",
+            false,
+            &[("approved", None), ("changes", Some("write"))],
+        ),
+    ])
+    .unwrap()
+}
+
 fn a_layer_holds_pipelines_by_name(store: &impl Store) {
+    let (dev, docs) = (jidoka_domain::pipeline::dev(), docs());
     assert_eq!(store.pipeline("global", "dev").unwrap(), None);
     assert_eq!(
         store.pipeline_names("global").unwrap(),
         Vec::<String>::new()
     );
-    store
-        .set_pipeline("global", "dev", Some("{\"steps\": 1}"))
-        .unwrap();
-    store
-        .set_pipeline("global", "docs", Some("{\"steps\": 2}"))
-        .unwrap();
-    store
-        .set_pipeline("project/p", "dev", Some("{\"steps\": 3}"))
-        .unwrap();
+    store.set_pipeline("global", "dev", Some(&dev)).unwrap();
+    store.set_pipeline("global", "docs", Some(&docs)).unwrap();
+    store.set_pipeline("project/p", "dev", Some(&docs)).unwrap();
+    assert_eq!(store.pipeline("global", "dev").unwrap(), Some(dev.clone()));
     assert_eq!(
-        store.pipeline("global", "dev").unwrap().as_deref(),
-        Some("{\"steps\": 1}")
+        store.pipeline("global", "docs").unwrap(),
+        Some(docs.clone()),
+        "its Steps in order, with what is optional and where each outcome leads, the end too"
     );
     assert_eq!(store.pipeline_names("global").unwrap(), ["dev", "docs"]);
     assert_eq!(
@@ -771,22 +803,17 @@ fn a_layer_holds_pipelines_by_name(store: &impl Store) {
         ["dev"],
         "each layer has its own"
     );
-    store
-        .set_pipeline("global", "dev", Some("{\"steps\": 4}"))
-        .unwrap();
+    store.set_pipeline("global", "dev", Some(&docs)).unwrap();
     assert_eq!(
-        store.pipeline("global", "dev").unwrap().as_deref(),
-        Some("{\"steps\": 4}"),
-        "what is written now replaces what was"
+        store.pipeline("global", "dev").unwrap(),
+        Some(docs.clone()),
+        "what is written now replaces what was, to the last Step"
     );
     store.set_pipeline("global", "dev", None).unwrap();
     assert_eq!(store.pipeline("global", "dev").unwrap(), None);
     assert_eq!(store.pipeline_names("global").unwrap(), ["docs"]);
     store.set_pipeline("global", "missing", None).unwrap();
-    assert_eq!(
-        store.pipeline("project/p", "dev").unwrap().as_deref(),
-        Some("{\"steps\": 3}")
-    );
+    assert_eq!(store.pipeline("project/p", "dev").unwrap(), Some(docs));
 }
 
 fn agent() -> Sender {

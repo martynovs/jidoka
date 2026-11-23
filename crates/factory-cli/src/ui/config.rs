@@ -172,8 +172,10 @@ async fn pipeline_in<S: Backing + 'static>(
 ) -> Result<wire::PipelineBody, Refused> {
     name_ok(&name)?;
     let held = blocking(&ui.store, move |store| store.pipeline(&scope, &name)).await?;
-    held.map(|body| wire::PipelineBody { body })
-        .ok_or_else(|| refuse(StatusCode::NOT_FOUND, "the layer holds no such Pipeline"))
+    held.map(|pipeline| wire::PipelineBody {
+        body: pipelines::body(&pipeline),
+    })
+    .ok_or_else(|| refuse(StatusCode::NOT_FOUND, "the layer holds no such Pipeline"))
 }
 
 /// A layer holds this Pipeline from now on, if it is one, and the change is recorded as an Event.
@@ -188,11 +190,11 @@ async fn set_pipeline_in<S: Backing + 'static>(
     if text.len() > MAX_FILE {
         return Err(refused("the Pipeline is too long"));
     }
-    pipelines::parse(&text).map_err(|why| refused(&format!("not a Pipeline: {why}")))?;
+    let pipeline =
+        pipelines::parse(&text).map_err(|why| refused(&format!("not a Pipeline: {why}")))?;
     let changed = serde_json::json!({"scope": scope, "pipeline": name, "by": user.0, "set": true});
-    let kept = text.clone();
     blocking(&ui.store, move |store| {
-        store.set_pipeline(&scope, &name, Some(&kept))?;
+        store.set_pipeline(&scope, &name, Some(&pipeline))?;
         store.record_change("pipeline_changed", &changed.to_string(), clock::now_ms())
     })
     .await?;

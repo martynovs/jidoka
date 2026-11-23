@@ -100,24 +100,23 @@ pub fn body(pipeline: &Pipeline) -> String {
     json!({"steps": steps}).to_string()
 }
 
-/// What a Project's repository says of its Pipelines: those of its file that are Pipelines, by name, as the file holds them.
-fn from_file(text: &str) -> BTreeMap<String, String> {
+/// What a Project's repository says of its Pipelines: those of its file that are Pipelines, by name.
+fn from_file(text: &str) -> BTreeMap<String, Pipeline> {
     let Ok(Value::Object(named)) = serde_json::from_str::<Value>(text) else {
         return BTreeMap::new();
     };
     named
         .into_iter()
-        .filter(|(_, value)| from_value(value).is_ok())
-        .map(|(name, value)| (name, value.to_string()))
+        .filter_map(|(name, value)| from_value(&value).ok().map(|pipeline| (name, pipeline)))
         .collect()
 }
 
-/// The Pipelines of each layer for a Project, from the highest layer to the lowest: by name, as the layer holds each.
+/// The Pipelines of each layer for a Project, from the highest layer to the lowest, by name.
 fn layers<S: Store>(
     store: &S,
     files: &dyn Files,
     issue: &str,
-) -> Result<Vec<BTreeMap<String, String>>, LayerError> {
+) -> Result<Vec<BTreeMap<String, Pipeline>>, LayerError> {
     let mut layers = Vec::new();
     let project = project_of(issue);
     if let Some(project) = project {
@@ -128,28 +127,24 @@ fn layers<S: Store>(
         );
     }
     layers.push(named(store, GLOBAL)?);
-    layers.push(
-        built_in()
-            .iter()
-            .map(|(name, pipeline)| (name.clone(), body(pipeline)))
-            .collect(),
-    );
+    layers.push(built_in());
     Ok(layers)
 }
 
 /// The Pipelines a layer of the database holds, by name.
-fn named<S: Store>(store: &S, scope: &str) -> Result<BTreeMap<String, String>, Error> {
+fn named<S: Store>(store: &S, scope: &str) -> Result<BTreeMap<String, Pipeline>, Error> {
     let mut found = BTreeMap::new();
     for name in store.pipeline_names(scope)? {
-        // A Pipeline removed since the names were read is an empty text, which is not a Pipeline and says nothing.
-        let text = store.pipeline(scope, &name)?.unwrap_or_default();
-        found.insert(name, text);
+        // A Pipeline removed since the names were read says nothing.
+        if let Some(pipeline) = store.pipeline(scope, &name)? {
+            found.insert(name, pipeline);
+        }
     }
     Ok(found)
 }
 
-/// The Pipeline an issue's Project has by a name, and the text it was read from: the highest layer's that has one of that name that is a
-/// Pipeline. `None` when no layer has.
+/// The Pipeline an issue's Project has by a name, and the text a Course keeps of it ([`body`]): the highest layer's that has one of that name.
+/// `None` when no layer has.
 ///
 /// # Errors
 /// [`LayerError`] when the store fails or a file of the repository could not be read.
@@ -161,8 +156,11 @@ pub fn resolve<S: Store>(
 ) -> Result<Option<(Pipeline, String)>, LayerError> {
     Ok(layers(store, files, issue)?
         .into_iter()
-        .filter_map(|mut layer| layer.remove(name))
-        .find_map(|text| parse(&text).ok().map(|pipeline| (pipeline, text))))
+        .find_map(|mut layer| layer.remove(name))
+        .map(|pipeline| {
+            let text = body(&pipeline);
+            (pipeline, text)
+        }))
 }
 
 /// The names of the Pipelines an issue's Project has, whatever layer they are in.
@@ -176,9 +174,7 @@ pub fn names<S: Store>(
 ) -> Result<Vec<String>, LayerError> {
     let all: BTreeSet<String> = layers(store, files, issue)?
         .into_iter()
-        .flatten()
-        .filter(|(_, text)| parse(text).is_ok())
-        .map(|(name, _)| name)
+        .flat_map(BTreeMap::into_keys)
         .collect();
     Ok(all.into_iter().collect())
 }
