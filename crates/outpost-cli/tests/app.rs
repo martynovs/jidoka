@@ -40,6 +40,15 @@ impl Drop for Dir {
     }
 }
 
+/// A TCP port nothing listens on: a UDP port that is free may be one a test in parallel has a TCP connection from.
+fn free_tcp_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
 fn free_port() -> u16 {
     UdpSocket::bind("127.0.0.1:0")
         .unwrap()
@@ -260,7 +269,7 @@ async fn an_outpost_serves_its_mcp_endpoint_and_a_bad_address_stops_it() {
                 &[
                     "--once",
                     "--mcp-bind",
-                    &format!("127.0.0.1:{}", free_port()),
+                    &format!("127.0.0.1:{}", free_tcp_port()),
                 ],
             ),
             std::future::pending(),

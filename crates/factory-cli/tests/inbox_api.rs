@@ -842,10 +842,7 @@ async fn a_projects_layer_holds_the_pipelines_an_admin_set_and_only_what_is_a_pi
     let served = serve().await;
     let list = "/api/projects/widgets/pipelines";
     let one = "/api/projects/widgets/pipelines/ui";
-    let pipeline =
-        json!({"steps": [{"name": "write", "optional": false, "role": "writer", "routes": {"written": null}}]})
-            .to_string();
-    let body = json!({"body": pipeline});
+    let body = a_pipeline();
 
     assert_eq!(get(&served, list, None).await.0, 401);
     assert_eq!(get(&served, list, Some(MALLORY)).await.0, 403);
@@ -872,10 +869,14 @@ async fn a_projects_layer_holds_the_pipelines_an_admin_set_and_only_what_is_a_pi
     assert_eq!(get(&served, one, Some(EVE)).await, (200, body.clone()));
 
     // What is not a Pipeline is refused, and the layer keeps the one it had.
+    let too_many: Vec<Value> = (0..=200)
+        .map(|n| json!({"name": format!("s{n}"), "role": "r", "routes": [{"outcome": "x"}]}))
+        .collect();
     for wrong in [
-        json!({"body": "not json"}),
-        json!({"body": "{\"steps\": []}"}),
-        json!({"body": json!({"steps": [{"name": "a", "role": "r", "routes": {}}]}).to_string()}),
+        json!({"steps": too_many}),
+        json!({"steps": []}),
+        json!({"steps": [{"name": "a", "role": "r", "routes": []}]}),
+        json!({"steps": [{"name": "a", "role": "r", "routes": [{"outcome": "x"}, {"outcome": "x"}]}]}),
     ] {
         let (status, refused) =
             call(&served.base, "PUT", one, Some(BOB), Some(wrong.clone())).await;
@@ -919,8 +920,7 @@ const GLOBAL_PIPELINES: &str = "/api/global/pipelines";
 const GLOBAL_PIPELINE: &str = "/api/global/pipelines/ui";
 
 fn a_pipeline() -> Value {
-    let pipeline = json!({"steps": [{"name": "write", "optional": false, "role": "writer", "routes": {"written": null}}]});
-    json!({"body": pipeline.to_string()})
+    json!({"steps": [{"name": "write", "optional": false, "role": "writer", "routes": [{"outcome": "written"}]}]})
 }
 
 #[tokio::test]

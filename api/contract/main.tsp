@@ -376,9 +376,33 @@ model RoleView {
   wait?: int32;
 }
 
-/** A Pipeline as a layer writes it: JSON text of its Steps. */
+/** Where an outcome of a Step leads. */
+model PipelineRoute {
+  /** The outcome a Worker marks the Step done with. */
+  outcome: string;
+
+  /** The Step it goes on to, which may be an earlier one; none ends the Pipeline. */
+  next?: string;
+}
+
+/** A Step of a Pipeline: the Role that performs it and where each of its outcomes leads. */
+model PipelineStep {
+  /** The Step's name in its Pipeline. */
+  name: string;
+
+  /** The Role that performs it. */
+  role: string;
+
+  /** Whether the Project's Coordinator decides if it runs; it then has a `not_run` outcome. Not optional when left out. */
+  optional?: boolean;
+
+  /** Where each outcome leads. */
+  routes: PipelineRoute[];
+}
+
+/** A Pipeline as a layer holds it: its Steps, the first being where a Course begins. */
 model PipelineBody {
-  body: string;
+  steps: PipelineStep[];
 }
 
 /** The names of the Pipelines a Project's own layer holds. */
@@ -420,7 +444,7 @@ op setRole(@path project: string, @path role: string, @body setting: RoleView): 
 @get
 op listPipelines(@path project: string): PipelineNames | NotSignedIn | Forbidden;
 
-/** A Pipeline of the Project's own layer, as the text it was written in; for a User with read Access to the Project. */
+/** A Pipeline of the Project's own layer; for a User with read Access to the Project. */
 @route("/api/projects/{project}/pipelines/{name}")
 @get
 op readPipeline(@path project: string, @path name: string): PipelineBody | NotSignedIn | Forbidden | PipelineNotFound;
@@ -450,7 +474,7 @@ op setGlobalRole(@path role: string, @body setting: RoleView): RoleView | NotSig
 @get
 op listGlobalPipelines(): PipelineNames | NotSignedIn | Forbidden;
 
-/** A Pipeline of the global layer, as the text it was written in; for a Factory admin. */
+/** A Pipeline of the global layer; for a Factory admin. */
 @route("/api/global/pipelines/{name}")
 @get
 op readGlobalPipeline(@path name: string): PipelineBody | NotSignedIn | Forbidden | PipelineNotFound;

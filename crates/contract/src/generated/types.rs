@@ -662,16 +662,63 @@ pub struct Anon35 {
     pub message: String,
 }
 
-/// A Pipeline as a layer writes it: JSON text of its Steps.
+/// A Pipeline as a layer holds it: its Steps, the first being where a Course begins.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct PipelineBody {
-    #[serde(rename = "body")]
-    pub body: String,
+    #[serde(rename = "steps")]
+    pub steps: Vec<PipelineStep>,
 }
 
 impl PipelineBody {
     pub const DESCRIPTION: &'static str =
-        r#"A Pipeline as a layer writes it: JSON text of its Steps."#;
+        r#"A Pipeline as a layer holds it: its Steps, the first being where a Course begins."#;
+}
+
+/// A Step of a Pipeline: the Role that performs it and where each of its outcomes leads.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct PipelineStep {
+    /// The Step's name in its Pipeline.
+    #[serde(rename = "name")]
+    pub name: String,
+    /// The Role that performs it.
+    #[serde(rename = "role")]
+    pub role: String,
+    /// Whether the Project's Coordinator decides if it runs; it then has a `not_run` outcome. Not optional when left out.
+    #[schema(value_type = bool, required = false)]
+    #[serde(rename = "optional", default, skip_serializing_if = "Option::is_none")]
+    pub optional: Option<bool>,
+    /// Where each outcome leads.
+    #[serde(rename = "routes")]
+    pub routes: Vec<PipelineRoute>,
+}
+
+impl PipelineStep {
+    pub const DESCRIPTION: &'static str =
+        r#"A Step of a Pipeline: the Role that performs it and where each of its outcomes leads."#;
+    pub const NAME_DESCRIPTION: &'static str = r#"The Step's name in its Pipeline."#;
+    pub const ROLE_DESCRIPTION: &'static str = r#"The Role that performs it."#;
+    pub const OPTIONAL_DESCRIPTION: &'static str = r#"Whether the Project's Coordinator decides if it runs; it then has a `not_run` outcome. Not optional when left out."#;
+    pub const ROUTES_DESCRIPTION: &'static str = r#"Where each outcome leads."#;
+}
+
+/// Where an outcome of a Step leads.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct PipelineRoute {
+    /// The outcome a Worker marks the Step done with.
+    #[serde(rename = "outcome")]
+    pub outcome: String,
+    /// The Step it goes on to, which may be an earlier one; none ends the Pipeline.
+    #[schema(value_type = String, required = false)]
+    #[serde(rename = "next", default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<String>,
+}
+
+impl PipelineRoute {
+    pub const DESCRIPTION: &'static str = r#"Where an outcome of a Step leads."#;
+    pub const OUTCOME_DESCRIPTION: &'static str =
+        r#"The outcome a Worker marks the Step done with."#;
+    pub const NEXT_DESCRIPTION: &'static str =
+        r#"The Step it goes on to, which may be an earlier one; none ends the Pipeline."#;
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]

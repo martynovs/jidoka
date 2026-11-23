@@ -982,7 +982,8 @@ pub mod jidoka_api {
 
         /// Where `name` sits in `/api/global/pipelines/{name}`: its index among the path's `/`-separated texts, the empty text before the first `/` being 0.
         const NAME_SEGMENT: usize = 4;
-        pub const DESCRIPTION: &'static str = r#"A Pipeline of the global layer, as the text it was written in; for a Factory admin."#;
+        pub const DESCRIPTION: &'static str =
+            r#"A Pipeline of the global layer; for a Factory admin."#;
 
         #[derive(Debug)]
         pub struct Input {
@@ -1053,7 +1054,7 @@ pub mod jidoka_api {
             get,
             path = "/api/global/pipelines/{name}",
             operation_id = "readGlobalPipeline",
-            description = "A Pipeline of the global layer, as the text it was written in; for a Factory admin.",
+            description = "A Pipeline of the global layer; for a Factory admin.",
             params(("name" = String, Path)),
             responses((status = 200, description = "The request has succeeded.", body = crate::types::PipelineBody, content_type = "application/json"), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon52, content_type = "application/json"), (status = 403, description = "The signed-in User has not the Access that this needs.", body = crate::types::Anon53, content_type = "application/json"), (status = 404, description = "There is no Pipeline of that name in the Project's layer.", body = crate::types::Anon54, content_type = "application/json")),
         )]
@@ -3452,7 +3453,8 @@ pub mod jidoka_api {
 
         /// Where `name` sits in `/api/projects/{project}/pipelines/{name}`: its index among the path's `/`-separated texts, the empty text before the first `/` being 0.
         const NAME_SEGMENT: usize = 5;
-        pub const DESCRIPTION: &'static str = r#"A Pipeline of the Project's own layer, as the text it was written in; for a User with read Access to the Project."#;
+        pub const DESCRIPTION: &'static str =
+            r#"A Pipeline of the Project's own layer; for a User with read Access to the Project."#;
 
         #[derive(Debug)]
         pub struct Input {
@@ -3524,7 +3526,7 @@ pub mod jidoka_api {
             get,
             path = "/api/projects/{project}/pipelines/{name}",
             operation_id = "readPipeline",
-            description = "A Pipeline of the Project's own layer, as the text it was written in; for a User with read Access to the Project.",
+            description = "A Pipeline of the Project's own layer; for a User with read Access to the Project.",
             params(("project" = String, Path), ("name" = String, Path)),
             responses((status = 200, description = "The request has succeeded.", body = crate::types::PipelineBody, content_type = "application/json"), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon36, content_type = "application/json"), (status = 403, description = "The signed-in User has not the Access that this needs.", body = crate::types::Anon37, content_type = "application/json"), (status = 404, description = "There is no Pipeline of that name in the Project's layer.", body = crate::types::Anon38, content_type = "application/json")),
         )]
@@ -4571,6 +4573,8 @@ pub mod jidoka_api {
             crate::types::PasskeyAnswer,
             crate::types::PasskeyAccount,
             crate::types::RoleView,
+            crate::types::PipelineRoute,
+            crate::types::PipelineStep,
             crate::types::PipelineBody,
             crate::types::PipelineNames,
             crate::types::OutpostId,

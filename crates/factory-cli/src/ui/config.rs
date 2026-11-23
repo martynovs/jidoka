@@ -2,6 +2,7 @@
 //! says of a Role, and the Pipelines it holds. Anyone who may read the Project reads them; setting or removing one needs admin Access to it.
 //! What is set is checked as the Factory will use it, so that a layer never holds what its readers refuse.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use axum::http::StatusCode;
@@ -9,6 +10,7 @@ use jidoka_auth::{Access, ProjectId, UserId};
 use jidoka_contract::api::{Refused, jidoka_api};
 use jidoka_contract::types as wire;
 use jidoka_domain::agent::AgentKind;
+use jidoka_domain::pipeline::{Next, Outcome, Pipeline, Step, StepName};
 use jidoka_factory_store::{GLOBAL, RoleSetting, project_scope};
 
 use super::{Backing, Ui, blocking, caller, forbidden, refuse};
@@ -172,10 +174,71 @@ async fn pipeline_in<S: Backing + 'static>(
 ) -> Result<wire::PipelineBody, Refused> {
     name_ok(&name)?;
     let held = blocking(&ui.store, move |store| store.pipeline(&scope, &name)).await?;
-    held.map(|pipeline| wire::PipelineBody {
-        body: pipelines::body(&pipeline),
-    })
-    .ok_or_else(|| refuse(StatusCode::NOT_FOUND, "the layer holds no such Pipeline"))
+    held.map(|pipeline| view_of(&pipeline))
+        .ok_or_else(|| refuse(StatusCode::NOT_FOUND, "the layer holds no such Pipeline"))
+}
+
+/// The Pipeline a body says, checked as the Factory will use it.
+fn pipeline_of(body: wire::PipelineBody) -> Result<Pipeline, String> {
+    if body.steps.len() > pipelines::MAX_STEPS {
+        return Err(format!(
+            "a Pipeline has at most {} steps",
+            pipelines::MAX_STEPS
+        ));
+    }
+    let steps = body
+        .steps
+        .into_iter()
+        .map(|step| {
+            let mut routes = BTreeMap::new();
+            for route in step.routes {
+                let next = route
+                    .next
+                    .map_or(Next::End, |target| Next::Step(StepName(target)));
+                if routes
+                    .insert(Outcome(route.outcome.clone()), next)
+                    .is_some()
+                {
+                    return Err(format!(
+                        "the outcome {} of the step {} is routed twice",
+                        route.outcome, step.name
+                    ));
+                }
+            }
+            Ok(Step {
+                name: StepName(step.name),
+                role: step.role,
+                optional: step.optional.unwrap_or(false),
+                routes,
+            })
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    Pipeline::new(steps).map_err(|invalid| format!("{invalid:?}"))
+}
+
+/// A Pipeline as the API says it.
+fn view_of(pipeline: &Pipeline) -> wire::PipelineBody {
+    wire::PipelineBody {
+        steps: pipeline
+            .steps()
+            .map(|step| wire::PipelineStep {
+                name: step.name.0.clone(),
+                role: step.role.clone(),
+                optional: Some(step.optional),
+                routes: step
+                    .routes
+                    .iter()
+                    .map(|(outcome, next)| wire::PipelineRoute {
+                        outcome: outcome.0.clone(),
+                        next: match next {
+                            Next::Step(target) => Some(target.0.clone()),
+                            Next::End => None,
+                        },
+                    })
+                    .collect(),
+            })
+            .collect(),
+    }
 }
 
 /// A layer holds this Pipeline from now on, if it is one, and the change is recorded as an Event.
@@ -184,21 +247,18 @@ async fn set_pipeline_in<S: Backing + 'static>(
     user: UserId,
     scope: String,
     name: String,
-    text: String,
+    body: wire::PipelineBody,
 ) -> Result<wire::PipelineBody, Refused> {
     name_ok(&name)?;
-    if text.len() > MAX_FILE {
-        return Err(refused("the Pipeline is too long"));
-    }
-    let pipeline =
-        pipelines::parse(&text).map_err(|why| refused(&format!("not a Pipeline: {why}")))?;
+    let pipeline = pipeline_of(body).map_err(|why| refused(&format!("not a Pipeline: {why}")))?;
     let changed = serde_json::json!({"scope": scope, "pipeline": name, "by": user.0, "set": true});
+    let kept = pipeline.clone();
     blocking(&ui.store, move |store| {
-        store.set_pipeline(&scope, &name, Some(&pipeline))?;
+        store.set_pipeline(&scope, &name, Some(&kept))?;
         store.record_change("pipeline_changed", &changed.to_string(), clock::now_ms())
     })
     .await?;
-    Ok(wire::PipelineBody { body: text })
+    Ok(view_of(&pipeline))
 }
 
 /// A layer holds no Pipeline of the name, and the change is recorded as an Event.
@@ -300,7 +360,7 @@ impl<S: Backing + 'static> jidoka_api::SetPipeline for Ui<S> {
                     user,
                     project_scope(&input.project),
                     input.name,
-                    input.body.body,
+                    input.body,
                 )
                 .await
             }
@@ -385,7 +445,7 @@ impl<S: Backing + 'static> jidoka_api::SetGlobalPipeline for Ui<S> {
                 let ui = ui.clone();
                 async move {
                     let user = factory_admin(&ui, &request).await?;
-                    set_pipeline_in(&ui, user, GLOBAL.to_owned(), input.name, input.body.body).await
+                    set_pipeline_in(&ui, user, GLOBAL.to_owned(), input.name, input.body).await
                 }
             },
         ))
