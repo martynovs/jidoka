@@ -55,7 +55,7 @@ fn each_layer_wins_over_the_ones_below_it() {
         .set_role_setting(GLOBAL, "developer", &setting(Some("global"), None))
         .unwrap();
     assert_eq!(section(&store, &repo), "global");
-    *repo.0.lock().unwrap() = Some(r#"{"developer": {"section": "repository"}}"#.to_owned());
+    *repo.0.lock().unwrap() = Some("[developer]\nsection = \"repository\"".to_owned());
     assert_eq!(
         section(&store, &repo),
         "repository",
@@ -130,11 +130,11 @@ fn a_kind_the_factory_does_not_know_is_said_by_no_layer() {
 fn a_file_that_is_not_what_it_should_be_says_nothing() {
     let store = Sqlite::memory().unwrap();
     for text in [
-        "not json",
+        "not toml",
         "[1, 2]",
-        r#"{"developer": "text"}"#,
-        r#"{"developer": {"section": 3, "kind": []}}"#,
-        r#"{"reviewer": {"section": "for another Role"}}"#,
+        "developer = \"text\"",
+        "[developer]\nsection = 3\nkind = []",
+        "[reviewer]\nsection = \"for another Role\"",
     ] {
         let repo = Repo(Mutex::new(Some(text.to_owned())));
         let resolved = resolve(&store, &repo, "widgets#1", "developer").unwrap();
@@ -203,7 +203,7 @@ fn a_file_that_could_not_be_read_stops_the_layers_and_one_too_long_says_nothing(
         "no Project, no repository to ask"
     );
     let huge = Down(Ok(Some(format!(
-        r#"{{"developer": {{"section": "{}"}}}}"#,
+        "[developer]\nsection = \"{}\"",
         "x".repeat(MAX_FILE)
     ))));
     let resolved = resolve(&store, &huge, "widgets#1", "developer").unwrap();
@@ -260,7 +260,7 @@ fn how_long_a_worker_may_be_silent_and_wait_are_the_highest_layers_and_default_t
         .set_role_setting(GLOBAL, "developer", &limits(Some(10), Some(120)))
         .unwrap();
     assert_eq!(of(&store, &repo), (10 * 60_000, 120 * 60_000));
-    *repo.0.lock().unwrap() = Some(r#"{"developer": {"silent_after": 20}}"#.to_owned());
+    *repo.0.lock().unwrap() = Some("[developer]\nsilent_after = 20".to_owned());
     assert_eq!(of(&store, &repo), (20 * 60_000, 120 * 60_000));
     store
         .set_role_setting(
@@ -295,15 +295,12 @@ fn a_limit_that_is_not_from_a_minute_to_a_week_is_said_by_no_layer() {
         .set_role_setting(GLOBAL, "developer", &limits(Some(15), None))
         .unwrap();
     for wrong in [
-        r#"{"developer": {"silent_after": 0}}"#.to_owned(),
-        format!(
-            r#"{{"developer": {{"silent_after": {}}}}}"#,
-            MAX_MINUTES + 1
-        ),
-        r#"{"developer": {"silent_after": -3}}"#.to_owned(),
-        r#"{"developer": {"silent_after": "soon"}}"#.to_owned(),
-        r#"{"developer": {"silent_after": 1.5}}"#.to_owned(),
-        r#"{"developer": {"silent_after": 99999999999}}"#.to_owned(),
+        "[developer]\nsilent_after = 0".to_owned(),
+        format!("[developer]\nsilent_after = {}", MAX_MINUTES + 1),
+        "[developer]\nsilent_after = -3".to_owned(),
+        "[developer]\nsilent_after = \"soon\"".to_owned(),
+        "[developer]\nsilent_after = 1.5".to_owned(),
+        "[developer]\nsilent_after = 99999999999".to_owned(),
     ] {
         let repo = Repo(Mutex::new(Some(wrong.clone())));
         assert_eq!(

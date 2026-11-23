@@ -1,8 +1,9 @@
 //! The Pipelines of an issue, by the layers of the configuration ([work](../../../docs/work.md#configuration-and-briefs)): from the lowest
-//! layer, the default in the code, the global default in the database, the Project's file in its repository (`.jidoka/pipelines.json`) and
+//! layer, the default in the code, the global default in the database, the Project's file in its repository (`.jidoka/pipelines.toml`) and
 //! the Project's override in the database. A Pipeline is taken whole from the highest layer that has one of its name and that is one.
-//! A Pipeline as a layer writes it is JSON: `{"steps": [{"name", "role", "optional", "routes": {"<outcome>": "<step>" | null}}]}`, a
-//! route to null being the end of the Pipeline.
+//! A Project's file is TOML, a table by Pipeline name, each a list of `[[<name>.steps]]` with a `name`, a `role`, whether it is `optional`, its
+//! `routes` from an outcome to the Step it goes on to, and the outcomes it `ends` the Pipeline with. The JSON of [`parse`] and [`body`] is the
+//! form in which a Pipeline crosses to what only machines read: the UI API and the Course's own copy.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -12,8 +13,8 @@ use serde_json::{Map, Value, json};
 
 use crate::layers::{Files, LayerError, project_of, read_file};
 
-/// Where a Project's repository says which Pipelines it has: an object by name, each a Pipeline as above.
-pub const PIPELINES_FILE: &str = ".jidoka/pipelines.json";
+/// Where a Project's repository says which Pipelines it has: a table by name, each a Pipeline as above.
+pub const PIPELINES_FILE: &str = ".jidoka/pipelines.toml";
 
 /// The most Steps a Pipeline of a layer has: more is no Pipeline, so that what a repository holds cannot be made to cost what it likes.
 pub const MAX_STEPS: usize = 200;
@@ -100,14 +101,76 @@ pub fn body(pipeline: &Pipeline) -> String {
     json!({"steps": steps}).to_string()
 }
 
+/// A Pipeline from the table of a repository's file.
+fn from_table(table: &toml::Table) -> Result<Pipeline, String> {
+    let steps = table
+        .get("steps")
+        .and_then(toml::Value::as_array)
+        .ok_or("a Pipeline has a list of steps")?;
+    if steps.len() > MAX_STEPS {
+        return Err(format!("a Pipeline has at most {MAX_STEPS} steps"));
+    }
+    let steps = steps.iter().map(toml_step).collect::<Result<Vec<_>, _>>()?;
+    Pipeline::new(steps).map_err(|invalid| format!("not a Pipeline: {invalid:?}"))
+}
+
+/// A Step as a repository's file says it: its `name` and `role`, whether it is `optional`, the `routes` from an outcome to a Step, and the
+/// outcomes it `ends` the Pipeline with.
+fn toml_step(value: &toml::Value) -> Result<Step, String> {
+    let text = |key: &str| {
+        value
+            .get(key)
+            .and_then(toml::Value::as_str)
+            .map(str::to_owned)
+            .ok_or_else(|| format!("a step has a {key}"))
+    };
+    let mut routes = BTreeMap::new();
+    if let Some(table) = value.get("routes") {
+        for (outcome, next) in table.as_table().ok_or("the routes of a step are a table")? {
+            let step = next
+                .as_str()
+                .ok_or_else(|| format!("a route is the name of a step, not {next}"))?;
+            routes.insert(
+                Outcome(outcome.clone()),
+                Next::Step(StepName(step.to_owned())),
+            );
+        }
+    }
+    if let Some(ends) = value.get("ends") {
+        for outcome in ends.as_array().ok_or("the ends of a step are a list")? {
+            let outcome = outcome
+                .as_str()
+                .ok_or_else(|| format!("an end is the name of an outcome, not {outcome}"))?;
+            if routes
+                .insert(Outcome(outcome.to_owned()), Next::End)
+                .is_some()
+            {
+                return Err(format!("the outcome {outcome} both goes on and ends"));
+            }
+        }
+    }
+    Ok(Step {
+        name: StepName(text("name")?),
+        role: text("role")?,
+        optional: value
+            .get("optional")
+            .and_then(toml::Value::as_bool)
+            .unwrap_or(false),
+        routes,
+    })
+}
+
 /// What a Project's repository says of its Pipelines: those of its file that are Pipelines, by name.
 fn from_file(text: &str) -> BTreeMap<String, Pipeline> {
-    let Ok(Value::Object(named)) = serde_json::from_str::<Value>(text) else {
+    let Ok(named) = toml::from_str::<toml::Table>(text) else {
         return BTreeMap::new();
     };
     named
         .into_iter()
-        .filter_map(|(name, value)| from_value(&value).ok().map(|pipeline| (name, pipeline)))
+        .filter_map(|(name, value)| {
+            let pipeline = from_table(value.as_table()?).ok()?;
+            Some((name, pipeline))
+        })
         .collect()
 }
 

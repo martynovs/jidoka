@@ -571,7 +571,7 @@ impl Files for Repo {
 #[test]
 fn the_limits_a_projects_repository_says_count_and_what_cannot_be_read_does_not_stop_the_look() {
     let minute = 60_000;
-    let repo = Repo::says(r#"{"developer": {"silent_after": 5, "wait": 10}}"#);
+    let repo = Repo::says("[developer]\nsilent_after = 5\nwait = 10");
 
     let store = store();
     look_in(&store, &repo, 0);

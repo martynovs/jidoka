@@ -713,6 +713,18 @@ const DOCS: &str = r#"{"steps": [
     {"name": "publish", "role": "merger", "routes": {"published": null}}
 ]}"#;
 
+/// The same Pipeline as a Project's repository holds it, named `docs`.
+const DOCS_FILE: &str = r#"[[docs.steps]]
+name = "write"
+role = "writer"
+routes = { written = "publish" }
+
+[[docs.steps]]
+name = "publish"
+role = "merger"
+ends = ["published"]
+"#;
+
 #[test]
 fn triage_names_a_pipeline_the_layers_define_and_the_course_follows_it() {
     let mut world = world();
@@ -787,7 +799,7 @@ fn a_done_waits_while_the_repository_cannot_be_read_and_is_not_answered_by_a_lay
             if !self.0.load(Ordering::Relaxed) {
                 return Err("no answer".to_owned());
             }
-            Ok((path == ".jidoka/pipelines.json").then(|| format!("{{\"docs\": {DOCS}}}")))
+            Ok((path == ".jidoka/pipelines.toml").then(|| DOCS_FILE.to_owned()))
         }
     }
     let up = Arc::new(Flaky(AtomicBool::new(false)));

@@ -438,7 +438,7 @@ fn the_repository_of_a_project_is_read_through_its_forge_and_what_cannot_be_read
     });
     stub.model()
         .files
-        .insert(".jidoka/roles.json".to_owned(), "{}".to_owned());
+        .insert(".jidoka/roles.toml".to_owned(), "{}".to_owned());
     let list = json!([config(
         &dir,
         "forgejo",
@@ -453,7 +453,7 @@ fn the_repository_of_a_project_is_read_through_its_forge_and_what_cannot_be_read
     );
     let files = poller.projects();
     assert_eq!(
-        files.read("widgets", ".jidoka/roles.json"),
+        files.read("widgets", ".jidoka/roles.toml"),
         Ok(Some("{}".to_owned()))
     );
     assert_eq!(
@@ -462,13 +462,13 @@ fn the_repository_of_a_project_is_read_through_its_forge_and_what_cannot_be_read
         "no such file"
     );
     assert_eq!(
-        files.read("gadgets", ".jidoka/roles.json"),
+        files.read("gadgets", ".jidoka/roles.toml"),
         Ok(None),
         "no such Project"
     );
     // A Forge that refuses the token has answered: no file, said so in the log.
     stub.model().reject = true;
-    assert_eq!(files.read("widgets", ".jidoka/roles.json"), Ok(None));
+    assert_eq!(files.read("widgets", ".jidoka/roles.toml"), Ok(None));
     // One that cannot be reached has not: what the file says is not known.
     let down = json!([config(
         &dir,
@@ -482,7 +482,7 @@ fn the_repository_of_a_project_is_read_through_its_forge_and_what_cannot_be_read
         Arc::new(Sqlite::memory().unwrap()),
         projects(&down).unwrap(),
     );
-    let unknown = unreachable.projects().read("widgets", ".jidoka/roles.json");
+    let unknown = unreachable.projects().read("widgets", ".jidoka/roles.toml");
     assert_ne!(unknown.unwrap_err(), "");
 }
 
@@ -508,7 +508,7 @@ fn a_file_the_forge_answers_with_what_cannot_be_decoded_is_no_file() {
         projects(&list).unwrap(),
     );
     assert_eq!(
-        poller.projects().read("widgets", ".jidoka/roles.json"),
+        poller.projects().read("widgets", ".jidoka/roles.toml"),
         Ok(None)
     );
 }
@@ -535,7 +535,7 @@ fn a_forge_that_fails_for_now_has_not_said_what_the_file_is() {
             Arc::new(Sqlite::memory().unwrap()),
             projects(&list).unwrap(),
         );
-        let unknown = poller.projects().read("widgets", ".jidoka/roles.json");
+        let unknown = poller.projects().read("widgets", ".jidoka/roles.toml");
         assert!(
             unknown.is_err(),
             "HTTP {status} is not an answer about the file"
@@ -567,7 +567,7 @@ fn a_file_too_large_to_be_read_is_no_file_and_no_reason_to_wait() {
         projects(&list).unwrap(),
     );
     assert_eq!(
-        poller.projects().read("widgets", ".jidoka/roles.json"),
+        poller.projects().read("widgets", ".jidoka/roles.toml"),
         Ok(None)
     );
 }

@@ -18,6 +18,18 @@ const DOCS: &str = r#"{"steps": [
     {"name": "publish", "role": "merger", "routes": {"published": null}}
 ]}"#;
 
+/// The same Pipeline as a Project's repository holds it, named `docs`.
+const DOCS_FILE: &str = r#"[[docs.steps]]
+name = "write"
+role = "writer"
+routes = { written = "publish" }
+
+[[docs.steps]]
+name = "publish"
+role = "merger"
+ends = ["published"]
+"#;
+
 /// A repository with one file, that of the Project `widgets`.
 struct Repo(Mutex<Option<String>>);
 
@@ -82,8 +94,7 @@ fn each_layer_wins_over_the_ones_below_it_by_name() {
         .unwrap();
     assert_eq!(first_role(&store, &repo, "dev").as_deref(), Some("writer"));
 
-    let own = DOCS.replace("writer", "author");
-    *repo.0.lock().unwrap() = Some(format!(r#"{{"docs": {own}}}"#));
+    *repo.0.lock().unwrap() = Some(DOCS_FILE.replace("writer", "author"));
     assert_eq!(
         first_role(&store, &repo, "docs").as_deref(),
         Some("author"),
@@ -119,7 +130,7 @@ fn a_file_whose_pipeline_is_not_one_says_nothing_and_the_next_layer_does() {
         .set_pipeline(GLOBAL, "docs", Some(&parse(DOCS).unwrap()))
         .unwrap();
     let repo = Repo(Mutex::new(Some(
-        r#"{"docs": {"steps": []}, "other": "text", "ok": {"steps": [{"name": "a", "role": "r", "routes": {"x": null}}]}}"#.to_owned(),
+        "other = \"text\"\n\n[docs]\nsteps = []\n\n[[ok.steps]]\nname = \"a\"\nrole = \"r\"\nends = [\"x\"]\n".to_owned(),
     )));
     let found = resolve(&store, &repo, "widgets#1", "docs")
         .unwrap()
@@ -204,9 +215,9 @@ fn a_file_that_could_not_be_read_is_not_a_file_that_says_nothing() {
     ));
     // A file longer than a layer may be says nothing, as no file does.
     let huge = Unreadable(Ok(Some(format!(
-        r#"{{"docs": {}, "pad": "{}"}}"#,
-        DOCS.replace("writer", "huge"),
-        "x".repeat(MAX_FILE)
+        "pad = \"{}\"\n{}",
+        "x".repeat(MAX_FILE),
+        DOCS_FILE.replace("writer", "huge")
     ))));
     let found = resolve(&store, &huge, "widgets#1", "docs")
         .unwrap()

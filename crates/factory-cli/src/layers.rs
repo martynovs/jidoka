@@ -1,6 +1,6 @@
 //! The layers of the configuration of a Role ([work](../../../docs/work.md#configuration-and-briefs)): what its Brief says it does and which
 //! kind of Agent its Workers are. From the lowest layer to the highest: the default in the code, the Factory's global default in the
-//! database, the Project's own file in its repository (`.jidoka/roles.json`) and the Project's override in the database. Each setting is
+//! database, the Project's own file in its repository (`.jidoka/roles.toml`) and the Project's override in the database. Each setting is
 //! the highest layer's that says anything: a layer need not say all of them.
 
 use std::collections::BTreeMap;
@@ -9,7 +9,6 @@ use std::time::{Duration, Instant};
 
 use jidoka_domain::agent::{AgentKind, default_kind};
 use jidoka_factory_store::{Error, GLOBAL, RoleSetting, Store, project_scope};
-use serde_json::Value;
 
 use crate::poll::TRIAGE;
 
@@ -127,8 +126,8 @@ pub fn read_file(
         .filter(|text| text.len() <= MAX_FILE))
 }
 
-/// Where a Project's repository says how its Roles are configured: an object by Role, each with an optional `section` and `kind`.
-pub const ROLES_FILE: &str = ".jidoka/roles.json";
+/// Where a Project's repository says how its Roles are configured: a TOML table by Role, each with an optional `section`, `kind`, `silent_after` and `wait`.
+pub const ROLES_FILE: &str = ".jidoka/roles.toml";
 
 /// What a Role is, once the layers are laid over each other.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -178,14 +177,14 @@ pub const MAX_MINUTES: u32 = 7 * 24 * 60;
 /// What a Project's repository says of a Role: nothing when there is no file, or it is not what it should be. A limit that is not a whole
 /// number of minutes from 1 to a week is no limit.
 fn from_file(text: &str, role: &str) -> RoleSetting {
-    let Ok(Value::Object(roles)) = serde_json::from_str::<Value>(text) else {
+    let Ok(roles) = toml::from_str::<toml::Table>(text) else {
         return RoleSetting::default();
     };
     let said = |name: &str| roles.get(role).and_then(|setting| setting.get(name));
-    let text_of = |name: &str| said(name).and_then(Value::as_str).map(str::to_owned);
+    let text_of = |name: &str| said(name).and_then(toml::Value::as_str).map(str::to_owned);
     let minutes_of = |name: &str| {
         said(name)
-            .and_then(Value::as_u64)
+            .and_then(toml::Value::as_integer)
             .and_then(|minutes| u32::try_from(minutes).ok())
             .filter(|minutes| (1..=MAX_MINUTES).contains(minutes))
     };

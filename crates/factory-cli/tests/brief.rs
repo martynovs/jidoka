@@ -202,7 +202,7 @@ fn the_brief_says_what_the_layers_say_of_the_role_and_the_worker_is_of_the_kind_
     impl Files for Repo {
         fn read(&self, project: &str, path: &str) -> Result<Option<String>, String> {
             Ok((project == "widgets" && path == ROLES_FILE).then(|| {
-                r#"{"triage": {"section": "The repository's words.", "kind": "codex"}}"#.to_owned()
+                "[triage]\nsection = \"The repository's words.\"\nkind = \"codex\"".to_owned()
             }))
         }
     }
