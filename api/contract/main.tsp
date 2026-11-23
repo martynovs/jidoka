@@ -289,3 +289,64 @@ op signOut(): SignedOut | NotSignedIn;
 @route("/api/me")
 @get
 op whoAmI(): Me | NotSignedIn;
+
+/** What a ceremony asks of the browser: the options for `navigator.credentials`, as JSON text, and a cookie that names the ceremony. */
+model PasskeyChallenge {
+  /** The options of `navigator.credentials.create` or `.get`, as JSON text. */
+  challenge: string;
+
+  @header("set-cookie") setCookie: string;
+}
+
+/** What the browser's authenticator answered, as JSON text. */
+model PasskeyAnswer {
+  /** The credential `navigator.credentials` made, as JSON text. */
+  answer: string;
+}
+
+/** The account whose passkey signs in. */
+model PasskeyAccount {
+  /** The name the Factory's configuration gives the Forge. */
+  forge: string;
+
+  /** The username of the account on it. */
+  username: string;
+}
+
+/** The authenticator is registered for the signed-in User. */
+model PasskeyRegistered {
+  @statusCode _: 204;
+}
+
+/** The passkey is accepted: the browser is signed in, by a cookie. */
+model PasskeySignedIn {
+  @statusCode _: 204;
+  @header("set-cookie") setCookie: string;
+}
+
+/** The ceremony is not completed: the account has no passkey, this browser did not begin it, it took too long, or the answer was not accepted. */
+@error
+model PasskeyRefused {
+  @statusCode _: 403;
+  message: string;
+}
+
+/** A signed-in User begins to register an authenticator. */
+@route("/api/passkeys/register/start")
+@post
+op startPasskeyRegistration(): PasskeyChallenge | NotSignedIn | PasskeyRefused;
+
+/** The authenticator's answer: the passkey is the User's from then on, and the Forge sign-in is closed to them. */
+@route("/api/passkeys/register/finish")
+@post
+op finishPasskeyRegistration(@body answer: PasskeyAnswer): PasskeyRegistered | NotSignedIn | PasskeyRefused;
+
+/** A person begins to sign in with a passkey of the account they name. */
+@route("/api/passkeys/sign-in/start")
+@post
+op startPasskeySignIn(@body account: PasskeyAccount): PasskeyChallenge | PasskeyRefused;
+
+/** The authenticator's answer: if it is a passkey of the account's User and it verifies, the browser is signed in. */
+@route("/api/passkeys/sign-in/finish")
+@post
+op finishPasskeySignIn(@body answer: PasskeyAnswer): PasskeySignedIn | PasskeyRefused;

@@ -39,6 +39,9 @@ CREATE TABLE IF NOT EXISTS people (
 CREATE TABLE IF NOT EXISTS passkeys (
     person BIGINT NOT NULL, credential BYTEA NOT NULL, PRIMARY KEY (person, credential)
 );
+CREATE TABLE IF NOT EXISTS passkey_records (
+    credential BYTEA PRIMARY KEY, record TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS invitations (
     ord BIGINT PRIMARY KEY, forge TEXT NOT NULL, username TEXT NOT NULL, expires_at BIGINT NOT NULL
 );

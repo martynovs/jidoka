@@ -1045,6 +1045,393 @@ pub mod jidoka_api {
         }
     }
 
+    pub mod finish_passkey_registration {
+        use super::*;
+
+        /// What the operation is called with: its parameters, as text, and its body.
+        #[derive(Debug)]
+        pub struct Request {
+            pub body: crate::types::PasskeyAnswer,
+        }
+
+        pub type Answer = ();
+
+        /// The refusals this operation lists, by status, with the body each carries.
+        #[derive(Debug)]
+        pub enum Refusal {
+            Status401(crate::types::Anon20),
+            Status403(crate::types::Anon21),
+        }
+
+        pub type Error = super::super::Error<Refusal>;
+
+        /// The HTTP request for this operation, to send as it is or to change first (sign it, say).
+        pub fn request(base: &str, input: &Request) -> Result<http::Request<Bytes>, Error> {
+            if base.contains(['?', '#']) {
+                return Err(Error::Request(
+                    "the base address has a query or a fragment: give it as scheme://host[/prefix]"
+                        .to_owned(),
+                ));
+            }
+            let mut uri = String::from(base.trim_end_matches('/'));
+            uri.push_str("/api");
+            uri.push_str("/passkeys");
+            uri.push_str("/register");
+            uri.push_str("/finish");
+            let mut query = String::new();
+
+            if !query.is_empty() {
+                uri.push('?');
+                uri.push_str(&query);
+            }
+            let mut builder = http::Request::builder()
+                .method(http::Method::POST)
+                .uri(uri)
+                .header(http::header::ACCEPT, "application/json");
+
+            let body = &input.body;
+            builder = builder.header(http::header::CONTENT_TYPE, "application/json");
+            let payload = Bytes::from(
+                serde_json::to_vec(body).map_err(|error| Error::Request(error.to_string()))?,
+            );
+            builder
+                .body(payload)
+                .map_err(|error| Error::Request(error.to_string()))
+        }
+
+        /// Reads the response to this operation into its answer, or the way it failed.
+        pub async fn response(response: http::Response<ByteStream>) -> Result<Answer, Error> {
+            let (parts, body) = response.into_parts();
+            match parts.status.as_u16() {
+                204 => Ok(()),
+                401 => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    let value = serde_json::from_slice::<crate::types::Anon20>(&bytes)
+                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
+                    Err(Error::Refused(Refusal::Status401(value)))
+                }
+                403 => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    let value = serde_json::from_slice::<crate::types::Anon21>(&bytes)
+                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
+                    Err(Error::Refused(Refusal::Status403(value)))
+                }
+                _ => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    Err(Error::Unlisted {
+                        status: parts.status,
+                        body: bytes,
+                    })
+                }
+            }
+        }
+
+        /// Sends the request through the transport and reads the response.
+        pub async fn send<T: Transport>(
+            transport: &T,
+            base: &str,
+            input: &Request,
+        ) -> Result<Answer, Error> {
+            let request = request(base, input)?;
+            let response = transport.send(request).await.map_err(Error::Transport)?;
+            self::response(response).await
+        }
+    }
+
+    pub mod start_passkey_registration {
+        use super::*;
+
+        /// What the operation is called with: its parameters, as text, and its body.
+        #[derive(Debug)]
+        pub struct Request {}
+
+        #[derive(Debug)]
+        pub struct Answer {
+            pub body: crate::types::Anon17,
+            pub set_cookie: String,
+        }
+
+        /// The refusals this operation lists, by status, with the body each carries.
+        #[derive(Debug)]
+        pub enum Refusal {
+            Status401(crate::types::Anon18),
+            Status403(crate::types::Anon19),
+        }
+
+        pub type Error = super::super::Error<Refusal>;
+
+        /// The HTTP request for this operation, to send as it is or to change first (sign it, say).
+        pub fn request(base: &str, input: &Request) -> Result<http::Request<Bytes>, Error> {
+            if base.contains(['?', '#']) {
+                return Err(Error::Request(
+                    "the base address has a query or a fragment: give it as scheme://host[/prefix]"
+                        .to_owned(),
+                ));
+            }
+            let mut uri = String::from(base.trim_end_matches('/'));
+            uri.push_str("/api");
+            uri.push_str("/passkeys");
+            uri.push_str("/register");
+            uri.push_str("/start");
+            let mut query = String::new();
+
+            if !query.is_empty() {
+                uri.push('?');
+                uri.push_str(&query);
+            }
+            let mut builder = http::Request::builder()
+                .method(http::Method::POST)
+                .uri(uri)
+                .header(http::header::ACCEPT, "application/json");
+
+            let payload = Bytes::new();
+            builder
+                .body(payload)
+                .map_err(|error| Error::Request(error.to_string()))
+        }
+
+        /// Reads the response to this operation into its answer, or the way it failed.
+        pub async fn response(response: http::Response<ByteStream>) -> Result<Answer, Error> {
+            let (parts, body) = response.into_parts();
+            match parts.status.as_u16() {
+                200 => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    let value = serde_json::from_slice::<crate::types::Anon17>(&bytes)
+                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
+                    Ok(Answer {
+                        body: value,
+                        set_cookie: header_text(&parts.headers, "set-cookie")
+                            .ok_or_else(|| missing_header(parts.status, "set-cookie"))?,
+                    })
+                }
+                401 => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    let value = serde_json::from_slice::<crate::types::Anon18>(&bytes)
+                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
+                    Err(Error::Refused(Refusal::Status401(value)))
+                }
+                403 => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    let value = serde_json::from_slice::<crate::types::Anon19>(&bytes)
+                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
+                    Err(Error::Refused(Refusal::Status403(value)))
+                }
+                _ => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    Err(Error::Unlisted {
+                        status: parts.status,
+                        body: bytes,
+                    })
+                }
+            }
+        }
+
+        /// Sends the request through the transport and reads the response.
+        pub async fn send<T: Transport>(
+            transport: &T,
+            base: &str,
+            input: &Request,
+        ) -> Result<Answer, Error> {
+            let request = request(base, input)?;
+            let response = transport.send(request).await.map_err(Error::Transport)?;
+            self::response(response).await
+        }
+    }
+
+    pub mod finish_passkey_sign_in {
+        use super::*;
+
+        /// What the operation is called with: its parameters, as text, and its body.
+        #[derive(Debug)]
+        pub struct Request {
+            pub body: crate::types::PasskeyAnswer,
+        }
+
+        #[derive(Debug)]
+        pub struct Answer {
+            pub set_cookie: String,
+        }
+
+        /// The refusals this operation lists, by status, with the body each carries.
+        #[derive(Debug)]
+        pub enum Refusal {
+            Status403(crate::types::Anon24),
+        }
+
+        pub type Error = super::super::Error<Refusal>;
+
+        /// The HTTP request for this operation, to send as it is or to change first (sign it, say).
+        pub fn request(base: &str, input: &Request) -> Result<http::Request<Bytes>, Error> {
+            if base.contains(['?', '#']) {
+                return Err(Error::Request(
+                    "the base address has a query or a fragment: give it as scheme://host[/prefix]"
+                        .to_owned(),
+                ));
+            }
+            let mut uri = String::from(base.trim_end_matches('/'));
+            uri.push_str("/api");
+            uri.push_str("/passkeys");
+            uri.push_str("/sign-in");
+            uri.push_str("/finish");
+            let mut query = String::new();
+
+            if !query.is_empty() {
+                uri.push('?');
+                uri.push_str(&query);
+            }
+            let mut builder = http::Request::builder()
+                .method(http::Method::POST)
+                .uri(uri)
+                .header(http::header::ACCEPT, "application/json");
+
+            let body = &input.body;
+            builder = builder.header(http::header::CONTENT_TYPE, "application/json");
+            let payload = Bytes::from(
+                serde_json::to_vec(body).map_err(|error| Error::Request(error.to_string()))?,
+            );
+            builder
+                .body(payload)
+                .map_err(|error| Error::Request(error.to_string()))
+        }
+
+        /// Reads the response to this operation into its answer, or the way it failed.
+        pub async fn response(response: http::Response<ByteStream>) -> Result<Answer, Error> {
+            let (parts, body) = response.into_parts();
+            match parts.status.as_u16() {
+                204 => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    Ok(Answer {
+                        set_cookie: header_text(&parts.headers, "set-cookie")
+                            .ok_or_else(|| missing_header(parts.status, "set-cookie"))?,
+                    })
+                }
+                403 => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    let value = serde_json::from_slice::<crate::types::Anon24>(&bytes)
+                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
+                    Err(Error::Refused(Refusal::Status403(value)))
+                }
+                _ => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    Err(Error::Unlisted {
+                        status: parts.status,
+                        body: bytes,
+                    })
+                }
+            }
+        }
+
+        /// Sends the request through the transport and reads the response.
+        pub async fn send<T: Transport>(
+            transport: &T,
+            base: &str,
+            input: &Request,
+        ) -> Result<Answer, Error> {
+            let request = request(base, input)?;
+            let response = transport.send(request).await.map_err(Error::Transport)?;
+            self::response(response).await
+        }
+    }
+
+    pub mod start_passkey_sign_in {
+        use super::*;
+
+        /// What the operation is called with: its parameters, as text, and its body.
+        #[derive(Debug)]
+        pub struct Request {
+            pub body: crate::types::PasskeyAccount,
+        }
+
+        #[derive(Debug)]
+        pub struct Answer {
+            pub body: crate::types::Anon22,
+            pub set_cookie: String,
+        }
+
+        /// The refusals this operation lists, by status, with the body each carries.
+        #[derive(Debug)]
+        pub enum Refusal {
+            Status403(crate::types::Anon23),
+        }
+
+        pub type Error = super::super::Error<Refusal>;
+
+        /// The HTTP request for this operation, to send as it is or to change first (sign it, say).
+        pub fn request(base: &str, input: &Request) -> Result<http::Request<Bytes>, Error> {
+            if base.contains(['?', '#']) {
+                return Err(Error::Request(
+                    "the base address has a query or a fragment: give it as scheme://host[/prefix]"
+                        .to_owned(),
+                ));
+            }
+            let mut uri = String::from(base.trim_end_matches('/'));
+            uri.push_str("/api");
+            uri.push_str("/passkeys");
+            uri.push_str("/sign-in");
+            uri.push_str("/start");
+            let mut query = String::new();
+
+            if !query.is_empty() {
+                uri.push('?');
+                uri.push_str(&query);
+            }
+            let mut builder = http::Request::builder()
+                .method(http::Method::POST)
+                .uri(uri)
+                .header(http::header::ACCEPT, "application/json");
+
+            let body = &input.body;
+            builder = builder.header(http::header::CONTENT_TYPE, "application/json");
+            let payload = Bytes::from(
+                serde_json::to_vec(body).map_err(|error| Error::Request(error.to_string()))?,
+            );
+            builder
+                .body(payload)
+                .map_err(|error| Error::Request(error.to_string()))
+        }
+
+        /// Reads the response to this operation into its answer, or the way it failed.
+        pub async fn response(response: http::Response<ByteStream>) -> Result<Answer, Error> {
+            let (parts, body) = response.into_parts();
+            match parts.status.as_u16() {
+                200 => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    let value = serde_json::from_slice::<crate::types::Anon22>(&bytes)
+                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
+                    Ok(Answer {
+                        body: value,
+                        set_cookie: header_text(&parts.headers, "set-cookie")
+                            .ok_or_else(|| missing_header(parts.status, "set-cookie"))?,
+                    })
+                }
+                403 => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    let value = serde_json::from_slice::<crate::types::Anon23>(&bytes)
+                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
+                    Err(Error::Refused(Refusal::Status403(value)))
+                }
+                _ => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    Err(Error::Unlisted {
+                        status: parts.status,
+                        body: bytes,
+                    })
+                }
+            }
+        }
+
+        /// Sends the request through the transport and reads the response.
+        pub async fn send<T: Transport>(
+            transport: &T,
+            base: &str,
+            input: &Request,
+        ) -> Result<Answer, Error> {
+            let request = request(base, input)?;
+            let response = transport.send(request).await.map_err(Error::Transport)?;
+            self::response(response).await
+        }
+    }
+
     pub mod list_failures {
         use super::*;
 
@@ -1577,6 +1964,33 @@ pub mod jidoka_api {
             &self,
             request: list_outpost_inbox::Request,
         ) -> impl Future<Output = Result<list_outpost_inbox::Answer, list_outpost_inbox::Error>> + Send;
+        fn finish_passkey_registration(
+            &self,
+            request: finish_passkey_registration::Request,
+        ) -> impl Future<
+            Output = Result<
+                finish_passkey_registration::Answer,
+                finish_passkey_registration::Error,
+            >,
+        > + Send;
+        fn start_passkey_registration(
+            &self,
+            request: start_passkey_registration::Request,
+        ) -> impl Future<
+            Output = Result<start_passkey_registration::Answer, start_passkey_registration::Error>,
+        > + Send;
+        fn finish_passkey_sign_in(
+            &self,
+            request: finish_passkey_sign_in::Request,
+        ) -> impl Future<
+            Output = Result<finish_passkey_sign_in::Answer, finish_passkey_sign_in::Error>,
+        > + Send;
+        fn start_passkey_sign_in(
+            &self,
+            request: start_passkey_sign_in::Request,
+        ) -> impl Future<
+            Output = Result<start_passkey_sign_in::Answer, start_passkey_sign_in::Error>,
+        > + Send;
         fn list_failures(
             &self,
             request: list_failures::Request,
@@ -1652,6 +2066,41 @@ pub mod jidoka_api {
         ) -> impl Future<Output = Result<list_outpost_inbox::Answer, list_outpost_inbox::Error>> + Send
         {
             async move { list_outpost_inbox::send(&self.transport, &self.base, &request).await }
+        }
+        fn finish_passkey_registration(
+            &self,
+            request: finish_passkey_registration::Request,
+        ) -> impl Future<
+            Output = Result<
+                finish_passkey_registration::Answer,
+                finish_passkey_registration::Error,
+            >,
+        > + Send {
+            async move { finish_passkey_registration::send(&self.transport, &self.base, &request).await }
+        }
+        fn start_passkey_registration(
+            &self,
+            request: start_passkey_registration::Request,
+        ) -> impl Future<
+            Output = Result<start_passkey_registration::Answer, start_passkey_registration::Error>,
+        > + Send {
+            async move { start_passkey_registration::send(&self.transport, &self.base, &request).await }
+        }
+        fn finish_passkey_sign_in(
+            &self,
+            request: finish_passkey_sign_in::Request,
+        ) -> impl Future<
+            Output = Result<finish_passkey_sign_in::Answer, finish_passkey_sign_in::Error>,
+        > + Send {
+            async move { finish_passkey_sign_in::send(&self.transport, &self.base, &request).await }
+        }
+        fn start_passkey_sign_in(
+            &self,
+            request: start_passkey_sign_in::Request,
+        ) -> impl Future<
+            Output = Result<start_passkey_sign_in::Answer, start_passkey_sign_in::Error>,
+        > + Send {
+            async move { start_passkey_sign_in::send(&self.transport, &self.base, &request).await }
         }
         fn list_failures(
             &self,
@@ -1765,6 +2214,35 @@ pub mod jidoka_api {
             request: list_outpost_inbox::Request,
         ) -> Result<list_outpost_inbox::Answer, list_outpost_inbox::Error> {
             list_outpost_inbox::send(&self.transport, &self.base, &request).await
+        }
+
+        pub async fn finish_passkey_registration(
+            &self,
+            request: finish_passkey_registration::Request,
+        ) -> Result<finish_passkey_registration::Answer, finish_passkey_registration::Error>
+        {
+            finish_passkey_registration::send(&self.transport, &self.base, &request).await
+        }
+
+        pub async fn start_passkey_registration(
+            &self,
+            request: start_passkey_registration::Request,
+        ) -> Result<start_passkey_registration::Answer, start_passkey_registration::Error> {
+            start_passkey_registration::send(&self.transport, &self.base, &request).await
+        }
+
+        pub async fn finish_passkey_sign_in(
+            &self,
+            request: finish_passkey_sign_in::Request,
+        ) -> Result<finish_passkey_sign_in::Answer, finish_passkey_sign_in::Error> {
+            finish_passkey_sign_in::send(&self.transport, &self.base, &request).await
+        }
+
+        pub async fn start_passkey_sign_in(
+            &self,
+            request: start_passkey_sign_in::Request,
+        ) -> Result<start_passkey_sign_in::Answer, start_passkey_sign_in::Error> {
+            start_passkey_sign_in::send(&self.transport, &self.base, &request).await
         }
 
         pub async fn list_failures(

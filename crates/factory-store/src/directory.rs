@@ -34,6 +34,32 @@ pub trait People: Send + Sync {
         what: &str,
         change: &mut dyn FnMut(&mut Directory) -> Result<(), AccessRefusal>,
     ) -> Result<(), Error>;
+
+    /// A User registers a passkey: the directory takes the credential, and the store keeps `record`, what verifies a sign-in with it, in the
+    /// same transaction, so that a credential the directory holds always has a record.
+    ///
+    /// # Errors
+    /// [`Error::Access`] when the rules refuse (a credential another User has), [`Error::Storage`] when the database fails.
+    fn register_passkey(
+        &self,
+        admins: &Admins,
+        at: i64,
+        user: UserId,
+        credential: &[u8],
+        record: &str,
+    ) -> Result<(), Error>;
+
+    /// The records of the passkeys a User has, by credential: a record whose credential the directory dropped is not among them.
+    ///
+    /// # Errors
+    /// [`Error::Storage`] when the database fails.
+    fn passkey_records(&self, user: UserId) -> Result<Vec<(Vec<u8>, String)>, Error>;
+
+    /// A sign-in changed the record of a credential (its counter). No Event is written: it is a step of the sign-in.
+    ///
+    /// # Errors
+    /// [`Error::Storage`] when the database fails.
+    fn update_passkey_record(&self, credential: &[u8], record: &str) -> Result<(), Error>;
 }
 
 /// A directory as tables keep it: only text, numbers and flags, one list for each table.

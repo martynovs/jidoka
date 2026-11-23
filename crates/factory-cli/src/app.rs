@@ -233,6 +233,7 @@ async fn serve(
 struct SignIn {
     origin: Option<String>,
     forges: Option<Arc<dyn jidoka_auth::ForgeLogin>>,
+    passkeys: Option<Arc<dyn jidoka_auth::Passkeys>>,
     admins: Vec<(String, String)>,
 }
 
@@ -277,9 +278,22 @@ fn sign_in_of(args: &Serve) -> Result<SignIn> {
         }
         None => None,
     };
+    // A passkey belongs to the host of the origin: it signs in nowhere else, and an origin that is an address has no host to belong to, so
+    // there a person signs in with the Forge only.
+    let passkeys =
+        origin.and_then(
+            |origin| match jidoka_auth_passkey::Relying::new(origin, "Jidoka") {
+                Ok(relying) => Some(Arc::new(relying) as Arc<dyn jidoka_auth::Passkeys>),
+                Err(why) => {
+                    tracing::warn!(%why, "passkeys are not offered");
+                    None
+                }
+            },
+        );
     Ok(SignIn {
         origin: origin.map(str::to_owned),
         forges,
+        passkeys,
         admins,
     })
 }
@@ -333,6 +347,9 @@ async fn http(
     }
     if let Some(forges) = signing.forges {
         api = api.forges_by(forges);
+    }
+    if let Some(passkeys) = signing.passkeys {
+        api = api.passkeys_by(passkeys);
     }
     Ok((listener, api.router()))
 }

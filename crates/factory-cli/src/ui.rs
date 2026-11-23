@@ -56,6 +56,7 @@ pub struct Ui<S> {
     admins: Arc<Vec<(String, String)>>,
     origin: Option<Arc<str>>,
     forges: Option<Arc<dyn jidoka_auth::ForgeLogin>>,
+    passkeys: Option<Arc<dyn jidoka_auth::Passkeys>>,
 }
 
 impl<S: Backing + 'static> Ui<S> {
@@ -69,6 +70,7 @@ impl<S: Backing + 'static> Ui<S> {
             admins: Arc::new(Vec::new()),
             origin: None,
             forges: None,
+            passkeys: None,
         }
     }
 
@@ -78,6 +80,22 @@ impl<S: Backing + 'static> Ui<S> {
     pub fn forges_by(mut self, forges: Arc<dyn jidoka_auth::ForgeLogin>) -> Self {
         self.forges = Some(forges);
         self
+    }
+
+    /// Passkeys, through the port to the authenticators' protocol, for the Factory at its origin.
+    #[must_use]
+    pub fn passkeys_by(mut self, passkeys: Arc<dyn jidoka_auth::Passkeys>) -> Self {
+        self.passkeys = Some(passkeys);
+        self
+    }
+
+    /// The passkey ceremonies, when the port to them is configured.
+    fn passkey(&self) -> Option<Arc<crate::passkey::Passkey<S>>> {
+        Some(Arc::new(crate::passkey::Passkey::new(
+            Arc::clone(&self.store),
+            Arc::clone(self.passkeys.as_ref()?),
+            Arc::clone(&self.admins),
+        )))
     }
 
     /// The first sign-in, when there are Forges to sign in with and an origin to come back to.
@@ -672,5 +690,134 @@ impl<S: Backing + 'static> jidoka_api::WhoAmI for Ui<S> {
                 })
             }
         }))
+    }
+}
+
+/// Run a passkey ceremony step off the async threads, with what it refuses as the contract says.
+async fn ceremony<S: Backing + 'static, T: Send + 'static>(
+    ceremonies: Option<Arc<crate::passkey::Passkey<S>>>,
+    work: impl FnOnce(&crate::passkey::Passkey<S>) -> Result<T, crate::passkey::Refusal>
+    + Send
+    + 'static,
+) -> Result<T, Refused> {
+    let ceremonies =
+        ceremonies.ok_or_else(|| refuse(StatusCode::NOT_FOUND, "passkeys are not configured"))?;
+    tokio::task::spawn_blocking(move || work(&ceremonies))
+        .await
+        .map_err(|error| failure(&error.to_string()))?
+        .map_err(|refusal| match refusal {
+            crate::passkey::Refusal::Refused(why) => refuse(StatusCode::FORBIDDEN, &why),
+            crate::passkey::Refusal::Failed(why) => {
+                tracing::warn!(%why, "a passkey ceremony failed");
+                failure("the Factory could not do it")
+            }
+        })
+}
+
+impl<S: Backing + 'static> jidoka_api::StartPasskeyRegistration for Ui<S> {
+    fn start_passkey_registration_handler(
+        &self,
+    ) -> Option<jidoka_api::start_passkey_registration::Call> {
+        let (store, callers, admins, ceremonies) = (
+            Arc::clone(&self.store),
+            Arc::clone(&self.callers),
+            Arc::clone(&self.admins),
+            self.passkey(),
+        );
+        Some(jidoka_api::start_passkey_registration::call(
+            move |request, _| {
+                let (store, callers, admins, ceremonies) = (
+                    Arc::clone(&store),
+                    Arc::clone(&callers),
+                    Arc::clone(&admins),
+                    ceremonies.clone(),
+                );
+                async move {
+                    let (user, _) = caller(&store, &callers, &admins, &request).await?;
+                    let started =
+                        ceremony(ceremonies, move |passkey| passkey.start_registration(user))
+                            .await?;
+                    Ok(jidoka_api::start_passkey_registration::Answer {
+                        body: wire::Anon17 {
+                            challenge: started.challenge,
+                        },
+                        set_cookie: started.set_cookie,
+                    })
+                }
+            },
+        ))
+    }
+}
+
+impl<S: Backing + 'static> jidoka_api::FinishPasskeyRegistration for Ui<S> {
+    fn finish_passkey_registration_handler(
+        &self,
+    ) -> Option<jidoka_api::finish_passkey_registration::Call> {
+        let (store, callers, admins, ceremonies) = (
+            Arc::clone(&self.store),
+            Arc::clone(&self.callers),
+            Arc::clone(&self.admins),
+            self.passkey(),
+        );
+        Some(jidoka_api::finish_passkey_registration::call(
+            move |request, input| {
+                let (store, callers, admins, ceremonies) = (
+                    Arc::clone(&store),
+                    Arc::clone(&callers),
+                    Arc::clone(&admins),
+                    ceremonies.clone(),
+                );
+                async move {
+                    let (user, _) = caller(&store, &callers, &admins, &request).await?;
+                    let held =
+                        crate::cookie::value_named(&request.headers, crate::cookie::CEREMONY_NAME);
+                    ceremony(ceremonies, move |passkey| {
+                        passkey.finish_registration(user, held.as_deref(), &input.body.answer)
+                    })
+                    .await
+                }
+            },
+        ))
+    }
+}
+
+impl<S: Backing + 'static> jidoka_api::StartPasskeySignIn for Ui<S> {
+    fn start_passkey_sign_in_handler(&self) -> Option<jidoka_api::start_passkey_sign_in::Call> {
+        let ceremonies = self.passkey();
+        Some(jidoka_api::start_passkey_sign_in::call(move |_, input| {
+            let ceremonies = ceremonies.clone();
+            async move {
+                let started = ceremony(ceremonies, move |passkey| {
+                    passkey.start_sign_in(&input.body.forge, &input.body.username)
+                })
+                .await?;
+                Ok(jidoka_api::start_passkey_sign_in::Answer {
+                    body: wire::Anon22 {
+                        challenge: started.challenge,
+                    },
+                    set_cookie: started.set_cookie,
+                })
+            }
+        }))
+    }
+}
+
+impl<S: Backing + 'static> jidoka_api::FinishPasskeySignIn for Ui<S> {
+    fn finish_passkey_sign_in_handler(&self) -> Option<jidoka_api::finish_passkey_sign_in::Call> {
+        let ceremonies = self.passkey();
+        Some(jidoka_api::finish_passkey_sign_in::call(
+            move |request, input| {
+                let ceremonies = ceremonies.clone();
+                async move {
+                    let held =
+                        crate::cookie::value_named(&request.headers, crate::cookie::CEREMONY_NAME);
+                    let set_cookie = ceremony(ceremonies, move |passkey| {
+                        passkey.finish_sign_in(held.as_deref(), &input.body.answer)
+                    })
+                    .await?;
+                    Ok(jidoka_api::finish_passkey_sign_in::Answer { set_cookie })
+                }
+            },
+        ))
     }
 }

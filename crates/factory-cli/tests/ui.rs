@@ -589,6 +589,25 @@ impl jidoka_factory_store::People for Unwell {
     ) -> Result<(), jidoka_factory_store::Error> {
         Err(sick())
     }
+    fn register_passkey(
+        &self,
+        _: &jidoka_factory_store::Admins,
+        _: i64,
+        _: jidoka_auth::UserId,
+        _: &[u8],
+        _: &str,
+    ) -> Result<(), jidoka_factory_store::Error> {
+        Err(sick())
+    }
+    fn passkey_records(
+        &self,
+        _: jidoka_auth::UserId,
+    ) -> Result<Vec<(Vec<u8>, String)>, jidoka_factory_store::Error> {
+        Err(sick())
+    }
+    fn update_passkey_record(&self, _: &[u8], _: &str) -> Result<(), jidoka_factory_store::Error> {
+        Err(sick())
+    }
 }
 
 #[tokio::test]

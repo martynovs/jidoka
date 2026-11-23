@@ -442,3 +442,96 @@ pub struct Anon16 {
     #[serde(rename = "message")]
     pub message: String,
 }
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Anon17 {
+    /// The options of `navigator.credentials.create` or `.get`, as JSON text.
+    #[serde(rename = "challenge")]
+    pub challenge: String,
+}
+
+impl Anon17 {
+    pub const CHALLENGE_DESCRIPTION: &'static str =
+        r#"The options of `navigator.credentials.create` or `.get`, as JSON text."#;
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Anon18 {
+    #[serde(rename = "message")]
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Anon19 {
+    #[serde(rename = "message")]
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Anon20 {
+    #[serde(rename = "message")]
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Anon21 {
+    #[serde(rename = "message")]
+    pub message: String,
+}
+
+/// What the browser's authenticator answered, as JSON text.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct PasskeyAnswer {
+    /// The credential `navigator.credentials` made, as JSON text.
+    #[serde(rename = "answer")]
+    pub answer: String,
+}
+
+impl PasskeyAnswer {
+    pub const DESCRIPTION: &'static str =
+        r#"What the browser's authenticator answered, as JSON text."#;
+    pub const ANSWER_DESCRIPTION: &'static str =
+        r#"The credential `navigator.credentials` made, as JSON text."#;
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Anon22 {
+    /// The options of `navigator.credentials.create` or `.get`, as JSON text.
+    #[serde(rename = "challenge")]
+    pub challenge: String,
+}
+
+impl Anon22 {
+    pub const CHALLENGE_DESCRIPTION: &'static str =
+        r#"The options of `navigator.credentials.create` or `.get`, as JSON text."#;
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Anon23 {
+    #[serde(rename = "message")]
+    pub message: String,
+}
+
+/// The account whose passkey signs in.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct PasskeyAccount {
+    /// The name the Factory's configuration gives the Forge.
+    #[serde(rename = "forge")]
+    pub forge: String,
+    /// The username of the account on it.
+    #[serde(rename = "username")]
+    pub username: String,
+}
+
+impl PasskeyAccount {
+    pub const DESCRIPTION: &'static str = r#"The account whose passkey signs in."#;
+    pub const FORGE_DESCRIPTION: &'static str =
+        r#"The name the Factory's configuration gives the Forge."#;
+    pub const USERNAME_DESCRIPTION: &'static str = r#"The username of the account on it."#;
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Anon24 {
+    #[serde(rename = "message")]
+    pub message: String,
+}

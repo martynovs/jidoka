@@ -20,6 +20,12 @@ pub const ATTEMPT_NAME: &str = "__Host-signin-attempt";
 /// How long an attempt to sign in lives, in milliseconds: the time a person takes at the Forge's page.
 pub const ATTEMPT_LIFE: i64 = 10 * 60 * 1000;
 
+/// The name of the cookie that names a passkey ceremony between its start and its end.
+pub const CEREMONY_NAME: &str = "__Host-ceremony";
+
+/// How long a passkey ceremony lives, in milliseconds: the time a person takes to touch an authenticator.
+pub const CEREMONY_LIFE: i64 = 5 * 60 * 1000;
+
 /// How long a sign-in lives: unused for half an hour, or a day whatever its use.
 pub const LIFETIME: Lifetime = Lifetime {
     idle: 30 * 60 * 1000,
@@ -74,6 +80,15 @@ pub fn set_attempt(value: &str) -> String {
     format!(
         "{ATTEMPT_NAME}={value}; Secure; HttpOnly; SameSite=Lax; Path=/; Max-Age={}",
         ATTEMPT_LIFE / 1000
+    )
+}
+
+/// The `Set-Cookie` text that gives a browser a passkey ceremony: both its requests are the Factory's own pages', so `Strict`.
+#[must_use]
+pub fn set_ceremony(value: &str) -> String {
+    format!(
+        "{CEREMONY_NAME}={value}; Secure; HttpOnly; SameSite=Strict; Path=/; Max-Age={}",
+        CEREMONY_LIFE / 1000
     )
 }
 

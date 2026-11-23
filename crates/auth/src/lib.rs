@@ -3,11 +3,13 @@
 //! Access a User has in a Project. It decides; checking a Forge's answer or a passkey's signature is the shell's, which hands this the result.
 
 mod login;
+mod passkey;
 mod pending;
 mod rules;
 mod signin;
 
 pub use login::{Attempt, ForgeLogin, LoginFailure};
+pub use passkey::{Asserted, Ceremony, PasskeyFailure, Passkeys, Registered};
 pub use pending::{Pending, PendingBook, PendingId, Refusal as PendingRefusal};
 pub use rules::*;
 pub use signin::{

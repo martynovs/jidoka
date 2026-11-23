@@ -20,6 +20,7 @@ getrandom = "0.4"
 http = "1"
 jidoka-auth = { path = "../auth" }
 jidoka-auth-forge = { path = "../auth-forge" }
+jidoka-auth-passkey = { path = "../auth-passkey" }
 jidoka-contract = { path = "../contract" }
 jidoka-domain = { path = "../domain" }
 jidoka-forge = { path = "../forge" }
@@ -43,6 +44,9 @@ tracing-subscriber = "0.3"
 workspace = true
 
 [dev-dependencies]
+url = "2"
+webauthn-authenticator-rs = { version = "0.6.2", features = ["softpasskey"] }
+webauthn-rs = "0.6.2"
 jidoka-forge-conformance = { path = "../forge-conformance" }
 base64 = "0.22"
 form_urlencoded = "1"

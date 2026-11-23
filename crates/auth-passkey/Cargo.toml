@@ -1,0 +1,21 @@
+[package]
+name = "jidoka-auth-passkey"
+description = "Passkeys: the WebAuthn registration and sign-in of a person, on webauthn-rs."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[package.metadata.jidoka]
+layer = "services"
+
+[dependencies]
+jidoka-auth = { path = "../auth" }
+serde_json = "1"
+url = "2"
+webauthn-rs = { version = "0.6.2", features = ["danger-allow-state-serialisation"] }
+
+[dev-dependencies]
+webauthn-authenticator-rs = { version = "0.6.2", features = ["softpasskey"] }
+
+[lints]
+workspace = true

@@ -65,6 +65,7 @@ pub fn conformance<S: Store + Messages + Failures + People + SignIns + Pendings>
     hosts_of_one_name_on_two_outposts_are_two_failures(&make());
     a_project_reads_the_failures_it_was_told_of(&make());
     the_directory_is_kept_whole(&make());
+    a_passkey_is_registered_with_its_record_and_the_record_goes_with_it(&make());
     what_a_first_request_kept_is_taken_once_before_it_ends(&make());
     sign_ins_are_made_used_ended_and_end_with_the_passkeys(&make());
     the_rules_hold_on_a_directory_that_was_kept_and_a_refused_change_keeps_nothing(&make());
@@ -1131,6 +1132,105 @@ fn the_directory_is_kept_whole(store: &(impl Store + People)) {
     assert_eq!(
         store.directory(&admins).unwrap().snapshot(),
         read.snapshot()
+    );
+}
+
+fn a_passkey_is_registered_with_its_record_and_the_record_goes_with_it(
+    store: &(impl Store + People),
+) {
+    use jidoka_auth::{Account, UserId};
+
+    let admins = [("gitlab".to_owned(), "root".to_owned())];
+    let account = |id: &str, name: &str| Account {
+        forge: "gitlab".to_owned(),
+        id: id.to_owned(),
+        username: name.to_owned(),
+    };
+    store
+        .change_directory(&admins, 1, "set up", &mut |directory| {
+            let root = directory.forge_sign_in(&account("1", "root"), 1)?;
+            directory.invite(root, "gitlab", "bob", 1_000)?;
+            directory.forge_sign_in(&account("2", "bob"), 1).map(drop)
+        })
+        .unwrap();
+    assert_eq!(store.passkey_records(UserId(1)).unwrap(), []);
+
+    // The credential and its record are kept together, and the record is read by the User who has the credential.
+    store
+        .register_passkey(&admins, 2, UserId(1), b"one", "record one")
+        .unwrap();
+    store
+        .register_passkey(&admins, 3, UserId(1), b"two", "record two")
+        .unwrap();
+    store
+        .register_passkey(&admins, 4, UserId(2), b"bobs", "record bobs")
+        .unwrap();
+    assert_eq!(
+        store.passkey_records(UserId(1)).unwrap(),
+        [
+            (b"one".to_vec(), "record one".to_owned()),
+            (b"two".to_vec(), "record two".to_owned())
+        ]
+    );
+    assert_eq!(store.passkey_records(UserId(2)).unwrap().len(), 1);
+    assert_eq!(store.passkey_records(UserId(9)).unwrap(), []);
+    let events = store.events(0, 100).unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event.kind == "access_changed")
+            .count(),
+        4
+    );
+
+    // A credential another User has is refused, and nothing of it is kept: not the credential, not the record.
+    assert!(matches!(
+        store.register_passkey(&admins, 5, UserId(2), b"one", "stolen"),
+        Err(Error::Access(AccessRefusal::PasskeyTaken))
+    ));
+    assert_eq!(store.passkey_records(UserId(1)).unwrap()[0].1, "record one");
+    assert_eq!(store.passkey_records(UserId(2)).unwrap().len(), 1);
+    assert_eq!(store.events(0, 100).unwrap().len(), events.len());
+    // A User who is not one has no passkey, and no record is left of the attempt.
+    assert!(matches!(
+        store.register_passkey(&admins, 6, UserId(9), b"ghost", "ghost"),
+        Err(Error::Access(AccessRefusal::NoSuchUser))
+    ));
+
+    // A sign-in changes a record; what is not a credential changes nothing.
+    store
+        .update_passkey_record(b"one", "record one, later")
+        .unwrap();
+    store.update_passkey_record(b"nobody", "nothing").unwrap();
+    assert_eq!(
+        store.passkey_records(UserId(1)).unwrap()[0].1,
+        "record one, later"
+    );
+    assert_eq!(store.passkey_records(UserId(1)).unwrap().len(), 2);
+
+    // Registered again, a credential has the record it was last given.
+    store
+        .register_passkey(&admins, 7, UserId(1), b"one", "record one, again")
+        .unwrap();
+    assert_eq!(
+        store.passkey_records(UserId(1)).unwrap()[0].1,
+        "record one, again"
+    );
+
+    // The record goes with the credential: dropped passkeys leave none, and a record is not read for a credential the directory lost.
+    store
+        .change_directory(&admins, 8, "dropped", &mut |directory| {
+            directory.drop_passkeys(UserId(1), UserId(2)).map(drop)
+        })
+        .unwrap();
+    assert_eq!(store.passkey_records(UserId(2)).unwrap(), []);
+    assert_eq!(store.passkey_records(UserId(1)).unwrap().len(), 2);
+    store
+        .register_passkey(&admins, 9, UserId(2), b"bobs", "a new record")
+        .unwrap();
+    assert_eq!(
+        store.passkey_records(UserId(2)).unwrap(),
+        [(b"bobs".to_vec(), "a new record".to_owned())]
     );
 }
 

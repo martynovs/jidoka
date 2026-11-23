@@ -299,6 +299,10 @@ pub mod jidoka_api {
         ListOutposts(super::Route),
         ListOutpostEvents(super::Route),
         ListOutpostInbox(super::Route),
+        FinishPasskeyRegistration(super::Route),
+        StartPasskeyRegistration(super::Route),
+        FinishPasskeySignIn(super::Route),
+        StartPasskeySignIn(super::Route),
         ListFailures(super::Route),
         ListInbox(super::Route),
         FinishSignIn(super::Route),
@@ -347,6 +351,29 @@ pub mod jidoka_api {
             path: "/api/outposts/{id}/inbox/messages",
             extensions: &[],
         });
+        pub const FINISH_PASSKEY_REGISTRATION: Operation =
+            Operation::FinishPasskeyRegistration(super::Route {
+                method: AxMethod::POST,
+                path: "/api/passkeys/register/finish",
+                extensions: &[],
+            });
+        pub const START_PASSKEY_REGISTRATION: Operation =
+            Operation::StartPasskeyRegistration(super::Route {
+                method: AxMethod::POST,
+                path: "/api/passkeys/register/start",
+                extensions: &[],
+            });
+        pub const FINISH_PASSKEY_SIGN_IN: Operation =
+            Operation::FinishPasskeySignIn(super::Route {
+                method: AxMethod::POST,
+                path: "/api/passkeys/sign-in/finish",
+                extensions: &[],
+            });
+        pub const START_PASSKEY_SIGN_IN: Operation = Operation::StartPasskeySignIn(super::Route {
+            method: AxMethod::POST,
+            path: "/api/passkeys/sign-in/start",
+            extensions: &[],
+        });
         pub const LIST_FAILURES: Operation = Operation::ListFailures(super::Route {
             method: AxMethod::GET,
             path: "/api/projects/{project}/failures",
@@ -373,7 +400,7 @@ pub mod jidoka_api {
             extensions: &[],
         });
 
-        pub const ALL: [Operation; 13] = [
+        pub const ALL: [Operation; 17] = [
             Self::LIST_COMMANDS,
             Self::LIST_FORGES,
             Self::HEALTH,
@@ -382,6 +409,10 @@ pub mod jidoka_api {
             Self::LIST_OUTPOSTS,
             Self::LIST_OUTPOST_EVENTS,
             Self::LIST_OUTPOST_INBOX,
+            Self::FINISH_PASSKEY_REGISTRATION,
+            Self::START_PASSKEY_REGISTRATION,
+            Self::FINISH_PASSKEY_SIGN_IN,
+            Self::START_PASSKEY_SIGN_IN,
             Self::LIST_FAILURES,
             Self::LIST_INBOX,
             Self::FINISH_SIGN_IN,
@@ -401,6 +432,10 @@ pub mod jidoka_api {
                 | Self::ListOutposts(route)
                 | Self::ListOutpostEvents(route)
                 | Self::ListOutpostInbox(route)
+                | Self::FinishPasskeyRegistration(route)
+                | Self::StartPasskeyRegistration(route)
+                | Self::FinishPasskeySignIn(route)
+                | Self::StartPasskeySignIn(route)
                 | Self::ListFailures(route)
                 | Self::ListInbox(route)
                 | Self::FinishSignIn(route)
@@ -1322,6 +1357,513 @@ pub mod jidoka_api {
         }
     }
 
+    pub trait FinishPasskeyRegistration: Send + Sync {
+        /// The handler of this operation, or `None` when this node cannot serve it, so the router does not mount the route. The handler
+        /// takes only what it needs from the node (`finish_passkey_registration::call` boxes a function of the request).
+        fn finish_passkey_registration_handler(&self) -> Option<finish_passkey_registration::Call>;
+    }
+
+    pub mod finish_passkey_registration {
+        use super::*;
+        use axum::extract::FromRequest as _;
+        use axum::response::IntoResponse as _;
+
+        pub const DESCRIPTION: &'static str = r#"The authenticator's answer: the passkey is the User's from then on, and the Forge sign-in is closed to them."#;
+
+        #[derive(Debug)]
+        pub struct Input {
+            /// How many query pairs name a parameter this operation does not list.
+            pub unknown: usize,
+
+            pub body: crate::types::PasskeyAnswer,
+        }
+
+        pub type Answer = ();
+
+        fn respond(answer: Answer) -> AxResponse {
+            let mut response = ().into_response();
+            *response.status_mut() = AxStatusCode::from_u16(204).expect("contract status");
+            response
+        }
+
+        pub type Call = std::sync::Arc<
+            dyn std::ops::Fn(
+                    AxParts,
+                    Input,
+                ) -> std::pin::Pin<
+                    std::boxed::Box<
+                        dyn std::future::Future<Output = Result<Answer, super::super::Refused>>
+                            + Send,
+                    >,
+                > + Send
+                + Sync,
+        >;
+
+        /// A handler made of a function of the request: boxes the function's future.
+        pub fn call<F, Fut>(handler: F) -> Call
+        where
+            F: Fn(AxParts, Input) -> Fut + Send + Sync + 'static,
+            Fut: std::future::Future<Output = Result<Answer, super::super::Refused>>
+                + Send
+                + 'static,
+        {
+            std::sync::Arc::new(move |parts, input| std::boxed::Box::pin(handler(parts, input)))
+        }
+
+        /// A handler made of a function of a state and the request, such as `State::finish_passkey_registration` for an `async fn finish_passkey_registration(self: Arc<Self>, ..)`:
+        /// each request gets a clone of the `Arc`.
+        pub fn call_with_state<T, F, Fut>(state: std::sync::Arc<T>, handler: F) -> Call
+        where
+            T: Send + Sync + 'static,
+            F: Fn(std::sync::Arc<T>, AxParts, Input) -> Fut + Send + Sync + 'static,
+            Fut: std::future::Future<Output = Result<Answer, super::super::Refused>>
+                + Send
+                + 'static,
+        {
+            std::sync::Arc::new(move |parts, input| {
+                std::boxed::Box::pin(handler(state.clone(), parts, input))
+            })
+        }
+
+        /// Mounts this operation's route on `router` when the node has a handler for it, and leaves `router` as it is when not.
+        pub fn mount<S: FinishPasskeyRegistration>(router: AxRouter, api: &S) -> AxRouter {
+            match api.finish_passkey_registration_handler() {
+                Some(call) => router.route(
+                    Operation::FINISH_PASSKEY_REGISTRATION.as_ref().path,
+                    axum::routing::post(run).with_state(call),
+                ),
+                None => router,
+            }
+        }
+
+        #[utoipa::path(
+            post,
+            path = "/api/passkeys/register/finish",
+            operation_id = "finishPasskeyRegistration",
+            description = "The authenticator's answer: the passkey is the User's from then on, and the Forge sign-in is closed to them.",
+            request_body(content = crate::types::PasskeyAnswer, content_type = "application/json"),
+            responses((status = 204, description = "The authenticator is registered for the signed-in User."), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon20, content_type = "application/json"), (status = 403, description = "The ceremony is not completed: the account has no passkey, this browser did not begin it, it took too long, or the answer was not accepted.", body = crate::types::Anon21, content_type = "application/json")),
+        )]
+        pub(crate) async fn run(AxState(call): AxState<Call>, request: AxRequest) -> AxResponse {
+            let (mut parts, body) = request.into_parts();
+            if let Err(message) = query_within_bounds(&parts.uri) {
+                return reject(AxStatusCode::UNAUTHORIZED, message);
+            }
+            let unknown =
+                form_urlencoded::parse(parts.uri.query().unwrap_or("").as_bytes()).count();
+            let mut body_request = AxRequest::new(body);
+            *body_request.extensions_mut() = parts.extensions.clone();
+            let bytes = match AxBytes::from_request(body_request, &()).await {
+                Ok(bytes) => bytes,
+                // A body that cannot be read (too large, say) is axum's own answer, whatever the application refuses with.
+                Err(error) => return error.into_response(),
+            };
+            if !json_depth_within(&bytes, MAX_JSON_DEPTH) {
+                return reject(
+                    AxStatusCode::UNAUTHORIZED,
+                    "the request body nests deeper than this API accepts",
+                );
+            }
+            if !json_content_type(&parts.headers) {
+                return reject(
+                    AxStatusCode::UNSUPPORTED_MEDIA_TYPE,
+                    "the request body must be JSON",
+                );
+            }
+            let AxJson(body) = match AxJson::<crate::types::PasskeyAnswer>::from_bytes(&bytes) {
+                Ok(body) => body,
+                Err(error) => {
+                    return reject(
+                        AxStatusCode::UNAUTHORIZED,
+                        "the request body does not match the API contract",
+                    );
+                }
+            };
+            let input = Input { unknown, body };
+            match call(parts, input).await {
+                Ok(answer) => respond(answer),
+                Err(refused) => refused.into_response(),
+            }
+        }
+    }
+
+    pub trait StartPasskeyRegistration: Send + Sync {
+        /// The handler of this operation, or `None` when this node cannot serve it, so the router does not mount the route. The handler
+        /// takes only what it needs from the node (`start_passkey_registration::call` boxes a function of the request).
+        fn start_passkey_registration_handler(&self) -> Option<start_passkey_registration::Call>;
+    }
+
+    pub mod start_passkey_registration {
+        use super::*;
+        use axum::extract::FromRequest as _;
+        use axum::response::IntoResponse as _;
+
+        pub const DESCRIPTION: &'static str =
+            r#"A signed-in User begins to register an authenticator."#;
+
+        #[derive(Debug)]
+        pub struct Input {
+            /// How many query pairs name a parameter this operation does not list.
+            pub unknown: usize,
+        }
+
+        pub struct Answer {
+            pub body: crate::types::Anon17,
+            pub set_cookie: String,
+        }
+
+        fn respond(answer: Answer) -> AxResponse {
+            let mut response = AxJson(answer.body).into_response();
+            *response.status_mut() = AxStatusCode::from_u16(200).expect("contract status");
+            match header_value(&answer.set_cookie) {
+                Ok(value) => {
+                    response.headers_mut().insert("set-cookie", value);
+                }
+                Err(refused) => return refused,
+            }
+            response
+        }
+
+        pub type Call = std::sync::Arc<
+            dyn std::ops::Fn(
+                    AxParts,
+                    Input,
+                ) -> std::pin::Pin<
+                    std::boxed::Box<
+                        dyn std::future::Future<Output = Result<Answer, super::super::Refused>>
+                            + Send,
+                    >,
+                > + Send
+                + Sync,
+        >;
+
+        /// A handler made of a function of the request: boxes the function's future.
+        pub fn call<F, Fut>(handler: F) -> Call
+        where
+            F: Fn(AxParts, Input) -> Fut + Send + Sync + 'static,
+            Fut: std::future::Future<Output = Result<Answer, super::super::Refused>>
+                + Send
+                + 'static,
+        {
+            std::sync::Arc::new(move |parts, input| std::boxed::Box::pin(handler(parts, input)))
+        }
+
+        /// A handler made of a function of a state and the request, such as `State::start_passkey_registration` for an `async fn start_passkey_registration(self: Arc<Self>, ..)`:
+        /// each request gets a clone of the `Arc`.
+        pub fn call_with_state<T, F, Fut>(state: std::sync::Arc<T>, handler: F) -> Call
+        where
+            T: Send + Sync + 'static,
+            F: Fn(std::sync::Arc<T>, AxParts, Input) -> Fut + Send + Sync + 'static,
+            Fut: std::future::Future<Output = Result<Answer, super::super::Refused>>
+                + Send
+                + 'static,
+        {
+            std::sync::Arc::new(move |parts, input| {
+                std::boxed::Box::pin(handler(state.clone(), parts, input))
+            })
+        }
+
+        /// Mounts this operation's route on `router` when the node has a handler for it, and leaves `router` as it is when not.
+        pub fn mount<S: StartPasskeyRegistration>(router: AxRouter, api: &S) -> AxRouter {
+            match api.start_passkey_registration_handler() {
+                Some(call) => router.route(
+                    Operation::START_PASSKEY_REGISTRATION.as_ref().path,
+                    axum::routing::post(run).with_state(call),
+                ),
+                None => router,
+            }
+        }
+
+        #[utoipa::path(
+            post,
+            path = "/api/passkeys/register/start",
+            operation_id = "startPasskeyRegistration",
+            description = "A signed-in User begins to register an authenticator.",
+            responses((status = 200, description = "The request has succeeded.", body = crate::types::Anon17, content_type = "application/json", headers(("set-cookie" = String))), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon18, content_type = "application/json"), (status = 403, description = "The ceremony is not completed: the account has no passkey, this browser did not begin it, it took too long, or the answer was not accepted.", body = crate::types::Anon19, content_type = "application/json")),
+        )]
+        pub(crate) async fn run(AxState(call): AxState<Call>, request: AxRequest) -> AxResponse {
+            let (mut parts, body) = request.into_parts();
+            if let Err(message) = query_within_bounds(&parts.uri) {
+                return reject(AxStatusCode::UNAUTHORIZED, message);
+            }
+            let unknown =
+                form_urlencoded::parse(parts.uri.query().unwrap_or("").as_bytes()).count();
+            let input = Input { unknown };
+            match call(parts, input).await {
+                Ok(answer) => respond(answer),
+                Err(refused) => refused.into_response(),
+            }
+        }
+    }
+
+    pub trait FinishPasskeySignIn: Send + Sync {
+        /// The handler of this operation, or `None` when this node cannot serve it, so the router does not mount the route. The handler
+        /// takes only what it needs from the node (`finish_passkey_sign_in::call` boxes a function of the request).
+        fn finish_passkey_sign_in_handler(&self) -> Option<finish_passkey_sign_in::Call>;
+    }
+
+    pub mod finish_passkey_sign_in {
+        use super::*;
+        use axum::extract::FromRequest as _;
+        use axum::response::IntoResponse as _;
+
+        pub const DESCRIPTION: &'static str = r#"The authenticator's answer: if it is a passkey of the account's User and it verifies, the browser is signed in."#;
+
+        #[derive(Debug)]
+        pub struct Input {
+            /// How many query pairs name a parameter this operation does not list.
+            pub unknown: usize,
+
+            pub body: crate::types::PasskeyAnswer,
+        }
+
+        pub struct Answer {
+            pub set_cookie: String,
+        }
+
+        fn respond(answer: Answer) -> AxResponse {
+            let mut response = ().into_response();
+            *response.status_mut() = AxStatusCode::from_u16(204).expect("contract status");
+            match header_value(&answer.set_cookie) {
+                Ok(value) => {
+                    response.headers_mut().insert("set-cookie", value);
+                }
+                Err(refused) => return refused,
+            }
+            response
+        }
+
+        pub type Call = std::sync::Arc<
+            dyn std::ops::Fn(
+                    AxParts,
+                    Input,
+                ) -> std::pin::Pin<
+                    std::boxed::Box<
+                        dyn std::future::Future<Output = Result<Answer, super::super::Refused>>
+                            + Send,
+                    >,
+                > + Send
+                + Sync,
+        >;
+
+        /// A handler made of a function of the request: boxes the function's future.
+        pub fn call<F, Fut>(handler: F) -> Call
+        where
+            F: Fn(AxParts, Input) -> Fut + Send + Sync + 'static,
+            Fut: std::future::Future<Output = Result<Answer, super::super::Refused>>
+                + Send
+                + 'static,
+        {
+            std::sync::Arc::new(move |parts, input| std::boxed::Box::pin(handler(parts, input)))
+        }
+
+        /// A handler made of a function of a state and the request, such as `State::finish_passkey_sign_in` for an `async fn finish_passkey_sign_in(self: Arc<Self>, ..)`:
+        /// each request gets a clone of the `Arc`.
+        pub fn call_with_state<T, F, Fut>(state: std::sync::Arc<T>, handler: F) -> Call
+        where
+            T: Send + Sync + 'static,
+            F: Fn(std::sync::Arc<T>, AxParts, Input) -> Fut + Send + Sync + 'static,
+            Fut: std::future::Future<Output = Result<Answer, super::super::Refused>>
+                + Send
+                + 'static,
+        {
+            std::sync::Arc::new(move |parts, input| {
+                std::boxed::Box::pin(handler(state.clone(), parts, input))
+            })
+        }
+
+        /// Mounts this operation's route on `router` when the node has a handler for it, and leaves `router` as it is when not.
+        pub fn mount<S: FinishPasskeySignIn>(router: AxRouter, api: &S) -> AxRouter {
+            match api.finish_passkey_sign_in_handler() {
+                Some(call) => router.route(
+                    Operation::FINISH_PASSKEY_SIGN_IN.as_ref().path,
+                    axum::routing::post(run).with_state(call),
+                ),
+                None => router,
+            }
+        }
+
+        #[utoipa::path(
+            post,
+            path = "/api/passkeys/sign-in/finish",
+            operation_id = "finishPasskeySignIn",
+            description = "The authenticator's answer: if it is a passkey of the account's User and it verifies, the browser is signed in.",
+            request_body(content = crate::types::PasskeyAnswer, content_type = "application/json"),
+            responses((status = 204, description = "The passkey is accepted: the browser is signed in, by a cookie.", headers(("set-cookie" = String))), (status = 403, description = "The ceremony is not completed: the account has no passkey, this browser did not begin it, it took too long, or the answer was not accepted.", body = crate::types::Anon24, content_type = "application/json")),
+        )]
+        pub(crate) async fn run(AxState(call): AxState<Call>, request: AxRequest) -> AxResponse {
+            let (mut parts, body) = request.into_parts();
+            if let Err(message) = query_within_bounds(&parts.uri) {
+                return reject(AxStatusCode::BAD_REQUEST, message);
+            }
+            let unknown =
+                form_urlencoded::parse(parts.uri.query().unwrap_or("").as_bytes()).count();
+            let mut body_request = AxRequest::new(body);
+            *body_request.extensions_mut() = parts.extensions.clone();
+            let bytes = match AxBytes::from_request(body_request, &()).await {
+                Ok(bytes) => bytes,
+                // A body that cannot be read (too large, say) is axum's own answer, whatever the application refuses with.
+                Err(error) => return error.into_response(),
+            };
+            if !json_depth_within(&bytes, MAX_JSON_DEPTH) {
+                return reject(
+                    AxStatusCode::BAD_REQUEST,
+                    "the request body nests deeper than this API accepts",
+                );
+            }
+            if !json_content_type(&parts.headers) {
+                return reject(
+                    AxStatusCode::UNSUPPORTED_MEDIA_TYPE,
+                    "the request body must be JSON",
+                );
+            }
+            let AxJson(body) = match AxJson::<crate::types::PasskeyAnswer>::from_bytes(&bytes) {
+                Ok(body) => body,
+                Err(error) => return error.into_response(),
+            };
+            let input = Input { unknown, body };
+            match call(parts, input).await {
+                Ok(answer) => respond(answer),
+                Err(refused) => refused.into_response(),
+            }
+        }
+    }
+
+    pub trait StartPasskeySignIn: Send + Sync {
+        /// The handler of this operation, or `None` when this node cannot serve it, so the router does not mount the route. The handler
+        /// takes only what it needs from the node (`start_passkey_sign_in::call` boxes a function of the request).
+        fn start_passkey_sign_in_handler(&self) -> Option<start_passkey_sign_in::Call>;
+    }
+
+    pub mod start_passkey_sign_in {
+        use super::*;
+        use axum::extract::FromRequest as _;
+        use axum::response::IntoResponse as _;
+
+        pub const DESCRIPTION: &'static str =
+            r#"A person begins to sign in with a passkey of the account they name."#;
+
+        #[derive(Debug)]
+        pub struct Input {
+            /// How many query pairs name a parameter this operation does not list.
+            pub unknown: usize,
+
+            pub body: crate::types::PasskeyAccount,
+        }
+
+        pub struct Answer {
+            pub body: crate::types::Anon22,
+            pub set_cookie: String,
+        }
+
+        fn respond(answer: Answer) -> AxResponse {
+            let mut response = AxJson(answer.body).into_response();
+            *response.status_mut() = AxStatusCode::from_u16(200).expect("contract status");
+            match header_value(&answer.set_cookie) {
+                Ok(value) => {
+                    response.headers_mut().insert("set-cookie", value);
+                }
+                Err(refused) => return refused,
+            }
+            response
+        }
+
+        pub type Call = std::sync::Arc<
+            dyn std::ops::Fn(
+                    AxParts,
+                    Input,
+                ) -> std::pin::Pin<
+                    std::boxed::Box<
+                        dyn std::future::Future<Output = Result<Answer, super::super::Refused>>
+                            + Send,
+                    >,
+                > + Send
+                + Sync,
+        >;
+
+        /// A handler made of a function of the request: boxes the function's future.
+        pub fn call<F, Fut>(handler: F) -> Call
+        where
+            F: Fn(AxParts, Input) -> Fut + Send + Sync + 'static,
+            Fut: std::future::Future<Output = Result<Answer, super::super::Refused>>
+                + Send
+                + 'static,
+        {
+            std::sync::Arc::new(move |parts, input| std::boxed::Box::pin(handler(parts, input)))
+        }
+
+        /// A handler made of a function of a state and the request, such as `State::start_passkey_sign_in` for an `async fn start_passkey_sign_in(self: Arc<Self>, ..)`:
+        /// each request gets a clone of the `Arc`.
+        pub fn call_with_state<T, F, Fut>(state: std::sync::Arc<T>, handler: F) -> Call
+        where
+            T: Send + Sync + 'static,
+            F: Fn(std::sync::Arc<T>, AxParts, Input) -> Fut + Send + Sync + 'static,
+            Fut: std::future::Future<Output = Result<Answer, super::super::Refused>>
+                + Send
+                + 'static,
+        {
+            std::sync::Arc::new(move |parts, input| {
+                std::boxed::Box::pin(handler(state.clone(), parts, input))
+            })
+        }
+
+        /// Mounts this operation's route on `router` when the node has a handler for it, and leaves `router` as it is when not.
+        pub fn mount<S: StartPasskeySignIn>(router: AxRouter, api: &S) -> AxRouter {
+            match api.start_passkey_sign_in_handler() {
+                Some(call) => router.route(
+                    Operation::START_PASSKEY_SIGN_IN.as_ref().path,
+                    axum::routing::post(run).with_state(call),
+                ),
+                None => router,
+            }
+        }
+
+        #[utoipa::path(
+            post,
+            path = "/api/passkeys/sign-in/start",
+            operation_id = "startPasskeySignIn",
+            description = "A person begins to sign in with a passkey of the account they name.",
+            request_body(content = crate::types::PasskeyAccount, content_type = "application/json"),
+            responses((status = 200, description = "The request has succeeded.", body = crate::types::Anon22, content_type = "application/json", headers(("set-cookie" = String))), (status = 403, description = "The ceremony is not completed: the account has no passkey, this browser did not begin it, it took too long, or the answer was not accepted.", body = crate::types::Anon23, content_type = "application/json")),
+        )]
+        pub(crate) async fn run(AxState(call): AxState<Call>, request: AxRequest) -> AxResponse {
+            let (mut parts, body) = request.into_parts();
+            if let Err(message) = query_within_bounds(&parts.uri) {
+                return reject(AxStatusCode::BAD_REQUEST, message);
+            }
+            let unknown =
+                form_urlencoded::parse(parts.uri.query().unwrap_or("").as_bytes()).count();
+            let mut body_request = AxRequest::new(body);
+            *body_request.extensions_mut() = parts.extensions.clone();
+            let bytes = match AxBytes::from_request(body_request, &()).await {
+                Ok(bytes) => bytes,
+                // A body that cannot be read (too large, say) is axum's own answer, whatever the application refuses with.
+                Err(error) => return error.into_response(),
+            };
+            if !json_depth_within(&bytes, MAX_JSON_DEPTH) {
+                return reject(
+                    AxStatusCode::BAD_REQUEST,
+                    "the request body nests deeper than this API accepts",
+                );
+            }
+            if !json_content_type(&parts.headers) {
+                return reject(
+                    AxStatusCode::UNSUPPORTED_MEDIA_TYPE,
+                    "the request body must be JSON",
+                );
+            }
+            let AxJson(body) = match AxJson::<crate::types::PasskeyAccount>::from_bytes(&bytes) {
+                Ok(body) => body,
+                Err(error) => return error.into_response(),
+            };
+            let input = Input { unknown, body };
+            match call(parts, input).await {
+                Ok(answer) => respond(answer),
+                Err(refused) => refused.into_response(),
+            }
+        }
+    }
+
     pub trait ListFailures: Send + Sync {
         /// The handler of this operation, or `None` when this node cannot serve it, so the router does not mount the route. The handler
         /// takes only what it needs from the node (`list_failures::call` boxes a function of the request).
@@ -2020,6 +2562,10 @@ pub mod jidoka_api {
             + ListOutposts
             + ListOutpostEvents
             + ListOutpostInbox
+            + FinishPasskeyRegistration
+            + StartPasskeyRegistration
+            + FinishPasskeySignIn
+            + StartPasskeySignIn
             + ListFailures
             + ListInbox
             + FinishSignIn
@@ -2034,6 +2580,10 @@ pub mod jidoka_api {
         let router = list_outposts::mount(router, api);
         let router = list_outpost_events::mount(router, api);
         let router = list_outpost_inbox::mount(router, api);
+        let router = finish_passkey_registration::mount(router, api);
+        let router = start_passkey_registration::mount(router, api);
+        let router = finish_passkey_sign_in::mount(router, api);
+        let router = start_passkey_sign_in::mount(router, api);
         let router = list_failures::mount(router, api);
         let router = list_inbox::mount(router, api);
         let router = finish_sign_in::mount(router, api);
@@ -2058,6 +2608,10 @@ pub mod jidoka_api {
             list_outposts::run,
             list_outpost_events::run,
             list_outpost_inbox::run,
+            finish_passkey_registration::run,
+            start_passkey_registration::run,
+            finish_passkey_sign_in::run,
+            start_passkey_sign_in::run,
             list_failures::run,
             list_inbox::run,
             finish_sign_in::run,
@@ -2075,6 +2629,8 @@ pub mod jidoka_api {
             crate::types::Replied,
             crate::types::ForgeView,
             crate::types::Me,
+            crate::types::PasskeyAnswer,
+            crate::types::PasskeyAccount,
             crate::types::OutpostId,
             crate::types::Seq,
             crate::types::Anon16,
@@ -2085,6 +2641,14 @@ pub mod jidoka_api {
             crate::types::Anon1,
             crate::types::Anon4,
             crate::types::Anon5,
+            crate::types::Anon20,
+            crate::types::Anon21,
+            crate::types::Anon17,
+            crate::types::Anon18,
+            crate::types::Anon19,
+            crate::types::Anon24,
+            crate::types::Anon22,
+            crate::types::Anon23,
             crate::types::Anon6,
             crate::types::Anon7,
             crate::types::Anon2,
@@ -2113,6 +2677,10 @@ pub mod jidoka_api {
                 ("listOutposts", &[], false, None),
                 ("listOutpostEvents", &[], false, None),
                 ("listOutpostInbox", &[], false, None),
+                ("finishPasskeyRegistration", &[], false, Some(true)),
+                ("startPasskeyRegistration", &[], false, None),
+                ("finishPasskeySignIn", &[], false, Some(true)),
+                ("startPasskeySignIn", &[], false, Some(true)),
                 ("listFailures", &[], false, None),
                 ("listInbox", &[], false, None),
                 ("finishSignIn", &[], false, None),

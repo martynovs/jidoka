@@ -4,6 +4,8 @@ pub use jidoka_domain::message::{
     Inbox, Kind, Message, MessageId, Refusal as MessageRefusal, Replied, Replier, Sender, State,
 };
 
+use jidoka_auth::UserId;
+
 use crate::AccessRefusal;
 use crate::{Admins, Directory, Failures, Messages, Pendings, People, SignIns};
 
@@ -374,6 +376,26 @@ impl People for Dynamic {
         change: &mut dyn FnMut(&mut Directory) -> Result<(), AccessRefusal>,
     ) -> Result<(), Error> {
         self.0.change_directory(admins, at, what, change)
+    }
+
+    fn register_passkey(
+        &self,
+        admins: &Admins,
+        at: i64,
+        user: UserId,
+        credential: &[u8],
+        record: &str,
+    ) -> Result<(), Error> {
+        self.0
+            .register_passkey(admins, at, user, credential, record)
+    }
+
+    fn passkey_records(&self, user: UserId) -> Result<Vec<(Vec<u8>, String)>, Error> {
+        self.0.passkey_records(user)
+    }
+
+    fn update_passkey_record(&self, credential: &[u8], record: &str) -> Result<(), Error> {
+        self.0.update_passkey_record(credential, record)
     }
 }
 

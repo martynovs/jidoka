@@ -984,6 +984,25 @@ impl jidoka_factory_store::People for Panicking {
     ) -> Result<(), StoreError> {
         panic!("change_directory")
     }
+    fn register_passkey(
+        &self,
+        _: &jidoka_factory_store::Admins,
+        _: i64,
+        _: jidoka_auth::UserId,
+        _: &[u8],
+        _: &str,
+    ) -> Result<(), StoreError> {
+        panic!("register_passkey")
+    }
+    fn passkey_records(
+        &self,
+        _: jidoka_auth::UserId,
+    ) -> Result<Vec<(Vec<u8>, String)>, StoreError> {
+        panic!("passkey_records")
+    }
+    fn update_passkey_record(&self, _: &[u8], _: &str) -> Result<(), StoreError> {
+        panic!("update_passkey_record")
+    }
 }
 
 fn start_failed(worker: &str, reason: &str) -> String {

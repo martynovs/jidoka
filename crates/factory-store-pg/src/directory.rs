@@ -1,6 +1,7 @@
 //! The directory of Users in Postgres: it is read whole, the rules of `jidoka_auth::Directory` are applied to it, and the result replaces the
 //! tables with one Event in one transaction, as on SQLite.
 
+use jidoka_auth::UserId;
 use jidoka_factory_store::{
     AccessRefusal, Admins, Directory, DirectoryRows, Error, People, Snapshot,
 };
@@ -167,31 +168,99 @@ impl People for Postgres {
         what: &str,
         change: &mut dyn FnMut(&mut Directory) -> Result<(), AccessRefusal>,
     ) -> Result<(), Error> {
+        self.transact(|transaction| apply(transaction, admins, at, what, change, None))
+    }
+
+    fn register_passkey(
+        &self,
+        admins: &Admins,
+        at: i64,
+        user: UserId,
+        credential: &[u8],
+        record: &str,
+    ) -> Result<(), Error> {
         self.transact(|transaction| {
-            let mut directory = directory_of(load(transaction)?, admins)?;
-            let before = directory.snapshot();
-            change(&mut directory).map_err(Error::Access)?;
-            let after = directory.snapshot();
-            replace(transaction, &DirectoryRows::from(&after))?;
-            // The sign-ins of a User whose passkeys were dropped end with the change that dropped them.
-            let mut ended = 0;
-            for user in jidoka_auth::passkeys_dropped(&before, &after) {
-                ended += transaction
-                    .execute(
-                        "DELETE FROM sign_ins WHERE person = $1",
-                        &[&signed(user.0)?],
-                    )
-                    .map_err(storage)?;
-            }
-            let body = serde_json::json!({"what": what, "ended_sign_ins": ended}).to_string();
-            transaction
-                .execute(
-                    "INSERT INTO events (seq, at, kind, body)
-                     SELECT COALESCE(MAX(seq), 0) + 1, $1, $2, $3 FROM events",
-                    &[&at, &"access_changed", &body],
-                )
-                .map_err(storage)?;
-            Ok(())
+            apply(
+                transaction,
+                admins,
+                at,
+                "passkey registered",
+                &mut |directory| directory.register_passkey(user, credential),
+                Some((credential, record)),
+            )
         })
     }
+
+    fn passkey_records(&self, user: UserId) -> Result<Vec<(Vec<u8>, String)>, Error> {
+        let rows = self
+            .lock()?
+            .query(
+                "SELECT r.credential, r.record FROM passkey_records r
+                 JOIN passkeys p ON p.credential = r.credential
+                 WHERE p.person = $1 ORDER BY r.credential",
+                &[&signed(user.0)?],
+            )
+            .map_err(storage)?;
+        Ok(rows.iter().map(|row| (row.get(0), row.get(1))).collect())
+    }
+
+    fn update_passkey_record(&self, credential: &[u8], record: &str) -> Result<(), Error> {
+        self.lock()?
+            .execute(
+                "UPDATE passkey_records SET record = $2 WHERE credential = $1",
+                &[&credential, &record],
+            )
+            .map(drop)
+            .map_err(storage)
+    }
+}
+
+/// The rules applied to the directory in a transaction: the tables replaced, the sign-ins of a User whose passkeys were dropped ended, the
+/// records of the credentials no User has any more removed, `record` (a credential and what verifies it) kept, and one Event written.
+fn apply(
+    transaction: &mut Transaction<'_>,
+    admins: &Admins,
+    at: i64,
+    what: &str,
+    change: &mut dyn FnMut(&mut Directory) -> Result<(), AccessRefusal>,
+    record: Option<(&[u8], &str)>,
+) -> Result<(), Error> {
+    let mut directory = directory_of(load(transaction)?, admins)?;
+    let before = directory.snapshot();
+    change(&mut directory).map_err(Error::Access)?;
+    let after = directory.snapshot();
+    replace(transaction, &DirectoryRows::from(&after))?;
+    let mut ended = 0;
+    for user in jidoka_auth::passkeys_dropped(&before, &after) {
+        ended += transaction
+            .execute(
+                "DELETE FROM sign_ins WHERE person = $1",
+                &[&signed(user.0)?],
+            )
+            .map_err(storage)?;
+    }
+    transaction
+        .execute(
+            "DELETE FROM passkey_records WHERE credential NOT IN (SELECT credential FROM passkeys)",
+            &[],
+        )
+        .map_err(storage)?;
+    if let Some((credential, record)) = record {
+        transaction
+            .execute(
+                "INSERT INTO passkey_records (credential, record) VALUES ($1, $2)
+                 ON CONFLICT (credential) DO UPDATE SET record = excluded.record",
+                &[&credential, &record],
+            )
+            .map_err(storage)?;
+    }
+    let body = serde_json::json!({"what": what, "ended_sign_ins": ended}).to_string();
+    transaction
+        .execute(
+            "INSERT INTO events (seq, at, kind, body)
+             SELECT COALESCE(MAX(seq), 0) + 1, $1, $2, $3 FROM events",
+            &[&at, &"access_changed", &body],
+        )
+        .map_err(storage)?;
+    Ok(())
 }
