@@ -78,6 +78,10 @@ CREATE TABLE IF NOT EXISTS role_settings (
     scope TEXT NOT NULL, role TEXT NOT NULL, section TEXT, kind TEXT,
     PRIMARY KEY (scope, role)
 );
+CREATE TABLE IF NOT EXISTS role_limits (
+    scope TEXT NOT NULL, role TEXT NOT NULL, silent_after INTEGER, wait INTEGER,
+    PRIMARY KEY (scope, role)
+);
 CREATE TABLE IF NOT EXISTS pipelines (
     scope TEXT NOT NULL, name TEXT NOT NULL, body TEXT NOT NULL,
     PRIMARY KEY (scope, name)
@@ -647,16 +651,24 @@ impl Store for Postgres {
         role: &str,
         setting: &RoleSetting,
     ) -> Result<(), Error> {
+        let narrow = |minutes: Option<u32>| {
+            minutes
+                .map(i32::try_from)
+                .transpose()
+                .map_err(|error| Error::Storage(error.to_string()))
+        };
+        let (silent_after, wait) = (narrow(setting.silent_after)?, narrow(setting.wait)?);
         let mut client = self.lock()?;
-        if setting == &RoleSetting::default() {
-            client
+        let mut transaction = client.transaction().map_err(storage)?;
+        if setting.section.is_none() && setting.kind.is_none() {
+            transaction
                 .execute(
                     "DELETE FROM role_settings WHERE scope = $1 AND role = $2",
                     &[&scope, &role],
                 )
                 .map_err(storage)?;
         } else {
-            client
+            transaction
                 .execute(
                     "INSERT INTO role_settings (scope, role, section, kind) VALUES ($1, $2, $3, $4)
                      ON CONFLICT (scope, role) DO UPDATE SET section = excluded.section, kind = excluded.kind",
@@ -664,20 +676,62 @@ impl Store for Postgres {
                 )
                 .map_err(storage)?;
         }
-        Ok(())
+        if silent_after.is_none() && wait.is_none() {
+            transaction
+                .execute(
+                    "DELETE FROM role_limits WHERE scope = $1 AND role = $2",
+                    &[&scope, &role],
+                )
+                .map_err(storage)?;
+        } else {
+            transaction
+                .execute(
+                    "INSERT INTO role_limits (scope, role, silent_after, wait) VALUES ($1, $2, $3, $4)
+                     ON CONFLICT (scope, role) DO UPDATE SET silent_after = excluded.silent_after, wait = excluded.wait",
+                    &[&scope, &role, &silent_after, &wait],
+                )
+                .map_err(storage)?;
+        }
+        transaction.commit().map_err(storage)
     }
 
     fn role_setting(&self, scope: &str, role: &str) -> Result<Option<RoleSetting>, Error> {
         let mut client = self.lock()?;
-        let row = client
+        let said = client
             .query_opt(
                 "SELECT section, kind FROM role_settings WHERE scope = $1 AND role = $2",
                 &[&scope, &role],
             )
-            .map_err(storage)?;
-        Ok(row.map(|row| RoleSetting {
-            section: row.get(0),
-            kind: row.get(1),
+            .map_err(storage)?
+            .map(|row| {
+                (
+                    row.get::<_, Option<String>>(0),
+                    row.get::<_, Option<String>>(1),
+                )
+            });
+        let limits = client
+            .query_opt(
+                "SELECT silent_after, wait FROM role_limits WHERE scope = $1 AND role = $2",
+                &[&scope, &role],
+            )
+            .map_err(storage)?
+            .map(|row| (row.get::<_, Option<i32>>(0), row.get::<_, Option<i32>>(1)));
+        if said.is_none() && limits.is_none() {
+            return Ok(None);
+        }
+        let widen = |minutes: Option<i32>| {
+            minutes
+                .map(u32::try_from)
+                .transpose()
+                .map_err(|error| Error::Storage(error.to_string()))
+        };
+        let (section, kind) = said.unwrap_or_default();
+        let (silent_after, wait) = limits.unwrap_or_default();
+        Ok(Some(RoleSetting {
+            section,
+            kind,
+            silent_after: widen(silent_after)?,
+            wait: widen(wait)?,
         }))
     }
 

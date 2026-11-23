@@ -222,6 +222,7 @@ fn the_brief_says_what_the_layers_say_of_the_role_and_the_worker_is_of_the_kind_
             &RoleSetting {
                 section: Some("The override's words.".to_owned()),
                 kind: None,
+                ..Default::default()
             },
         )
         .unwrap();

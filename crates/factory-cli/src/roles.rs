@@ -43,6 +43,12 @@ pub struct SetRole {
     /// The kind of Agent its Workers are: `claude-code`, `codex` or `pi`.
     #[arg(long)]
     pub kind: Option<String>,
+    /// How many minutes without an Event make a Worker of the Role silent (1 to a week).
+    #[arg(long)]
+    pub silent_after: Option<u32>,
+    /// How many minutes a Worker of the Role that asked for a decision waits for the answer before it can be silent (1 to a week).
+    #[arg(long)]
+    pub wait: Option<u32>,
 }
 
 fn scope_of(target: &RoleTarget) -> String {
@@ -71,12 +77,28 @@ pub async fn set(args: SetRole, out: &mut (dyn Write + Send)) -> Result<()> {
         (None, None) => None,
     };
     let section = section.filter(|text| !text.trim().is_empty());
-    if section.is_none() && args.kind.is_none() {
-        bail!("say a --section, a --section-file or a --kind");
+    for (name, minutes) in [("silent-after", args.silent_after), ("wait", args.wait)] {
+        if let Some(minutes) = minutes
+            && !(1..=crate::layers::MAX_MINUTES).contains(&minutes)
+        {
+            bail!(
+                "--{name} is from 1 to {} minutes: {minutes}",
+                crate::layers::MAX_MINUTES
+            );
+        }
+    }
+    if section.is_none()
+        && args.kind.is_none()
+        && args.silent_after.is_none()
+        && args.wait.is_none()
+    {
+        bail!("say a --section, a --section-file, a --kind, a --silent-after or a --wait");
     }
     let setting = RoleSetting {
         section,
         kind: args.kind.clone(),
+        silent_after: args.silent_after,
+        wait: args.wait,
     };
     write(&args.target, &setting).await?;
     writeln!(

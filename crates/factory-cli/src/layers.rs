@@ -91,6 +91,10 @@ pub struct Resolved {
     pub section: String,
     /// The kind of Agent its Workers are.
     pub kind: AgentKind,
+    /// How long, in milliseconds, a Worker of the Role may go unheard before it is silent.
+    pub silent_after: i64,
+    /// How long, in milliseconds, a Worker of the Role that asked for a decision waits for the answer before it can be silent.
+    pub wait: i64,
 }
 
 /// The Project an issue is of, by the Factory's id of the issue (`project#number`).
@@ -122,21 +126,28 @@ fn built_in(role: &str) -> &'static str {
     }
 }
 
-/// What a Project's repository says of a Role: nothing when there is no file, or it is not what it should be.
+/// The longest time, in minutes, a limit of a Role may be: a week.
+pub const MAX_MINUTES: u32 = 7 * 24 * 60;
+
+/// What a Project's repository says of a Role: nothing when there is no file, or it is not what it should be. A limit that is not a whole
+/// number of minutes from 1 to a week is no limit.
 fn from_file(text: &str, role: &str) -> RoleSetting {
     let Ok(Value::Object(roles)) = serde_json::from_str::<Value>(text) else {
         return RoleSetting::default();
     };
-    let said = |name: &str| {
-        roles
-            .get(role)
-            .and_then(|setting| setting.get(name))
-            .and_then(Value::as_str)
-            .map(str::to_owned)
+    let said = |name: &str| roles.get(role).and_then(|setting| setting.get(name));
+    let text_of = |name: &str| said(name).and_then(Value::as_str).map(str::to_owned);
+    let minutes_of = |name: &str| {
+        said(name)
+            .and_then(Value::as_u64)
+            .and_then(|minutes| u32::try_from(minutes).ok())
+            .filter(|minutes| (1..=MAX_MINUTES).contains(minutes))
     };
     RoleSetting {
-        section: said("section"),
-        kind: said("kind"),
+        section: text_of("section"),
+        kind: text_of("kind"),
+        silent_after: minutes_of("silent_after"),
+        wait: minutes_of("wait"),
     }
 }
 
@@ -167,8 +178,20 @@ pub fn resolve<S: Store>(
         .find_map(AgentKind::from_name)
         .unwrap_or_else(|| default_kind(role));
     let section = layers
-        .into_iter()
-        .find_map(|layer| layer.section.filter(|text| !text.trim().is_empty()))
+        .iter()
+        .find_map(|layer| layer.section.clone().filter(|text| !text.trim().is_empty()))
         .unwrap_or_else(|| built_in(role).to_owned());
-    Ok(Resolved { section, kind })
+    let minutes = |said: fn(&RoleSetting) -> Option<u32>, default: i64| {
+        layers
+            .iter()
+            .filter_map(said)
+            .find(|minutes| (1..=MAX_MINUTES).contains(minutes))
+            .map_or(default, |minutes| i64::from(minutes) * 60_000)
+    };
+    Ok(Resolved {
+        silent_after: minutes(|layer| layer.silent_after, crate::silence::LIMIT),
+        wait: minutes(|layer| layer.wait, crate::silence::WAIT),
+        section,
+        kind,
+    })
 }

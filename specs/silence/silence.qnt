@@ -7,8 +7,8 @@ module silence {
   pure val MAX_NOW = 6
   pure val WORKERS = Set("w1", "w2")
 
-  // A Worker is silent when more than LIMIT ticks have passed since it was last heard.
-  pure val LIMIT = 2
+  // A Worker is silent when more than its limit of ticks has passed since it was last heard: its Role says the limit, which is 1 or 2 here.
+  pure val LIMITS = Set(1, 2)
 
   // A Decision request makes the Worker not silent until WAIT ticks have passed; a Worker that said it is done is not silent again.
   pure val WAIT = 3
@@ -21,7 +21,7 @@ module silence {
   pure val EXEMPT_LINK = true
   pure val CLEARS_WHEN_HEARD = true
 
-  type Watched = { heard: int, waitingUntil: int, faulty: bool }
+  type Watched = { heard: int, waitingUntil: int, faulty: bool, limit: int }
 
   type State = {
     workers: str -> Watched,
@@ -47,7 +47,7 @@ module silence {
   def silentBy(st: State, w: str): bool = {
     val x = st.workers.get(w)
     and {
-      st.now - x.heard > LIMIT,
+      st.now - x.heard > x.limit,
       st.now > x.waitingUntil,
       not(x.faulty),
       not(st.linkQuiet),
@@ -58,17 +58,17 @@ module silence {
   def silentSwept(st: State, w: str): bool = {
     val x = st.workers.get(w)
     and {
-      st.now - x.heard > LIMIT,
+      st.now - x.heard > x.limit,
       not(EXEMPT_WAITING) or st.now > x.waitingUntil,
       not(EXEMPT_FAULTY) or not(x.faulty),
       not(EXEMPT_LINK) or not(st.linkQuiet),
     }
   }
 
-  // A Worker becomes the current one for its Role, and is heard at that moment.
-  action place(w: str): bool = all {
+  // A Worker becomes the current one for its Role, which says how long it may go unheard, and is heard at that moment.
+  action place(w: str, limit: int): bool = all {
     not(s.workers.keys().contains(w)),
-    s' = { ...s, workers: s.workers.put(w, { heard: s.now, waitingUntil: 0, faulty: false }), fresh: false },
+    s' = { ...s, workers: s.workers.put(w, { heard: s.now, waitingUntil: 0, faulty: false, limit: limit }), fresh: false },
   }
 
   // An Event shows the Worker working.
@@ -131,7 +131,7 @@ module silence {
   // The Factory looks: every Worker that is silent has a Failure. A Failure ends when its Worker was heard within its limit, and only then.
   action sweep: bool = {
     val silent = s.workers.keys().filter(w => silentSwept(s, w))
-    val kept = s.open.filter(w => not(CLEARS_WHEN_HEARD) or s.now - s.workers.get(w).heard > LIMIT)
+    val kept = s.open.filter(w => not(CLEARS_WHEN_HEARD) or s.now - s.workers.get(w).heard > s.workers.get(w).limit)
     s' = {
       ...s,
       open: if (DETECTS) kept.union(silent) else kept,
@@ -148,7 +148,8 @@ module silence {
 
   action step = any {
     nondet w = WORKERS.oneOf()
-    place(w),
+    nondet limit = LIMITS.oneOf()
+    place(w, limit),
     nondet w = WORKERS.oneOf()
     hear(w),
     nondet w = WORKERS.oneOf()
@@ -177,7 +178,7 @@ module silence {
   val EverySilentWorkerHasAFailure = not(s.fresh) or s.workers.keys().forall(w => not(silentBy(s, w)) or s.open.contains(w))
 
   // The Failures a look opens are of Workers that have been quiet for longer than their limit...
-  val OnlySilentWorkersGetAFailure = not(s.fresh) or s.justOpened.forall(w => s.now - s.workers.get(w).heard > LIMIT)
+  val OnlySilentWorkersGetAFailure = not(s.fresh) or s.justOpened.forall(w => s.now - s.workers.get(w).heard > s.workers.get(w).limit)
 
   // ...that are not waiting for the answer to a Decision request or done...
   val NoNewFailureWhileWaiting = not(s.fresh) or s.justOpened.forall(w => s.now > s.workers.get(w).waitingUntil)

@@ -625,6 +625,7 @@ fn an_issue_is_registered_once_an_outpost_says_it_can_run_the_kind_of_triage() {
             &RoleSetting {
                 section: None,
                 kind: Some("codex".to_owned()),
+                ..Default::default()
             },
         )
         .unwrap();

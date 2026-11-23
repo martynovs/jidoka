@@ -79,6 +79,10 @@ CREATE TABLE IF NOT EXISTS role_settings (
     scope TEXT NOT NULL, role TEXT NOT NULL, section TEXT, kind TEXT,
     PRIMARY KEY (scope, role)
 );
+CREATE TABLE IF NOT EXISTS role_limits (
+    scope TEXT NOT NULL, role TEXT NOT NULL, silent_after INTEGER, wait INTEGER,
+    PRIMARY KEY (scope, role)
+);
 CREATE TABLE IF NOT EXISTS pipelines (
     scope TEXT NOT NULL, name TEXT NOT NULL, body TEXT NOT NULL,
     PRIMARY KEY (scope, name)
@@ -691,16 +695,17 @@ impl Store for Sqlite {
         role: &str,
         setting: &RoleSetting,
     ) -> Result<(), Error> {
-        let connection = self.lock()?;
-        if setting == &RoleSetting::default() {
-            connection
+        let mut connection = self.lock()?;
+        let transaction = connection.transaction().map_err(storage)?;
+        if setting.section.is_none() && setting.kind.is_none() {
+            transaction
                 .execute(
                     "DELETE FROM role_settings WHERE scope = ?1 AND role = ?2",
                     params![scope, role],
                 )
                 .map_err(storage)?;
         } else {
-            connection
+            transaction
                 .execute(
                     "INSERT INTO role_settings (scope, role, section, kind) VALUES (?1, ?2, ?3, ?4)
                      ON CONFLICT (scope, role) DO UPDATE SET section = excluded.section, kind = excluded.kind",
@@ -708,23 +713,59 @@ impl Store for Sqlite {
                 )
                 .map_err(storage)?;
         }
-        Ok(())
+        if setting.silent_after.is_none() && setting.wait.is_none() {
+            transaction
+                .execute(
+                    "DELETE FROM role_limits WHERE scope = ?1 AND role = ?2",
+                    params![scope, role],
+                )
+                .map_err(storage)?;
+        } else {
+            transaction
+                .execute(
+                    "INSERT INTO role_limits (scope, role, silent_after, wait) VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT (scope, role) DO UPDATE SET silent_after = excluded.silent_after, wait = excluded.wait",
+                    params![scope, role, setting.silent_after, setting.wait],
+                )
+                .map_err(storage)?;
+        }
+        transaction.commit().map_err(storage)
     }
 
     fn role_setting(&self, scope: &str, role: &str) -> Result<Option<RoleSetting>, Error> {
-        self.lock()?
+        let connection = self.lock()?;
+        let said = connection
             .query_row(
                 "SELECT section, kind FROM role_settings WHERE scope = ?1 AND role = ?2",
                 params![scope, role],
                 |row| {
-                    Ok(RoleSetting {
-                        section: row.get(0)?,
-                        kind: row.get(1)?,
-                    })
+                    Ok((
+                        row.get::<_, Option<String>>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                    ))
                 },
             )
             .optional()
-            .map_err(storage)
+            .map_err(storage)?;
+        let limits = connection
+            .query_row(
+                "SELECT silent_after, wait FROM role_limits WHERE scope = ?1 AND role = ?2",
+                params![scope, role],
+                |row| Ok((row.get::<_, Option<u32>>(0)?, row.get::<_, Option<u32>>(1)?)),
+            )
+            .optional()
+            .map_err(storage)?;
+        if said.is_none() && limits.is_none() {
+            return Ok(None);
+        }
+        let (section, kind) = said.unwrap_or_default();
+        let (silent_after, wait) = limits.unwrap_or_default();
+        Ok(Some(RoleSetting {
+            section,
+            kind,
+            silent_after,
+            wait,
+        }))
     }
 
     fn set_pipeline(&self, scope: &str, name: &str, body: Option<&str>) -> Result<(), Error> {

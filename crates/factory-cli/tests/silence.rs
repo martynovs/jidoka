@@ -487,3 +487,54 @@ fn an_outpost_that_has_not_called_is_a_failure_of_its_own_until_it_calls_again()
     assert_eq!(link_failures(&store, true).len(), 1);
     assert_eq!(link_failures(&store, false).len(), 2);
 }
+
+#[test]
+fn a_role_says_how_long_its_workers_may_be_silent_and_how_long_they_wait() {
+    use jidoka_factory_store::{GLOBAL, RoleSetting};
+
+    let store = store();
+    store
+        .set_role_setting(
+            GLOBAL,
+            "developer",
+            &RoleSetting {
+                silent_after: Some(5),
+                wait: Some(10),
+                ..RoleSetting::default()
+            },
+        )
+        .unwrap();
+    let minute = 60_000;
+    look(&store, 0);
+    // w1 is a developer, and is silent after five minutes; c1, the Coordinator, after the Factory's thirty.
+    look(&store, 5 * minute);
+    assert_eq!(silent(&store, true), []);
+    look(&store, 5 * minute + 1);
+    assert_eq!(names(&silent(&store, true)), ["w1"]);
+    look(&store, LIMIT + 1);
+    // Opened in turn: w1 five minutes in, c1 at thirty.
+    assert_eq!(names(&silent(&store, true)), ["w1", "c1"]);
+
+    // It waits as long as its Role says for the answer to what it asked, and no longer.
+    let store = self::store();
+    store
+        .set_role_setting(
+            GLOBAL,
+            "developer",
+            &RoleSetting {
+                silent_after: Some(5),
+                wait: Some(10),
+                ..RoleSetting::default()
+            },
+        )
+        .unwrap();
+    look(&store, 0);
+    say(&store, "w1", Said::Asked, minute);
+    let current = store.current_workers().unwrap();
+    let one = current.iter().find(|one| one.worker.0 == "w1").unwrap();
+    assert_eq!(one.waiting_until, Some(11 * minute));
+    look(&store, 11 * minute);
+    assert_eq!(silent(&store, true), []);
+    look(&store, 11 * minute + 1);
+    assert_eq!(names(&silent(&store, true)), ["w1"]);
+}

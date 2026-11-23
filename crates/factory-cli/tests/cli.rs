@@ -289,7 +289,8 @@ async fn what_a_layer_says_of_a_role_is_set_and_cleared_from_the_command_line() 
         read(GLOBAL),
         Some(RoleSetting {
             section: Some("Global words.".to_owned()),
-            kind: Some("codex".to_owned())
+            kind: Some("codex".to_owned()),
+            ..Default::default()
         })
     );
     let file = section_file.display().to_string();

@@ -28,6 +28,7 @@ fn setting(section: Option<&str>, kind: Option<&str>) -> RoleSetting {
     RoleSetting {
         section: section.map(str::to_owned),
         kind: kind.map(str::to_owned),
+        ..Default::default()
     }
 }
 
@@ -233,4 +234,101 @@ fn a_store_that_fails_is_a_failure_of_the_layers_and_is_told_as_it_was() {
         "{back}"
     );
     drop(std::fs::remove_dir_all(dir));
+}
+
+fn limits(silent_after: Option<u32>, wait: Option<u32>) -> RoleSetting {
+    RoleSetting {
+        silent_after,
+        wait,
+        ..RoleSetting::default()
+    }
+}
+
+#[test]
+fn how_long_a_worker_may_be_silent_and_wait_are_the_highest_layers_and_default_to_the_factorys() {
+    use jidoka_factory_cli::silence::{LIMIT, WAIT};
+
+    let store = Sqlite::memory().unwrap();
+    let repo = Repo(Mutex::new(None));
+    let of = |store: &Sqlite, repo: &Repo| {
+        let resolved = resolve(store, repo, "widgets#1", "developer").unwrap();
+        (resolved.silent_after, resolved.wait)
+    };
+    assert_eq!(of(&store, &repo), (LIMIT, WAIT));
+    // Each limit is said on its own by the highest layer that says it.
+    store
+        .set_role_setting(GLOBAL, "developer", &limits(Some(10), Some(120)))
+        .unwrap();
+    assert_eq!(of(&store, &repo), (10 * 60_000, 120 * 60_000));
+    *repo.0.lock().unwrap() = Some(r#"{"developer": {"silent_after": 20}}"#.to_owned());
+    assert_eq!(of(&store, &repo), (20 * 60_000, 120 * 60_000));
+    store
+        .set_role_setting(
+            &project_scope("widgets"),
+            "developer",
+            &limits(None, Some(5)),
+        )
+        .unwrap();
+    assert_eq!(of(&store, &repo), (20 * 60_000, 5 * 60_000));
+    // Another Role, and another Project, have their own.
+    assert_eq!(
+        resolve(&store, &repo, "widgets#1", "reviewer")
+            .unwrap()
+            .silent_after,
+        LIMIT
+    );
+    assert_eq!(
+        resolve(&store, &repo, "gadgets#1", "developer")
+            .unwrap()
+            .wait,
+        120 * 60_000
+    );
+}
+
+#[test]
+fn a_limit_that_is_not_from_a_minute_to_a_week_is_said_by_no_layer() {
+    use jidoka_factory_cli::layers::MAX_MINUTES;
+    use jidoka_factory_cli::silence::LIMIT;
+
+    let store = Sqlite::memory().unwrap();
+    store
+        .set_role_setting(GLOBAL, "developer", &limits(Some(15), None))
+        .unwrap();
+    for wrong in [
+        r#"{"developer": {"silent_after": 0}}"#.to_owned(),
+        format!(
+            r#"{{"developer": {{"silent_after": {}}}}}"#,
+            MAX_MINUTES + 1
+        ),
+        r#"{"developer": {"silent_after": -3}}"#.to_owned(),
+        r#"{"developer": {"silent_after": "soon"}}"#.to_owned(),
+        r#"{"developer": {"silent_after": 1.5}}"#.to_owned(),
+        r#"{"developer": {"silent_after": 99999999999}}"#.to_owned(),
+    ] {
+        let repo = Repo(Mutex::new(Some(wrong.clone())));
+        assert_eq!(
+            resolve(&store, &repo, "widgets#1", "developer")
+                .unwrap()
+                .silent_after,
+            15 * 60_000,
+            "{wrong}: the layer below says"
+        );
+    }
+    // One a layer of the database holds that is out of range is no limit either.
+    store
+        .set_role_setting(
+            &project_scope("widgets"),
+            "developer",
+            &limits(Some(0), None),
+        )
+        .unwrap();
+    store
+        .set_role_setting(GLOBAL, "developer", &RoleSetting::default())
+        .unwrap();
+    assert_eq!(
+        resolve(&store, &NoFiles, "widgets#1", "developer")
+            .unwrap()
+            .silent_after,
+        LIMIT
+    );
 }

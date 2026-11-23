@@ -7,19 +7,24 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use jidoka_domain::failure::{Resolution, Subject, Thing};
 use jidoka_domain::silence::{Watch, Watched};
-use jidoka_factory_store::{Error, Failures, MessageId, Messages, Store, WorkerId};
+use jidoka_factory_store::{Current, Error, Failures, Key, MessageId, Messages, Store, WorkerId};
 use serde_json::Value;
 
 use crate::coordinator;
 use crate::faults::{self, LINK_QUIET, SILENT, START_FAILED};
-use crate::layers::project_of;
+use crate::layers::{NoFiles, Resolved, project_of, resolve};
 
-/// How long a Worker may go unheard before it is silent, in milliseconds. A default, until the layers of the configuration give each Role its
-/// own.
+/// How long a Worker may go unheard before it is silent, in milliseconds, unless a layer of the configuration says another for its Role.
 pub const LIMIT: i64 = 30 * 60 * 1000;
 
-/// How long a Worker that asked for a decision is not silent while it waits, in milliseconds.
+/// How long a Worker that asked for a decision is not silent while it waits, in milliseconds, unless a layer says another for its Role.
 pub const WAIT: i64 = 60 * 60 * 1000;
+
+/// The limits of a Role on an issue as the layers of the database say them: the repository's own file is not read here, since a look at the
+/// Workers is every second, and the Forge is not asked that often.
+fn resolved<S: Store>(store: &S, key: &Key) -> Result<Resolved, Error> {
+    Ok(resolve(store, &NoFiles, &key.issue, &key.role)?)
+}
 
 /// What a Worker that is done waits until: for ever.
 const FOREVER: i64 = i64::MAX;
@@ -49,7 +54,7 @@ pub fn said_by(kind: &str) -> Option<Said> {
     }
 }
 
-/// An Event named a Worker as working: it is heard now, a Decision request makes it wait `WAIT` for the answer, and a done makes it wait for
+/// An Event named a Worker as working: it is heard now, a Decision request makes it wait as long as its Role says for the answer, and a done makes it wait for
 /// ever. What does not name the current Worker of a Role is no one's.
 ///
 /// # Errors
@@ -62,15 +67,12 @@ pub fn heard<S: Store>(store: &S, body: &str, said: Said, now: i64) -> Result<()
         return Ok(());
     };
     let worker = WorkerId(worker.to_owned());
-    if !store
-        .worker_standing(&worker)?
-        .is_some_and(|(_, current)| current)
-    {
+    let Some((key, true)) = store.worker_standing(&worker)? else {
         return Ok(());
-    }
+    };
     let waiting_until = match said {
         Said::Working => None,
-        Said::Asked => Some(now + WAIT),
+        Said::Asked => Some(now + resolved(store, &key)?.wait),
         Said::Done => Some(FOREVER),
     };
     store.hear(&worker, now, waiting_until)
@@ -152,6 +154,80 @@ fn idle_coordinator<S: Store + Messages>(
     Ok(coordinator::requests(store, project, MessageId(0), 1)?.is_empty())
 }
 
+/// What the Factory knows of the current Workers, and how long each may be unheard.
+struct Looked {
+    workers: BTreeMap<String, Watched>,
+    limits: BTreeMap<String, i64>,
+}
+
+/// What the Factory knows of each current Worker for the look at `now`, and how long each may be unheard.
+fn watched<S: Store + Messages>(
+    store: &S,
+    current: &[Current],
+    faulty: &BTreeSet<String>,
+    up_since: i64,
+    now: i64,
+) -> Result<Looked, Error> {
+    let mut workers = BTreeMap::new();
+    let mut limits = BTreeMap::new();
+    for one in current {
+        // The Factory has not heard of a Worker yet: its time starts when the Factory first looks.
+        let heard = if let Some(heard) = one.heard {
+            heard
+        } else {
+            store.hear(&one.worker, now, None)?;
+            now
+        };
+        let limit = resolved(store, &one.key)?.silent_after;
+        limits.insert(one.worker.0.clone(), limit);
+        workers.insert(
+            one.worker.0.clone(),
+            Watched {
+                limit,
+                // After a time out of reach every Worker is timed from when the link came back: what it did meanwhile is on its way.
+                heard: heard.max(up_since),
+                waiting_until: if idle_coordinator(store, one)? {
+                    FOREVER
+                } else {
+                    one.waiting_until.unwrap_or(0)
+                },
+                faulty: faulty.contains(&one.worker.0),
+            },
+        );
+    }
+    Ok(Looked { workers, limits })
+}
+
+/// The Failure of the silence of a Worker, told to its Project's Coordinator and people.
+fn silent<S: Failures>(store: &S, one: &Current, limit: i64, now: i64) -> Result<(), Error> {
+    let worker = &one.worker.0;
+    let subject = Subject {
+        thing: if coordinator::project_of_key(&one.key).is_some() {
+            Thing::Coordinator
+        } else {
+            Thing::Worker
+        },
+        name: worker.clone(),
+        outpost: None,
+        seen_by: None,
+    };
+    let projects: Vec<String> = project_of(&one.key.issue)
+        .map(str::to_owned)
+        .into_iter()
+        .collect();
+    store.report_failure(
+        SILENT,
+        &subject,
+        &projects,
+        &format!(
+            "no Event has shown {worker} working for {} minutes",
+            limit / 60_000
+        ),
+        now,
+    )?;
+    Ok(())
+}
+
 /// Look at every current Worker at `now`.
 ///
 /// # Errors
@@ -170,60 +246,15 @@ pub fn sweep<S: Store + Failures + Messages>(
             .map(|(_, failure)| failure.subject.name)
             .collect())
     };
-    let faulty = names(START_FAILED)?;
-    let open = names(SILENT)?;
-    let mut workers = BTreeMap::new();
-    for one in &current {
-        // The Factory has not heard of a Worker yet: its time starts when the Factory first looks.
-        let heard = if let Some(heard) = one.heard {
-            heard
-        } else {
-            store.hear(&one.worker, now, None)?;
-            now
-        };
-        workers.insert(
-            one.worker.0.clone(),
-            Watched {
-                // After a time out of reach every Worker is timed from when the link came back: what it did meanwhile is on its way.
-                heard: heard.max(up_since),
-                waiting_until: if idle_coordinator(store, one)? {
-                    FOREVER
-                } else {
-                    one.waiting_until.unwrap_or(0)
-                },
-                faulty: faulty.contains(&one.worker.0),
-            },
-        );
-    }
-    let swept = Watch::restore(workers, open, quiet).sweep(now, LIMIT);
-    for worker in &swept.opened {
-        let Some(one) = current.iter().find(|one| &one.worker.0 == worker) else {
-            continue;
-        };
-        let subject = Subject {
-            thing: if coordinator::project_of_key(&one.key).is_some() {
-                Thing::Coordinator
-            } else {
-                Thing::Worker
-            },
-            name: worker.clone(),
-            outpost: None,
-            seen_by: None,
-        };
-        let projects: Vec<String> = project_of(&one.key.issue)
-            .map(str::to_owned)
-            .into_iter()
-            .collect();
-        store.report_failure(
-            SILENT,
-            &subject,
-            &projects,
-            &format!(
-                "no Event has shown {worker} working for {} minutes",
-                LIMIT / 60_000
-            ),
-            now,
-        )?;
+    let Looked { workers, limits } =
+        watched(store, &current, &names(START_FAILED)?, up_since, now)?;
+    let swept = Watch::restore(workers, names(SILENT)?, quiet).sweep(now);
+    for one in current
+        .iter()
+        .filter(|one| swept.opened.contains(&one.worker.0))
+    {
+        let limit = limits.get(&one.worker.0).copied().unwrap_or(LIMIT);
+        silent(store, one, limit, now)?;
     }
     for worker in &swept.cleared {
         for (id, failure) in faults::open_of(store, SILENT)? {

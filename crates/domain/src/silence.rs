@@ -11,6 +11,8 @@ use std::collections::{BTreeMap, BTreeSet};
 pub struct Watched {
     /// When an Event last showed it working, in milliseconds.
     pub heard: i64,
+    /// How long it may go unheard before it is silent, in milliseconds: its Role's limit.
+    pub limit: i64,
     /// Until when a Decision request it asked makes it not silent: before this it is waiting for the answer. A Worker that said it is done
     /// waits for ever.
     pub waiting_until: i64,
@@ -50,9 +52,9 @@ impl Watch {
         }
     }
 
-    /// Whether a Worker is silent at `now`: it was last heard more than `limit` ago.
-    fn silent(&self, watched: &Watched, now: i64, limit: i64) -> bool {
-        now.saturating_sub(watched.heard) > limit
+    /// Whether a Worker is silent at `now`: it was last heard more than its limit ago.
+    fn silent(&self, watched: &Watched, now: i64) -> bool {
+        now.saturating_sub(watched.heard) > watched.limit
             && now > watched.waiting_until
             && !watched.faulty
             && !self.link_quiet
@@ -60,17 +62,17 @@ impl Watch {
 
     /// Look at `now`: which Workers have a Failure of silence to open, and which have one to end.
     #[must_use]
-    pub fn sweep(&self, now: i64, limit: i64) -> Sweep {
+    pub fn sweep(&self, now: i64) -> Sweep {
         let silent: BTreeSet<String> = self
             .workers
             .iter()
-            .filter(|(_, watched)| self.silent(watched, now, limit))
+            .filter(|(_, watched)| self.silent(watched, now))
             .map(|(worker, _)| worker.clone())
             .collect();
         let heard_again = |worker: &String| {
             self.workers
                 .get(worker)
-                .is_none_or(|watched| now.saturating_sub(watched.heard) <= limit)
+                .is_none_or(|watched| now.saturating_sub(watched.heard) <= watched.limit)
         };
         Sweep {
             opened: silent.difference(&self.open).cloned().collect(),

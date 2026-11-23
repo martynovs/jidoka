@@ -637,6 +637,7 @@ fn a_kind_no_outpost_runs_is_gone_past_and_stops_no_other_issue() {
             &jidoka_factory_store::RoleSetting {
                 section: None,
                 kind: Some("pi".to_owned()),
+                ..Default::default()
             },
         )
         .unwrap();
@@ -680,6 +681,7 @@ fn the_kind_a_project_configures_for_a_role_is_the_one_the_outpost_must_run() {
             &jidoka_factory_store::RoleSetting {
                 section: None,
                 kind: Some("codex".to_owned()),
+                ..Default::default()
             },
         )
         .unwrap();

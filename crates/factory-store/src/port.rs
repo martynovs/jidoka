@@ -122,13 +122,18 @@ pub struct Contact {
     pub since: i64,
 }
 
-/// What a layer of the configuration says of a Role: the text of its Brief section and the kind of its Agent, each absent unless set.
+/// What a layer of the configuration says of a Role: the text of its Brief section, the kind of its Agent, and how long its Workers may go
+/// unheard and wait for an answer, each absent unless set.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RoleSetting {
     /// The section of the Brief that says what the Role does.
     pub section: Option<String>,
     /// The name of the kind of Agent the Role's Workers are.
     pub kind: Option<String>,
+    /// How many minutes without an Event make a Worker of the Role silent.
+    pub silent_after: Option<u32>,
+    /// How many minutes a Worker of the Role that asked for a decision waits for the answer before it can be silent.
+    pub wait: Option<u32>,
 }
 
 /// The layer that holds the defaults for every Project.

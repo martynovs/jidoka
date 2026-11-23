@@ -656,6 +656,7 @@ fn a_layer_says_of_a_role_what_it_was_last_told(store: &impl Store) {
     let told = RoleSetting {
         section: Some("Build it.".to_owned()),
         kind: None,
+        ..Default::default()
     };
     store
         .set_role_setting("global", "developer", &told)
@@ -667,6 +668,7 @@ fn a_layer_says_of_a_role_what_it_was_last_told(store: &impl Store) {
     let both = RoleSetting {
         section: None,
         kind: Some("codex".to_owned()),
+        ..Default::default()
     };
     store
         .set_role_setting("global", "developer", &both)
@@ -686,6 +688,46 @@ fn a_layer_says_of_a_role_what_it_was_last_told(store: &impl Store) {
         None,
         "and each Role"
     );
+    // How long a Worker of the Role may be silent and wait are told with it, or alone.
+    let limits = RoleSetting {
+        silent_after: Some(10),
+        wait: Some(90),
+        ..RoleSetting::default()
+    };
+    store
+        .set_role_setting("global", "reviewer", &limits)
+        .unwrap();
+    assert_eq!(
+        store.role_setting("global", "reviewer").unwrap(),
+        Some(limits.clone())
+    );
+    let with_a_section = RoleSetting {
+        section: Some("Review.".to_owned()),
+        ..limits.clone()
+    };
+    store
+        .set_role_setting("global", "reviewer", &with_a_section)
+        .unwrap();
+    assert_eq!(
+        store.role_setting("global", "reviewer").unwrap(),
+        Some(with_a_section)
+    );
+    let only_a_section = RoleSetting {
+        section: Some("Review.".to_owned()),
+        ..RoleSetting::default()
+    };
+    store
+        .set_role_setting("global", "reviewer", &only_a_section)
+        .unwrap();
+    assert_eq!(
+        store.role_setting("global", "reviewer").unwrap(),
+        Some(only_a_section),
+        "what it is told now replaces what it was told, the limits too"
+    );
+    store
+        .set_role_setting("global", "reviewer", &RoleSetting::default())
+        .unwrap();
+    assert_eq!(store.role_setting("global", "reviewer").unwrap(), None);
     store
         .set_role_setting("project/p", "developer", &both)
         .unwrap();

@@ -8,8 +8,7 @@ use jidoka_domain::silence::{Watch, Watched};
 use quint_connect::{Config, Driver, State, Step, quint_run, switch};
 use serde::Deserialize;
 
-/// What the model says: a Worker is silent when more than two ticks have passed since it was heard, and a Decision request makes it wait three.
-const LIMIT: i64 = 2;
+/// What the model says: a Decision request makes a Worker wait three ticks, and a done for ever.
 const WAIT: i64 = 3;
 const FOREVER: i64 = 1000;
 
@@ -17,6 +16,7 @@ const FOREVER: i64 = 1000;
 #[serde(rename_all = "camelCase")]
 struct Row {
     heard: i64,
+    limit: i64,
     waiting_until: i64,
     faulty: bool,
 }
@@ -41,6 +41,7 @@ impl State<Replay> for Observed {
                         worker.clone(),
                         Row {
                             heard: watched.heard,
+                            limit: watched.limit,
                             waiting_until: watched.waiting_until,
                             faulty: watched.faulty,
                         },
@@ -88,8 +89,8 @@ impl Driver for Replay {
         switch!(step {
             init => *self = Self::default(),
             stop => {},
-            place(w: String) => {
-                self.workers.insert(w, Watched { heard: self.now, waiting_until: 0, faulty: false });
+            place(w: String, limit: i64) => {
+                self.workers.insert(w, Watched { heard: self.now, limit, waiting_until: 0, faulty: false });
             },
             hear(w: String) => {
                 self.heard(&w, None);
@@ -117,7 +118,7 @@ impl Driver for Replay {
             },
             sweep => {
                 let swept = Watch::restore(self.workers.clone(), self.open.clone(), self.link_quiet)
-                    .sweep(self.now, LIMIT);
+                    .sweep(self.now);
                 self.open.extend(swept.opened);
                 for worker in swept.cleared {
                     self.open.remove(&worker);

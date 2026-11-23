@@ -1821,6 +1821,7 @@ async fn a_codex_agent_is_not_started_where_the_configuration_already_defines_th
             &RoleSetting {
                 section: None,
                 kind: Some("codex".to_owned()),
+                ..Default::default()
             },
         )
         .unwrap();
@@ -1867,6 +1868,7 @@ async fn a_start_that_fails_is_told_to_the_factory_once_for_each_reason_and_trie
             &RoleSetting {
                 section: None,
                 kind: Some("codex".to_owned()),
+                ..Default::default()
             },
         )
         .unwrap();
