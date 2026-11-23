@@ -1,29 +1,29 @@
-//! The Factory on Postgres, through its command line. It needs a database: `just itest` starts one and runs it.
+//! The Factory on Postgres, started the way a container starts it. It needs a database: `just itest` starts one and runs it.
 
-use std::process::Command;
+use clap::Parser as _;
+use jidoka_factory_cli::app::{Cli, run_to};
 
-use jidoka_factory_store::Store;
-use jidoka_factory_store_pg::Postgres;
-
-#[test]
+#[tokio::test]
 #[ignore = "needs a Postgres: just itest"]
-fn the_factory_decides_a_command_into_postgres() {
+async fn the_factory_serves_from_postgres() {
     let url = std::env::var("JIDOKA_PG_URL").expect("run `just itest`");
-    let placed = Command::new(env!("CARGO_BIN_EXE_jidoka-factory"))
-        .args([
-            "place",
-            "--postgres",
-            &url,
-            "--issue",
-            "i1",
-            "--role",
-            "developer",
-            "--worker",
-            &format!("w{}", std::process::id()),
-        ])
-        .output()
-        .unwrap();
-    assert!(placed.status.success(), "{placed:?}");
-    let store = Postgres::connect(&url, "jidoka").unwrap();
-    assert_ne!(store.commands_after(0, 100).unwrap().len(), 0);
+    let dir = std::env::temp_dir().join(format!("jidoka-factory-pg-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let cli = Cli::try_parse_from([
+        "jidoka-factory",
+        "--postgres",
+        &url,
+        "--key-file",
+        &dir.join("key").display().to_string(),
+        "--bind",
+        "127.0.0.1:0",
+    ])
+    .unwrap();
+    let mut out = Vec::new();
+    run_to(cli, &mut out, std::future::ready(())).await.unwrap();
+    assert!(
+        String::from_utf8(out).unwrap().starts_with("endpoint id "),
+        "it was up before it was stopped"
+    );
+    drop(std::fs::remove_dir_all(dir));
 }

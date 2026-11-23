@@ -1,20 +1,19 @@
-//! The `jidoka-factory` command line: one run of the binary, and the rest in process, where a run costs nothing.
+//! The `jidoka-factory` command line: one run of the binary, started from its environment alone, and the rest in process, where a run
+//! costs nothing.
 
 #![expect(
     clippy::unwrap_used,
     reason = "the helpers of a test: a failed step is a failed test"
 )]
 
-use std::io::Write;
+use std::io::{BufRead as _, Write};
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use clap::Parser as _;
 use jidoka_factory_cli::app::{Cli, run_to};
-use jidoka_factory_store::Store;
-use jidoka_factory_store_sqlite::Sqlite;
 
-/// A command, in process: what it said, and how it ended (a refused command line is an error too).
+/// A run, in process: what it said, and how it ended (a refused command line is an error too). It ends as soon as it is up.
 async fn factory(arguments: &[&str]) -> (anyhow::Result<()>, String) {
     let all = std::iter::once("jidoka-factory").chain(arguments.iter().copied());
     let cli = match Cli::try_parse_from(all) {
@@ -22,7 +21,7 @@ async fn factory(arguments: &[&str]) -> (anyhow::Result<()>, String) {
         Err(error) => return (Err(error.into()), String::new()),
     };
     let mut out = Vec::new();
-    let result = run_to(cli, &mut out, std::future::pending()).await;
+    let result = run_to(cli, &mut out, std::future::ready(())).await;
     (result, String::from_utf8(out).unwrap())
 }
 
@@ -32,82 +31,61 @@ fn dir(name: &str) -> PathBuf {
     path
 }
 
-#[test]
-fn the_binary_prints_its_endpoint_id_and_keeps_it() {
-    let dir = dir("id");
-    let key = dir.join("key").display().to_string();
-    let run = || {
-        Command::new(env!("CARGO_BIN_EXE_jidoka-factory"))
-            .args(["id", "--key-file", &key])
-            .output()
-            .unwrap()
-    };
-    let first = run();
-    assert!(first.status.success());
-    let id = String::from_utf8(first.stdout).unwrap();
-    assert_eq!(id.trim().len(), 64, "{id}");
-    assert_eq!(String::from_utf8(run().stdout).unwrap(), id);
-    drop(std::fs::remove_dir_all(dir));
-}
-
-#[tokio::test]
-async fn it_prints_its_endpoint_id_and_keeps_it() {
-    let dir = dir("id-in-process");
-    let key = dir.join("key").display().to_string();
-    let (first, id) = factory(&["id", "--key-file", &key]).await;
-    first.unwrap();
-    assert_eq!(id.trim().len(), 64, "{id}");
-    assert_eq!(factory(&["id", "--key-file", &key]).await.1, id);
-    drop(std::fs::remove_dir_all(dir));
-}
-
-#[tokio::test]
-async fn a_command_is_decided_from_the_command_line_and_refused_when_the_rules_refuse() {
-    let dir = dir("decide");
-    let db = dir.join("factory.db").display().to_string();
-    let run = |verb: &'static str, worker: &'static str| {
-        let db = db.clone();
-        async move {
-            factory(&[
-                verb,
-                "--db",
-                &db,
-                "--issue",
-                "i1",
-                "--role",
-                "developer",
-                "--worker",
-                worker,
-            ])
-            .await
+/// The binary, started with nothing but its environment, says its endpoint id and where its UI API is, answers there, and ends cleanly when
+/// it is interrupted. Returns the endpoint id.
+fn started_by_its_environment(dir: &std::path::Path) -> String {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_jidoka-factory"))
+        .env("JIDOKA_DB", dir.join("factory.db"))
+        .env("JIDOKA_KEY_FILE", dir.join("key"))
+        .env("JIDOKA_BIND", "127.0.0.1:0")
+        .env("JIDOKA_HTTP", "127.0.0.1:0")
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut id = None;
+    let mut address = None;
+    for line in std::io::BufReader::new(child.stdout.take().unwrap()).lines() {
+        let line = line.unwrap();
+        id = id.or_else(|| line.strip_prefix("endpoint id ").map(str::to_owned));
+        address = line.strip_prefix("http address ").map(str::to_owned);
+        if address.is_some() {
+            break;
         }
-    };
+    }
+    let address = address.expect("it says where the UI API is");
+    // The address is bound when it is said, so the call waits to be served; once it is, the Factory serves and waits to be interrupted.
+    let answer = ureq::get(format!("http://{address}/api/health"))
+        .call()
+        .unwrap()
+        .body_mut()
+        .read_to_string()
+        .unwrap();
+    assert_eq!(answer, r#"{"status":"ok"}"#);
+    let interrupted = Command::new("sh")
+        .args(["-c", &format!("kill -INT {}", child.id())])
+        .status()
+        .unwrap();
+    assert!(interrupted.success());
+    assert!(child.wait().unwrap().success(), "it ends cleanly");
+    id.expect("it says its endpoint id")
+}
 
-    let (placed, said) = run("place", "w1").await;
-    placed.unwrap();
-    assert_eq!(said.trim(), "command 1");
-    assert!(
-        run("place", "w2").await.0.is_err(),
-        "a second placement is refused"
-    );
-    let (superseded, said) = run("supersede", "w2").await;
-    superseded.unwrap();
-    assert_eq!(said.trim(), "command 2");
-
-    let store = Sqlite::open(&dir.join("factory.db")).unwrap();
-    assert_eq!(store.commands_after(0, 10).unwrap().len(), 2);
-    assert_eq!(store.events(0, 10).unwrap().len(), 2);
+#[test]
+fn the_binary_is_started_by_its_environment_and_keeps_its_endpoint_id() {
+    let dir = dir("env");
+    let id = started_by_its_environment(&dir);
+    assert_eq!(id.len(), 64, "{id}");
+    assert_eq!(started_by_its_environment(&dir), id);
     drop(std::fs::remove_dir_all(dir));
 }
 
 #[tokio::test]
 async fn it_says_what_it_does_and_refuses_what_it_does_not_know() {
     let (help, _) = factory(&["--help"]).await;
-    assert!(help.unwrap_err().to_string().contains("serve"));
+    assert!(help.unwrap_err().to_string().contains("JIDOKA_KEY_FILE"));
     assert!(factory(&["nonsense"]).await.0.is_err());
     assert!(
         factory(&[
-            "serve",
             "--db",
             "/nonexistent/x/y.db",
             "--key-file",
@@ -138,7 +116,6 @@ async fn it_serves_the_ui_api_and_says_where() {
     let dir = dir("http");
     let cli = Cli::try_parse_from([
         "jidoka-factory",
-        "serve",
         "--db",
         &dir.join("factory.db").display().to_string(),
         "--key-file",
@@ -188,7 +165,6 @@ async fn it_serves_the_ui_api_and_says_where() {
 async fn a_ui_address_that_cannot_be_bound_stops_it() {
     let dir = dir("http-bad");
     let (result, _) = factory(&[
-        "serve",
         "--db",
         &dir.join("factory.db").display().to_string(),
         "--key-file",
@@ -208,7 +184,7 @@ async fn a_ui_address_that_cannot_be_bound_stops_it() {
 
 #[tokio::test]
 async fn it_needs_one_engine_for_its_store_and_no_more() {
-    let (neither, _) = factory(&["place", "--issue", "i1", "--role", "r", "--worker", "w"]).await;
+    let (neither, _) = factory(&["--key-file", "k"]).await;
     assert!(
         neither
             .unwrap_err()
@@ -216,17 +192,12 @@ async fn it_needs_one_engine_for_its_store_and_no_more() {
             .contains("--db (SQLite) or --postgres")
     );
     let (both, _) = factory(&[
-        "place",
+        "--key-file",
+        "k",
         "--db",
         "x.db",
         "--postgres",
         "postgres://nobody@127.0.0.1:1/none",
-        "--issue",
-        "i1",
-        "--role",
-        "r",
-        "--worker",
-        "w",
     ])
     .await;
     assert!(both.unwrap_err().to_string().contains("one of them"));
@@ -236,7 +207,6 @@ async fn it_needs_one_engine_for_its_store_and_no_more() {
 async fn a_second_outpost_is_refused_because_every_command_goes_to_one() {
     let dir = dir("two-outposts");
     let (result, _) = factory(&[
-        "serve",
         "--db",
         &dir.join("factory.db").display().to_string(),
         "--key-file",
@@ -252,236 +222,6 @@ async fn a_second_outpost_is_refused_because_every_command_goes_to_one() {
             .unwrap_err()
             .to_string()
             .contains("one Outpost per Factory")
-    );
-    drop(std::fs::remove_dir_all(dir));
-}
-
-#[tokio::test]
-async fn what_a_layer_says_of_a_role_is_set_and_cleared_from_the_command_line() {
-    use jidoka_factory_store::{GLOBAL, RoleSetting, project_scope};
-
-    let dir = dir("roles");
-    let db = dir.join("factory.db").display().to_string();
-    let section_file = dir.join("section.md");
-    std::fs::write(&section_file, "From a file.\n").unwrap();
-    let read = |scope: &str| {
-        Sqlite::open(&dir.join("factory.db"))
-            .unwrap()
-            .role_setting(scope, "developer")
-            .unwrap()
-    };
-
-    let (done, said) = factory(&[
-        "set-role",
-        "--db",
-        &db,
-        "--role",
-        "developer",
-        "--section",
-        "Global words.",
-        "--kind",
-        "codex",
-    ])
-    .await;
-    done.unwrap();
-    assert_eq!(said.trim(), "developer set in global");
-    assert_eq!(
-        read(GLOBAL),
-        Some(RoleSetting {
-            section: Some("Global words.".to_owned()),
-            kind: Some("codex".to_owned()),
-            ..Default::default()
-        })
-    );
-    let file = section_file.display().to_string();
-    let (done, said) = factory(&[
-        "set-role",
-        "--db",
-        &db,
-        "--role",
-        "developer",
-        "--project",
-        "widgets",
-        "--section-file",
-        &file,
-    ])
-    .await;
-    done.unwrap();
-    assert_eq!(said.trim(), "developer set in project/widgets");
-    assert_eq!(
-        read(&project_scope("widgets")).unwrap().section.as_deref(),
-        Some("From a file.\n")
-    );
-    let (done, said) = factory(&[
-        "clear-role",
-        "--db",
-        &db,
-        "--role",
-        "developer",
-        "--project",
-        "widgets",
-    ])
-    .await;
-    done.unwrap();
-    assert_eq!(said.trim(), "developer cleared in project/widgets");
-    assert_eq!(read(&project_scope("widgets")), None);
-    assert!(read(GLOBAL).is_some(), "the other layer is as it was");
-}
-
-#[tokio::test]
-async fn what_cannot_be_set_for_a_role_is_refused_and_nothing_is_written() {
-    let dir = dir("roles-refused");
-    let db = dir.join("factory.db").display().to_string();
-    let file = dir.join("section.md").display().to_string();
-    std::fs::write(&file, "x").unwrap();
-    for arguments in [
-        vec!["set-role", "--db", &db, "--role", "developer"],
-        vec![
-            "set-role",
-            "--db",
-            &db,
-            "--role",
-            "developer",
-            "--section",
-            " ",
-        ],
-        vec![
-            "set-role",
-            "--db",
-            &db,
-            "--role",
-            "developer",
-            "--kind",
-            "gemini",
-        ],
-        vec![
-            "set-role",
-            "--db",
-            &db,
-            "--role",
-            "developer",
-            "--section",
-            "a",
-            "--section-file",
-            &file,
-        ],
-        vec![
-            "set-role",
-            "--db",
-            &db,
-            "--role",
-            "developer",
-            "--section-file",
-            "/nonexistent/s.md",
-        ],
-    ] {
-        assert!(factory(&arguments).await.0.is_err(), "{arguments:?}");
-    }
-    assert!(
-        !dir.join("factory.db").exists()
-            || Sqlite::open(&dir.join("factory.db"))
-                .unwrap()
-                .role_setting("global", "developer")
-                .unwrap()
-                .is_none()
-    );
-    drop(std::fs::remove_dir_all(dir));
-}
-
-#[tokio::test]
-async fn a_pipeline_a_layer_holds_is_set_checked_and_cleared_from_the_command_line() {
-    use jidoka_factory_store::{GLOBAL, project_scope};
-
-    let dir = dir("pipelines");
-    let db = dir.join("factory.db").display().to_string();
-    let file = dir.join("docs.json");
-    std::fs::write(
-        &file,
-        r#"{"steps": [{"name": "write", "role": "writer", "routes": {"written": null}}]}"#,
-    )
-    .unwrap();
-    let file = file.display().to_string();
-    let held = |scope: &str| {
-        Sqlite::open(&dir.join("factory.db"))
-            .unwrap()
-            .pipeline(scope, "docs")
-            .unwrap()
-    };
-
-    let (done, said) = factory(&[
-        "set-pipeline",
-        "--db",
-        &db,
-        "--name",
-        "docs",
-        "--file",
-        &file,
-    ])
-    .await;
-    done.unwrap();
-    assert_eq!(said.trim(), "docs set in global");
-    assert!(held(GLOBAL).unwrap().contains("\"writer\""));
-    let (done, said) = factory(&[
-        "set-pipeline",
-        "--db",
-        &db,
-        "--name",
-        "docs",
-        "--project",
-        "widgets",
-        "--file",
-        &file,
-    ])
-    .await;
-    done.unwrap();
-    assert_eq!(said.trim(), "docs set in project/widgets");
-    assert!(held(&project_scope("widgets")).is_some());
-    let (done, said) = factory(&[
-        "clear-pipeline",
-        "--db",
-        &db,
-        "--name",
-        "docs",
-        "--project",
-        "widgets",
-    ])
-    .await;
-    done.unwrap();
-    assert_eq!(said.trim(), "docs cleared in project/widgets");
-    assert_eq!(held(&project_scope("widgets")), None);
-    assert!(held(GLOBAL).is_some(), "the other layer is as it was");
-
-    // What is not a Pipeline is refused with why, and nothing is written.
-    let bad = dir.join("bad.json");
-    std::fs::write(
-        &bad,
-        r#"{"steps": [{"name": "a", "role": "r", "routes": {"x": "nowhere"}}]}"#,
-    )
-    .unwrap();
-    let bad = bad.display().to_string();
-    let (refused, _) =
-        factory(&["set-pipeline", "--db", &db, "--name", "bad", "--file", &bad]).await;
-    assert!(refused.unwrap_err().to_string().contains("not a Pipeline"));
-    assert!(
-        factory(&[
-            "set-pipeline",
-            "--db",
-            &db,
-            "--name",
-            "x",
-            "--file",
-            "/nonexistent/p.json"
-        ])
-        .await
-        .0
-        .is_err()
-    );
-    assert_eq!(
-        Sqlite::open(&dir.join("factory.db"))
-            .unwrap()
-            .pipeline_names(GLOBAL)
-            .unwrap(),
-        ["docs"]
     );
     drop(std::fs::remove_dir_all(dir));
 }

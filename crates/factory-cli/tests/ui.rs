@@ -387,7 +387,6 @@ async fn serve_runs_the_ui_api_next_to_the_link_until_it_is_stopped() {
         .port();
     let arguments = vec![
         "jidoka-factory".to_owned(),
-        "serve".to_owned(),
         "--db".to_owned(),
         dir.join("factory.db").display().to_string(),
         "--key-file".to_owned(),
@@ -436,7 +435,6 @@ async fn an_outpost_id_that_is_not_one_stops_serve() {
     let outcome = run(
         Cli::parse_from([
             "jidoka-factory",
-            "serve",
             "--db",
             &dir.join("factory.db").display().to_string(),
             "--key-file",

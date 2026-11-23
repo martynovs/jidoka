@@ -1,4 +1,5 @@
-//! The Factory's commands: serve the link and the UI API, and, until the UI decides them, decide Commands from the command line.
+//! The Factory: one process that serves the link to the registered Outposts and the UI API. It is configured by its environment, which is
+//! how a container starts it, and by flags of the same names.
 
 use std::collections::BTreeSet;
 use std::future::Future;
@@ -7,113 +8,69 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::{Context as _, Result};
-use clap::{Args, Parser, Subcommand};
-use jidoka_factory_store::{Dynamic, Key, Pendings, SignIns, Store, WorkerId};
+use clap::{Args, Parser};
+use jidoka_factory_store::{Dynamic, Pendings, SignIns};
 use jidoka_transport::{ALPN, Config, EndpointId, bind, load_or_create_key};
 
 use crate::drive::Driver;
 use crate::layers::{Files, NoFiles};
-use crate::{clock, cookie, engine, poll, roles, service, ui};
+use crate::{clock, cookie, engine, poll, service, ui};
 
 /// The Factory.
 #[derive(Debug, Parser)]
 #[command(name = "jidoka-factory", version)]
 pub struct Cli {
-    /// What to do.
-    #[command(subcommand)]
-    pub command: Command,
+    /// What it serves, and to whom.
+    #[command(flatten)]
+    pub serve: Serve,
 }
 
-/// Where a Command is decided: an issue and a Role.
-#[derive(Debug, Args)]
-pub struct Target {
-    /// The Factory's database, a SQLite file; or name `--postgres`.
-    #[arg(long)]
-    pub db: Option<PathBuf>,
-    /// A Postgres database to use instead, by URL.
-    #[arg(long)]
-    pub postgres: Option<String>,
-    /// The Factory's id of the issue.
-    #[arg(long)]
-    pub issue: String,
-    /// The name of the Role.
-    #[arg(long)]
-    pub role: String,
-    /// The Worker.
-    #[arg(long)]
-    pub worker: String,
-}
-
-/// What the Factory serves, and to whom.
+/// What the Factory serves, and to whom. Each setting is a flag or the environment variable of the same name, `JIDOKA_` and the flag in
+/// capitals; a list is one variable with its items separated by commas.
 #[derive(Debug, Args)]
 pub struct Serve {
     /// The Factory's database, a SQLite file made if it is not there; or name `--postgres`.
-    #[arg(long)]
+    #[arg(long, env = "JIDOKA_DB")]
     pub db: Option<PathBuf>,
     /// A Postgres database to use instead, by URL.
-    #[arg(long)]
+    #[arg(long, env = "JIDOKA_POSTGRES")]
     pub postgres: Option<String>,
-    /// The key file, made if it is not there.
-    #[arg(long)]
+    /// The key file, made if it is not there. The endpoint id of its key is printed at start: the id an Outpost is told the Factory by.
+    #[arg(long, env = "JIDOKA_KEY_FILE")]
     pub key_file: PathBuf,
     /// A relay server, by URL (repeatable); none means direct addresses only.
-    #[arg(long)]
+    #[arg(long, env = "JIDOKA_RELAY", value_delimiter = ',')]
     pub relay: Vec<String>,
     /// The local address to bind, `ip:port`.
-    #[arg(long)]
+    #[arg(long, env = "JIDOKA_BIND")]
     pub bind: Option<String>,
     /// The address to serve the UI API on, `ip:port`; none means no HTTP. A person is signed in by a cookie that only `https` keeps safe: put it
     /// behind a TLS proxy, and give `--origin`.
-    #[arg(long)]
+    #[arg(long, env = "JIDOKA_HTTP")]
     pub http: Option<String>,
     /// The origin the UI API is served at, `https://host` (or `http://localhost:port`): where the Forges send a person back to, and the only
     /// origin from which a request that changes something is taken.
-    #[arg(long)]
+    #[arg(long, env = "JIDOKA_ORIGIN")]
     pub origin: Option<String>,
     /// A JSON list of the Forges a person may sign in with: `{"name", "kind", "url", "client_id", "client_secret_file"}` each, and optionally
     /// `issuer`, `api` and `pkce`; none means no one can sign in. It needs `--origin`.
-    #[arg(long)]
+    #[arg(long, env = "JIDOKA_SIGN_IN")]
     pub sign_in: Option<PathBuf>,
     /// A Factory admin the deployment names, `forge:username` (repeatable): the first of them to sign in as that name is one.
-    #[arg(long)]
+    #[arg(long, env = "JIDOKA_ADMIN", value_delimiter = ',')]
     pub admin: Vec<String>,
     /// A JSON list of the Projects to track: `{"id", "forge", "url", "repo", "token_file"}` each; none means no Forge is polled.
-    #[arg(long)]
+    #[arg(long, env = "JIDOKA_PROJECTS")]
     pub projects: Option<PathBuf>,
     /// Seconds between two polls of the Forges.
-    #[arg(long, default_value_t = 60)]
+    #[arg(long, env = "JIDOKA_POLL_SECS", default_value_t = 60)]
     pub poll_secs: u64,
     /// The endpoint id of the registered Outpost; every Command is routed to it.
-    #[arg(long)]
+    #[arg(long, env = "JIDOKA_OUTPOST", value_delimiter = ',')]
     pub outpost: Vec<String>,
 }
 
-/// What the Factory does.
-#[derive(Debug, Subcommand)]
-pub enum Command {
-    /// Print the endpoint id of the key in a file, making the key if there is none.
-    Id {
-        /// The key file.
-        #[arg(long)]
-        key_file: PathBuf,
-    },
-    /// Serve the link to the registered Outposts, and the UI API, until interrupted.
-    Serve(Serve),
-    /// Make a Worker the first current Worker of an issue and Role and record its start.
-    Place(Target),
-    /// Say what the global default or a Project's override is for a Role: the section of its Brief and the kind of its Agent.
-    SetRole(roles::SetRole),
-    /// Make the global default or a Project's override say nothing of a Role.
-    ClearRole(roles::RoleTarget),
-    /// Make the global default or a Project's override hold a Pipeline of a name, from a file.
-    SetPipeline(roles::SetPipeline),
-    /// Make the global default or a Project's override hold no Pipeline of a name.
-    ClearPipeline(roles::PipelineTarget),
-    /// Make a Worker the current Worker of an issue and Role, replacing the one before it.
-    Supersede(Target),
-}
-
-/// Run a command; `shutdown` ends a `serve`.
+/// Run the Factory; `shutdown` ends it.
 ///
 /// # Errors
 /// What went wrong, with its context.
@@ -130,29 +87,7 @@ pub async fn run_to(
     out: &mut (dyn Write + Send),
     shutdown: impl Future<Output = ()> + Send,
 ) -> Result<()> {
-    match cli.command {
-        Command::Id { key_file } => writeln!(out, "{}", load_or_create_key(&key_file)?.public())?,
-        Command::Serve(args) => serve(args, out, shutdown).await?,
-        Command::SetRole(args) => roles::set(args, out).await?,
-        Command::ClearRole(target) => roles::clear(target, out).await?,
-        Command::SetPipeline(args) => roles::set_pipeline(args, out).await?,
-        Command::ClearPipeline(target) => roles::clear_pipeline(target, out).await?,
-        Command::Place(target) => {
-            let command = decide(&target, |store, key, worker, at| {
-                store.place(key, worker, at)
-            })
-            .await?;
-            writeln!(out, "command {command}")?;
-        }
-        Command::Supersede(target) => {
-            let command = decide(&target, |store, key, worker, at| {
-                store.supersede(key, worker, at)
-            })
-            .await?;
-            writeln!(out, "command {command}")?;
-        }
-    }
-    Ok(())
+    serve(cli.serve, out, shutdown).await
 }
 
 async fn serve(
@@ -166,14 +101,7 @@ async fn serve(
     );
     let store = open_store(args.db.as_ref(), args.postgres.as_ref()).await?;
     let signing = sign_in_of(&args)?;
-    let registered = args
-        .outpost
-        .iter()
-        .map(|id| {
-            id.parse::<EndpointId>()
-                .map_err(|error| anyhow::anyhow!("{id}: {error}"))
-        })
-        .collect::<Result<BTreeSet<_>>>()?;
+    let registered = registered_outposts(&args.outpost)?;
     let endpoint = bind(Config {
         alpn: ALPN.to_vec(),
         secret_key: Some(load_or_create_key(&args.key_file)?),
@@ -182,16 +110,7 @@ async fn serve(
     })
     .await?;
     say_where(out, &endpoint)?;
-    let poller = match &args.projects {
-        Some(file) => {
-            let text = std::fs::read_to_string(file).with_context(|| file.display().to_string())?;
-            Some(Arc::new(
-                poll::Poller::new(Arc::clone(&store), poll::projects(&text)?)
-                    .with_outposts(registered.iter().map(ToString::to_string).collect()),
-            ))
-        }
-        None => None,
-    };
+    let poller = poller_of(args.projects.as_deref(), &store, &registered)?;
     // The repositories of the Projects, which the configuration of a Role may be read from.
     let files = files_of(poller.as_ref());
     let seconds = args.poll_secs.max(1);
@@ -226,7 +145,35 @@ async fn serve(
         () = shutdown => {}
     }
     endpoint.close().await;
+    // The Postgres client ends its connection by blocking, which a thread that drives tasks must not do.
+    tokio::task::spawn_blocking(move || drop(store)).await?;
     Ok(())
+}
+
+/// The Outposts that are registered, by the endpoint ids they were named with.
+fn registered_outposts(ids: &[String]) -> Result<BTreeSet<EndpointId>> {
+    ids.iter()
+        .map(|id| {
+            id.parse::<EndpointId>()
+                .map_err(|error| anyhow::anyhow!("{id}: {error}"))
+        })
+        .collect()
+}
+
+/// The poller of the Projects a file names, none when there is no file.
+fn poller_of(
+    file: Option<&std::path::Path>,
+    store: &Arc<Dynamic>,
+    registered: &BTreeSet<EndpointId>,
+) -> Result<Option<Arc<poll::Poller<Dynamic>>>> {
+    let Some(file) = file else {
+        return Ok(None);
+    };
+    let text = std::fs::read_to_string(file).with_context(|| file.display().to_string())?;
+    Ok(Some(Arc::new(
+        poll::Poller::new(Arc::clone(store), poll::projects(&text)?)
+            .with_outposts(registered.iter().map(ToString::to_string).collect()),
+    )))
 }
 
 /// How a person signs in to the UI API.
@@ -354,33 +301,7 @@ async fn http(
     Ok((listener, api.router()))
 }
 
-/// Decide a Command on a thread of its own: the Postgres client runs a runtime of its own, which cannot start inside this one.
-async fn decide(
-    target: &Target,
-    step: impl FnOnce(
-        &Dynamic,
-        &Key,
-        WorkerId,
-        i64,
-    ) -> Result<jidoka_factory_store::CommandId, jidoka_factory_store::Error>
-    + Send
-    + 'static,
-) -> Result<u64> {
-    let (db, postgres) = (target.db.clone(), target.postgres.clone());
-    let key = Key {
-        issue: target.issue.clone(),
-        role: target.role.clone(),
-    };
-    let worker = WorkerId(target.worker.clone());
-    let command = tokio::task::spawn_blocking(move || -> Result<_> {
-        let store = engine::open(db.as_deref(), postgres.as_deref())?;
-        Ok(step(&store, &key, worker, clock::now_ms())?)
-    })
-    .await??;
-    Ok(command.0)
-}
-
-/// Open the store on a thread of its own, for the same reason.
+/// Open the store on a thread of its own: the Postgres client runs a runtime of its own, which cannot start inside this one.
 async fn open_store(db: Option<&PathBuf>, postgres: Option<&String>) -> Result<Arc<Dynamic>> {
     let (db, postgres) = (db.cloned(), postgres.cloned());
     Ok(Arc::new(

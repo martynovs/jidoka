@@ -12,6 +12,8 @@ use std::time::Duration;
 
 use clap::Parser as _;
 use jidoka_factory_cli::app as factory;
+use jidoka_factory_store::{Key, Store as _, WorkerId};
+use jidoka_factory_store_sqlite::Sqlite;
 use jidoka_outpost_cli::app::{Cli, run_with};
 use jidoka_outpost_cli::sync::terminal_name;
 use jidoka_outpost_driver::Driver as _;
@@ -53,11 +55,15 @@ fn id_of(key_file: &str) -> String {
         .to_string()
 }
 
-async fn factory_cli(arguments: &[&str]) {
-    let mut all = vec!["jidoka-factory"];
-    all.extend_from_slice(arguments);
-    factory::run(factory::Cli::parse_from(all), std::future::pending())
-        .await
+/// The Worker `w1` placed for the issue `i1` and the Role `developer` in the Factory's database, as the Factory does when a Course reaches a Step.
+fn place(dir: &Dir) {
+    let key = Key {
+        issue: "i1".to_owned(),
+        role: "developer".to_owned(),
+    };
+    Sqlite::open(Path::new(&dir.join("factory.db")))
+        .unwrap()
+        .place(&key, WorkerId("w1".to_owned()), 1)
         .unwrap();
 }
 
@@ -72,7 +78,6 @@ fn serve(dir: &Dir, factory_key: &str, outpost_id: &str) -> Served {
     let port = free_port();
     let arguments = vec![
         "jidoka-factory".to_owned(),
-        "serve".to_owned(),
         "--db".to_owned(),
         dir.join("factory.db"),
         "--key-file".to_owned(),
@@ -121,18 +126,7 @@ async fn an_outpost_makes_one_pass_against_a_served_factory() {
     let factory_key = dir.join("factory.key");
     let factory_id = id_of(&factory_key);
     let outpost_id = id_of(&dir.join("outpost.key"));
-    factory_cli(&[
-        "place",
-        "--db",
-        &dir.join("factory.db"),
-        "--issue",
-        "i1",
-        "--role",
-        "developer",
-        "--worker",
-        "w1",
-    ])
-    .await;
+    place(&dir);
     let served = serve(&dir, &factory_key, &outpost_id);
 
     let driver = Arc::new(FakeDriver::default());
@@ -176,18 +170,7 @@ async fn an_outpost_keeps_passing_until_it_is_stopped() {
     let factory_key = dir.join("factory.key");
     let factory_id = id_of(&factory_key);
     let outpost_id = id_of(&dir.join("outpost.key"));
-    factory_cli(&[
-        "place",
-        "--db",
-        &dir.join("factory.db"),
-        "--issue",
-        "i1",
-        "--role",
-        "developer",
-        "--worker",
-        "w1",
-    ])
-    .await;
+    place(&dir);
     let served = serve(&dir, &factory_key, &outpost_id);
 
     let driver = Arc::new(FakeDriver::default());
@@ -262,18 +245,7 @@ async fn an_outpost_serves_its_mcp_endpoint_and_a_bad_address_stops_it() {
     let factory_key = dir.join("factory.key");
     let factory_id = id_of(&factory_key);
     let outpost_id = id_of(&dir.join("outpost.key"));
-    factory_cli(&[
-        "place",
-        "--db",
-        &dir.join("factory.db"),
-        "--issue",
-        "i1",
-        "--role",
-        "developer",
-        "--worker",
-        "w1",
-    ])
-    .await;
+    place(&dir);
     let served = serve(&dir, &factory_key, &outpost_id);
 
     let driver = Arc::new(FakeDriver::default());

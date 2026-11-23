@@ -261,7 +261,6 @@ async fn serve_polls_the_forges_it_is_given_and_a_bad_list_stops_it() {
     let arguments = |projects: &str| {
         vec![
             "jidoka-factory".to_owned(),
-            "serve".to_owned(),
             "--db".to_owned(),
             database.display().to_string(),
             "--key-file".to_owned(),

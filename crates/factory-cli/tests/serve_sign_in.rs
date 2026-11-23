@@ -67,7 +67,6 @@ fn id_token(claims: &Value) -> String {
 fn arguments(dir: &std::path::Path, port: u16, extra: &[&str]) -> Vec<String> {
     let mut arguments: Vec<String> = [
         "jidoka-factory",
-        "serve",
         "--db",
         &dir.join("factory.db").display().to_string(),
         "--key-file",
