@@ -3,6 +3,7 @@
 module pending {
   // Bounds on the exploration, not rules of the Factory.
   pure val MAX_NOW = 5
+  pure val MAX_RECORDS = 4
 
   // How long a record lasts.
   pure val TTL = 2
@@ -31,6 +32,7 @@ module pending {
 
   action keep(name: str, kind: str): bool = all {
     not(s.rows.keys().contains(name)),
+    s.nextSerial <= MAX_RECORDS,
     s' = { ...s, nextSerial: s.nextSerial + 1, rows: s.rows.put(name, { kind: kind, made: s.now, expires: s.now + TTL, serial: s.nextSerial }) },
   }
 
