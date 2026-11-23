@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use jidoka_domain::failure::{Resolution, Standing, Thing};
 use jidoka_factory_cli::drive::Driver;
-use jidoka_factory_cli::faults::{self, SILENT};
+use jidoka_factory_cli::faults::{self, LINK_QUIET, SILENT};
 use jidoka_factory_cli::service::Service;
 use jidoka_factory_cli::silence::{LIMIT, LINK, Said, WAIT, heard, said_by, sweep};
 use jidoka_factory_store::{
@@ -420,4 +420,59 @@ fn a_store_that_fails_stops_the_pass_at_the_event_that_needed_it() {
         .unwrap();
     assert!(driver.pass().1.is_some());
     assert_eq!(store.driven("o1").unwrap(), 1, "the Event was driven");
+}
+
+fn link_failures(store: &Sqlite, open: bool) -> Vec<Failure> {
+    store
+        .failures(Some(LINK_QUIET), open, FailureId(0), 100)
+        .unwrap()
+        .into_iter()
+        .map(|(_, failure)| failure)
+        .collect()
+}
+
+#[test]
+fn an_outpost_that_has_not_called_is_a_failure_of_its_own_until_it_calls_again() {
+    // An Outpost that never called, with no Worker for it to start, may not be up yet.
+    let empty = Arc::new(Sqlite::memory().unwrap());
+    sweep(&*empty, &["o1".to_owned()], 5 * LIMIT).unwrap();
+    assert_eq!(link_failures(&empty, true), []);
+
+    // With Workers waiting for it, it is a Failure of the Outpost, told to its own Inbox and to the Coordinator of the Project, and once.
+    let store = store();
+    let outposts = ["o1".to_owned()];
+    for at in [0, 1000, 2000] {
+        sweep(&*store, &outposts, at).unwrap();
+    }
+    let open = link_failures(&store, true);
+    assert_eq!(open.len(), 1);
+    assert_eq!(open[0].subject.thing, Thing::Outpost);
+    assert_eq!(open[0].subject.name, "o1");
+    assert_eq!(
+        open[0].events, 1,
+        "looking again at the same silence reports nothing"
+    );
+    let told = |inbox: &Inbox, project: Option<&str>| -> usize {
+        store
+            .inbox(project, inbox, false, MessageId(0), 100)
+            .unwrap()
+            .len()
+    };
+    assert_eq!(told(&Inbox::Outpost("o1".to_owned()), None), 1);
+    assert_eq!(told(&Inbox::Coordinator, Some("p")), 1);
+    // The Workers it should be running are not silent meanwhile.
+    assert_eq!(silent(&store, true), []);
+
+    // It calls: the Failure is over, and a later silence of the link is another.
+    store.touch_outpost("o1", 3000, LINK).unwrap();
+    sweep(&*store, &outposts, 3000).unwrap();
+    assert_eq!(link_failures(&store, true), []);
+    let ended = link_failures(&store, false);
+    assert_eq!(ended.len(), 1);
+    assert_eq!(ended[0].standing, Standing::Resolved(Resolution::Cleared));
+    sweep(&*store, &outposts, 3000 + LINK).unwrap();
+    assert_eq!(link_failures(&store, true), []);
+    sweep(&*store, &outposts, 3000 + LINK + 1).unwrap();
+    assert_eq!(link_failures(&store, true).len(), 1);
+    assert_eq!(link_failures(&store, false).len(), 2);
 }

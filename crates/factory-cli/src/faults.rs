@@ -13,6 +13,8 @@ use crate::layers::project_of;
 pub const START_FAILED: &str = "start_failed";
 /// The kind of a Failure of a Worker that no Event has shown working for longer than its limit.
 pub const SILENT: &str = "silent";
+/// The kind of a Failure of an Outpost that has not called the Factory for longer than the link may be quiet.
+pub const LINK_QUIET: &str = "link_quiet";
 /// The kind of a Failure of a Forge that cannot be reached.
 pub const UNREACHABLE: &str = "unreachable";
 /// The kind of a Failure of a Forge that answered, and refused or said what the Factory cannot read.

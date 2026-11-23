@@ -5,12 +5,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use jidoka_domain::failure::{Subject, Thing};
+use jidoka_domain::failure::{Resolution, Subject, Thing};
 use jidoka_domain::silence::{Watch, Watched};
 use jidoka_factory_store::{Error, Failures, Store, WorkerId};
 use serde_json::Value;
 
-use crate::faults::{self, SILENT, START_FAILED};
+use crate::faults::{self, LINK_QUIET, SILENT, START_FAILED};
 use crate::layers::project_of;
 
 /// How long a Worker may go unheard before it is silent, in milliseconds. A default, until the layers of the configuration give each Role its
@@ -92,6 +92,57 @@ fn link<S: Store>(store: &S, outposts: &[String], now: i64) -> Result<(bool, i64
     Ok((quiet, since))
 }
 
+/// The Failures of Outposts whose link is quiet ([events](../../../docs/events.md#a-host-or-an-outpost-that-fails)): one that has not called
+/// for longer than `LINK` is a Failure of that Outpost, told to its own Inbox and to the Coordinator of each Project with a Worker, and it
+/// ends when the Outpost calls again. One that has never called is no Failure until there is a Worker for it to start, since it may not be up
+/// yet.
+fn outposts<S: Store + Failures>(
+    store: &S,
+    outposts: &[String],
+    current: &[jidoka_factory_store::Current],
+    now: i64,
+) -> Result<(), Error> {
+    let open = faults::open_of(store, LINK_QUIET)?;
+    let mut projects: Vec<String> = current
+        .iter()
+        .filter_map(|one| project_of(&one.key.issue).map(str::to_owned))
+        .collect();
+    projects.sort();
+    projects.dedup();
+    for outpost in outposts {
+        let quiet = match store.outpost_contact(outpost)? {
+            Some(contact) => now - contact.at > LINK,
+            None => !current.is_empty(),
+        };
+        let listed = open
+            .iter()
+            .find(|(_, failure)| &failure.subject.name == outpost);
+        match (quiet, listed) {
+            (true, None) => {
+                let subject = Subject {
+                    thing: Thing::Outpost,
+                    name: outpost.clone(),
+                    outpost: None,
+                    seen_by: None,
+                };
+                store.report_failure(
+                    LINK_QUIET,
+                    &subject,
+                    &projects,
+                    &format!(
+                        "the Outpost {outpost} has not called the Factory for {} minutes: its Workers are not looked at until it does",
+                        LINK / 60_000
+                    ),
+                    now,
+                )?;
+            }
+            (false, Some((id, _))) => store.resolve_failure(*id, Resolution::Cleared, now)?,
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// Look at every current Worker at `now`.
 ///
 /// # Errors
@@ -99,6 +150,7 @@ fn link<S: Store>(store: &S, outposts: &[String], now: i64) -> Result<(bool, i64
 pub fn sweep<S: Store + Failures>(store: &S, outposts: &[String], now: i64) -> Result<(), Error> {
     let current = store.current_workers()?;
     let (quiet, up_since) = link(store, outposts, now)?;
+    self::outposts(store, outposts, &current, now)?;
     let names = |kind: &str| -> Result<BTreeSet<String>, Error> {
         Ok(faults::open_of(store, kind)?
             .into_iter()
@@ -159,7 +211,7 @@ pub fn sweep<S: Store + Failures>(store: &S, outposts: &[String], now: i64) -> R
     for worker in &swept.cleared {
         for (id, failure) in faults::open_of(store, SILENT)? {
             if &failure.subject.name == worker {
-                store.resolve_failure(id, jidoka_domain::failure::Resolution::Cleared, now)?;
+                store.resolve_failure(id, Resolution::Cleared, now)?;
             }
         }
     }

@@ -40,6 +40,14 @@ fn world() -> World {
         )
         .unwrap();
     store.set_kinds("o1", &["claude-code".to_owned()]).unwrap();
+    // The Outpost is calling, as one that is up does.
+    store
+        .touch_outpost(
+            "o1",
+            jidoka_factory_cli::clock::now_ms(),
+            jidoka_factory_cli::silence::LINK,
+        )
+        .unwrap();
     World {
         driver: Driver::new(Arc::clone(&store), vec!["o1".to_owned()]),
         store,
