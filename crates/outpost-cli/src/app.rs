@@ -32,34 +32,34 @@ pub struct Cli {
 #[derive(Debug, Args)]
 pub struct Run {
     /// The Outpost's own database, a SQLite file made if it is not there; or name `--postgres`.
-    #[arg(long)]
+    #[arg(long, env = "JIDOKA_OUTPOST_DB")]
     pub db: Option<PathBuf>,
     /// A Postgres database to use instead, by URL.
-    #[arg(long)]
+    #[arg(long, env = "JIDOKA_OUTPOST_POSTGRES")]
     pub postgres: Option<String>,
     /// The key file, made if it is not there.
-    #[arg(long)]
+    #[arg(long, env = "JIDOKA_OUTPOST_KEY_FILE")]
     pub key_file: PathBuf,
     /// The Factory's endpoint id.
-    #[arg(long)]
+    #[arg(long, env = "JIDOKA_OUTPOST_FACTORY")]
     pub factory: String,
-    /// A direct address of the Factory, `ip:port` (repeatable).
-    #[arg(long)]
+    /// A direct address of the Factory, `ip:port` (repeatable, or comma separated in the variable).
+    #[arg(long, env = "JIDOKA_OUTPOST_FACTORY_DIRECT", value_delimiter = ',')]
     pub factory_direct: Vec<String>,
     /// The relay the Factory is homed on, by URL.
-    #[arg(long)]
+    #[arg(long, env = "JIDOKA_OUTPOST_FACTORY_RELAY")]
     pub factory_relay: Option<String>,
-    /// A relay server of this Outpost, by URL (repeatable); none means direct addresses only.
-    #[arg(long)]
+    /// A relay server of this Outpost, by URL (repeatable, or comma separated in the variable); none means direct addresses only.
+    #[arg(long, env = "JIDOKA_OUTPOST_RELAY", value_delimiter = ',')]
     pub relay: Vec<String>,
     /// The directory under which each Worker gets a directory of its own.
-    #[arg(long)]
+    #[arg(long, env = "JIDOKA_OUTPOST_WORK_DIR")]
     pub work_dir: PathBuf,
     /// Milliseconds between passes.
-    #[arg(long, default_value_t = 2000)]
+    #[arg(long, env = "JIDOKA_OUTPOST_INTERVAL_MS", default_value_t = 2000)]
     pub interval_ms: u64,
     /// The address to serve the Outpost's MCP endpoint on, `ip:port` with a fixed port; none means no endpoint.
-    #[arg(long)]
+    #[arg(long, env = "JIDOKA_OUTPOST_MCP_BIND")]
     pub mcp_bind: Option<String>,
     /// Make one pass and exit.
     #[arg(long)]

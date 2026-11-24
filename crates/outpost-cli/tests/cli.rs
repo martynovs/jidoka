@@ -104,3 +104,29 @@ async fn the_header_an_agent_presents_is_printed_from_the_file_of_its_bearer() {
     );
     drop(std::fs::remove_dir_all(dir));
 }
+
+#[test]
+fn what_the_flags_of_run_say_the_environment_can_say_too() {
+    let dir = dir("env");
+    let run = |with_env: bool| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_jidoka-outpost"));
+        command.arg("run").arg("--once");
+        if with_env {
+            command
+                .env("JIDOKA_OUTPOST_DB", dir.join("outpost.db"))
+                .env("JIDOKA_OUTPOST_KEY_FILE", dir.join("key"))
+                .env("JIDOKA_OUTPOST_FACTORY", "not an endpoint id")
+                .env("JIDOKA_OUTPOST_WORK_DIR", dir.join("work"))
+                .env("JIDOKA_OUTPOST_MCP_BIND", "127.0.0.1:0");
+        }
+        let output = command.output().unwrap();
+        assert!(!output.status.success());
+        String::from_utf8(output.stderr).unwrap()
+    };
+    // Without it the command line is refused for what it lacks; with it the run goes as far as the id of the Factory.
+    assert!(run(false).contains("required"));
+    let said = run(true);
+    assert!(!said.contains("required arguments"), "{said}");
+    assert!(said.contains("not an endpoint id"), "{said}");
+    drop(std::fs::remove_dir_all(dir));
+}

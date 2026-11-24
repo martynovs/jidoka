@@ -16,7 +16,7 @@ path = "src/main.rs"
 anyhow = "1"
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
 getrandom = "0.4"
-clap = { version = "4", features = ["derive"] }
+clap = { version = "4", features = ["derive", "env"] }
 jidoka-domain = { path = "../domain" }
 jidoka-outpost-driver = { path = "../outpost-driver" }
 jidoka-outpost-store = { path = "../outpost-store" }
