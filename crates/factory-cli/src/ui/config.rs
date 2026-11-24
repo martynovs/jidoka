@@ -79,6 +79,8 @@ fn view(setting: Option<RoleSetting>) -> wire::RoleView {
         kind: setting.kind,
         silent_after: minutes(setting.silent_after),
         wait: minutes(setting.wait),
+        fast_after: minutes(setting.fast_after),
+        slow_after: minutes(setting.slow_after),
     }
 }
 
@@ -108,11 +110,23 @@ fn setting_of(said: wire::RoleView) -> Result<RoleSetting, Refused> {
     if section.as_ref().is_some_and(|text| text.len() > MAX_FILE) {
         return Err(refused("the section is too long"));
     }
+    let (fast_after, slow_after) = (
+        minutes("fastAfter", said.fast_after)?,
+        minutes("slowAfter", said.slow_after)?,
+    );
+    if fast_after
+        .zip(slow_after)
+        .is_some_and(|(fast, slow)| slow < fast)
+    {
+        return Err(refused("slowAfter is not before fastAfter"));
+    }
     Ok(RoleSetting {
         section,
         kind: said.kind,
         silent_after: minutes("silentAfter", said.silent_after)?,
         wait: minutes("wait", said.wait)?,
+        fast_after,
+        slow_after,
     })
 }
 

@@ -126,7 +126,7 @@ pub fn read_file(
         .filter(|text| text.len() <= MAX_FILE))
 }
 
-/// Where a Project's repository says how its Roles are configured: a TOML table by Role, each with an optional `section`, `kind`, `silent_after` and `wait`.
+/// Where a Project's repository says how its Roles are configured: a TOML table by Role, each with an optional `section`, `kind`, `silent_after`, `wait`, `fast_after` and `slow_after`.
 pub const ROLES_FILE: &str = ".jidoka/roles.toml";
 
 /// What a Role is, once the layers are laid over each other.
@@ -140,6 +140,10 @@ pub struct Resolved {
     pub silent_after: i64,
     /// How long, in milliseconds, a Worker of the Role that asked for a decision waits for the answer before it can be silent.
     pub wait: i64,
+    /// How long, in milliseconds, after the fault of a Host new work of the Role is still placed on it.
+    pub fast_after: i64,
+    /// How long, in milliseconds, after the fault of a Host a Worker of the Role on it stays: never less than `fast_after`.
+    pub slow_after: i64,
 }
 
 /// The Project an issue is of, by the Factory's id of the issue (`project#number`).
@@ -193,6 +197,8 @@ fn from_file(text: &str, role: &str) -> RoleSetting {
         kind: text_of("kind"),
         silent_after: minutes_of("silent_after"),
         wait: minutes_of("wait"),
+        fast_after: minutes_of("fast_after"),
+        slow_after: minutes_of("slow_after"),
     }
 }
 
@@ -233,9 +239,13 @@ pub fn resolve<S: Store>(
             .find(|minutes| (1..=MAX_MINUTES).contains(minutes))
             .map_or(default, |minutes| i64::from(minutes) * 60_000)
     };
+    let fast_after = minutes(|layer| layer.fast_after, crate::hosts::FAST);
     Ok(Resolved {
         silent_after: minutes(|layer| layer.silent_after, crate::silence::LIMIT),
         wait: minutes(|layer| layer.wait, crate::silence::WAIT),
+        fast_after,
+        // A Worker does not stay longer than new work is placed: a slow threshold before the fast one is the fast one.
+        slow_after: minutes(|layer| layer.slow_after, crate::hosts::SLOW).max(fast_after),
         section,
         kind,
     })

@@ -84,7 +84,7 @@ CREATE TABLE IF NOT EXISTS role_settings (
     PRIMARY KEY (scope, role)
 );
 CREATE TABLE IF NOT EXISTS role_limits (
-    scope TEXT NOT NULL, role TEXT NOT NULL, silent_after INTEGER, wait INTEGER,
+    scope TEXT NOT NULL, role TEXT NOT NULL, silent_after INTEGER, wait INTEGER, fast_after INTEGER, slow_after INTEGER,
     PRIMARY KEY (scope, role)
 );
 CREATE TABLE IF NOT EXISTS pipelines (
@@ -686,7 +686,12 @@ impl Store for Postgres {
                 .transpose()
                 .map_err(|error| Error::Storage(error.to_string()))
         };
-        let (silent_after, wait) = (narrow(setting.silent_after)?, narrow(setting.wait)?);
+        let limits = [
+            narrow(setting.silent_after)?,
+            narrow(setting.wait)?,
+            narrow(setting.fast_after)?,
+            narrow(setting.slow_after)?,
+        ];
         let mut client = self.lock()?;
         let mut transaction = client.transaction().map_err(storage)?;
         if setting.section.is_none() && setting.kind.is_none() {
@@ -705,7 +710,7 @@ impl Store for Postgres {
                 )
                 .map_err(storage)?;
         }
-        if silent_after.is_none() && wait.is_none() {
+        if limits.iter().all(Option::is_none) {
             transaction
                 .execute(
                     "DELETE FROM role_limits WHERE scope = $1 AND role = $2",
@@ -715,9 +720,10 @@ impl Store for Postgres {
         } else {
             transaction
                 .execute(
-                    "INSERT INTO role_limits (scope, role, silent_after, wait) VALUES ($1, $2, $3, $4)
-                     ON CONFLICT (scope, role) DO UPDATE SET silent_after = excluded.silent_after, wait = excluded.wait",
-                    &[&scope, &role, &silent_after, &wait],
+                    "INSERT INTO role_limits (scope, role, silent_after, wait, fast_after, slow_after) VALUES ($1, $2, $3, $4, $5, $6)
+                     ON CONFLICT (scope, role) DO UPDATE SET silent_after = excluded.silent_after, wait = excluded.wait,
+                         fast_after = excluded.fast_after, slow_after = excluded.slow_after",
+                    &[&scope, &role, &limits[0], &limits[1], &limits[2], &limits[3]],
                 )
                 .map_err(storage)?;
         }
@@ -740,11 +746,13 @@ impl Store for Postgres {
             });
         let limits = client
             .query_opt(
-                "SELECT silent_after, wait FROM role_limits WHERE scope = $1 AND role = $2",
+                "SELECT silent_after, wait, fast_after, slow_after FROM role_limits WHERE scope = $1 AND role = $2",
                 &[&scope, &role],
             )
             .map_err(storage)?
-            .map(|row| (row.get::<_, Option<i32>>(0), row.get::<_, Option<i32>>(1)));
+            .map(|row| {
+                [0, 1, 2, 3].map(|column| row.get::<_, Option<i32>>(column))
+            });
         if said.is_none() && limits.is_none() {
             return Ok(None);
         }
@@ -755,12 +763,14 @@ impl Store for Postgres {
                 .map_err(|error| Error::Storage(error.to_string()))
         };
         let (section, kind) = said.unwrap_or_default();
-        let (silent_after, wait) = limits.unwrap_or_default();
+        let [silent_after, wait, fast_after, slow_after] = limits.unwrap_or_default();
         Ok(Some(RoleSetting {
             section,
             kind,
             silent_after: widen(silent_after)?,
             wait: widen(wait)?,
+            fast_after: widen(fast_after)?,
+            slow_after: widen(slow_after)?,
         }))
     }
 

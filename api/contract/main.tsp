@@ -560,6 +560,12 @@ model RoleView {
 
   /** How many minutes a Worker that asked for a decision waits for the answer before it can be silent, from 1 to a week. */
   wait?: int32;
+
+  /** How many minutes after the fault of a Host new work of the Role is still placed on it, from 1 to a week. */
+  fastAfter?: int32;
+
+  /** How many minutes after the fault of a Host a Worker of the Role on it stays before another takes its place, from 1 to a week; not before `fastAfter`. */
+  slowAfter?: int32;
 }
 
 /** Where an outcome of a Step leads. */

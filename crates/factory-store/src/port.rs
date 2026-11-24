@@ -151,7 +151,7 @@ pub struct Contact {
 }
 
 /// What a layer of the configuration says of a Role: the text of its Brief section, the kind of its Agent, and how long its Workers may go
-/// unheard and wait for an answer, each absent unless set.
+/// unheard and wait for an answer, and how long after the fault of a Host its work goes on there and stays, each absent unless set.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RoleSetting {
     /// The section of the Brief that says what the Role does.
@@ -162,6 +162,10 @@ pub struct RoleSetting {
     pub silent_after: Option<u32>,
     /// How many minutes a Worker of the Role that asked for a decision waits for the answer before it can be silent.
     pub wait: Option<u32>,
+    /// How many minutes after a fault of a Host new work of the Role is still placed on it.
+    pub fast_after: Option<u32>,
+    /// How many minutes after a fault of a Host a Worker of the Role on it stays before another takes its place.
+    pub slow_after: Option<u32>,
 }
 
 /// The layer that holds the defaults for every Project.

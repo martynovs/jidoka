@@ -1039,6 +1039,14 @@ pub struct RoleView {
     #[schema(value_type = i32, required = false)]
     #[serde(rename = "wait", default, skip_serializing_if = "Option::is_none")]
     pub wait: Option<i32>,
+    /// How many minutes after the fault of a Host new work of the Role is still placed on it, from 1 to a week.
+    #[schema(value_type = i32, required = false)]
+    #[serde(rename = "fastAfter", default, skip_serializing_if = "Option::is_none")]
+    pub fast_after: Option<i32>,
+    /// How many minutes after the fault of a Host a Worker of the Role on it stays before another takes its place, from 1 to a week; not before `fastAfter`.
+    #[schema(value_type = i32, required = false)]
+    #[serde(rename = "slowAfter", default, skip_serializing_if = "Option::is_none")]
+    pub slow_after: Option<i32>,
 }
 
 impl RoleView {
@@ -1050,6 +1058,8 @@ impl RoleView {
     pub const SILENT_AFTER_DESCRIPTION: &'static str =
         r#"How many minutes without an Event make a Worker of the Role silent, from 1 to a week."#;
     pub const WAIT_DESCRIPTION: &'static str = r#"How many minutes a Worker that asked for a decision waits for the answer before it can be silent, from 1 to a week."#;
+    pub const FAST_AFTER_DESCRIPTION: &'static str = r#"How many minutes after the fault of a Host new work of the Role is still placed on it, from 1 to a week."#;
+    pub const SLOW_AFTER_DESCRIPTION: &'static str = r#"How many minutes after the fault of a Host a Worker of the Role on it stays before another takes its place, from 1 to a week; not before `fastAfter`."#;
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]

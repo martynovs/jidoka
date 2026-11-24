@@ -85,7 +85,7 @@ CREATE TABLE IF NOT EXISTS role_settings (
     PRIMARY KEY (scope, role)
 );
 CREATE TABLE IF NOT EXISTS role_limits (
-    scope TEXT NOT NULL, role TEXT NOT NULL, silent_after INTEGER, wait INTEGER,
+    scope TEXT NOT NULL, role TEXT NOT NULL, silent_after INTEGER, wait INTEGER, fast_after INTEGER, slow_after INTEGER,
     PRIMARY KEY (scope, role)
 );
 CREATE TABLE IF NOT EXISTS pipelines (
@@ -738,7 +738,15 @@ impl Store for Sqlite {
                 )
                 .map_err(storage)?;
         }
-        if setting.silent_after.is_none() && setting.wait.is_none() {
+        if [
+            setting.silent_after,
+            setting.wait,
+            setting.fast_after,
+            setting.slow_after,
+        ]
+        .iter()
+        .all(Option::is_none)
+        {
             transaction
                 .execute(
                     "DELETE FROM role_limits WHERE scope = ?1 AND role = ?2",
@@ -748,9 +756,17 @@ impl Store for Sqlite {
         } else {
             transaction
                 .execute(
-                    "INSERT INTO role_limits (scope, role, silent_after, wait) VALUES (?1, ?2, ?3, ?4)
-                     ON CONFLICT (scope, role) DO UPDATE SET silent_after = excluded.silent_after, wait = excluded.wait",
-                    params![scope, role, setting.silent_after, setting.wait],
+                    "INSERT INTO role_limits (scope, role, silent_after, wait, fast_after, slow_after) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                     ON CONFLICT (scope, role) DO UPDATE SET silent_after = excluded.silent_after, wait = excluded.wait,
+                         fast_after = excluded.fast_after, slow_after = excluded.slow_after",
+                    params![
+                        scope,
+                        role,
+                        setting.silent_after,
+                        setting.wait,
+                        setting.fast_after,
+                        setting.slow_after
+                    ],
                 )
                 .map_err(storage)?;
         }
@@ -774,9 +790,16 @@ impl Store for Sqlite {
             .map_err(storage)?;
         let limits = connection
             .query_row(
-                "SELECT silent_after, wait FROM role_limits WHERE scope = ?1 AND role = ?2",
+                "SELECT silent_after, wait, fast_after, slow_after FROM role_limits WHERE scope = ?1 AND role = ?2",
                 params![scope, role],
-                |row| Ok((row.get::<_, Option<u32>>(0)?, row.get::<_, Option<u32>>(1)?)),
+                |row| {
+                    Ok([
+                        row.get::<_, Option<u32>>(0)?,
+                        row.get::<_, Option<u32>>(1)?,
+                        row.get::<_, Option<u32>>(2)?,
+                        row.get::<_, Option<u32>>(3)?,
+                    ])
+                },
             )
             .optional()
             .map_err(storage)?;
@@ -784,12 +807,14 @@ impl Store for Sqlite {
             return Ok(None);
         }
         let (section, kind) = said.unwrap_or_default();
-        let (silent_after, wait) = limits.unwrap_or_default();
+        let [silent_after, wait, fast_after, slow_after] = limits.unwrap_or_default();
         Ok(Some(RoleSetting {
             section,
             kind,
             silent_after,
             wait,
+            fast_after,
+            slow_after,
         }))
     }
 

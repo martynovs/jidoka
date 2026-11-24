@@ -65,6 +65,7 @@ pub fn conformance<S: Store + Messages + Failures + People + SignIns + Pendings 
     the_projects_are_kept_with_their_sealed_tokens_and_a_key_is_rotated_all_together(&make());
     the_forges_to_sign_in_with_are_kept_with_their_sealed_secrets(&make());
     what_the_factory_is_set_to_do_is_the_default_until_it_is_set(&make());
+    the_limits_of_a_role_are_told_with_it_or_alone(&make());
     a_secret_is_kept_once_and_the_first_stays(&make());
     an_issue_is_found_by_the_id_the_factory_gave_it(&make());
     a_course_is_advanced_with_its_next_worker_and_the_place_looked_at(&make());
@@ -712,10 +713,30 @@ fn a_layer_says_of_a_role_what_it_was_last_told(store: &impl Store) {
         None,
         "and each Role"
     );
-    // How long a Worker of the Role may be silent and wait are told with it, or alone.
+    store
+        .set_role_setting("project/p", "developer", &both)
+        .unwrap();
+    store
+        .set_role_setting("global", "developer", &RoleSetting::default())
+        .unwrap();
+    assert_eq!(
+        store.role_setting("global", "developer").unwrap(),
+        None,
+        "a layer told nothing says nothing"
+    );
+    assert_eq!(
+        store.role_setting("project/p", "developer").unwrap(),
+        Some(both)
+    );
+}
+
+fn the_limits_of_a_role_are_told_with_it_or_alone(store: &impl Store) {
+    // How long a Worker of the Role may be silent, may wait, and works on a failing Host are told with it, or alone.
     let limits = RoleSetting {
         silent_after: Some(10),
         wait: Some(90),
+        fast_after: Some(3),
+        slow_after: Some(9),
         ..RoleSetting::default()
     };
     store
@@ -724,6 +745,18 @@ fn a_layer_says_of_a_role_what_it_was_last_told(store: &impl Store) {
     assert_eq!(
         store.role_setting("global", "reviewer").unwrap(),
         Some(limits.clone())
+    );
+    // A threshold alone is kept as it is told, and the other limits are as they were not.
+    let slow_alone = RoleSetting {
+        slow_after: Some(20),
+        ..RoleSetting::default()
+    };
+    store
+        .set_role_setting("global", "merger", &slow_alone)
+        .unwrap();
+    assert_eq!(
+        store.role_setting("global", "merger").unwrap(),
+        Some(slow_alone)
     );
     let with_a_section = RoleSetting {
         section: Some("Review.".to_owned()),
@@ -752,21 +785,6 @@ fn a_layer_says_of_a_role_what_it_was_last_told(store: &impl Store) {
         .set_role_setting("global", "reviewer", &RoleSetting::default())
         .unwrap();
     assert_eq!(store.role_setting("global", "reviewer").unwrap(), None);
-    store
-        .set_role_setting("project/p", "developer", &both)
-        .unwrap();
-    store
-        .set_role_setting("global", "developer", &RoleSetting::default())
-        .unwrap();
-    assert_eq!(
-        store.role_setting("global", "developer").unwrap(),
-        None,
-        "a layer told nothing says nothing"
-    );
-    assert_eq!(
-        store.role_setting("project/p", "developer").unwrap(),
-        Some(both)
-    );
 }
 
 /// A Pipeline with an optional Step, a route that ends it and one that goes back.

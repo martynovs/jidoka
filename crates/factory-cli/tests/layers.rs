@@ -394,3 +394,48 @@ fn a_file_is_asked_of_the_repository_once_in_the_while_it_is_remembered_and_what
     );
     assert_eq!(repo.times.load(Ordering::SeqCst), 6);
 }
+
+#[test]
+fn how_long_after_the_fault_of_a_host_a_role_places_work_and_stays_are_the_highest_layers_and_never_cross()
+ {
+    use jidoka_factory_cli::hosts::{FAST, SLOW};
+
+    let store = Sqlite::memory().unwrap();
+    let repo = Repo(Mutex::new(None));
+    let of = |store: &Sqlite, repo: &Repo| {
+        let resolved = resolve(store, repo, "widgets#1", "developer").unwrap();
+        (resolved.fast_after, resolved.slow_after)
+    };
+    let thresholds = |fast_after, slow_after| RoleSetting {
+        fast_after,
+        slow_after,
+        ..RoleSetting::default()
+    };
+    assert_eq!(of(&store, &repo), (FAST, SLOW));
+    // Each is said on its own by the highest layer that says it, and the repository's file says them too.
+    store
+        .set_role_setting(GLOBAL, "developer", &thresholds(Some(2), Some(30)))
+        .unwrap();
+    assert_eq!(of(&store, &repo), (2 * 60_000, 30 * 60_000));
+    *repo.0.lock().unwrap() = Some("[developer]\nfast_after = 4".to_owned());
+    assert_eq!(of(&store, &repo), (4 * 60_000, 30 * 60_000));
+    // A slow threshold before the fast one is the fast one: a Worker does not stay longer than work is placed.
+    store
+        .set_role_setting(
+            &project_scope("widgets"),
+            "developer",
+            &thresholds(None, Some(1)),
+        )
+        .unwrap();
+    assert_eq!(of(&store, &repo), (4 * 60_000, 4 * 60_000));
+    // What is not from a minute to a week is said by no layer.
+    *repo.0.lock().unwrap() = Some("[developer]\nfast_after = 0\nslow_after = 99999999".to_owned());
+    store
+        .set_role_setting(
+            &project_scope("widgets"),
+            "developer",
+            &RoleSetting::default(),
+        )
+        .unwrap();
+    assert_eq!(of(&store, &repo), (2 * 60_000, 30 * 60_000));
+}

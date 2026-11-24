@@ -1053,3 +1053,39 @@ async fn a_factory_admin_sets_the_global_layer_and_every_change_of_a_layer_is_an
         ]
     );
 }
+
+#[tokio::test]
+async fn the_thresholds_after_the_fault_of_a_host_are_set_with_a_role_and_never_cross() {
+    let served = serve().await;
+    let path = "/api/projects/widgets/roles/developer";
+    let said = json!({"fastAfter": 3, "slowAfter": 9});
+    let (status, set) = call(&served.base, "PUT", path, Some(BOB), Some(said.clone())).await;
+    assert_eq!((status, &set), (200, &said));
+    assert_eq!(get(&served, path, Some(EVE)).await, (200, said));
+    let resolved = jidoka_factory_cli::layers::resolve(
+        &*served.store,
+        &jidoka_factory_cli::layers::NoFiles,
+        "widgets#1",
+        "developer",
+    )
+    .unwrap();
+    assert_eq!(
+        (resolved.fast_after, resolved.slow_after),
+        (3 * 60_000, 9 * 60_000)
+    );
+    // The slow threshold is not before the fast one, and each is from a minute to a week; what is refused changes nothing.
+    for wrong in [
+        json!({"fastAfter": 9, "slowAfter": 3}),
+        json!({"fastAfter": 0}),
+        json!({"slowAfter": 99_999_999}),
+    ] {
+        let (status, refused) =
+            call(&served.base, "PUT", path, Some(BOB), Some(wrong.clone())).await;
+        assert_eq!(status, 422, "{wrong}");
+        assert!(refused["message"].is_string());
+    }
+    assert_eq!(
+        get(&served, path, Some(EVE)).await,
+        (200, json!({"fastAfter": 3, "slowAfter": 9}))
+    );
+}
