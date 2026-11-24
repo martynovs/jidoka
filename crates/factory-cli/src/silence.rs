@@ -7,7 +7,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use jidoka_domain::failure::{Resolution, Subject, Thing};
 use jidoka_domain::silence::{Watch, Watched};
-use jidoka_factory_store::{Current, Error, Failures, Key, MessageId, Messages, Store, WorkerId};
+use jidoka_factory_store::{
+    Current, Error, Failures, Fleet, Key, MessageId, Messages, Store, WorkerId,
+};
 use serde_json::Value;
 
 use crate::coordinator;
@@ -23,7 +25,11 @@ pub const WAIT: i64 = 60 * 60 * 1000;
 /// The limits of a Role on an issue as all the layers say them. The Workers are looked at every second, so `files` is one that remembers
 /// what it read. When the repository cannot be read the limits are those of the database's layers and the code's defaults: a Worker's
 /// silence is looked at all the same.
-fn resolved<S: Store>(store: &S, files: &dyn Files, key: &Key) -> Result<Resolved, Error> {
+pub(crate) fn resolved<S: Store>(
+    store: &S,
+    files: &dyn Files,
+    key: &Key,
+) -> Result<Resolved, Error> {
     match resolve(store, files, &key.issue, &key.role) {
         Err(LayerError::Files(_)) => Ok(resolve(store, &NoFiles, &key.issue, &key.role)?),
         other => Ok(other?),
@@ -41,7 +47,7 @@ pub fn remembering(files: std::sync::Arc<dyn Files>) -> std::sync::Arc<dyn Files
 }
 
 /// What a Worker that is done waits until: for ever.
-const FOREVER: i64 = i64::MAX;
+pub(crate) const FOREVER: i64 = i64::MAX;
 
 /// How long an Outpost may go without calling the Factory before the link is quiet, in milliseconds: a pass is seconds apart.
 pub const LINK: i64 = 5 * 60 * 1000;
@@ -249,11 +255,27 @@ fn silent<S: Failures>(store: &S, one: &Current, limit: i64, now: i64) -> Result
     Ok(())
 }
 
+/// The Workers that are bound to a Host that has a fault.
+fn on_faulty_hosts<S: Fleet>(store: &S) -> Result<BTreeSet<String>, Error> {
+    let faulty: BTreeSet<(String, String)> = store
+        .hosts()?
+        .into_iter()
+        .filter(|host| host.faulty_since.is_some())
+        .map(|host| (host.outpost, host.name))
+        .collect();
+    Ok(store
+        .bound()?
+        .into_iter()
+        .filter(|bound| faulty.contains(&(bound.outpost.clone(), bound.host.clone())))
+        .map(|bound| bound.worker.0)
+        .collect())
+}
+
 /// Look at every current Worker at `now`.
 ///
 /// # Errors
 /// [`Error`] when the store fails.
-pub fn sweep<S: Store + Failures + Messages>(
+pub fn sweep<S: Store + Failures + Messages + Fleet>(
     store: &S,
     files: &dyn Files,
     outposts: &[String],
@@ -268,8 +290,10 @@ pub fn sweep<S: Store + Failures + Messages>(
             .map(|(_, failure)| failure.subject.name)
             .collect())
     };
-    let Looked { workers, limits } =
-        watched(store, files, &current, &names(START_FAILED)?, up_since, now)?;
+    // What has a Failure of its own, or is on a Host that has one, is not silent for that: its Failure is the Host's or its start's.
+    let mut faulty = names(START_FAILED)?;
+    faulty.extend(on_faulty_hosts(store)?);
+    let Looked { workers, limits } = watched(store, files, &current, &faulty, up_since, now)?;
     let swept = Watch::restore(workers, names(SILENT)?, quiet).sweep(now);
     for one in current
         .iter()

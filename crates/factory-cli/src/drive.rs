@@ -94,6 +94,15 @@ impl<S: Store + Failures + Messages + Fleet> Driver<S> {
         {
             return (skipped, Some(error));
         }
+        // The Workers on a Host that has stayed faulty past their Role's slow threshold are replaced where there is room.
+        if let Err(error) = crate::hosts::replace(
+            &*self.store,
+            &*self.limits_files,
+            &outposts,
+            clock::now_ms(),
+        ) {
+            return (skipped, Some(error));
+        }
         // After the Events: what they said of the Workers is noted before the Workers are looked at.
         let looked = crate::silence::sweep(
             &*self.store,
@@ -163,15 +172,15 @@ impl<S: Store + Failures + Messages + Fleet> Driver<S> {
         outpost: &str,
         change: Option<Advance>,
     ) -> Result<Option<Advance>, Reaction> {
-        let Some((role, _)) = change.as_ref().and_then(|change| change.next.as_ref()) else {
+        let Some((role, worker)) = change.as_ref().and_then(|change| change.next.as_ref()) else {
             return Ok(change);
         };
         let issue = change.as_ref().map_or("", |change| change.issue.as_str());
-        let kind = resolve(&*self.store, &*self.files, issue, role)?
-            .kind
-            .name();
+        let resolved = resolve(&*self.store, &*self.files, issue, role)?;
+        let kind = resolved.kind.name();
         let said = self.store.kinds(outpost)?;
         if said.iter().any(|said| said == kind) {
+            self.on_a_host(outpost, worker, role, resolved.fast_after)?;
             return Ok(change);
         }
         let why =
@@ -183,6 +192,27 @@ impl<S: Store + Failures + Messages + Fleet> Driver<S> {
         } else {
             Reaction::nothing(why)
         })
+    }
+
+    /// The Worker of a Step goes on the Host of the Outpost that takes new work of its Role, the one with the lowest name; an Outpost that
+    /// says no Hosts places it on none. When no Host takes it the Event waits, as it does for a kind of Agent, and is looked at again.
+    fn on_a_host(
+        &self,
+        outpost: &str,
+        worker: &WorkerId,
+        role: &str,
+        fast: i64,
+    ) -> Result<(), Reaction> {
+        let Some(hosts) = crate::hosts::restore(&*self.store, &*self.limits_files, outpost)? else {
+            return Ok(());
+        };
+        let Some(host) = hosts.place(fast, clock::now_ms()) else {
+            return Err(Reaction::Wait(format!(
+                "no Host of the Outpost takes new work of the {role} Role"
+            )));
+        };
+        self.store.bind(worker, outpost, &host)?;
+        Ok(())
     }
 
     /// What an Event says of what the Factory keeps: an Agent that could not be started is a Failure, a Worker that says it is done is a Worker

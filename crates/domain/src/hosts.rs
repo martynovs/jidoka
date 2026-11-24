@@ -82,6 +82,16 @@ impl Hosts {
         open && Self::held(&self.occupancy(), host) < *slots
     }
 
+    /// The Host that takes new work of a Role with this fast threshold at `now`: the one with the lowest name of those that take it. None
+    /// when no Host does.
+    #[must_use]
+    pub fn place(&self, fast: i64, now: i64) -> Option<String> {
+        self.slots
+            .keys()
+            .find(|host| self.takes(host, fast, now))
+            .cloned()
+    }
+
     /// The Workers to replace at `now`, in the order of their ids, each with the Host of its replacement: the one with the lowest name that is
     /// not affected and has a slot free after the replacements before it. A Worker with no such Host is not in the list.
     #[must_use]

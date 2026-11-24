@@ -110,3 +110,19 @@ fn the_slots_a_replacement_takes_are_not_there_for_the_next_and_a_worker_with_no
     assert_eq!(roles.sweep(3), [moved("w1", "h2")]);
     assert_eq!(roles.sweep(6), [moved("w1", "h2"), moved("w2", "h2")]);
 }
+
+#[test]
+fn new_work_goes_to_the_host_with_the_lowest_name_that_takes_it() {
+    let slots = [("h1", 1), ("h2", 1), ("h3", 1)];
+    let at = |faulty: &[(&str, i64)], workers: &[(&str, &str, i64, i64)], now: i64| {
+        hosts(&slots, faulty, workers).place(3, now)
+    };
+    assert_eq!(at(&[], &[], 0).as_deref(), Some("h1"));
+    // A Host that is full, or whose fault is older than the threshold, is passed over.
+    assert_eq!(at(&[], &[("w1", "h1", 3, 9)], 0).as_deref(), Some("h2"));
+    assert_eq!(at(&[("h1", 0)], &[], 3).as_deref(), Some("h1"));
+    assert_eq!(at(&[("h1", 0)], &[], 4).as_deref(), Some("h2"));
+    // With none to take it, there is none.
+    assert_eq!(at(&[("h1", 0), ("h2", 0)], &[("w3", "h3", 3, 9)], 4), None);
+    assert_eq!(hosts(&[], &[], &[]).place(3, 0), None);
+}

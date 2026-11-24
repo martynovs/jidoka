@@ -1403,3 +1403,145 @@ fn a_host_that_an_outpost_says_has_a_fault_is_one_failure_and_is_open_to_work_ag
     assert_eq!(open.len(), 1);
     assert_eq!(open[0].subject.name, "z");
 }
+
+fn host_of(world: &World, worker: &str) -> Option<String> {
+    use jidoka_factory_store::Fleet;
+    world
+        .store
+        .bound()
+        .unwrap()
+        .into_iter()
+        .find(|bound| bound.worker.0 == worker)
+        .map(|bound| bound.host)
+}
+
+fn two_hosts(world: &World) {
+    use jidoka_factory_store::Fleet;
+    world
+        .store
+        .set_hosts("o1", &[("a".to_owned(), 1), ("b".to_owned(), 1)])
+        .unwrap();
+}
+
+#[test]
+fn a_worker_goes_on_the_lowest_named_host_with_room_and_its_step_waits_when_there_is_none() {
+    let mut world = world();
+    two_hosts(&world);
+    world.done("triage-p-1", "dev");
+    let planner = world.latest("planner");
+    assert_eq!(host_of(&world, &planner).as_deref(), Some("a"));
+
+    // The Planner holds the slot of a, so the Developer goes on b.
+    world.done(&planner, "planned");
+    let developer = world.latest("developer");
+    assert_eq!(host_of(&world, &developer).as_deref(), Some("b"));
+
+    // Both hold a Worker: the Reviewer has no room, its Step waits and the Event is looked at again.
+    let waited = world.done(&developer, "done");
+    assert_eq!(
+        waited,
+        ["no Host of the Outpost takes new work of the reviewer Role"]
+    );
+    assert_eq!(world.stands(), at("develop"));
+
+    // The Planner said its Step was done, so its slot is free, and the Reviewer goes there.
+    world
+        .store
+        .hear(&WorkerId(planner), 5, Some(i64::MAX))
+        .unwrap();
+    let (skipped, failure) = world.driver.pass();
+    assert_eq!((skipped.len(), failure.is_none()), (0, true));
+    assert_eq!(world.stands(), at("review"));
+    assert_eq!(
+        host_of(&world, &world.latest("reviewer")).as_deref(),
+        Some("a")
+    );
+}
+
+#[test]
+fn a_host_that_stays_faulty_past_the_slow_threshold_has_its_workers_replaced_on_another_host() {
+    use jidoka_factory_store::Fleet;
+    let world = world();
+    two_hosts(&world);
+    let worker = WorkerId("triage-p-1".to_owned());
+    world.store.bind(&worker, "o1", "a").unwrap();
+    let now = jidoka_factory_cli::clock::now_ms();
+
+    // Past the fast threshold (five minutes) and not yet the slow one (fifteen): it stays.
+    world
+        .store
+        .set_fault("o1", "a", Some(now - 10 * 60_000))
+        .unwrap();
+    let (_, failure) = world.driver.pass();
+    assert!(failure.is_none());
+    assert!(world.store.worker_standing(&worker).unwrap().unwrap().1);
+
+    // Past the slow one: a new Worker takes its place on b, and it is superseded.
+    world.store.set_fault("o1", "a", None).unwrap();
+    world
+        .store
+        .set_fault("o1", "a", Some(now - 20 * 60_000))
+        .unwrap();
+    let (_, failure) = world.driver.pass();
+    assert!(failure.is_none());
+    let (key, current) = world.store.worker_standing(&worker).unwrap().unwrap();
+    assert!(!current);
+    let replacement = world
+        .store
+        .current_workers()
+        .unwrap()
+        .into_iter()
+        .find(|one| one.key == key)
+        .unwrap()
+        .worker;
+    assert_ne!(replacement, worker);
+    assert_eq!(host_of(&world, &replacement.0).as_deref(), Some("b"));
+
+    // With both Hosts faulty there is nowhere to go, and the Worker stays.
+    world
+        .store
+        .set_fault("o1", "b", Some(now - 20 * 60_000))
+        .unwrap();
+    let (_, failure) = world.driver.pass();
+    assert!(failure.is_none());
+    assert!(
+        world
+            .store
+            .worker_standing(&replacement)
+            .unwrap()
+            .unwrap()
+            .1
+    );
+}
+
+#[test]
+fn a_worker_on_a_host_with_a_fault_is_not_silent_for_it_and_is_when_the_fault_is_over() {
+    use jidoka_factory_cli::layers::NoFiles;
+    use jidoka_factory_cli::silence::{LINK, sweep};
+    use jidoka_factory_store::Fleet;
+    let world = world();
+    world.store.set_hosts("o1", &[("a".to_owned(), 1)]).unwrap();
+    let worker = WorkerId("triage-p-1".to_owned());
+    world.store.bind(&worker, "o1", "a").unwrap();
+    let outposts = ["o1".to_owned()];
+    let start = jidoka_factory_cli::clock::now_ms();
+    // The first look times the Worker from then; the Outpost keeps calling, as one that is up does, until two hours later.
+    sweep(&*world.store, &NoFiles, &outposts, start).unwrap();
+    let mut at = start;
+    while at < start + 2 * 60 * 60_000 {
+        at += LINK - 60_000;
+        world.store.touch_outpost("o1", at, LINK).unwrap();
+    }
+    let silent = |world: &World| {
+        open_failures(world)
+            .into_iter()
+            .filter(|failure| failure.kind == "silent")
+            .count()
+    };
+    world.store.set_fault("o1", "a", Some(start)).unwrap();
+    sweep(&*world.store, &NoFiles, &outposts, at).unwrap();
+    assert_eq!(silent(&world), 0);
+    world.store.set_fault("o1", "a", None).unwrap();
+    sweep(&*world.store, &NoFiles, &outposts, at).unwrap();
+    assert_eq!(silent(&world), 1);
+}
