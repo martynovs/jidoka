@@ -11,8 +11,8 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use jidoka_factory_cli::poll::{Poller, projects};
-use jidoka_factory_store::Store;
+use jidoka_factory_cli::poll::{Poller, Project, connect};
+use jidoka_factory_store::{ProjectRow, Store};
 use jidoka_factory_store_sqlite::Sqlite;
 use jidoka_forge_conformance::{Model, ModelIssue, Reply, Request, Stub};
 use serde_json::{Value, json};
@@ -77,6 +77,27 @@ impl Drop for Dir {
 
 fn config(dir: &Dir, forge: &str, url: &str, repo: &str, id: &str) -> Value {
     json!({"id": id, "forge": forge, "url": url, "repo": repo, "token_file": dir.0.join("token")})
+}
+
+/// The Projects of a JSON list, `{"id", "forge", "url", "repo", "token_file"}` each, reached as the Factory reaches the ones its store holds.
+fn projects(config: &str) -> Result<Vec<Project>, String> {
+    let list: Vec<Value> = serde_json::from_str(config).map_err(|error| error.to_string())?;
+    list.iter()
+        .map(|entry| {
+            let text = |key: &str| entry[key].as_str().unwrap_or_default().to_owned();
+            let file = text("token_file");
+            let token = std::fs::read_to_string(&file).map_err(|e| format!("{file}: {e}"))?;
+            let row = ProjectRow {
+                id: text("id"),
+                forge: text("forge"),
+                url: text("url"),
+                repo: text("repo"),
+                close_on_completion: entry["close_on_completion"].as_bool().unwrap_or(true),
+                token_last_four: String::new(),
+            };
+            connect(&row, token.trim())
+        })
+        .collect()
 }
 
 #[test]
@@ -208,7 +229,7 @@ fn a_project_whose_worker_id_is_taken_is_trouble_not_a_panic() {
 }
 
 #[test]
-fn the_configuration_names_each_kind_of_forge_and_refuses_what_it_cannot_use() {
+fn each_kind_of_forge_is_reached_and_what_cannot_be_is_refused() {
     let dir = Dir::new("config");
     let good = json!([
         config(&dir, "forgejo", "https://f.example", "a/b", "p1"),
@@ -220,70 +241,73 @@ fn the_configuration_names_each_kind_of_forge_and_refuses_what_it_cannot_use() {
     assert_eq!(projects(&good).unwrap().len(), 4);
     projects("not json").unwrap_err();
     let unknown = json!([config(&dir, "sourcehut", "https://s.example", "a/b", "p")]).to_string();
-    assert!(
-        projects(&unknown)
-            .unwrap_err()
-            .to_string()
-            .contains("sourcehut")
-    );
+    assert!(projects(&unknown).unwrap_err().contains("sourcehut"));
     let flat = json!([config(&dir, "forgejo", "https://f.example", "nowhere", "p")]).to_string();
-    assert!(
-        projects(&flat)
-            .unwrap_err()
-            .to_string()
-            .contains("owner/name")
-    );
+    assert!(projects(&flat).unwrap_err().contains("owner/name"));
     let tokenless = json!([{"id": "p", "forge": "forgejo", "url": "u", "repo": "a/b", "token_file": "/nonexistent/token"}]).to_string();
     assert!(
         projects(&tokenless)
             .unwrap_err()
-            .to_string()
             .contains("/nonexistent/token")
     );
 }
 
 #[tokio::test]
-async fn serve_polls_the_forges_it_is_given_and_a_bad_list_stops_it() {
+async fn serve_polls_the_projects_its_store_holds_and_a_project_it_cannot_reach_stops_no_other() {
     use clap::Parser as _;
     use jidoka_factory_cli::app::{Cli, run};
+    use jidoka_factory_store::Registry as _;
+    use jidoka_secrets::{Secret, Seed, Vault};
 
+    const SEED: &str = "q9ZtwP3xV7mK2dLr8HcBn5YaGfU1eJs4";
     let dir = Dir::new("serve");
     let stub = Stub::start(forgejo);
     stub.model().add(issue("first", true));
     let refusing = Stub::start(forgejo);
     refusing.model().reject = true;
-    let list = json!([
-        config(&dir, "forgejo", refusing.url(), "acme/widgets", "denied"),
-        config(&dir, "forgejo", stub.url(), "acme/widgets", "widgets"),
-    ]);
-    std::fs::write(dir.0.join("projects.json"), list.to_string()).unwrap();
     let database = dir.0.join("factory.db");
-    let arguments = |projects: &str| {
-        vec![
-            "jidoka-factory".to_owned(),
-            "--db".to_owned(),
-            database.display().to_string(),
-            "--key-file".to_owned(),
-            dir.0.join("key").display().to_string(),
-            "--bind".to_owned(),
-            "127.0.0.1:0".to_owned(),
-            "--projects".to_owned(),
-            projects.to_owned(),
-            "--poll-secs".to_owned(),
-            "1".to_owned(),
-        ]
-    };
-
-    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-    let serving = tokio::spawn({
-        let arguments = arguments(&dir.0.join("projects.json").display().to_string());
-        async move {
-            run(Cli::parse_from(arguments), async {
-                drop(stopped.await);
-            })
-            .await
-            .unwrap();
+    {
+        let store = Sqlite::open(&database).unwrap();
+        let vault = Vault::new(Arc::new(Seed::new(&[Secret::new(SEED)]).unwrap()));
+        let project = |id: &str, url: &str| ProjectRow {
+            id: id.to_owned(),
+            forge: "forgejo".to_owned(),
+            url: url.to_owned(),
+            repo: "acme/widgets".to_owned(),
+            close_on_completion: true,
+            token_last_four: String::new(),
+        };
+        for (id, url) in [("denied", refusing.url()), ("widgets", stub.url())] {
+            let token = vault
+                .seal(&format!("project/{id}/token"), &Secret::new("secret"))
+                .unwrap();
+            store.set_project(&project(id, url), Some(&token)).unwrap();
         }
+        // A Project that has no token cannot be polled, and the others are.
+        store
+            .set_project(&project("tokenless", "https://t.example"), None)
+            .unwrap();
+    }
+    let arguments = vec![
+        "jidoka-factory".to_owned(),
+        "--db".to_owned(),
+        database.display().to_string(),
+        "--key-file".to_owned(),
+        dir.0.join("key").display().to_string(),
+        "--bind".to_owned(),
+        "127.0.0.1:0".to_owned(),
+        "--secret-seed".to_owned(),
+        SEED.to_owned(),
+        "--poll-secs".to_owned(),
+        "1".to_owned(),
+    ];
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let serving = tokio::spawn(async move {
+        run(Cli::parse_from(arguments), async {
+            drop(stopped.await);
+        })
+        .await
+        .unwrap();
     });
     let store = Sqlite::open(&database).unwrap();
     let mut found = false;
@@ -297,13 +321,87 @@ async fn serve_polls_the_forges_it_is_given_and_a_bad_list_stops_it() {
     assert!(found, "the first poll registered the issue");
     stop.send(()).unwrap();
     serving.await.unwrap();
+}
 
-    let bad = run(
-        Cli::parse_from(arguments(&dir.0.join("missing.json").display().to_string())),
-        std::future::pending(),
-    )
-    .await;
-    assert!(bad.unwrap_err().to_string().contains("missing.json"));
+#[test]
+fn a_project_with_no_token_or_no_seed_or_a_token_that_does_not_open_is_a_trouble_and_the_others_are_polled()
+ {
+    use jidoka_factory_cli::layers::Files as _;
+    use jidoka_factory_store::Registry as _;
+    use jidoka_secrets::{Secret, Seed, Vault};
+
+    let stub = Stub::start(forgejo);
+    stub.model().add(issue("first", true));
+    let vault_of = |seed: &str| {
+        Arc::new(Vault::new(Arc::new(
+            Seed::new(&[Secret::new(seed)]).unwrap(),
+        )))
+    };
+    let sealing = vault_of("q9ZtwP3xV7mK2dLr8HcBn5YaGfU1eJs4");
+    let store = Arc::new(Sqlite::memory().unwrap());
+    let project = |id: &str, url: &str, forge: &str, repo: &str| ProjectRow {
+        id: id.to_owned(),
+        forge: forge.to_owned(),
+        url: url.to_owned(),
+        repo: repo.to_owned(),
+        close_on_completion: true,
+        token_last_four: String::new(),
+    };
+    let seal = |vault: &Vault, id: &str| {
+        vault
+            .seal(&format!("project/{id}/token"), &Secret::new("secret"))
+            .unwrap()
+    };
+    store
+        .set_project(
+            &project("widgets", stub.url(), "forgejo", "acme/widgets"),
+            Some(&seal(&sealing, "widgets")),
+        )
+        .unwrap();
+    store
+        .set_project(
+            &project("tokenless", "https://t.example", "forgejo", "a/b"),
+            None,
+        )
+        .unwrap();
+    store
+        .set_project(
+            &project("strange", "https://s.example", "svn", "a/c"),
+            Some(&seal(&sealing, "strange")),
+        )
+        .unwrap();
+    store
+        .set_project(
+            &project("lost", "https://l.example", "forgejo", "a/d"),
+            Some(&seal(&vault_of("T6vN0oXb2RiW9hQe3ZkMp7DyAcF5uLj8"), "lost")),
+        )
+        .unwrap();
+
+    let poller = Poller::from_store(Arc::clone(&store), Some(Arc::clone(&sealing)));
+    let (registered, troubles) = poller.poll();
+    assert_eq!(registered.len(), 1);
+    let mut said: Vec<(String, String)> = troubles
+        .into_iter()
+        .map(|trouble| (trouble.project, trouble.what))
+        .collect();
+    said.sort();
+    assert_eq!(said.len(), 3, "{said:?}");
+    assert!(said[0].1.contains("does not open"), "{said:?}");
+    assert!(said[1].1.contains("not a Forge kind"), "{said:?}");
+    assert!(said[2].1.contains("no token"), "{said:?}");
+
+    // With no seed no token can be opened; and the repository of a Project that is not reached, or not tracked, is no file.
+    let blind = Poller::from_store(Arc::clone(&store), None);
+    let (registered, troubles) = blind.poll();
+    assert_eq!(registered.len(), 0);
+    assert!(
+        troubles
+            .iter()
+            .any(|trouble| trouble.what.contains("no secret seed"))
+    );
+    assert_eq!(poller.projects().read("lost", "x"), Ok(None));
+    assert_eq!(poller.projects().read("tokenless", "x"), Ok(None));
+    assert_eq!(poller.projects().read("nobody", "x"), Ok(None));
 }
 
 /// A Forge whose adapter has a bug: it panics.
@@ -387,28 +485,6 @@ async fn a_poll_logs_what_it_registered_and_what_went_wrong() {
     let poller = Arc::new(Poller::new(Arc::clone(&store), projects(&list).unwrap()));
     poll_once(&poller).await;
     assert_eq!(store.commands_after(0, 10).unwrap().len(), 1);
-}
-
-#[test]
-fn two_projects_cannot_share_an_id_or_a_repository() {
-    let dir = Dir::new("shared");
-    let same_id = json!([
-        config(&dir, "forgejo", "https://f.example", "a/b", "p"),
-        config(&dir, "forgejo", "https://f.example", "a/c", "p"),
-    ])
-    .to_string();
-    assert!(projects(&same_id).unwrap_err().to_string().contains("id"));
-    let same_repo = json!([
-        config(&dir, "forgejo", "https://f.example", "a/b", "p"),
-        config(&dir, "forgejo", "https://f.example/", "a/b", "q"),
-    ])
-    .to_string();
-    assert!(
-        projects(&same_repo)
-            .unwrap_err()
-            .to_string()
-            .contains("repository")
-    );
 }
 
 #[test]
@@ -1172,4 +1248,56 @@ fn an_issue_numbered_zero_is_no_issue_of_the_project_whose_own_number_it_is() {
         [1],
         "number 0 is the Coordinator's"
     );
+}
+
+/// A store that cannot say which Projects the Factory tracks.
+struct Gone;
+
+fn gone() -> jidoka_factory_store::Error {
+    jidoka_factory_store::Error::Storage("the database is gone".to_owned())
+}
+
+impl jidoka_factory_store::Registry for Gone {
+    fn projects(&self) -> Result<Vec<ProjectRow>, jidoka_factory_store::Error> {
+        Err(gone())
+    }
+    fn set_project(
+        &self,
+        _: &ProjectRow,
+        _: Option<&jidoka_factory_store::Sealed>,
+    ) -> Result<(), jidoka_factory_store::Error> {
+        Err(gone())
+    }
+    fn remove_project(&self, _: &str) -> Result<bool, jidoka_factory_store::Error> {
+        Err(gone())
+    }
+    fn secret(
+        &self,
+        _: &str,
+    ) -> Result<Option<jidoka_factory_store::Sealed>, jidoka_factory_store::Error> {
+        Err(gone())
+    }
+    fn rewrap_secrets(
+        &self,
+        _: &str,
+        _: &dyn Fn(
+            &str,
+            &jidoka_factory_store::Sealed,
+        )
+            -> Result<jidoka_factory_store::Sealed, jidoka_factory_store::SecretError>,
+    ) -> Result<usize, jidoka_factory_store::Error> {
+        Err(gone())
+    }
+}
+
+#[test]
+fn a_store_that_cannot_say_which_projects_are_tracked_is_a_trouble_and_tracks_none() {
+    use jidoka_factory_cli::poll::tracking;
+
+    let tracked = tracking(Arc::new(Gone), None);
+    let (projects, troubles) = tracked.projects();
+    assert_eq!(projects.len(), 0);
+    assert_eq!(troubles.len(), 1);
+    assert!(troubles[0].what.contains("the database is gone"));
+    assert!(tracked.project("widgets").is_none());
 }

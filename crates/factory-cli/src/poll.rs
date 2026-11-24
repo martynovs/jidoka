@@ -3,16 +3,14 @@
 //! ([work](../../../docs/work.md#from-an-issue-to-jobs)): in one transaction the issue is recorded and a Triage Worker placed for it.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use anyhow::{Context as _, Result, bail};
-use jidoka_factory_store::{Failures, Issue, Store, WorkerId};
+use jidoka_factory_store::{Failures, Issue, ProjectRow, Registry, Store, WorkerId, project_token};
 use jidoka_forge::{Forge, Repo};
 use jidoka_forge_forgejo::Forgejo;
 use jidoka_forge_github::Github;
 use jidoka_forge_gitlab::Gitlab;
-use serde::Deserialize;
+use jidoka_secrets::Vault;
 
 use crate::clock;
 use crate::faults;
@@ -24,29 +22,6 @@ pub const TRIAGE: &str = "triage";
 
 /// The label the Factory puts on the Forge's issue when its Pipeline has completed.
 pub const COMPLETED: &str = "completed";
-
-/// A Project as the configuration names it.
-#[derive(Debug, Clone, Deserialize)]
-pub struct ProjectConfig {
-    /// The Factory's id of the Project.
-    pub id: String,
-    /// The kind of Forge: `forgejo`, `gitea`, `github` or `gitlab`.
-    pub forge: String,
-    /// The address of the Forge's API.
-    pub url: String,
-    /// The repository, `owner/name` (on GitLab the group path may have slashes).
-    pub repo: String,
-    /// The file that holds the token the Factory works with on this repository.
-    pub token_file: PathBuf,
-    /// Whether the Factory closes an issue on the Forge when its Pipeline completes; a Project whose Pipelines end with a Step that closes it
-    /// says `false`. The issue is labelled either way.
-    #[serde(default = "close_by_default")]
-    pub close_on_completion: bool,
-}
-
-fn close_by_default() -> bool {
-    true
-}
 
 /// A Project the Factory tracks.
 pub struct Project {
@@ -88,50 +63,132 @@ impl Project {
     }
 }
 
-/// Read the Projects of a configuration, and reach each one's Forge.
+/// The Project a row says, reached through its Forge with `token`.
 ///
 /// # Errors
-/// When the text is not a list of Projects, two Projects share an id or a repository, a Forge kind is unknown, a repository is not `owner/name` or a token file cannot be read.
-pub fn projects(config: &str) -> Result<Vec<Project>> {
-    let configured: Vec<ProjectConfig> =
-        serde_json::from_str(config).context("the projects are a JSON list")?;
-    let mut ids = std::collections::BTreeSet::new();
-    let mut repos = std::collections::BTreeSet::new();
-    for project in &configured {
-        if !ids.insert(project.id.as_str()) {
-            bail!("{}: two Projects have this id", project.id);
-        }
-        if !repos.insert((project.url.trim_end_matches('/'), project.repo.as_str())) {
-            bail!("{}: this repository is another Project's", project.id);
-        }
-    }
-    configured.iter().map(project).collect()
-}
-
-fn project(config: &ProjectConfig) -> Result<Project> {
-    let token = std::fs::read_to_string(&config.token_file)
-        .with_context(|| config.token_file.display().to_string())?;
-    let token = token.trim();
-    let forge: Box<dyn Forge> = match config.forge.as_str() {
-        "forgejo" | "gitea" => Box::new(Forgejo::new(&config.url, token)),
-        "github" => Box::new(Github::new(&config.url, token)),
-        "gitlab" => Box::new(Gitlab::new(&config.url, token)),
-        other => bail!("{}: not a Forge kind: {other}", config.id),
+/// What is wrong with the row: a Forge of a kind that is not known, or a repository that is not `owner/name`.
+pub fn connect(row: &ProjectRow, token: &str) -> Result<Project, String> {
+    let forge: Box<dyn Forge> = match row.forge.as_str() {
+        "forgejo" | "gitea" => Box::new(Forgejo::new(&row.url, token)),
+        "github" => Box::new(Github::new(&row.url, token)),
+        "gitlab" => Box::new(Gitlab::new(&row.url, token)),
+        other => return Err(format!("not a Forge kind: {other}")),
     };
-    let (owner, name) = config
+    let (owner, name) = row
         .repo
         .rsplit_once('/')
-        .with_context(|| format!("{}: a repository is owner/name: {}", config.id, config.repo))?;
+        .ok_or_else(|| format!("a repository is owner/name: {}", row.repo))?;
     Ok(Project {
-        id: config.id.clone(),
+        id: row.id.clone(),
         repo: Repo {
             owner: owner.to_owned(),
             name: name.to_owned(),
         },
         forge,
-        close_on_completion: config.close_on_completion,
-        address: config.url.trim_end_matches('/').to_owned(),
+        close_on_completion: row.close_on_completion,
+        address: row.url.trim_end_matches('/').to_owned(),
     })
+}
+
+/// The Projects the Factory tracks, as they are now.
+pub trait Tracked: Send + Sync {
+    /// Every Project that can be reached through its Forge, and a Trouble for each that cannot.
+    fn projects(&self) -> (Vec<Arc<Project>>, Vec<Trouble>);
+
+    /// The Project with an id, if it is tracked and can be reached.
+    fn project(&self, id: &str) -> Option<Arc<Project>>;
+}
+
+/// A fixed list of Projects.
+struct Fixed(Vec<Arc<Project>>);
+
+impl Tracked for Fixed {
+    fn projects(&self) -> (Vec<Arc<Project>>, Vec<Trouble>) {
+        (self.0.clone(), Vec::new())
+    }
+
+    fn project(&self, id: &str) -> Option<Arc<Project>> {
+        self.0.iter().find(|project| project.id == id).cloned()
+    }
+}
+
+/// The Projects the store says the Factory tracks, each reached with its token as `vault` opens it: read again at every call, so that a
+/// Project a Factory admin sets or removes is tracked or not at the next one.
+#[must_use]
+pub fn tracking<S: Registry + 'static>(
+    store: Arc<S>,
+    vault: Option<Arc<Vault>>,
+) -> Arc<dyn Tracked> {
+    Arc::new(Rows { store, vault })
+}
+
+struct Rows<S> {
+    store: Arc<S>,
+    vault: Option<Arc<Vault>>,
+}
+
+impl<S: Registry> Rows<S> {
+    /// The Project a row says, or what is wrong with its token or its Forge.
+    fn reach(&self, row: &ProjectRow) -> Result<Project, String> {
+        let name = project_token(&row.id);
+        let sealed = self
+            .store
+            .secret(&name)
+            .map_err(|error| error.to_string())?
+            .ok_or("it has no token")?;
+        let vault = self
+            .vault
+            .as_ref()
+            .ok_or("the Factory has no secret seed to open its token with")?;
+        let token = vault
+            .open(&name, &sealed)
+            .map_err(|error| format!("its token does not open: {error}"))?;
+        connect(row, token.expose())
+    }
+}
+
+impl<S: Registry> Tracked for Rows<S> {
+    fn projects(&self) -> (Vec<Arc<Project>>, Vec<Trouble>) {
+        let rows = match self.store.projects() {
+            Ok(rows) => rows,
+            Err(error) => {
+                let trouble = Trouble {
+                    project: String::new(),
+                    what: format!("the Projects could not be read: {error}"),
+                    again: false,
+                };
+                return (Vec::new(), vec![trouble]);
+            }
+        };
+        let (mut reached, mut troubles) = (Vec::new(), Vec::new());
+        for row in &rows {
+            match self.reach(row) {
+                Ok(project) => reached.push(Arc::new(project)),
+                Err(what) => troubles.push(Trouble {
+                    project: row.id.clone(),
+                    what,
+                    again: false,
+                }),
+            }
+        }
+        (reached, troubles)
+    }
+
+    fn project(&self, id: &str) -> Option<Arc<Project>> {
+        let row = self
+            .store
+            .projects()
+            .ok()?
+            .into_iter()
+            .find(|row| row.id == id)?;
+        match self.reach(&row) {
+            Ok(project) => Some(Arc::new(project)),
+            Err(why) => {
+                tracing::warn!(project = id, %why, "a Project cannot be reached");
+                None
+            }
+        }
+    }
 }
 
 /// What one poll registered.
@@ -170,9 +227,27 @@ impl<S: Store + Failures> Poller<S> {
     /// A poller of `projects`, registering what it finds in `store`.
     #[must_use]
     pub fn new(store: Arc<S>, projects: Vec<Project>) -> Self {
+        Self::with_tracked(
+            store,
+            Arc::new(Fixed(projects.into_iter().map(Arc::new).collect())),
+        )
+    }
+
+    /// A poller of the Projects that the store says the Factory tracks, read again at every poll, each reached with its token as `vault`
+    /// opens it.
+    #[must_use]
+    pub fn from_store(store: Arc<S>, vault: Option<Arc<Vault>>) -> Self
+    where
+        S: Registry + 'static,
+    {
+        let tracked = tracking(Arc::clone(&store), vault);
+        Self::with_tracked(store, tracked)
+    }
+
+    fn with_tracked(store: Arc<S>, tracked: Arc<dyn Tracked>) -> Self {
         Self {
             store,
-            projects: Arc::new(Projects(projects)),
+            projects: Arc::new(Projects(tracked)),
             outposts: Vec::new(),
             waiting: Mutex::new(BTreeMap::new()),
         }
@@ -219,8 +294,9 @@ impl<S: Store + Failures> Poller<S> {
 
     /// Read each Project's open issues and register those the Factory has no record of. Blocking: the ports are.
     pub fn poll(&self) -> (Vec<Registered>, Vec<Trouble>) {
-        let (mut registered, mut troubles) = (Vec::new(), Vec::new());
-        for project in &self.projects.0 {
+        let (tracked, mut troubles) = self.projects.0.projects();
+        let mut registered = Vec::new();
+        for project in &tracked {
             let issues = match project.forge.open_issues(&project.repo) {
                 Ok(issues) => issues,
                 Err(error) => {
@@ -323,6 +399,8 @@ impl<S: Store + Failures> Poller<S> {
     fn on_the_forge_of(&self, project: &Project) -> Vec<String> {
         self.projects
             .0
+            .projects()
+            .0
             .iter()
             .filter(|other| other.forge_name() == project.forge_name())
             .map(|other| other.id.clone())
@@ -406,11 +484,11 @@ impl std::fmt::Debug for Project {
 }
 
 /// The Projects the Factory tracks, shared by what polls their Forges and what reads their repositories.
-pub struct Projects(Vec<Project>);
+pub struct Projects(Arc<dyn Tracked>);
 
 impl Files for Projects {
     fn read(&self, project: &str, path: &str) -> Result<Option<String>, String> {
-        let Some(found) = self.0.iter().find(|candidate| candidate.id == project) else {
+        let Some(found) = self.0.project(project) else {
             return Ok(None);
         };
         match found.forge.read_file(&found.repo, path) {

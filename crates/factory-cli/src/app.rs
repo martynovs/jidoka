@@ -14,7 +14,7 @@ use jidoka_secrets::Vault;
 use jidoka_transport::{ALPN, Config, EndpointId, bind, load_or_create_key};
 
 use crate::drive::Driver;
-use crate::layers::{Files, NoFiles};
+use crate::layers::Files;
 use crate::{clock, cookie, engine, poll, service, ui};
 
 /// The Factory.
@@ -60,9 +60,6 @@ pub struct Serve {
     /// A Factory admin the deployment names, `forge:username` (repeatable): the first of them to sign in as that name is one.
     #[arg(long, env = "JIDOKA_ADMIN", value_delimiter = ',')]
     pub admin: Vec<String>,
-    /// A JSON list of the Projects to track: `{"id", "forge", "url", "repo", "token_file"}` each; none means no Forge is polled.
-    #[arg(long, env = "JIDOKA_PROJECTS")]
-    pub projects: Option<PathBuf>,
     /// Seconds between two polls of the Forges.
     #[arg(long, env = "JIDOKA_POLL_SECS", default_value_t = 60)]
     pub poll_secs: u64,
@@ -123,20 +120,18 @@ async fn serve(
     })
     .await?;
     say_where(out, &endpoint)?;
-    let poller = poller_of(args.projects.as_deref(), &store, &registered)?;
+    let poller = Arc::new(
+        poll::Poller::from_store(Arc::clone(&store), vault.clone())
+            .with_outposts(registered.iter().map(ToString::to_string).collect()),
+    );
     // The repositories of the Projects, which the configuration of a Role may be read from.
-    let files = files_of(poller.as_ref());
+    let files = poller.projects() as Arc<dyn Files>;
     let seconds = args.poll_secs.max(1);
     let polling = async {
-        match poller {
-            Some(poller) => {
-                let mut ticks = tokio::time::interval(std::time::Duration::from_secs(seconds));
-                loop {
-                    ticks.tick().await;
-                    poll_once(&poller).await;
-                }
-            }
-            None => std::future::pending().await,
+        let mut ticks = tokio::time::interval(std::time::Duration::from_secs(seconds));
+        loop {
+            ticks.tick().await;
+            poll_once(&poller).await;
         }
     };
     let api = match &args.http {
@@ -154,12 +149,12 @@ async fn serve(
         () = http_serving => {}
         () = polling => {}
         () = sweeping(Arc::clone(&store)) => {}
-        () = driving(Arc::clone(&store), &registered, files) => {}
+        () = driving(Arc::clone(&store), &registered, Arc::clone(&files)) => {}
         () = shutdown => {}
     }
     endpoint.close().await;
     // The Postgres client ends its connection by blocking, which a thread that drives tasks must not do.
-    tokio::task::spawn_blocking(move || drop(store)).await?;
+    tokio::task::spawn_blocking(move || drop((store, poller, files))).await?;
     Ok(())
 }
 
@@ -171,22 +166,6 @@ fn registered_outposts(ids: &[String]) -> Result<BTreeSet<EndpointId>> {
                 .map_err(|error| anyhow::anyhow!("{id}: {error}"))
         })
         .collect()
-}
-
-/// The poller of the Projects a file names, none when there is no file.
-fn poller_of(
-    file: Option<&std::path::Path>,
-    store: &Arc<Dynamic>,
-    registered: &BTreeSet<EndpointId>,
-) -> Result<Option<Arc<poll::Poller<Dynamic>>>> {
-    let Some(file) = file else {
-        return Ok(None);
-    };
-    let text = std::fs::read_to_string(file).with_context(|| file.display().to_string())?;
-    Ok(Some(Arc::new(
-        poll::Poller::new(Arc::clone(store), poll::projects(&text)?)
-            .with_outposts(registered.iter().map(ToString::to_string).collect()),
-    )))
 }
 
 /// How a person signs in to the UI API.
@@ -426,12 +405,4 @@ pub async fn drive_once(driver: &Arc<Driver<Dynamic>>) {
         }
         Err(error) => tracing::warn!(%error, "a pass of the driver did not finish"),
     }
-}
-
-/// The repositories of the Projects the poller tracks, none when there is no poller.
-fn files_of(poller: Option<&Arc<poll::Poller<Dynamic>>>) -> Arc<dyn Files> {
-    poller.map_or_else(
-        || Arc::new(NoFiles) as Arc<dyn Files>,
-        |poller| poller.projects() as Arc<dyn Files>,
-    )
 }
