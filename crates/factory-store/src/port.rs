@@ -9,8 +9,8 @@ use jidoka_domain::pipeline::{Course, Outcome, Pipeline, State as CourseState, S
 
 use crate::AccessRefusal;
 use crate::{
-    Admins, Directory, Failures, ForgeRow, Messages, Pendings, People, ProjectRow, Registry,
-    Sealed, Settings, SignIns,
+    Admins, Bound, Directory, Failures, Fleet, ForgeRow, HostRow, Messages, Pendings, People,
+    ProjectRow, Registry, Sealed, Settings, SignIns,
 };
 
 /// The issue and Role that one record of Commands is for.
@@ -404,17 +404,25 @@ pub trait Store: Send + Sync {
 /// A store of any engine, chosen when the Factory starts: it passes every call to the engine it holds.
 pub struct Dynamic(Box<dyn Engine>);
 
-/// What an engine is: a [`Store`] that also keeps the [`Messages`], the [`Failures`], the [`People`], the [`SignIns`], the [`Pendings`] and the
-/// [`Registry`].
-trait Engine: Store + Messages + Failures + People + SignIns + Pendings + Registry {}
+/// What an engine is: a [`Store`] that also keeps the [`Messages`], the [`Failures`], the [`People`], the [`SignIns`], the [`Pendings`], the
+/// [`Registry`] and the [`Fleet`].
+trait Engine: Store + Messages + Failures + People + SignIns + Pendings + Registry + Fleet {}
 
-impl<T: Store + Messages + Failures + People + SignIns + Pendings + Registry> Engine for T {}
+impl<T: Store + Messages + Failures + People + SignIns + Pendings + Registry + Fleet> Engine for T {}
 
 impl Dynamic {
     /// A store that is `engine`.
     #[must_use]
     pub fn new(
-        engine: impl Store + Messages + Failures + People + SignIns + Pendings + Registry + 'static,
+        engine: impl Store
+        + Messages
+        + Failures
+        + People
+        + SignIns
+        + Pendings
+        + Registry
+        + Fleet
+        + 'static,
     ) -> Self {
         Self(Box::new(engine))
     }
@@ -797,5 +805,27 @@ impl Store for Dynamic {
         at: i64,
     ) -> Result<(), Error> {
         self.0.advance(outpost, upto, change, at)
+    }
+}
+
+impl Fleet for Dynamic {
+    fn set_hosts(&self, outpost: &str, hosts: &[(String, u32)]) -> Result<(), Error> {
+        self.0.set_hosts(outpost, hosts)
+    }
+
+    fn hosts(&self) -> Result<Vec<HostRow>, Error> {
+        self.0.hosts()
+    }
+
+    fn set_fault(&self, outpost: &str, host: &str, since: Option<i64>) -> Result<bool, Error> {
+        self.0.set_fault(outpost, host, since)
+    }
+
+    fn bind(&self, worker: &WorkerId, outpost: &str, host: &str) -> Result<(), Error> {
+        self.0.bind(worker, outpost, host)
+    }
+
+    fn bound(&self) -> Result<Vec<Bound>, Error> {
+        self.0.bound()
     }
 }

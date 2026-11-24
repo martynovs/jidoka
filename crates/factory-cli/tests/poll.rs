@@ -1328,3 +1328,31 @@ fn a_store_that_cannot_say_which_projects_are_tracked_is_a_trouble_and_tracks_no
     assert!(troubles[0].what.contains("the database is gone"));
     assert!(tracked.project("widgets").is_none());
 }
+
+impl jidoka_factory_store::Fleet for Gone {
+    fn set_hosts(&self, _: &str, _: &[(String, u32)]) -> Result<(), jidoka_factory_store::Error> {
+        Err(gone())
+    }
+    fn hosts(&self) -> Result<Vec<jidoka_factory_store::HostRow>, jidoka_factory_store::Error> {
+        Err(gone())
+    }
+    fn set_fault(
+        &self,
+        _: &str,
+        _: &str,
+        _: Option<i64>,
+    ) -> Result<bool, jidoka_factory_store::Error> {
+        Err(gone())
+    }
+    fn bind(
+        &self,
+        _: &jidoka_factory_store::WorkerId,
+        _: &str,
+        _: &str,
+    ) -> Result<(), jidoka_factory_store::Error> {
+        Err(gone())
+    }
+    fn bound(&self) -> Result<Vec<jidoka_factory_store::Bound>, jidoka_factory_store::Error> {
+        Err(gone())
+    }
+}

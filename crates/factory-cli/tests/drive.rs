@@ -1302,3 +1302,31 @@ impl jidoka_factory_store::Registry for Panicking {
         panic!("rewrap_secrets")
     }
 }
+
+impl jidoka_factory_store::Fleet for Panicking {
+    fn set_hosts(&self, _: &str, _: &[(String, u32)]) -> Result<(), jidoka_factory_store::Error> {
+        panic!("fleet")
+    }
+    fn hosts(&self) -> Result<Vec<jidoka_factory_store::HostRow>, jidoka_factory_store::Error> {
+        panic!("fleet")
+    }
+    fn set_fault(
+        &self,
+        _: &str,
+        _: &str,
+        _: Option<i64>,
+    ) -> Result<bool, jidoka_factory_store::Error> {
+        panic!("fleet")
+    }
+    fn bind(
+        &self,
+        _: &jidoka_factory_store::WorkerId,
+        _: &str,
+        _: &str,
+    ) -> Result<(), jidoka_factory_store::Error> {
+        panic!("fleet")
+    }
+    fn bound(&self) -> Result<Vec<jidoka_factory_store::Bound>, jidoka_factory_store::Error> {
+        panic!("fleet")
+    }
+}

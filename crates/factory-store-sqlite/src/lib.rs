@@ -3,6 +3,7 @@
 mod directory;
 mod engine;
 mod failures;
+mod fleet;
 mod messages;
 mod pendings;
 mod registry;

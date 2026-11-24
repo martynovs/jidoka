@@ -850,3 +850,31 @@ async fn the_registered_outposts_are_read_again_and_a_store_that_fails_or_gives_
     keep_outposts(&store, &admins, &outposts).await;
     assert_eq!(outposts.ids(), ["o1"]);
 }
+
+impl jidoka_factory_store::Fleet for Unwell {
+    fn set_hosts(&self, _: &str, _: &[(String, u32)]) -> Result<(), jidoka_factory_store::Error> {
+        Err(sick())
+    }
+    fn hosts(&self) -> Result<Vec<jidoka_factory_store::HostRow>, jidoka_factory_store::Error> {
+        Err(sick())
+    }
+    fn set_fault(
+        &self,
+        _: &str,
+        _: &str,
+        _: Option<i64>,
+    ) -> Result<bool, jidoka_factory_store::Error> {
+        Err(sick())
+    }
+    fn bind(
+        &self,
+        _: &jidoka_factory_store::WorkerId,
+        _: &str,
+        _: &str,
+    ) -> Result<(), jidoka_factory_store::Error> {
+        Err(sick())
+    }
+    fn bound(&self) -> Result<Vec<jidoka_factory_store::Bound>, jidoka_factory_store::Error> {
+        Err(sick())
+    }
+}

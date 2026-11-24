@@ -460,3 +460,31 @@ fn a_store_that_cannot_be_read_offers_no_forge_to_sign_in_with() {
     let stored = jidoka_factory_cli::forges::Stored::new(Arc::new(Gone), Some(vault()));
     assert_eq!(stored.forges(), []);
 }
+
+impl jidoka_factory_store::Fleet for Gone {
+    fn set_hosts(&self, _: &str, _: &[(String, u32)]) -> Result<(), jidoka_factory_store::Error> {
+        Err(gone())
+    }
+    fn hosts(&self) -> Result<Vec<jidoka_factory_store::HostRow>, jidoka_factory_store::Error> {
+        Err(gone())
+    }
+    fn set_fault(
+        &self,
+        _: &str,
+        _: &str,
+        _: Option<i64>,
+    ) -> Result<bool, jidoka_factory_store::Error> {
+        Err(gone())
+    }
+    fn bind(
+        &self,
+        _: &jidoka_factory_store::WorkerId,
+        _: &str,
+        _: &str,
+    ) -> Result<(), jidoka_factory_store::Error> {
+        Err(gone())
+    }
+    fn bound(&self) -> Result<Vec<jidoka_factory_store::Bound>, jidoka_factory_store::Error> {
+        Err(gone())
+    }
+}

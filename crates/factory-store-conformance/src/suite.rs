@@ -2,8 +2,8 @@ use jidoka_domain::pipeline::{
     Course, Next, Outcome, Pipeline, State as CourseState, Step, StepName,
 };
 use jidoka_factory_store::{
-    AccessRefusal, Directory, ForgeRow, Pendings, People, ProjectRow, Registry, Sealed,
-    SecretError, Settings, SignIns,
+    AccessRefusal, Bound, Directory, Fleet, ForgeRow, HostRow, Pendings, People, ProjectRow,
+    Registry, Sealed, SecretError, Settings, SignIns,
 };
 use jidoka_factory_store::{
     Advance, CommandId, CourseRow, Error, Event, FailureId, FailureRefusal, Failures, Inbox, Issue,
@@ -44,7 +44,9 @@ fn kinds(store: &impl Store) -> Vec<String> {
 ///
 /// # Panics
 /// When the store answers differently from the port's contract.
-pub fn conformance<S: Store + Messages + Failures + People + SignIns + Pendings + Registry>(
+pub fn conformance<
+    S: Store + Messages + Failures + People + SignIns + Pendings + Registry + Fleet,
+>(
     make: impl Fn() -> S,
 ) {
     placing_records_the_command_and_its_event(&make());
@@ -67,6 +69,7 @@ pub fn conformance<S: Store + Messages + Failures + People + SignIns + Pendings 
     what_the_factory_is_set_to_do_is_the_default_until_it_is_set(&make());
     the_limits_of_a_role_are_told_with_it_or_alone(&make());
     a_secret_is_kept_once_and_the_first_stays(&make());
+    the_hosts_of_an_outpost_are_what_it_last_said_and_the_workers_are_bound_to_them(&make());
     an_issue_is_found_by_the_id_the_factory_gave_it(&make());
     a_course_is_advanced_with_its_next_worker_and_the_place_looked_at(&make());
     the_end_of_a_course_closes_the_workers_of_its_issue(&make());
@@ -2069,4 +2072,71 @@ fn what_a_first_request_kept_is_taken_once_before_it_ends(store: &(impl Store + 
     );
     // No Event is written: a record is a step of a request.
     assert_eq!(kinds(store).len(), 0);
+}
+
+fn the_hosts_of_an_outpost_are_what_it_last_said_and_the_workers_are_bound_to_them(
+    store: &impl Fleet,
+) {
+    let said = |names: &[(&str, u32)]| -> Vec<(String, u32)> {
+        names
+            .iter()
+            .map(|(name, slots)| ((*name).to_owned(), *slots))
+            .collect()
+    };
+    let host = |outpost: &str, name: &str, slots: u32, faulty_since: Option<i64>| HostRow {
+        outpost: outpost.to_owned(),
+        name: name.to_owned(),
+        slots,
+        faulty_since,
+    };
+    assert_eq!(store.hosts().unwrap(), []);
+    store.set_hosts("o2", &said(&[("beta", 1)])).unwrap();
+    store
+        .set_hosts("o1", &said(&[("beta", 2), ("alpha", 1)]))
+        .unwrap();
+    assert_eq!(
+        store.hosts().unwrap(),
+        [
+            host("o1", "alpha", 1, None),
+            host("o1", "beta", 2, None),
+            host("o2", "beta", 1, None),
+        ]
+    );
+
+    // A fault is noted on one Host of one Outpost, and cleared.
+    assert!(store.set_fault("o1", "beta", Some(500)).unwrap());
+    assert!(!store.set_fault("o1", "gamma", Some(500)).unwrap());
+    assert_eq!(store.hosts().unwrap()[1], host("o1", "beta", 2, Some(500)));
+    assert_eq!(store.hosts().unwrap()[2], host("o2", "beta", 1, None));
+
+    // A Worker is bound to a Host that is there, and to one Host at a time.
+    store.bind(&worker("w1"), "o1", "beta").unwrap();
+    store.bind(&worker("w2"), "o1", "alpha").unwrap();
+    assert!(store.bind(&worker("w3"), "o1", "gamma").is_err());
+    assert!(store.bind(&worker("w3"), "o3", "beta").is_err());
+    store.bind(&worker("w2"), "o2", "beta").unwrap();
+    let bound = |name: &str, outpost: &str, host: &str| Bound {
+        worker: worker(name),
+        outpost: outpost.to_owned(),
+        host: host.to_owned(),
+    };
+    assert_eq!(
+        store.bound().unwrap(),
+        [bound("w1", "o1", "beta"), bound("w2", "o2", "beta")]
+    );
+
+    // What an Outpost says again changes the slots and keeps the fault of the Hosts that stay; a Host it no longer says goes with the
+    // Workers on it, and the Hosts of another Outpost are left alone.
+    store.set_hosts("o1", &said(&[("beta", 3)])).unwrap();
+    assert_eq!(
+        store.hosts().unwrap(),
+        [
+            host("o1", "beta", 3, Some(500)),
+            host("o2", "beta", 1, None)
+        ]
+    );
+    store.set_hosts("o1", &[]).unwrap();
+    assert_eq!(store.hosts().unwrap(), [host("o2", "beta", 1, None)]);
+    assert_eq!(store.bound().unwrap(), [bound("w2", "o2", "beta")]);
+    assert!(store.set_fault("o2", "beta", None).unwrap());
 }

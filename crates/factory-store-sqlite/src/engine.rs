@@ -113,6 +113,13 @@ CREATE TABLE IF NOT EXISTS settings (
 CREATE TABLE IF NOT EXISTS secrets (
     name TEXT PRIMARY KEY, key TEXT NOT NULL, wrapped BLOB NOT NULL, nonce BLOB NOT NULL, ciphertext BLOB NOT NULL, last_four TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS hosts (
+    outpost TEXT NOT NULL, name TEXT NOT NULL, slots INTEGER NOT NULL, faulty_since INTEGER,
+    PRIMARY KEY (outpost, name)
+);
+CREATE TABLE IF NOT EXISTS worker_hosts (
+    worker TEXT PRIMARY KEY, outpost TEXT NOT NULL, host TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS kinds (
     outpost TEXT PRIMARY KEY, names TEXT NOT NULL
 );
