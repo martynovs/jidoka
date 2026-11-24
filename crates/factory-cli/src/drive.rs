@@ -387,3 +387,9 @@ fn working<S: Failures>(store: &S, body: &str) -> Result<(), jidoka_factory_stor
         .and_then(Value::as_str)
         .map_or(Ok(()), |worker| faults::working(store, worker))
 }
+
+/// The Worker that a person replaces the current one of an issue and Role with: its id is the Factory's own, made from the time.
+#[must_use]
+pub fn replacement_for(issue: &str, role: &str, at: i64) -> WorkerId {
+    WorkerId(format!("{role}-r{at}-{:016x}", fnv(issue)))
+}

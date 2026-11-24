@@ -658,3 +658,21 @@ op readSettings(): FactorySettings | NotSignedIn | Forbidden;
 @route("/api/settings")
 @put
 op setSettings(@body settings: FactorySettings): FactorySettings | NotSignedIn | Forbidden | ConfigRefused;
+
+/** The Worker that took the place of the one a person replaced. */
+model WorkerReplaced {
+  /** The Factory's id of the new Worker. */
+  worker: string;
+}
+
+/** The Role has no current Worker on the issue. */
+@error
+model WorkerNotFound {
+  @statusCode _: 404;
+  message: string;
+}
+
+/** A person replaces the current Worker of a Role on an issue, say one that is silent: the new Worker is current from then on, the old one is superseded, and its Failure of silence ends; for a User with write Access to the Project. Number 0 is the Project's Coordinator. */
+@route("/api/projects/{project}/issues/{number}/roles/{role}/replace")
+@post
+op replaceWorker(@path project: string, @path number: Seq, @path role: string): WorkerReplaced | NotSignedIn | Forbidden | WorkerNotFound;

@@ -1236,3 +1236,35 @@ pub struct Anon87 {
     #[serde(rename = "message")]
     pub message: String,
 }
+
+/// The Worker that took the place of the one a person replaced.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct WorkerReplaced {
+    /// The Factory's id of the new Worker.
+    #[serde(rename = "worker")]
+    pub worker: String,
+}
+
+impl WorkerReplaced {
+    pub const DESCRIPTION: &'static str =
+        r#"The Worker that took the place of the one a person replaced."#;
+    pub const WORKER_DESCRIPTION: &'static str = r#"The Factory's id of the new Worker."#;
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Anon88 {
+    #[serde(rename = "message")]
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Anon89 {
+    #[serde(rename = "message")]
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Anon90 {
+    #[serde(rename = "message")]
+    pub message: String,
+}

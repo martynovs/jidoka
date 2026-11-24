@@ -2734,6 +2734,113 @@ pub mod jidoka_api {
         }
     }
 
+    pub mod replace_worker {
+        use super::*;
+
+        /// What the operation is called with: its parameters, as text, and its body.
+        #[derive(Debug)]
+        pub struct Request {
+            pub project: String,
+            pub number: String,
+            pub role: String,
+        }
+
+        pub type Answer = crate::types::WorkerReplaced;
+
+        /// The refusals this operation lists, by status, with the body each carries.
+        #[derive(Debug)]
+        pub enum Refusal {
+            Status401(crate::types::Anon88),
+            Status403(crate::types::Anon89),
+            Status404(crate::types::Anon90),
+        }
+
+        pub type Error = super::super::Error<Refusal>;
+
+        /// The HTTP request for this operation, to send as it is or to change first (sign it, say).
+        pub fn request(base: &str, input: &Request) -> Result<http::Request<Bytes>, Error> {
+            if base.contains(['?', '#']) {
+                return Err(Error::Request(
+                    "the base address has a query or a fragment: give it as scheme://host[/prefix]"
+                        .to_owned(),
+                ));
+            }
+            let mut uri = String::from(base.trim_end_matches('/'));
+            uri.push_str("/api");
+            uri.push_str("/projects");
+            push_segment(&mut uri, &input.project).map_err(Error::Request)?;
+            uri.push_str("/issues");
+            push_segment(&mut uri, &input.number).map_err(Error::Request)?;
+            uri.push_str("/roles");
+            push_segment(&mut uri, &input.role).map_err(Error::Request)?;
+            uri.push_str("/replace");
+            let mut query = String::new();
+
+            if !query.is_empty() {
+                uri.push('?');
+                uri.push_str(&query);
+            }
+            let mut builder = http::Request::builder()
+                .method(http::Method::POST)
+                .uri(uri)
+                .header(http::header::ACCEPT, "application/json");
+
+            let payload = Bytes::new();
+            builder
+                .body(payload)
+                .map_err(|error| Error::Request(error.to_string()))
+        }
+
+        /// Reads the response to this operation into its answer, or the way it failed.
+        pub async fn response(response: http::Response<ByteStream>) -> Result<Answer, Error> {
+            let (parts, body) = response.into_parts();
+            match parts.status.as_u16() {
+                200 => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    let value = serde_json::from_slice::<crate::types::WorkerReplaced>(&bytes)
+                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
+                    Ok(value)
+                }
+                401 => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    let value = serde_json::from_slice::<crate::types::Anon88>(&bytes)
+                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
+                    Err(Error::Refused(Refusal::Status401(value)))
+                }
+                403 => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    let value = serde_json::from_slice::<crate::types::Anon89>(&bytes)
+                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
+                    Err(Error::Refused(Refusal::Status403(value)))
+                }
+                404 => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    let value = serde_json::from_slice::<crate::types::Anon90>(&bytes)
+                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
+                    Err(Error::Refused(Refusal::Status404(value)))
+                }
+                _ => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    Err(Error::Unlisted {
+                        status: parts.status,
+                        body: bytes,
+                    })
+                }
+            }
+        }
+
+        /// Sends the request through the transport and reads the response.
+        pub async fn send<T: Transport>(
+            transport: &T,
+            base: &str,
+            input: &Request,
+        ) -> Result<Answer, Error> {
+            let request = request(base, input)?;
+            let response = transport.send(request).await.map_err(Error::Transport)?;
+            self::response(response).await
+        }
+    }
+
     pub mod list_pipelines {
         use super::*;
 
@@ -4334,6 +4441,10 @@ pub mod jidoka_api {
             &self,
             request: list_inbox::Request,
         ) -> impl Future<Output = Result<list_inbox::Answer, list_inbox::Error>> + Send;
+        fn replace_worker(
+            &self,
+            request: replace_worker::Request,
+        ) -> impl Future<Output = Result<replace_worker::Answer, replace_worker::Error>> + Send;
         fn list_pipelines(
             &self,
             request: list_pipelines::Request,
@@ -4574,6 +4685,13 @@ pub mod jidoka_api {
             request: list_inbox::Request,
         ) -> impl Future<Output = Result<list_inbox::Answer, list_inbox::Error>> + Send {
             async move { list_inbox::send(&self.transport, &self.base, &request).await }
+        }
+        fn replace_worker(
+            &self,
+            request: replace_worker::Request,
+        ) -> impl Future<Output = Result<replace_worker::Answer, replace_worker::Error>> + Send
+        {
+            async move { replace_worker::send(&self.transport, &self.base, &request).await }
         }
         fn list_pipelines(
             &self,
@@ -4876,6 +4994,13 @@ pub mod jidoka_api {
             request: list_inbox::Request,
         ) -> Result<list_inbox::Answer, list_inbox::Error> {
             list_inbox::send(&self.transport, &self.base, &request).await
+        }
+
+        pub async fn replace_worker(
+            &self,
+            request: replace_worker::Request,
+        ) -> Result<replace_worker::Answer, replace_worker::Error> {
+            replace_worker::send(&self.transport, &self.base, &request).await
         }
 
         pub async fn list_pipelines(

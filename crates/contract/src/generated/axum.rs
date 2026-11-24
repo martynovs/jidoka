@@ -316,6 +316,7 @@ pub mod jidoka_api {
         SetProject(super::Route),
         ListFailures(super::Route),
         ListInbox(super::Route),
+        ReplaceWorker(super::Route),
         ListPipelines(super::Route),
         ClearPipeline(super::Route),
         ReadPipeline(super::Route),
@@ -462,6 +463,11 @@ pub mod jidoka_api {
             path: "/api/projects/{project}/inboxes/{inbox}/messages",
             extensions: &[],
         });
+        pub const REPLACE_WORKER: Operation = Operation::ReplaceWorker(super::Route {
+            method: AxMethod::POST,
+            path: "/api/projects/{project}/issues/{number}/roles/{role}/replace",
+            extensions: &[],
+        });
         pub const LIST_PIPELINES: Operation = Operation::ListPipelines(super::Route {
             method: AxMethod::GET,
             path: "/api/projects/{project}/pipelines",
@@ -538,7 +544,7 @@ pub mod jidoka_api {
             extensions: &[],
         });
 
-        pub const ALL: [Operation; 40] = [
+        pub const ALL: [Operation; 41] = [
             Self::LIST_COMMANDS,
             Self::LIST_FORGES,
             Self::LIST_GLOBAL_PIPELINES,
@@ -564,6 +570,7 @@ pub mod jidoka_api {
             Self::SET_PROJECT,
             Self::LIST_FAILURES,
             Self::LIST_INBOX,
+            Self::REPLACE_WORKER,
             Self::LIST_PIPELINES,
             Self::CLEAR_PIPELINE,
             Self::READ_PIPELINE,
@@ -610,6 +617,7 @@ pub mod jidoka_api {
                 | Self::SetProject(route)
                 | Self::ListFailures(route)
                 | Self::ListInbox(route)
+                | Self::ReplaceWorker(route)
                 | Self::ListPipelines(route)
                 | Self::ClearPipeline(route)
                 | Self::ReadPipeline(route)
@@ -3757,6 +3765,157 @@ pub mod jidoka_api {
         }
     }
 
+    pub trait ReplaceWorker: Send + Sync {
+        /// The handler of this operation, or `None` when this node cannot serve it, so the router does not mount the route. The handler
+        /// takes only what it needs from the node (`replace_worker::call` boxes a function of the request).
+        fn replace_worker_handler(&self) -> Option<replace_worker::Call>;
+    }
+
+    pub mod replace_worker {
+        use super::*;
+        use axum::extract::FromRequest as _;
+        use axum::response::IntoResponse as _;
+
+        /// Where `project` sits in `/api/projects/{project}/issues/{number}/roles/{role}/replace`: its index among the path's `/`-separated texts, the empty text before the first `/` being 0.
+        const PROJECT_SEGMENT: usize = 3;
+
+        /// Where `number` sits in `/api/projects/{project}/issues/{number}/roles/{role}/replace`: its index among the path's `/`-separated texts, the empty text before the first `/` being 0.
+        const NUMBER_SEGMENT: usize = 5;
+
+        /// Where `role` sits in `/api/projects/{project}/issues/{number}/roles/{role}/replace`: its index among the path's `/`-separated texts, the empty text before the first `/` being 0.
+        const ROLE_SEGMENT: usize = 7;
+        pub const DESCRIPTION: &'static str = r#"A person replaces the current Worker of a Role on an issue, say one that is silent: the new Worker is current from then on, the old one is superseded, and its Failure of silence ends; for a User with write Access to the Project. Number 0 is the Project's Coordinator."#;
+
+        #[derive(Debug)]
+        pub struct Input {
+            /// How many query pairs name a parameter this operation does not list.
+            pub unknown: usize,
+            pub project: String,
+            pub number: String,
+            pub role: String,
+        }
+
+        pub type Answer = crate::types::WorkerReplaced;
+
+        fn respond(answer: Answer) -> AxResponse {
+            let mut response = AxJson(answer).into_response();
+            *response.status_mut() = AxStatusCode::from_u16(200).expect("contract status");
+            response
+        }
+
+        pub type Call = std::sync::Arc<
+            dyn std::ops::Fn(
+                    AxParts,
+                    Input,
+                ) -> std::pin::Pin<
+                    std::boxed::Box<
+                        dyn std::future::Future<Output = Result<Answer, super::super::Refused>>
+                            + Send,
+                    >,
+                > + Send
+                + Sync,
+        >;
+
+        /// A handler made of a function of the request: boxes the function's future.
+        pub fn call<F, Fut>(handler: F) -> Call
+        where
+            F: Fn(AxParts, Input) -> Fut + Send + Sync + 'static,
+            Fut: std::future::Future<Output = Result<Answer, super::super::Refused>>
+                + Send
+                + 'static,
+        {
+            std::sync::Arc::new(move |parts, input| std::boxed::Box::pin(handler(parts, input)))
+        }
+
+        /// A handler made of a function of a state and the request, such as `State::replace_worker` for an `async fn replace_worker(self: Arc<Self>, ..)`:
+        /// each request gets a clone of the `Arc`.
+        pub fn call_with_state<T, F, Fut>(state: std::sync::Arc<T>, handler: F) -> Call
+        where
+            T: Send + Sync + 'static,
+            F: Fn(std::sync::Arc<T>, AxParts, Input) -> Fut + Send + Sync + 'static,
+            Fut: std::future::Future<Output = Result<Answer, super::super::Refused>>
+                + Send
+                + 'static,
+        {
+            std::sync::Arc::new(move |parts, input| {
+                std::boxed::Box::pin(handler(state.clone(), parts, input))
+            })
+        }
+
+        /// Mounts this operation's route on `router` when the node has a handler for it, and leaves `router` as it is when not.
+        pub fn mount<S: ReplaceWorker>(router: AxRouter, api: &S) -> AxRouter {
+            match api.replace_worker_handler() {
+                Some(call) => router.route(
+                    Operation::REPLACE_WORKER.as_ref().path,
+                    axum::routing::post(run).with_state(call),
+                ),
+                None => router,
+            }
+        }
+
+        #[utoipa::path(
+            post,
+            path = "/api/projects/{project}/issues/{number}/roles/{role}/replace",
+            operation_id = "replaceWorker",
+            description = "A person replaces the current Worker of a Role on an issue, say one that is silent: the new Worker is current from then on, the old one is superseded, and its Failure of silence ends; for a User with write Access to the Project. Number 0 is the Project's Coordinator.",
+            params(("project" = String, Path), ("number" = crate::types::Seq, Path), ("role" = String, Path)),
+            responses((status = 200, description = "The request has succeeded.", body = crate::types::WorkerReplaced, content_type = "application/json"), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon88, content_type = "application/json"), (status = 403, description = "The signed-in User has not the Access that this needs.", body = crate::types::Anon89, content_type = "application/json"), (status = 404, description = "The Role has no current Worker on the issue.", body = crate::types::Anon90, content_type = "application/json")),
+        )]
+        pub(crate) async fn run(AxState(call): AxState<Call>, request: AxRequest) -> AxResponse {
+            let (mut parts, body) = request.into_parts();
+            if let Err(message) = query_within_bounds(&parts.uri) {
+                return reject(AxStatusCode::UNAUTHORIZED, message);
+            }
+            let mut path_param0: Option<String> = None;
+            let mut path_param1: Option<String> = None;
+            let mut path_param2: Option<String> = None;
+            for (index, segment) in parts.uri.path().split('/').enumerate() {
+                match index {
+                    PROJECT_SEGMENT => {
+                        path_param0 = Some(match decode_segment(segment) {
+                            Ok(text) => text,
+                            Err(message) => return reject(AxStatusCode::UNAUTHORIZED, message),
+                        })
+                    }
+                    NUMBER_SEGMENT => {
+                        path_param1 = Some(match decode_segment(segment) {
+                            Ok(text) => text,
+                            Err(message) => return reject(AxStatusCode::UNAUTHORIZED, message),
+                        })
+                    }
+                    ROLE_SEGMENT => {
+                        path_param2 = Some(match decode_segment(segment) {
+                            Ok(text) => text,
+                            Err(message) => return reject(AxStatusCode::UNAUTHORIZED, message),
+                        })
+                    }
+                    _ => {}
+                }
+            }
+            let Some(path_param0) = path_param0 else {
+                return missing_segment();
+            };
+            let Some(path_param1) = path_param1 else {
+                return missing_segment();
+            };
+            let Some(path_param2) = path_param2 else {
+                return missing_segment();
+            };
+            let unknown =
+                form_urlencoded::parse(parts.uri.query().unwrap_or("").as_bytes()).count();
+            let input = Input {
+                unknown,
+                project: path_param0,
+                number: path_param1,
+                role: path_param2,
+            };
+            match call(parts, input).await {
+                Ok(answer) => respond(answer),
+                Err(refused) => refused.into_response(),
+            }
+        }
+    }
+
     pub trait ListPipelines: Send + Sync {
         /// The handler of this operation, or `None` when this node cannot serve it, so the router does not mount the route. The handler
         /// takes only what it needs from the node (`list_pipelines::call` boxes a function of the request).
@@ -5786,6 +5945,7 @@ pub mod jidoka_api {
             + SetProject
             + ListFailures
             + ListInbox
+            + ReplaceWorker
             + ListPipelines
             + ClearPipeline
             + ReadPipeline
@@ -5827,6 +5987,7 @@ pub mod jidoka_api {
         let router = set_project::mount(router, api);
         let router = list_failures::mount(router, api);
         let router = list_inbox::mount(router, api);
+        let router = replace_worker::mount(router, api);
         let router = list_pipelines::mount(router, api);
         let router = clear_pipeline::mount(router, api);
         let router = read_pipeline::mount(router, api);
@@ -5878,6 +6039,7 @@ pub mod jidoka_api {
             set_project::run,
             list_failures::run,
             list_inbox::run,
+            replace_worker::run,
             list_pipelines::run,
             clear_pipeline::run,
             read_pipeline::run,
@@ -5920,6 +6082,7 @@ pub mod jidoka_api {
             crate::types::SignInForgeSetting,
             crate::types::SignInForgeList,
             crate::types::FactorySettings,
+            crate::types::WorkerReplaced,
             crate::types::OutpostId,
             crate::types::Seq,
             crate::types::Anon50,
@@ -5973,6 +6136,9 @@ pub mod jidoka_api {
             crate::types::Anon7,
             crate::types::Anon2,
             crate::types::Anon3,
+            crate::types::Anon88,
+            crate::types::Anon89,
+            crate::types::Anon90,
             crate::types::Anon34,
             crate::types::Anon35,
             crate::types::Anon42,
@@ -6046,6 +6212,7 @@ pub mod jidoka_api {
                 ("setProject", &[], false, Some(true)),
                 ("listFailures", &[], false, None),
                 ("listInbox", &[], false, None),
+                ("replaceWorker", &[], false, None),
                 ("listPipelines", &[], false, None),
                 ("clearPipeline", &[], false, None),
                 ("readPipeline", &[], false, None),

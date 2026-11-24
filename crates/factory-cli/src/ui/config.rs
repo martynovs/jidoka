@@ -23,13 +23,14 @@ const MAX_NAME: usize = 64;
 
 /// What a person may need of a Project's configuration.
 #[derive(Clone, Copy)]
-enum Need {
+pub(super) enum Need {
     Read,
+    Write,
     Admin,
 }
 
 /// The User, once they have the Access that `need` says to the Project.
-async fn allowed<S: Backing + 'static>(
+pub(super) async fn allowed<S: Backing + 'static>(
     ui: &Shared<S>,
     request: &http::request::Parts,
     project: &str,
@@ -40,6 +41,9 @@ async fn allowed<S: Backing + 'static>(
     match need {
         Need::Read if !directory.may_read(user, &project) => {
             Err(forbidden("read Access to the Project is needed"))
+        }
+        Need::Write if !directory.may_answer(user, &project) => {
+            Err(forbidden("write Access to the Project is needed"))
         }
         Need::Admin if directory.access(user, &project) != Some(Access::Admin) => {
             Err(forbidden("admin Access to the Project is needed"))

@@ -25,6 +25,7 @@ mod config;
 mod forges;
 mod projects;
 mod settings;
+mod workers;
 
 const PAGE: u32 = 1000;
 
