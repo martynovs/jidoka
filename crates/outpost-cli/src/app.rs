@@ -16,6 +16,7 @@ use jidoka_protocol::irpc::jidoka_link::{Protocol, Remote};
 use jidoka_transport::{ALPN, Config, address, bind, client, load_or_create_key};
 
 use crate::engine;
+use crate::hosts::{DiskFree, Host};
 use crate::mcp::{self, Tokens};
 use crate::sync::{Mcp, Outpost, Settings};
 
@@ -61,6 +62,13 @@ pub struct Run {
     /// The address to serve the Outpost's MCP endpoint on, `ip:port` with a fixed port; none means no endpoint.
     #[arg(long, env = "JIDOKA_OUTPOST_MCP_BIND")]
     pub mcp_bind: Option<String>,
+    /// A Host this Outpost provides, `name:slots:directory` (repeatable, or comma separated in the variable): how many Workers it holds, and
+    /// the directory whose free disk space says whether it has a fault; none means the Factory is told of no Host.
+    #[arg(long, env = "JIDOKA_OUTPOST_HOSTS", value_delimiter = ',')]
+    pub host: Vec<Host>,
+    /// The fewest megabytes that may be free in the directory of a Host before it has a fault.
+    #[arg(long, env = "JIDOKA_OUTPOST_MIN_FREE_MB", default_value_t = 1024)]
+    pub min_free_mb: u64,
     /// Make one pass and exit.
     #[arg(long)]
     pub once: bool,
@@ -174,7 +182,7 @@ async fn run_agents<D: Driver + 'static>(
         }
         None => (None, None),
     };
-    let outpost = Outpost::new(
+    let mut outpost = Outpost::new(
         link,
         store,
         driver,
@@ -185,6 +193,10 @@ async fn run_agents<D: Driver + 'static>(
             mcp,
         },
     );
+    if !args.host.is_empty() {
+        let least = args.min_free_mb.saturating_mul(1024 * 1024);
+        outpost = outpost.with_hosts(args.host, Arc::new(DiskFree { least }));
+    }
     let ended = passes(&outpost, args.interval_ms, args.once, shutdown).await;
     if let Some(task) = endpoint_task {
         task.abort();

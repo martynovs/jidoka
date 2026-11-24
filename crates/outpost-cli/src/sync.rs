@@ -17,6 +17,7 @@ use jidoka_protocol::client::jidoka_link::{
 use jidoka_protocol::types as wire;
 
 use crate::agent::{self, ADVERTISED, Launch};
+use crate::hosts::{Host, Probe};
 use crate::mcp::Tokens;
 use crate::{clock, events};
 
@@ -107,6 +108,15 @@ struct Local {
     observed: u64,
     /// Why the start of each Worker's Agent last failed, as the Factory was told: the same reason is not told again.
     start_failed: BTreeMap<WorkerId, String>,
+    /// Whether each Host had a fault when it was last looked at, as the Factory was told: a Host is told of when it is first looked at and
+    /// when that changes.
+    faulty: BTreeMap<String, bool>,
+}
+
+/// The Hosts of the Outpost and what looks at them.
+struct Provided {
+    hosts: Vec<Host>,
+    probe: Arc<dyn Probe>,
 }
 
 /// An Outpost: the link to the Factory, its own store, a terminal driver, and what it runs.
@@ -116,6 +126,7 @@ pub struct Outpost<A, S, D> {
     driver: Arc<D>,
     settings: Settings,
     local: Mutex<Local>,
+    provided: Option<Provided>,
 }
 
 /// The name of a Worker's terminal: lower case letters, digits, `-` and `_` from the Worker's id, then a hash of the whole id, at most 32
@@ -157,7 +168,16 @@ impl<A: Api, S: OutpostStore + 'static, D: Driver + 'static> Outpost<A, S, D> {
             driver,
             settings,
             local: Mutex::new(Local::default()),
+            provided: None,
         }
+    }
+
+    /// The Outpost provides these Hosts, and `probe` says which of them have a fault: the Factory is told of the Hosts and, as each pass
+    /// looks at them, of a fault when it begins and when it ends.
+    #[must_use]
+    pub fn with_hosts(mut self, hosts: Vec<Host>, probe: Arc<dyn Probe>) -> Self {
+        self.provided = Some(Provided { hosts, probe });
+        self
     }
 
     async fn store<T: Send + 'static>(
@@ -203,6 +223,7 @@ impl<A: Api, S: OutpostStore + 'static, D: Driver + 'static> Outpost<A, S, D> {
     async fn steps(&self, report: &mut Report, late: &mut Option<Error>) -> Result<(), Error> {
         self.check_continuity().await?;
         self.advertise().await?;
+        keep(late, self.check_hosts().await)?;
         // Before the supersessions are learned and any terminal is closed: an Agent that ended and was superseded since the last pass is
         // recorded as ended, and not stopped as well.
         keep(late, self.watch().await)?;
@@ -381,10 +402,56 @@ impl<A: Api, S: OutpostStore + 'static, D: Driver + 'static> Outpost<A, S, D> {
             .collect();
         self.link
             .advertise(advertise::Request {
-                body: wire::Advertised { kinds, hosts: None },
+                body: wire::Advertised {
+                    kinds,
+                    hosts: self.provided.as_ref().map(|provided| {
+                        provided
+                            .hosts
+                            .iter()
+                            .map(|host| wire::HostSlots {
+                                name: host.name.clone(),
+                                slots: host.slots,
+                            })
+                            .collect()
+                    }),
+                },
             })
             .await
             .map_err(|error| link(&error))?;
+        Ok(())
+    }
+
+    /// Look at each Host: one that has a fault it did not, or none it did, or that is looked at for the first time, is an Event, `host_fault`
+    /// with the reason or `host_clear`. A restart tells the Factory again, so that a Host that was mended while the Outpost was down is open
+    /// to work again.
+    async fn check_hosts(&self) -> Result<(), Error> {
+        let Some(provided) = &self.provided else {
+            return Ok(());
+        };
+        for host in &provided.hosts {
+            let (probe, looked) = (Arc::clone(&provided.probe), host.clone());
+            let fault = tokio::task::spawn_blocking(move || probe.fault(&looked))
+                .await
+                .map_err(|error| Error::Driver(error.to_string()))?;
+            let told = self.local().faulty.get(&host.name).copied();
+            if told == Some(fault.is_some()) {
+                continue;
+            }
+            let (kind, body) = match &fault {
+                Some(reason) => (
+                    "host_fault",
+                    serde_json::json!({"host": host.name, "reason": cut(reason, MAX_STATUS)}),
+                ),
+                None => ("host_clear", serde_json::json!({"host": host.name})),
+            };
+            let body = body.to_string();
+            let at = clock::now_ms();
+            self.store(move |store| store.record_event(kind, &body, at))
+                .await?;
+            self.local()
+                .faulty
+                .insert(host.name.clone(), fault.is_some());
+        }
         Ok(())
     }
 

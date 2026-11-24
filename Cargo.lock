@@ -2428,6 +2428,7 @@ dependencies = [
  "jidoka-secrets",
  "jidoka-testkit",
  "jidoka-transport",
+ "rustix",
  "serde_json",
  "thiserror 2.0.21",
  "time",

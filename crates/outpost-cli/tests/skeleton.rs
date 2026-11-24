@@ -16,8 +16,9 @@ use std::time::Duration;
 use jidoka_factory_cli::layers::NoFiles;
 use jidoka_factory_cli::outposts::Outposts;
 use jidoka_factory_cli::service::serve_with;
-use jidoka_factory_store::{Key, Store};
+use jidoka_factory_store::{Fleet as _, Key, Store};
 use jidoka_factory_store_sqlite::Sqlite as FactoryDb;
+use jidoka_outpost_cli::hosts::{Host, Probe};
 use jidoka_outpost_cli::sync::{Error, Outpost, Report, Settings, terminal_name};
 use jidoka_outpost_driver::{Driver, Exit};
 use jidoka_outpost_store::{OutpostStore, WorkerId};
@@ -1202,6 +1203,75 @@ async fn a_done_through_the_outpost_moves_the_course_and_starts_the_next_steps_a
             .contains(&terminal_name(&jidoka_domain::command::WorkerId(planner.0))),
         "the Agent of the Plan Step runs"
     );
+}
+
+/// A probe that says what it is told to.
+struct Said(std::sync::Mutex<Option<String>>);
+
+impl Probe for Said {
+    fn fault(&self, _: &Host) -> Option<String> {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+#[tokio::test]
+async fn an_outpost_says_its_hosts_and_tells_of_a_fault_when_it_begins_and_when_it_ends_and_again_after_a_restart()
+ {
+    use jidoka_factory_cli::drive::Driver;
+    let world = world(true).await;
+    let id = world.outpost_endpoint.id().to_string();
+    let probe = Arc::new(Said(std::sync::Mutex::new(None)));
+    let hosts = vec![Host {
+        name: "big".to_owned(),
+        slots: 3,
+        dir: world.work.clone(),
+    }];
+    let outpost = world
+        .outpost()
+        .with_hosts(hosts.clone(), Arc::clone(&probe) as Arc<dyn Probe>);
+    let kinds = |world: &World| {
+        world
+            .outpost_kinds()
+            .into_iter()
+            .filter(|kind| kind.starts_with("host_"))
+            .collect::<Vec<_>>()
+    };
+
+    // The Factory is told the Host, and, the first time it is looked at, that it has no fault.
+    pass(&outpost).await.unwrap();
+    let said = world.factory.hosts().unwrap();
+    assert_eq!(
+        said.iter()
+            .map(|host| (host.outpost.as_str(), host.name.as_str(), host.slots))
+            .collect::<Vec<_>>(),
+        [(id.as_str(), "big", 3)]
+    );
+    assert_eq!(kinds(&world), ["host_clear"]);
+    pass(&outpost).await.unwrap();
+    assert_eq!(kinds(&world), ["host_clear"], "no change, nothing told");
+
+    // A fault is told once, with its reason, while it lasts; and its end once.
+    *probe.0.lock().unwrap() = Some("the disk is full".to_owned());
+    pass(&outpost).await.unwrap();
+    pass(&outpost).await.unwrap();
+    assert_eq!(kinds(&world), ["host_clear", "host_fault"]);
+    let factory = Driver::new(Arc::clone(&world.factory), vec![id.clone()]);
+    let (skipped, failure) = factory.pass();
+    assert_eq!((skipped, failure.is_none()), (vec![], true));
+    let host = world.factory.hosts().unwrap().remove(0);
+    assert!(host.faulty_since.is_some());
+    *probe.0.lock().unwrap() = None;
+    pass(&outpost).await.unwrap();
+    assert_eq!(kinds(&world), ["host_clear", "host_fault", "host_clear"]);
+    factory.pass();
+    assert_eq!(world.factory.hosts().unwrap()[0].faulty_since, None);
+
+    // An Outpost that starts again tells what it sees, since what it told before is not known to it.
+    let again = world
+        .outpost()
+        .with_hosts(hosts, Arc::clone(&probe) as Arc<dyn Probe>);
+    pass(&again).await.unwrap();
+    assert_eq!(kinds(&world).len(), 4);
 }
 
 #[tokio::test]

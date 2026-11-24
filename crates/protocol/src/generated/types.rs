@@ -352,6 +352,8 @@ pub enum EventBody {
     AgentDone(AgentDone),
     AgentAsked(AgentAsked),
     WorkerStatus(WorkerStatus),
+    HostFault(HostFault),
+    HostClear(HostClear),
 }
 impl EventBody {
     pub const DESCRIPTION: &'static str = r#"What happened."#;
@@ -539,6 +541,46 @@ fn literal_workerstatus_kind<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<String, D::Error> {
     one_of(deserializer, &["worker_status"])
+}
+
+/// One of the Outpost's Hosts has a fault, as of the time of the Event: the Factory places no new work there past a Role's fast threshold.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HostFault {
+    #[serde(rename = "kind", deserialize_with = "literal_hostfault_kind")]
+    pub kind: String,
+    #[serde(rename = "host")]
+    pub host: String,
+    #[serde(rename = "reason")]
+    pub reason: String,
+}
+
+impl HostFault {
+    pub const DESCRIPTION: &'static str = r#"One of the Outpost's Hosts has a fault, as of the time of the Event: the Factory places no new work there past a Role's fast threshold."#;
+}
+
+fn literal_hostfault_kind<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<String, D::Error> {
+    one_of(deserializer, &["host_fault"])
+}
+
+/// One of the Outpost's Hosts has no fault. The Outpost says so when it looks at the Host first, and when its fault ends.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HostClear {
+    #[serde(rename = "kind", deserialize_with = "literal_hostclear_kind")]
+    pub kind: String,
+    #[serde(rename = "host")]
+    pub host: String,
+}
+
+impl HostClear {
+    pub const DESCRIPTION: &'static str = r#"One of the Outpost's Hosts has no fault. The Outpost says so when it looks at the Host first, and when its fault ends."#;
+}
+
+fn literal_hostclear_kind<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<String, D::Error> {
+    one_of(deserializer, &["host_clear"])
 }
 
 /// What an Outpost can run and where: the kinds of Agent it can run, and the Hosts it has.

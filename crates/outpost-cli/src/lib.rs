@@ -5,5 +5,6 @@ pub mod app;
 pub mod clock;
 pub mod engine;
 pub mod events;
+pub mod hosts;
 pub mod mcp;
 pub mod sync;

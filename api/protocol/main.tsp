@@ -173,6 +173,19 @@ model WorkerStatus {
   message: string;
 }
 
+/** One of the Outpost's Hosts has a fault, as of the time of the Event: the Factory places no new work there past a Role's fast threshold. */
+model HostFault {
+  kind: "host_fault";
+  host: string;
+  reason: string;
+}
+
+/** One of the Outpost's Hosts has no fault. The Outpost says so when it looks at the Host first, and when its fault ends. */
+model HostClear {
+  kind: "host_clear";
+  host: string;
+}
+
 /** What happened. */
 union EventBody {
   worker_started: WorkerStarted,
@@ -183,6 +196,8 @@ union EventBody {
   agent_done: AgentDone,
   agent_asked: AgentAsked,
   worker_status: WorkerStatus,
+  host_fault: HostFault,
+  host_clear: HostClear,
 }
 
 /** A recorded change the Outpost observed, with the time it happened on the Host. */
