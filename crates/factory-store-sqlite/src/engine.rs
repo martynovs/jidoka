@@ -107,6 +107,9 @@ CREATE TABLE IF NOT EXISTS projects (
 CREATE TABLE IF NOT EXISTS sign_in_forges (
     name TEXT PRIMARY KEY, kind TEXT NOT NULL, url TEXT NOT NULL, api TEXT, client_id TEXT NOT NULL, issuer TEXT, pkce BOOLEAN NOT NULL
 );
+CREATE TABLE IF NOT EXISTS settings (
+    only_row INTEGER PRIMARY KEY CHECK (only_row = 1), poll_secs INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS secrets (
     name TEXT PRIMARY KEY, key TEXT NOT NULL, wrapped BLOB NOT NULL, nonce BLOB NOT NULL, ciphertext BLOB NOT NULL, last_four TEXT NOT NULL
 );

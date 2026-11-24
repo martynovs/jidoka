@@ -322,6 +322,8 @@ pub mod jidoka_api {
         SetPipeline(super::Route),
         ReadRole(super::Route),
         SetRole(super::Route),
+        ReadSettings(super::Route),
+        SetSettings(super::Route),
         ListSignInForges(super::Route),
         RemoveSignInForge(super::Route),
         ReadSignInForge(super::Route),
@@ -490,6 +492,16 @@ pub mod jidoka_api {
             path: "/api/projects/{project}/roles/{role}",
             extensions: &[],
         });
+        pub const READ_SETTINGS: Operation = Operation::ReadSettings(super::Route {
+            method: AxMethod::GET,
+            path: "/api/settings",
+            extensions: &[],
+        });
+        pub const SET_SETTINGS: Operation = Operation::SetSettings(super::Route {
+            method: AxMethod::PUT,
+            path: "/api/settings",
+            extensions: &[],
+        });
         pub const LIST_SIGN_IN_FORGES: Operation = Operation::ListSignInForges(super::Route {
             method: AxMethod::GET,
             path: "/api/sign-in-forges",
@@ -526,7 +538,7 @@ pub mod jidoka_api {
             extensions: &[],
         });
 
-        pub const ALL: [Operation; 38] = [
+        pub const ALL: [Operation; 40] = [
             Self::LIST_COMMANDS,
             Self::LIST_FORGES,
             Self::LIST_GLOBAL_PIPELINES,
@@ -558,6 +570,8 @@ pub mod jidoka_api {
             Self::SET_PIPELINE,
             Self::READ_ROLE,
             Self::SET_ROLE,
+            Self::READ_SETTINGS,
+            Self::SET_SETTINGS,
             Self::LIST_SIGN_IN_FORGES,
             Self::REMOVE_SIGN_IN_FORGE,
             Self::READ_SIGN_IN_FORGE,
@@ -602,6 +616,8 @@ pub mod jidoka_api {
                 | Self::SetPipeline(route)
                 | Self::ReadRole(route)
                 | Self::SetRole(route)
+                | Self::ReadSettings(route)
+                | Self::SetSettings(route)
                 | Self::ListSignInForges(route)
                 | Self::RemoveSignInForge(route)
                 | Self::ReadSignInForge(route)
@@ -4613,6 +4629,237 @@ pub mod jidoka_api {
         }
     }
 
+    pub trait ReadSettings: Send + Sync {
+        /// The handler of this operation, or `None` when this node cannot serve it, so the router does not mount the route. The handler
+        /// takes only what it needs from the node (`read_settings::call` boxes a function of the request).
+        fn read_settings_handler(&self) -> Option<read_settings::Call>;
+    }
+
+    pub mod read_settings {
+        use super::*;
+        use axum::extract::FromRequest as _;
+        use axum::response::IntoResponse as _;
+
+        pub const DESCRIPTION: &'static str =
+            r#"What the Factory is set to do; for a Factory admin."#;
+
+        #[derive(Debug)]
+        pub struct Input {
+            /// How many query pairs name a parameter this operation does not list.
+            pub unknown: usize,
+        }
+
+        pub type Answer = crate::types::FactorySettings;
+
+        fn respond(answer: Answer) -> AxResponse {
+            let mut response = AxJson(answer).into_response();
+            *response.status_mut() = AxStatusCode::from_u16(200).expect("contract status");
+            response
+        }
+
+        pub type Call = std::sync::Arc<
+            dyn std::ops::Fn(
+                    AxParts,
+                    Input,
+                ) -> std::pin::Pin<
+                    std::boxed::Box<
+                        dyn std::future::Future<Output = Result<Answer, super::super::Refused>>
+                            + Send,
+                    >,
+                > + Send
+                + Sync,
+        >;
+
+        /// A handler made of a function of the request: boxes the function's future.
+        pub fn call<F, Fut>(handler: F) -> Call
+        where
+            F: Fn(AxParts, Input) -> Fut + Send + Sync + 'static,
+            Fut: std::future::Future<Output = Result<Answer, super::super::Refused>>
+                + Send
+                + 'static,
+        {
+            std::sync::Arc::new(move |parts, input| std::boxed::Box::pin(handler(parts, input)))
+        }
+
+        /// A handler made of a function of a state and the request, such as `State::read_settings` for an `async fn read_settings(self: Arc<Self>, ..)`:
+        /// each request gets a clone of the `Arc`.
+        pub fn call_with_state<T, F, Fut>(state: std::sync::Arc<T>, handler: F) -> Call
+        where
+            T: Send + Sync + 'static,
+            F: Fn(std::sync::Arc<T>, AxParts, Input) -> Fut + Send + Sync + 'static,
+            Fut: std::future::Future<Output = Result<Answer, super::super::Refused>>
+                + Send
+                + 'static,
+        {
+            std::sync::Arc::new(move |parts, input| {
+                std::boxed::Box::pin(handler(state.clone(), parts, input))
+            })
+        }
+
+        /// Mounts this operation's route on `router` when the node has a handler for it, and leaves `router` as it is when not.
+        pub fn mount<S: ReadSettings>(router: AxRouter, api: &S) -> AxRouter {
+            match api.read_settings_handler() {
+                Some(call) => router.route(
+                    Operation::READ_SETTINGS.as_ref().path,
+                    axum::routing::get(run).with_state(call),
+                ),
+                None => router,
+            }
+        }
+
+        #[utoipa::path(
+            get,
+            path = "/api/settings",
+            operation_id = "readSettings",
+            description = "What the Factory is set to do; for a Factory admin.",
+            responses((status = 200, description = "The request has succeeded.", body = crate::types::FactorySettings, content_type = "application/json"), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon83, content_type = "application/json"), (status = 403, description = "The signed-in User has not the Access that this needs.", body = crate::types::Anon84, content_type = "application/json")),
+        )]
+        pub(crate) async fn run(AxState(call): AxState<Call>, request: AxRequest) -> AxResponse {
+            let (mut parts, body) = request.into_parts();
+            if let Err(message) = query_within_bounds(&parts.uri) {
+                return reject(AxStatusCode::UNAUTHORIZED, message);
+            }
+            let unknown =
+                form_urlencoded::parse(parts.uri.query().unwrap_or("").as_bytes()).count();
+            let input = Input { unknown };
+            match call(parts, input).await {
+                Ok(answer) => respond(answer),
+                Err(refused) => refused.into_response(),
+            }
+        }
+    }
+
+    pub trait SetSettings: Send + Sync {
+        /// The handler of this operation, or `None` when this node cannot serve it, so the router does not mount the route. The handler
+        /// takes only what it needs from the node (`set_settings::call` boxes a function of the request).
+        fn set_settings_handler(&self) -> Option<set_settings::Call>;
+    }
+
+    pub mod set_settings {
+        use super::*;
+        use axum::extract::FromRequest as _;
+        use axum::response::IntoResponse as _;
+
+        pub const DESCRIPTION: &'static str =
+            r#"The Factory is set to do as this says from now on; for a Factory admin."#;
+
+        #[derive(Debug)]
+        pub struct Input {
+            /// How many query pairs name a parameter this operation does not list.
+            pub unknown: usize,
+
+            pub body: crate::types::FactorySettings,
+        }
+
+        pub type Answer = crate::types::FactorySettings;
+
+        fn respond(answer: Answer) -> AxResponse {
+            let mut response = AxJson(answer).into_response();
+            *response.status_mut() = AxStatusCode::from_u16(200).expect("contract status");
+            response
+        }
+
+        pub type Call = std::sync::Arc<
+            dyn std::ops::Fn(
+                    AxParts,
+                    Input,
+                ) -> std::pin::Pin<
+                    std::boxed::Box<
+                        dyn std::future::Future<Output = Result<Answer, super::super::Refused>>
+                            + Send,
+                    >,
+                > + Send
+                + Sync,
+        >;
+
+        /// A handler made of a function of the request: boxes the function's future.
+        pub fn call<F, Fut>(handler: F) -> Call
+        where
+            F: Fn(AxParts, Input) -> Fut + Send + Sync + 'static,
+            Fut: std::future::Future<Output = Result<Answer, super::super::Refused>>
+                + Send
+                + 'static,
+        {
+            std::sync::Arc::new(move |parts, input| std::boxed::Box::pin(handler(parts, input)))
+        }
+
+        /// A handler made of a function of a state and the request, such as `State::set_settings` for an `async fn set_settings(self: Arc<Self>, ..)`:
+        /// each request gets a clone of the `Arc`.
+        pub fn call_with_state<T, F, Fut>(state: std::sync::Arc<T>, handler: F) -> Call
+        where
+            T: Send + Sync + 'static,
+            F: Fn(std::sync::Arc<T>, AxParts, Input) -> Fut + Send + Sync + 'static,
+            Fut: std::future::Future<Output = Result<Answer, super::super::Refused>>
+                + Send
+                + 'static,
+        {
+            std::sync::Arc::new(move |parts, input| {
+                std::boxed::Box::pin(handler(state.clone(), parts, input))
+            })
+        }
+
+        /// Mounts this operation's route on `router` when the node has a handler for it, and leaves `router` as it is when not.
+        pub fn mount<S: SetSettings>(router: AxRouter, api: &S) -> AxRouter {
+            match api.set_settings_handler() {
+                Some(call) => router.route(
+                    Operation::SET_SETTINGS.as_ref().path,
+                    axum::routing::put(run).with_state(call),
+                ),
+                None => router,
+            }
+        }
+
+        #[utoipa::path(
+            put,
+            path = "/api/settings",
+            operation_id = "setSettings",
+            description = "The Factory is set to do as this says from now on; for a Factory admin.",
+            request_body(content = crate::types::FactorySettings, content_type = "application/json"),
+            responses((status = 200, description = "The request has succeeded.", body = crate::types::FactorySettings, content_type = "application/json"), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon85, content_type = "application/json"), (status = 403, description = "The signed-in User has not the Access that this needs.", body = crate::types::Anon86, content_type = "application/json"), (status = 422, description = "What was sent is not a setting or a Pipeline the Factory can use.", body = crate::types::Anon87, content_type = "application/json")),
+        )]
+        pub(crate) async fn run(AxState(call): AxState<Call>, request: AxRequest) -> AxResponse {
+            let (mut parts, body) = request.into_parts();
+            if let Err(message) = query_within_bounds(&parts.uri) {
+                return reject(AxStatusCode::UNPROCESSABLE_ENTITY, message);
+            }
+            let unknown =
+                form_urlencoded::parse(parts.uri.query().unwrap_or("").as_bytes()).count();
+            let mut body_request = AxRequest::new(body);
+            *body_request.extensions_mut() = parts.extensions.clone();
+            let bytes = match AxBytes::from_request(body_request, &()).await {
+                Ok(bytes) => bytes,
+                // A body that cannot be read (too large, say) is axum's own answer, whatever the application refuses with.
+                Err(error) => return error.into_response(),
+            };
+            if !json_depth_within(&bytes, MAX_JSON_DEPTH) {
+                return reject(
+                    AxStatusCode::UNPROCESSABLE_ENTITY,
+                    "the request body nests deeper than this API accepts",
+                );
+            }
+            if !json_content_type(&parts.headers) {
+                return reject(
+                    AxStatusCode::UNSUPPORTED_MEDIA_TYPE,
+                    "the request body must be JSON",
+                );
+            }
+            let AxJson(body) = match AxJson::<crate::types::FactorySettings>::from_bytes(&bytes) {
+                Ok(body) => body,
+                Err(error) => {
+                    return reject(
+                        AxStatusCode::UNPROCESSABLE_ENTITY,
+                        "the request body does not match the API contract",
+                    );
+                }
+            };
+            let input = Input { unknown, body };
+            match call(parts, input).await {
+                Ok(answer) => respond(answer),
+                Err(refused) => refused.into_response(),
+            }
+        }
+    }
+
     pub trait ListSignInForges: Send + Sync {
         /// The handler of this operation, or `None` when this node cannot serve it, so the router does not mount the route. The handler
         /// takes only what it needs from the node (`list_sign_in_forges::call` boxes a function of the request).
@@ -5545,6 +5792,8 @@ pub mod jidoka_api {
             + SetPipeline
             + ReadRole
             + SetRole
+            + ReadSettings
+            + SetSettings
             + ListSignInForges
             + RemoveSignInForge
             + ReadSignInForge
@@ -5584,6 +5833,8 @@ pub mod jidoka_api {
         let router = set_pipeline::mount(router, api);
         let router = read_role::mount(router, api);
         let router = set_role::mount(router, api);
+        let router = read_settings::mount(router, api);
+        let router = set_settings::mount(router, api);
         let router = list_sign_in_forges::mount(router, api);
         let router = remove_sign_in_forge::mount(router, api);
         let router = read_sign_in_forge::mount(router, api);
@@ -5633,6 +5884,8 @@ pub mod jidoka_api {
             set_pipeline::run,
             read_role::run,
             set_role::run,
+            read_settings::run,
+            set_settings::run,
             list_sign_in_forges::run,
             remove_sign_in_forge::run,
             read_sign_in_forge::run,
@@ -5666,6 +5919,7 @@ pub mod jidoka_api {
             crate::types::SignInForgeView,
             crate::types::SignInForgeSetting,
             crate::types::SignInForgeList,
+            crate::types::FactorySettings,
             crate::types::OutpostId,
             crate::types::Seq,
             crate::types::Anon50,
@@ -5735,6 +5989,11 @@ pub mod jidoka_api {
             crate::types::Anon31,
             crate::types::Anon32,
             crate::types::Anon33,
+            crate::types::Anon83,
+            crate::types::Anon84,
+            crate::types::Anon85,
+            crate::types::Anon86,
+            crate::types::Anon87,
             crate::types::Anon72,
             crate::types::Anon73,
             crate::types::Anon80,
@@ -5793,6 +6052,8 @@ pub mod jidoka_api {
                 ("setPipeline", &[], false, Some(true)),
                 ("readRole", &[], false, None),
                 ("setRole", &[], false, Some(true)),
+                ("readSettings", &[], false, None),
+                ("setSettings", &[], false, Some(true)),
                 ("listSignInForges", &[], false, None),
                 ("removeSignInForge", &[], false, None),
                 ("readSignInForge", &[], false, None),

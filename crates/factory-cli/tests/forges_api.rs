@@ -388,6 +388,15 @@ fn gone() -> jidoka_factory_store::Error {
 }
 
 impl jidoka_factory_store::Registry for Gone {
+    fn settings(&self) -> Result<jidoka_factory_store::Settings, jidoka_factory_store::Error> {
+        Err(gone())
+    }
+    fn set_settings(
+        &self,
+        _: &jidoka_factory_store::Settings,
+    ) -> Result<(), jidoka_factory_store::Error> {
+        Err(gone())
+    }
     fn projects(
         &self,
     ) -> Result<Vec<jidoka_factory_store::ProjectRow>, jidoka_factory_store::Error> {

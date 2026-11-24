@@ -298,8 +298,6 @@ async fn serve_polls_the_projects_its_store_holds_and_a_project_it_cannot_reach_
         "127.0.0.1:0".to_owned(),
         "--secret-seed".to_owned(),
         SEED.to_owned(),
-        "--poll-secs".to_owned(),
-        "1".to_owned(),
     ];
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let serving = tokio::spawn(async move {
@@ -1258,6 +1256,15 @@ fn gone() -> jidoka_factory_store::Error {
 }
 
 impl jidoka_factory_store::Registry for Gone {
+    fn settings(&self) -> Result<jidoka_factory_store::Settings, jidoka_factory_store::Error> {
+        Err(gone())
+    }
+    fn set_settings(
+        &self,
+        _: &jidoka_factory_store::Settings,
+    ) -> Result<(), jidoka_factory_store::Error> {
+        Err(gone())
+    }
     fn sign_in_forges(
         &self,
     ) -> Result<Vec<jidoka_factory_store::ForgeRow>, jidoka_factory_store::Error> {

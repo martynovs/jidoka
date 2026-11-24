@@ -3,7 +3,7 @@ use jidoka_domain::pipeline::{
 };
 use jidoka_factory_store::{
     AccessRefusal, Directory, ForgeRow, Pendings, People, ProjectRow, Registry, Sealed,
-    SecretError, SignIns,
+    SecretError, Settings, SignIns,
 };
 use jidoka_factory_store::{
     Advance, CommandId, CourseRow, Error, Event, FailureId, FailureRefusal, Failures, Inbox, Issue,
@@ -64,6 +64,7 @@ pub fn conformance<S: Store + Messages + Failures + People + SignIns + Pendings 
     a_layer_holds_pipelines_by_name(&make());
     the_projects_are_kept_with_their_sealed_tokens_and_a_key_is_rotated_all_together(&make());
     the_forges_to_sign_in_with_are_kept_with_their_sealed_secrets(&make());
+    what_the_factory_is_set_to_do_is_the_default_until_it_is_set(&make());
     an_issue_is_found_by_the_id_the_factory_gave_it(&make());
     a_course_is_advanced_with_its_next_worker_and_the_place_looked_at(&make());
     the_end_of_a_course_closes_the_workers_of_its_issue(&make());
@@ -1013,6 +1014,15 @@ fn the_forges_to_sign_in_with_are_kept_with_their_sealed_secrets(store: &impl Re
     assert_eq!(store.secret("forge/work/client_secret").unwrap(), None);
     assert!(!store.remove_sign_in_forge("work").unwrap());
     assert_eq!(store.sign_in_forges().unwrap().len(), 1);
+}
+
+fn what_the_factory_is_set_to_do_is_the_default_until_it_is_set(store: &impl Registry) {
+    assert_eq!(store.settings().unwrap(), Settings::default());
+    assert_eq!(Settings::default().poll_secs, 60);
+    store.set_settings(&Settings { poll_secs: 5 }).unwrap();
+    assert_eq!(store.settings().unwrap().poll_secs, 5);
+    store.set_settings(&Settings { poll_secs: 300 }).unwrap();
+    assert_eq!(store.settings().unwrap().poll_secs, 300);
 }
 
 fn agent() -> Sender {

@@ -10,7 +10,7 @@ use jidoka_domain::pipeline::{Course, Outcome, Pipeline, State as CourseState, S
 use crate::AccessRefusal;
 use crate::{
     Admins, Directory, Failures, ForgeRow, Messages, Pendings, People, ProjectRow, Registry,
-    Sealed, SignIns,
+    Sealed, Settings, SignIns,
 };
 
 /// The issue and Role that one record of Commands is for.
@@ -439,6 +439,14 @@ impl Registry for Dynamic {
 
     fn remove_sign_in_forge(&self, name: &str) -> Result<bool, Error> {
         self.0.remove_sign_in_forge(name)
+    }
+
+    fn settings(&self) -> Result<Settings, Error> {
+        self.0.settings()
+    }
+
+    fn set_settings(&self, settings: &Settings) -> Result<(), Error> {
+        self.0.set_settings(settings)
     }
 
     fn secret(&self, name: &str) -> Result<Option<Sealed>, Error> {

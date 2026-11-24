@@ -24,6 +24,7 @@ use crate::clock;
 mod config;
 mod forges;
 mod projects;
+mod settings;
 
 const PAGE: u32 = 1000;
 

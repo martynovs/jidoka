@@ -24,6 +24,19 @@ pub struct ProjectRow {
     pub token_last_four: String,
 }
 
+/// What the Factory is set to do, as a Factory admin says it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Settings {
+    /// Seconds between two polls of the Forges.
+    pub poll_secs: u32,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self { poll_secs: 60 }
+    }
+}
+
 /// The name of the secret that is the token of a Project: the context it is sealed for.
 #[must_use]
 pub fn project_token(id: &str) -> String {
@@ -96,6 +109,18 @@ pub trait Registry: Send + Sync {
     /// # Errors
     /// [`Error::Storage`] when the database fails.
     fn remove_sign_in_forge(&self, name: &str) -> Result<bool, Error>;
+
+    /// What the Factory is set to do: the defaults until a Factory admin says otherwise.
+    ///
+    /// # Errors
+    /// [`Error::Storage`] when the database fails.
+    fn settings(&self) -> Result<Settings, Error>;
+
+    /// Set what the Factory does, replacing what was set.
+    ///
+    /// # Errors
+    /// [`Error::Storage`] when the database fails.
+    fn set_settings(&self, settings: &Settings) -> Result<(), Error>;
 
     /// A secret, sealed, by its name; `None` when there is none.
     ///

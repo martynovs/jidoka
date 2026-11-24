@@ -1192,3 +1192,47 @@ pub struct Anon82 {
     #[serde(rename = "message")]
     pub message: String,
 }
+
+/// What the Factory is set to do.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct FactorySettings {
+    /// Seconds between two polls of the Forges, from 1 to a day.
+    #[serde(rename = "pollSecs")]
+    pub poll_secs: i32,
+}
+
+impl FactorySettings {
+    pub const DESCRIPTION: &'static str = r#"What the Factory is set to do."#;
+    pub const POLL_SECS_DESCRIPTION: &'static str =
+        r#"Seconds between two polls of the Forges, from 1 to a day."#;
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Anon83 {
+    #[serde(rename = "message")]
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Anon84 {
+    #[serde(rename = "message")]
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Anon85 {
+    #[serde(rename = "message")]
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Anon86 {
+    #[serde(rename = "message")]
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Anon87 {
+    #[serde(rename = "message")]
+    pub message: String,
+}

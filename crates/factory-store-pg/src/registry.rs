@@ -1,7 +1,8 @@
 //! The Projects the Factory tracks and the secrets it holds, in Postgres.
 
 use jidoka_factory_store::{
-    Error, ForgeRow, ProjectRow, Registry, Sealed, SecretError, forge_secret, project_token,
+    Error, ForgeRow, ProjectRow, Registry, Sealed, SecretError, Settings, forge_secret,
+    project_token,
 };
 use postgres::{GenericClient, Row};
 
@@ -159,6 +160,33 @@ impl Registry for Postgres {
                 .map_err(storage)?;
             Ok(removed > 0)
         })
+    }
+
+    fn settings(&self) -> Result<Settings, Error> {
+        let mut client = self.lock()?;
+        let row = client
+            .query_opt("SELECT poll_secs FROM settings", &[])
+            .map_err(storage)?;
+        let Some(row) = row else {
+            return Ok(Settings::default());
+        };
+        let polled: i32 = row.get(0);
+        Ok(Settings {
+            poll_secs: u32::try_from(polled).map_err(|error| Error::Storage(error.to_string()))?,
+        })
+    }
+
+    fn set_settings(&self, settings: &Settings) -> Result<(), Error> {
+        let polled =
+            i32::try_from(settings.poll_secs).map_err(|error| Error::Storage(error.to_string()))?;
+        self.lock()?
+            .execute(
+                "INSERT INTO settings (only_row, poll_secs) VALUES (1, $1)
+                 ON CONFLICT (only_row) DO UPDATE SET poll_secs = excluded.poll_secs",
+                &[&polled],
+            )
+            .map_err(storage)?;
+        Ok(())
     }
 
     fn secret(&self, name: &str) -> Result<Option<Sealed>, Error> {

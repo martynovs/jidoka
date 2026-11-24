@@ -56,9 +56,6 @@ pub struct Serve {
     /// A Factory admin the deployment names, `forge:username` (repeatable): the first of them to sign in as that name is one.
     #[arg(long, env = "JIDOKA_ADMIN", value_delimiter = ',')]
     pub admin: Vec<String>,
-    /// Seconds between two polls of the Forges.
-    #[arg(long, env = "JIDOKA_POLL_SECS", default_value_t = 60)]
-    pub poll_secs: u64,
     /// The seed of the key that secrets are sealed under: at least 32 random bytes, as text. Without it the Factory takes no token.
     #[arg(long, env = "JIDOKA_SECRET_SEED", hide_env_values = true)]
     pub secret_seed: Option<jidoka_secrets::Secret>,
@@ -122,12 +119,10 @@ async fn serve(
     );
     // The repositories of the Projects, which the configuration of a Role may be read from.
     let files = poller.projects() as Arc<dyn Files>;
-    let seconds = args.poll_secs.max(1);
     let polling = async {
-        let mut ticks = tokio::time::interval(std::time::Duration::from_secs(seconds));
         loop {
-            ticks.tick().await;
             poll_once(&poller).await;
+            tokio::time::sleep(poll_wait(&store).await).await;
         }
     };
     let api = match &args.http {
@@ -392,4 +387,15 @@ pub async fn drive_once(driver: &Arc<Driver<Dynamic>>) {
         }
         Err(error) => tracing::warn!(%error, "a pass of the driver did not finish"),
     }
+}
+
+/// How long to wait before the next poll of the Forges, as the Factory is set now: a store that cannot say leaves the default.
+async fn poll_wait(store: &Arc<Dynamic>) -> std::time::Duration {
+    let store = Arc::clone(store);
+    let settings = tokio::task::spawn_blocking(move || store.settings())
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or_default();
+    std::time::Duration::from_secs(u64::from(settings.poll_secs.max(1)))
 }

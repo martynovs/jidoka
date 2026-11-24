@@ -1,7 +1,8 @@
 //! The Projects the Factory tracks and the secrets it holds, in SQLite.
 
 use jidoka_factory_store::{
-    Error, ForgeRow, ProjectRow, Registry, Sealed, SecretError, forge_secret, project_token,
+    Error, ForgeRow, ProjectRow, Registry, Sealed, SecretError, Settings, forge_secret,
+    project_token,
 };
 use rusqlite::{OptionalExtension, Transaction, params};
 
@@ -168,6 +169,26 @@ impl Registry for Sqlite {
                 .map_err(storage)?;
             Ok(removed > 0)
         })
+    }
+
+    fn settings(&self) -> Result<Settings, Error> {
+        let polled: Option<u32> = self
+            .lock()?
+            .query_row("SELECT poll_secs FROM settings", [], |row| row.get(0))
+            .optional()
+            .map_err(storage)?;
+        Ok(polled.map_or_else(Settings::default, |poll_secs| Settings { poll_secs }))
+    }
+
+    fn set_settings(&self, settings: &Settings) -> Result<(), Error> {
+        self.lock()?
+            .execute(
+                "INSERT INTO settings (only_row, poll_secs) VALUES (1, ?1)
+                 ON CONFLICT (only_row) DO UPDATE SET poll_secs = excluded.poll_secs",
+                params![settings.poll_secs],
+            )
+            .map_err(storage)?;
+        Ok(())
     }
 
     fn secret(&self, name: &str) -> Result<Option<Sealed>, Error> {

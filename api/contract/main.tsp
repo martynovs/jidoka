@@ -642,3 +642,19 @@ op setSignInForge(@path name: string, @body setting: SignInForgeSetting): SignIn
 @route("/api/sign-in-forges/{name}")
 @delete
 op removeSignInForge(@path name: string): Removed | NotSignedIn | Forbidden | SignInForgeNotFound;
+
+/** What the Factory is set to do. */
+model FactorySettings {
+  /** Seconds between two polls of the Forges, from 1 to a day. */
+  pollSecs: int32;
+}
+
+/** What the Factory is set to do; for a Factory admin. */
+@route("/api/settings")
+@get
+op readSettings(): FactorySettings | NotSignedIn | Forbidden;
+
+/** The Factory is set to do as this says from now on; for a Factory admin. */
+@route("/api/settings")
+@put
+op setSettings(@body settings: FactorySettings): FactorySettings | NotSignedIn | Forbidden | ConfigRefused;
