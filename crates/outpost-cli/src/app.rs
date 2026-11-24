@@ -1,4 +1,4 @@
-//! The Outpost's commands: print its endpoint id, which a User registers, and run.
+//! The Outpost's commands: run, which says the endpoint id that a User registers, and the header an Agent presents.
 
 use std::future::Future;
 use std::io::Write;
@@ -73,12 +73,6 @@ pub struct Run {
 /// What the Outpost does.
 #[derive(Debug, Subcommand)]
 pub enum Command {
-    /// Print the endpoint id of the key in a file, making the key if there is none: the id a User registers in the Factory.
-    Id {
-        /// The key file.
-        #[arg(long)]
-        key_file: PathBuf,
-    },
     /// Print the header an Agent presents to the Outpost's MCP endpoint, from the file that holds its bearer: the command an Agent runs to
     /// get it, so that no bearer is in its argument list.
     Header {
@@ -121,7 +115,6 @@ pub async fn run_to<D: Driver + 'static>(
     driver: impl FnOnce(&str) -> Arc<D> + Send,
 ) -> Result<()> {
     match cli.command {
-        Command::Id { key_file } => writeln!(out, "{}", load_or_create_key(&key_file)?.public())?,
         Command::Header { file } => {
             let bearer =
                 std::fs::read_to_string(&file).with_context(|| file.display().to_string())?;
@@ -159,6 +152,8 @@ async fn run_agents<D: Driver + 'static>(
         bind: None,
     })
     .await?;
+    // The id that a User registers in the Factory.
+    writeln!(out, "endpoint id {}", endpoint.id())?;
     let target = address(
         &args.factory,
         &args.factory_direct,

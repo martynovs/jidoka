@@ -33,32 +33,41 @@ fn dir(name: &str) -> std::path::PathBuf {
     dir
 }
 
-#[test]
-fn the_binary_prints_the_endpoint_id_a_user_registers() {
-    let dir = dir("id");
-    let key = dir.join("key").display().to_string();
-    let run = || {
-        Command::new(env!("CARGO_BIN_EXE_jidoka-outpost"))
-            .args(["id", "--key-file", &key])
-            .output()
-            .unwrap()
-    };
-    let first = run();
-    assert!(first.status.success());
-    let id = String::from_utf8(first.stdout).unwrap();
-    assert_eq!(id.trim().len(), 64);
-    assert_eq!(String::from_utf8(run().stdout).unwrap(), id);
-    drop(std::fs::remove_dir_all(dir));
-}
-
 #[tokio::test]
-async fn it_prints_the_endpoint_id_a_user_registers() {
+async fn run_says_the_endpoint_id_a_user_registers_and_it_is_the_same_at_every_start() {
     let dir = dir("id-in-process");
-    let key = dir.join("key").display().to_string();
-    let (first, id) = outpost(&["id", "--key-file", &key]).await;
-    first.unwrap();
-    assert_eq!(id.trim().len(), 64);
-    assert_eq!(outpost(&["id", "--key-file", &key]).await.1, id);
+    let (db, key, work) = (
+        dir.join("outpost.db").display().to_string(),
+        dir.join("key").display().to_string(),
+        dir.join("work").display().to_string(),
+    );
+    // The Factory's id is not one, so the run ends there; the id of the Outpost was said before.
+    let started = || async {
+        outpost(&[
+            "run",
+            "--once",
+            "--db",
+            &db,
+            "--key-file",
+            &key,
+            "--factory",
+            "nonsense",
+            "--work-dir",
+            &work,
+            "--mcp-bind",
+            "127.0.0.1:0",
+        ])
+        .await
+    };
+    let (result, said) = started().await;
+    result.unwrap_err();
+    let id = said
+        .lines()
+        .find_map(|line| line.strip_prefix("endpoint id "))
+        .unwrap()
+        .to_owned();
+    assert_eq!(id.len(), 64, "{said}");
+    assert!(started().await.1.contains(&id));
     drop(std::fs::remove_dir_all(dir));
 }
 
