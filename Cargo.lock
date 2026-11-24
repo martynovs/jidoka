@@ -2496,6 +2496,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "jidoka-secrets"
+version = "0.0.0"
+dependencies = [
+ "aes-gcm 0.10.3",
+ "getrandom 0.4.3",
+ "hkdf",
+ "sha2",
+ "thiserror 2.0.21",
+ "zeroize",
+]
+
+[[package]]
 name = "jidoka-testkit"
 version = "0.0.0"
 dependencies = [
