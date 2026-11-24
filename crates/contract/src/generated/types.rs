@@ -870,3 +870,152 @@ pub struct Anon60 {
     #[serde(rename = "message")]
     pub message: String,
 }
+
+/// The Projects the Factory tracks.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct ProjectList {
+    #[serde(rename = "projects")]
+    pub projects: Vec<ProjectView>,
+}
+
+impl ProjectList {
+    pub const DESCRIPTION: &'static str = r#"The Projects the Factory tracks."#;
+}
+
+/// A Project the Factory tracks. Its token is never shown, only the last four characters of it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct ProjectView {
+    /// The Factory's id of the Project.
+    #[serde(rename = "id")]
+    pub id: String,
+    /// The kind of Forge: `forgejo`, `gitea`, `github` or `gitlab`.
+    #[serde(rename = "forge")]
+    pub forge: String,
+    /// The address of the Forge's API.
+    #[serde(rename = "url")]
+    pub url: String,
+    /// The repository, `owner/name`; on GitLab the group path may have slashes.
+    #[serde(rename = "repo")]
+    pub repo: String,
+    /// Whether the Factory closes an issue on the Forge when its Pipeline completes; the issue is labelled either way.
+    #[serde(rename = "closeOnCompletion")]
+    pub close_on_completion: bool,
+    /// The last four characters of the token, or nothing when the Project has none or it is too short to show any of.
+    #[serde(rename = "tokenLastFour")]
+    pub token_last_four: String,
+}
+
+impl ProjectView {
+    pub const DESCRIPTION: &'static str = r#"A Project the Factory tracks. Its token is never shown, only the last four characters of it."#;
+    pub const ID_DESCRIPTION: &'static str = r#"The Factory's id of the Project."#;
+    pub const FORGE_DESCRIPTION: &'static str =
+        r#"The kind of Forge: `forgejo`, `gitea`, `github` or `gitlab`."#;
+    pub const URL_DESCRIPTION: &'static str = r#"The address of the Forge's API."#;
+    pub const REPO_DESCRIPTION: &'static str =
+        r#"The repository, `owner/name`; on GitLab the group path may have slashes."#;
+    pub const CLOSE_ON_COMPLETION_DESCRIPTION: &'static str = r#"Whether the Factory closes an issue on the Forge when its Pipeline completes; the issue is labelled either way."#;
+    pub const TOKEN_LAST_FOUR_DESCRIPTION: &'static str = r#"The last four characters of the token, or nothing when the Project has none or it is too short to show any of."#;
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Anon61 {
+    #[serde(rename = "message")]
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Anon62 {
+    #[serde(rename = "message")]
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Anon63 {
+    #[serde(rename = "message")]
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Anon64 {
+    #[serde(rename = "message")]
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Anon65 {
+    #[serde(rename = "message")]
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Anon66 {
+    #[serde(rename = "message")]
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Anon67 {
+    #[serde(rename = "message")]
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Anon68 {
+    #[serde(rename = "message")]
+    pub message: String,
+}
+
+/// What a Project is told to be.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct ProjectSetting {
+    /// The kind of Forge: `forgejo`, `gitea`, `github` or `gitlab`.
+    #[serde(rename = "forge")]
+    pub forge: String,
+    /// The address of the Forge's API: `https`, or `http` to this machine.
+    #[serde(rename = "url")]
+    pub url: String,
+    /// The repository, `owner/name`.
+    #[serde(rename = "repo")]
+    pub repo: String,
+    /// Whether the Factory closes an issue on the Forge when its Pipeline completes. True when left out.
+    #[schema(value_type = bool, required = false)]
+    #[serde(
+        rename = "closeOnCompletion",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub close_on_completion: Option<bool>,
+    /// The token the Factory works on the repository with. It is kept sealed and never read back; left out, the token the Project has is kept.
+    #[schema(value_type = String, required = false)]
+    #[serde(rename = "token", default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
+}
+
+impl ProjectSetting {
+    pub const DESCRIPTION: &'static str = r#"What a Project is told to be."#;
+    pub const FORGE_DESCRIPTION: &'static str =
+        r#"The kind of Forge: `forgejo`, `gitea`, `github` or `gitlab`."#;
+    pub const URL_DESCRIPTION: &'static str =
+        r#"The address of the Forge's API: `https`, or `http` to this machine."#;
+    pub const REPO_DESCRIPTION: &'static str = r#"The repository, `owner/name`."#;
+    pub const CLOSE_ON_COMPLETION_DESCRIPTION: &'static str = r#"Whether the Factory closes an issue on the Forge when its Pipeline completes. True when left out."#;
+    pub const TOKEN_DESCRIPTION: &'static str = r#"The token the Factory works on the repository with. It is kept sealed and never read back; left out, the token the Project has is kept."#;
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Anon69 {
+    #[serde(rename = "message")]
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Anon70 {
+    #[serde(rename = "message")]
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Anon71 {
+    #[serde(rename = "message")]
+    pub message: String,
+}

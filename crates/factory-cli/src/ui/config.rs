@@ -48,12 +48,12 @@ async fn allowed<S: Backing + 'static>(
     }
 }
 
-fn refused(why: &str) -> Refused {
+pub(super) fn refused(why: &str) -> Refused {
     refuse(StatusCode::UNPROCESSABLE_ENTITY, why)
 }
 
 /// A name of a Role or a Pipeline the layers can hold: letters, digits, `-`, `_` and `.`, at most `MAX_NAME`.
-fn name_ok(name: &str) -> Result<(), Refused> {
+pub(super) fn name_ok(name: &str) -> Result<(), Refused> {
     if name.is_empty()
         || name.len() > MAX_NAME
         || !name
@@ -113,7 +113,7 @@ fn setting_of(said: wire::RoleView) -> Result<RoleSetting, Refused> {
 }
 
 /// The User, once they are a Factory admin: the global layer is theirs alone.
-async fn factory_admin<S: Backing + 'static>(
+pub(super) async fn factory_admin<S: Backing + 'static>(
     ui: &Shared<S>,
     request: &http::request::Parts,
 ) -> Result<UserId, Refused> {
@@ -468,10 +468,11 @@ impl<S: Backing + 'static> jidoka_api::ClearGlobalPipeline for Ui<S> {
 }
 
 /// The pieces of a [`Ui`] a handler of the configuration keeps.
-struct Shared<S> {
-    store: Arc<S>,
+pub(super) struct Shared<S> {
+    pub(super) store: Arc<S>,
     callers: Arc<dyn super::Callers>,
     admins: Arc<Vec<(String, String)>>,
+    pub(super) vault: Option<Arc<jidoka_secrets::Vault>>,
 }
 
 impl<S> Clone for Shared<S> {
@@ -480,16 +481,18 @@ impl<S> Clone for Shared<S> {
             store: Arc::clone(&self.store),
             callers: Arc::clone(&self.callers),
             admins: Arc::clone(&self.admins),
+            vault: self.vault.clone(),
         }
     }
 }
 
 impl<S: Backing + 'static> Ui<S> {
-    fn shared(&self) -> Shared<S> {
+    pub(super) fn shared(&self) -> Shared<S> {
         Shared {
             store: Arc::clone(&self.store),
             callers: Arc::clone(&self.callers),
             admins: Arc::clone(&self.admins),
+            vault: self.vault.clone(),
         }
     }
 }

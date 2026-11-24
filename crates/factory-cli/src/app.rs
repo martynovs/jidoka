@@ -9,7 +9,8 @@ use std::sync::Arc;
 
 use anyhow::{Context as _, Result};
 use clap::{Args, Parser};
-use jidoka_factory_store::{Dynamic, Pendings, SignIns};
+use jidoka_factory_store::{Dynamic, Pendings, Registry, SignIns};
+use jidoka_secrets::Vault;
 use jidoka_transport::{ALPN, Config, EndpointId, bind, load_or_create_key};
 
 use crate::drive::Driver;
@@ -65,6 +66,17 @@ pub struct Serve {
     /// Seconds between two polls of the Forges.
     #[arg(long, env = "JIDOKA_POLL_SECS", default_value_t = 60)]
     pub poll_secs: u64,
+    /// The seed of the key that secrets are sealed under: at least 32 random bytes, as text. Without it the Factory takes no token.
+    #[arg(long, env = "JIDOKA_SECRET_SEED", hide_env_values = true)]
+    pub secret_seed: Option<jidoka_secrets::Secret>,
+    /// The seeds that secrets were sealed under before (comma separated): kept until every secret is sealed under the current one.
+    #[arg(
+        long,
+        env = "JIDOKA_SECRET_SEED_PREVIOUS",
+        hide_env_values = true,
+        value_delimiter = ','
+    )]
+    pub secret_seed_previous: Vec<jidoka_secrets::Secret>,
     /// The endpoint id of the registered Outpost; every Command is routed to it.
     #[arg(long, env = "JIDOKA_OUTPOST", value_delimiter = ',')]
     pub outpost: Vec<String>,
@@ -101,6 +113,7 @@ async fn serve(
     );
     let store = open_store(args.db.as_ref(), args.postgres.as_ref()).await?;
     let signing = sign_in_of(&args)?;
+    let vault = vault_in(&args, &store).await?;
     let registered = registered_outposts(&args.outpost)?;
     let endpoint = bind(Config {
         alpn: ALPN.to_vec(),
@@ -127,7 +140,7 @@ async fn serve(
         }
     };
     let api = match &args.http {
-        Some(address) => Some(http(address, &store, &registered, signing, out).await?),
+        Some(address) => Some(http(address, &store, &registered, signing, vault, out).await?),
         None => None,
     };
     let http_serving = async {
@@ -277,6 +290,7 @@ async fn http(
     store: &Arc<Dynamic>,
     outposts: &BTreeSet<EndpointId>,
     signing: SignIn,
+    vault: Option<Arc<Vault>>,
     out: &mut (dyn Write + Send),
 ) -> Result<(tokio::net::TcpListener, axum::Router)> {
     let listener = tokio::net::TcpListener::bind(address)
@@ -298,7 +312,50 @@ async fn http(
     if let Some(passkeys) = signing.passkeys {
         api = api.passkeys_by(passkeys);
     }
+    if let Some(vault) = vault {
+        api = api.vault_by(vault);
+    }
     Ok((listener, api.router()))
+}
+
+/// The vault that seals the secrets, when the Factory has a seed to seal them with, after every secret is sealed under its current key.
+async fn vault_in(args: &Serve, store: &Arc<Dynamic>) -> Result<Option<Arc<Vault>>> {
+    let vault = vault_of(args)?;
+    if let Some(vault) = &vault {
+        rotate_secrets(store, vault).await;
+    }
+    Ok(vault)
+}
+
+fn vault_of(args: &Serve) -> Result<Option<Arc<Vault>>> {
+    let Some(current) = &args.secret_seed else {
+        anyhow::ensure!(
+            args.secret_seed_previous.is_empty(),
+            "the seeds that secrets were sealed under before need the seed they are sealed under now"
+        );
+        return Ok(None);
+    };
+    let seeds: Vec<jidoka_secrets::Secret> = std::iter::once(current.clone())
+        .chain(args.secret_seed_previous.iter().cloned())
+        .collect();
+    let keys = jidoka_secrets::Seed::new(&seeds)?;
+    Ok(Some(Arc::new(Vault::new(Arc::new(keys)))))
+}
+
+/// Seal every secret under the current key again, on a thread of its own, with what it did logged.
+pub async fn rotate_secrets(store: &Arc<Dynamic>, vault: &Arc<Vault>) {
+    let (store, vault) = (Arc::clone(store), Arc::clone(vault));
+    let rotated = tokio::task::spawn_blocking(move || {
+        store.rewrap_secrets(vault.current(), &|name, sealed| vault.rewrap(name, sealed))
+    })
+    .await
+    .map_err(|error| error.to_string())
+    .and_then(|done| done.map_err(|error| error.to_string()));
+    match rotated {
+        Ok(0) => {}
+        Ok(count) => tracing::info!(count, "secrets were sealed under the current key"),
+        Err(error) => tracing::warn!(%error, "secrets could not be sealed under the current key"),
+    }
 }
 
 /// Open the store on a thread of its own: the Postgres client runs a runtime of its own, which cannot start inside this one.

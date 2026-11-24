@@ -2294,6 +2294,7 @@ dependencies = [
  "jidoka-forge-github",
  "jidoka-forge-gitlab",
  "jidoka-protocol",
+ "jidoka-secrets",
  "jidoka-transport",
  "quint-connect",
  "rusqlite",

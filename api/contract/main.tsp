@@ -488,3 +488,74 @@ op setGlobalPipeline(@path name: string, @body pipeline: PipelineBody): Pipeline
 @route("/api/global/pipelines/{name}")
 @delete
 op clearGlobalPipeline(@path name: string): Removed | NotSignedIn | Forbidden | PipelineNotFound;
+
+/** A Project the Factory tracks. Its token is never shown, only the last four characters of it. */
+model ProjectView {
+  /** The Factory's id of the Project. */
+  id: string;
+
+  /** The kind of Forge: `forgejo`, `gitea`, `github` or `gitlab`. */
+  forge: string;
+
+  /** The address of the Forge's API. */
+  url: string;
+
+  /** The repository, `owner/name`; on GitLab the group path may have slashes. */
+  repo: string;
+
+  /** Whether the Factory closes an issue on the Forge when its Pipeline completes; the issue is labelled either way. */
+  closeOnCompletion: boolean;
+
+  /** The last four characters of the token, or nothing when the Project has none or it is too short to show any of. */
+  tokenLastFour: string;
+}
+
+/** What a Project is told to be. */
+model ProjectSetting {
+  /** The kind of Forge: `forgejo`, `gitea`, `github` or `gitlab`. */
+  forge: string;
+
+  /** The address of the Forge's API: `https`, or `http` to this machine. */
+  url: string;
+
+  /** The repository, `owner/name`. */
+  repo: string;
+
+  /** Whether the Factory closes an issue on the Forge when its Pipeline completes. True when left out. */
+  closeOnCompletion?: boolean;
+
+  /** The token the Factory works on the repository with. It is kept sealed and never read back; left out, the token the Project has is kept. */
+  token?: string;
+}
+
+/** The Projects the Factory tracks. */
+model ProjectList {
+  projects: ProjectView[];
+}
+
+/** There is no such Project. */
+@error
+model ProjectNotFound {
+  @statusCode _: 404;
+  message: string;
+}
+
+/** The Projects the Factory tracks; for a Factory admin. */
+@route("/api/projects")
+@get
+op listProjects(): ProjectList | NotSignedIn | Forbidden;
+
+/** A Project the Factory tracks; for a Factory admin. */
+@route("/api/projects/{project}")
+@get
+op readProject(@path project: string): ProjectView | NotSignedIn | Forbidden | ProjectNotFound;
+
+/** The Factory tracks the Project as this says from now on, replacing what it was told of it; for a Factory admin. */
+@route("/api/projects/{project}")
+@put
+op setProject(@path project: string, @body setting: ProjectSetting): ProjectView | NotSignedIn | Forbidden | ConfigRefused;
+
+/** The Factory tracks the Project no more, and forgets its token; for a Factory admin. */
+@route("/api/projects/{project}")
+@delete
+op removeProject(@path project: string): Removed | NotSignedIn | Forbidden | ProjectNotFound;

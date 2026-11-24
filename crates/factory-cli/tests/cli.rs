@@ -225,3 +225,106 @@ async fn a_second_outpost_is_refused_because_every_command_goes_to_one() {
     );
     drop(std::fs::remove_dir_all(dir));
 }
+
+#[tokio::test]
+async fn the_seeds_of_the_environment_seal_the_secrets_and_a_new_seed_seals_the_old_ones_again_at_start()
+ {
+    use std::sync::Arc;
+
+    use jidoka_factory_store::{ProjectRow, Registry as _};
+    use jidoka_factory_store_sqlite::Sqlite;
+    use jidoka_secrets::{Secret, Seed, Vault};
+
+    const OLD: &str = "q9ZtwP3xV7mK2dLr8HcBn5YaGfU1eJs4";
+    const NEW: &str = "T6vN0oXb2RiW9hQe3ZkMp7DyAcF5uLj8";
+    let vault_of = |seeds: &[&str]| {
+        let seeds: Vec<Secret> = seeds.iter().map(|seed| Secret::new(seed)).collect();
+        Vault::new(Arc::new(Seed::new(&seeds).unwrap()))
+    };
+    let dir = dir("seeds");
+    let db = dir.join("factory.db");
+    let (db_text, key) = (
+        db.display().to_string(),
+        dir.join("key").display().to_string(),
+    );
+    {
+        let store = Sqlite::open(&db).unwrap();
+        let project = ProjectRow {
+            id: "widgets".to_owned(),
+            forge: "forgejo".to_owned(),
+            url: "https://forge.example".to_owned(),
+            repo: "acme/widgets".to_owned(),
+            close_on_completion: true,
+            token_last_four: String::new(),
+        };
+        let sealed = vault_of(&[OLD])
+            .seal(
+                "project/widgets/token",
+                &Secret::new("a token that is long"),
+            )
+            .unwrap();
+        store.set_project(&project, Some(&sealed)).unwrap();
+    }
+
+    // Started with a new seed and the old one, the Factory seals what it holds under the new one, and the old one can then be dropped.
+    let (started, _) = factory(&[
+        "--db",
+        &db_text,
+        "--key-file",
+        &key,
+        "--secret-seed",
+        NEW,
+        "--secret-seed-previous",
+        OLD,
+    ])
+    .await;
+    started.unwrap();
+    let sealed = Sqlite::open(&db)
+        .unwrap()
+        .secret("project/widgets/token")
+        .unwrap()
+        .unwrap();
+    let new = vault_of(&[NEW]);
+    assert_eq!(sealed.key, new.current());
+    assert_eq!(
+        new.open("project/widgets/token", &sealed).unwrap().expose(),
+        "a token that is long"
+    );
+
+    // A secret sealed under a seed that was dropped too early cannot be sealed again: it is said so, and the Factory still starts.
+    {
+        let store = Sqlite::open(&db).unwrap();
+        let gadgets = ProjectRow {
+            id: "gadgets".to_owned(),
+            forge: "forgejo".to_owned(),
+            url: "https://forge.example".to_owned(),
+            repo: "acme/gadgets".to_owned(),
+            close_on_completion: true,
+            token_last_four: String::new(),
+        };
+        let lost = vault_of(&["Z3mQ8wXn5Vb1Rk7Ty2Hc9Dj4Lp6Gs0A"])
+            .seal(
+                "project/gadgets/token",
+                &Secret::new("a token that is long"),
+            )
+            .unwrap();
+        store.set_project(&gadgets, Some(&lost)).unwrap();
+    }
+    let (started, _) = factory(&["--db", &db_text, "--key-file", &key, "--secret-seed", NEW]).await;
+    started.unwrap();
+
+    // Old seeds without the one that seals now, and a seed that says nothing, are refused.
+    let (refused, _) = factory(&[
+        "--db",
+        &db_text,
+        "--key-file",
+        &key,
+        "--secret-seed-previous",
+        OLD,
+    ])
+    .await;
+    assert!(refused.unwrap_err().to_string().contains("need the seed"));
+    let (empty, _) = factory(&["--db", &db_text, "--key-file", &key, "--secret-seed", "  "]).await;
+    assert!(empty.unwrap_err().to_string().contains("empty"));
+    drop(std::fs::remove_dir_all(dir));
+}

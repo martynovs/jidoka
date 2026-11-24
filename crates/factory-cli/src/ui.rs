@@ -16,12 +16,13 @@ use jidoka_contract::api::{Refused, jidoka_api};
 use jidoka_contract::types as wire;
 use jidoka_factory_store::{
     Failure, FailureId, FailureRow, Failures, Inbox, Message, MessageId, Messages, Pendings,
-    People, Replier, SignIns, Store,
+    People, Registry, Replier, SignIns, Store,
 };
 
 use crate::clock;
 
 mod config;
+mod projects;
 
 const PAGE: u32 = 1000;
 
@@ -46,9 +47,9 @@ impl Callers for Nobody {
 }
 
 /// What the UI API asks of a store: the whole of the Factory's, which every engine is.
-pub trait Backing: Store + Messages + Failures + People + SignIns + Pendings {}
+pub trait Backing: Store + Messages + Failures + People + SignIns + Pendings + Registry {}
 
-impl<T: Store + Messages + Failures + People + SignIns + Pendings> Backing for T {}
+impl<T: Store + Messages + Failures + People + SignIns + Pendings + Registry> Backing for T {}
 
 /// The UI API over a store and the Outposts registered with the Factory.
 pub struct Ui<S> {
@@ -59,6 +60,7 @@ pub struct Ui<S> {
     origin: Option<Arc<str>>,
     forges: Option<Arc<dyn jidoka_auth::ForgeLogin>>,
     passkeys: Option<Arc<dyn jidoka_auth::Passkeys>>,
+    vault: Option<Arc<jidoka_secrets::Vault>>,
 }
 
 impl<S: Backing + 'static> Ui<S> {
@@ -73,6 +75,7 @@ impl<S: Backing + 'static> Ui<S> {
             origin: None,
             forges: None,
             passkeys: None,
+            vault: None,
         }
     }
 
@@ -88,6 +91,13 @@ impl<S: Backing + 'static> Ui<S> {
     #[must_use]
     pub fn passkeys_by(mut self, passkeys: Arc<dyn jidoka_auth::Passkeys>) -> Self {
         self.passkeys = Some(passkeys);
+        self
+    }
+
+    /// The vault that seals the tokens a Factory admin gives, when the Factory has a seed to seal them with.
+    #[must_use]
+    pub fn vault_by(mut self, vault: Arc<jidoka_secrets::Vault>) -> Self {
+        self.vault = Some(vault);
         self
     }
 

@@ -28,6 +28,7 @@ jidoka-forge-forgejo = { path = "../forge-forgejo" }
 jidoka-forge-github = { path = "../forge-github" }
 jidoka-forge-gitlab = { path = "../forge-gitlab" }
 jidoka-protocol = { path = "../protocol" }
+jidoka-secrets = { path = "../secrets" }
 jidoka-factory-store = { path = "../factory-store" }
 jidoka-factory-store-pg = { path = "../factory-store-pg" }
 jidoka-factory-store-sqlite = { path = "../factory-store-sqlite" }
