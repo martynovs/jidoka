@@ -84,6 +84,7 @@ struct Served {
 }
 
 fn serve(dir: &Dir, outpost_id: &str) -> Served {
+    register(dir, outpost_id);
     let port = free_port();
     let arguments = vec![
         "jidoka-factory".to_owned(),
@@ -93,8 +94,6 @@ fn serve(dir: &Dir, outpost_id: &str) -> Served {
         SEED.to_owned(),
         "--bind".to_owned(),
         format!("127.0.0.1:{port}"),
-        "--outpost".to_owned(),
-        outpost_id.to_owned(),
     ];
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let task = tokio::spawn(async move {
@@ -326,4 +325,24 @@ fn factory_id_of(dir: &Dir) -> String {
         .unwrap()
         .public()
         .to_string()
+}
+
+/// A User registers the Outpost in the Factory's Directory, as they do in the UI: that is how the Factory knows whom to serve.
+fn register(dir: &Dir, outpost_id: &str) {
+    use jidoka_auth::Account;
+    use jidoka_factory_store::People as _;
+
+    let store = Sqlite::open(Path::new(&dir.join("factory.db"))).unwrap();
+    let admins = [("gitlab".to_owned(), "root".to_owned())];
+    let root = Account {
+        forge: "gitlab".to_owned(),
+        id: "1".to_owned(),
+        username: "root".to_owned(),
+    };
+    store
+        .change_directory(&admins, 1, "set up", &mut |directory| {
+            let user = directory.forge_sign_in(&root, 1)?;
+            directory.register_outpost(user, outpost_id)
+        })
+        .unwrap();
 }

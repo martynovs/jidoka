@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::layers::{Files, LayerError, NoFiles, project_of, resolve};
+use crate::outposts::Outposts;
 use crate::pipelines;
 use jidoka_domain::pipeline::{Course, Outcome, Pipeline, State, StepName};
 use jidoka_factory_store::{
@@ -38,7 +39,7 @@ pub struct Skipped {
 /// Moves the Courses of the issues that the Agents of some Outposts work on.
 pub struct Driver<S> {
     store: Arc<S>,
-    outposts: Vec<String>,
+    outposts: Outposts,
     files: Arc<dyn Files>,
     /// The same files, remembered, for the limits of Workers that are looked at every pass.
     limits_files: Arc<dyn Files>,
@@ -52,11 +53,18 @@ impl<S: Store + Failures + Messages> Driver<S> {
     pub fn new(store: Arc<S>, outposts: Vec<String>) -> Self {
         Self {
             store,
-            outposts,
+            outposts: Outposts::fixed(outposts),
             files: Arc::new(NoFiles),
             limits_files: Arc::new(NoFiles),
             waiting: Mutex::new(BTreeMap::new()),
         }
+    }
+
+    /// The driver of the Outposts that are registered, as that copy keeps them, and not of those it was given.
+    #[must_use]
+    pub fn registered_by(mut self, outposts: Outposts) -> Self {
+        self.outposts = outposts;
+        self
     }
 
     /// The driver, reading the configuration of a Role that a Project keeps in its repository from `files`.
@@ -75,7 +83,8 @@ impl<S: Store + Failures + Messages> Driver<S> {
             return (skipped, Some(error));
         }
 
-        for outpost in &self.outposts {
+        let outposts = self.outposts.ids();
+        for outpost in &outposts {
             if let Err(error) = self.drive(outpost, &mut skipped) {
                 return (skipped, Some(error));
             }
@@ -89,7 +98,7 @@ impl<S: Store + Failures + Messages> Driver<S> {
         let looked = crate::silence::sweep(
             &*self.store,
             &*self.limits_files,
-            &self.outposts,
+            &outposts,
             clock::now_ms(),
         );
         (skipped, looked.err())

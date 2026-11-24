@@ -14,6 +14,7 @@ pub mod forges;
 pub mod identity;
 pub mod layers;
 pub mod login;
+pub mod outposts;
 pub mod passkey;
 pub mod pipelines;
 pub mod poll;

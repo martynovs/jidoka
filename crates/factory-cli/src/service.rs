@@ -1,7 +1,5 @@
 //! The Factory's side of the link: the contract's operations, answered from the store and for one registered Outpost.
 
-use std::collections::BTreeSet;
-use std::future::Future;
 use std::sync::Arc;
 
 use jidoka_domain::agent::AgentKind;
@@ -16,9 +14,10 @@ use jidoka_protocol::client::jidoka_link::{
 };
 use jidoka_protocol::irpc::jidoka_link::{Protocol, handler};
 use jidoka_protocol::types as wire;
-use jidoka_transport::{Endpoint, EndpointId};
+use jidoka_transport::Endpoint;
 
 use crate::layers::{Files, NoFiles};
+use crate::outposts::Outposts;
 use crate::{brief, clock, coordinator};
 
 const DEFAULT_PAGE: u32 = 100;
@@ -498,24 +497,16 @@ impl<S: Store + Messages + 'static> Api for Service<S> {
     }
 }
 
-/// Serve the link on `endpoint` to the registered Outposts, each with its own service over the one store.
-pub fn serve<S: Store + Messages + 'static>(
-    endpoint: Endpoint,
-    store: Arc<S>,
-    registered: BTreeSet<EndpointId>,
-) -> impl Future<Output = ()> {
-    serve_with(endpoint, store, registered, Arc::new(NoFiles))
-}
-
-/// [`serve`], with the repositories of the Projects, for the configuration of a Role that a Project keeps in its own.
+/// Serve the link on `endpoint` to the registered Outposts, each with its own service over the one store, and the repositories of the
+/// Projects for the configuration of a Role that a Project keeps in its own.
 pub async fn serve_with<S: Store + Messages + 'static>(
     endpoint: Endpoint,
     store: Arc<S>,
-    registered: BTreeSet<EndpointId>,
+    registered: Outposts,
     files: Arc<dyn Files>,
 ) {
     jidoka_transport::serve::<Protocol>(endpoint, move |peer| {
-        registered.contains(&peer).then(|| {
+        registered.contains(&peer.to_string()).then(|| {
             handler(Arc::new(
                 Service::new(Arc::clone(&store), peer.to_string()).with_files(Arc::clone(&files)),
             ))

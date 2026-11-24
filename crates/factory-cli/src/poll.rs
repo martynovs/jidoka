@@ -15,6 +15,7 @@ use jidoka_secrets::Vault;
 use crate::clock;
 use crate::faults;
 use crate::layers::{Files, resolve};
+use crate::outposts::Outposts;
 use jidoka_domain::pipeline::State;
 
 /// The Role whose Job chooses the Pipeline of an issue the Factory has no record of.
@@ -218,7 +219,7 @@ pub struct Trouble {
 pub struct Poller<S> {
     store: Arc<S>,
     projects: Arc<Projects>,
-    outposts: Vec<String>,
+    outposts: Outposts,
     /// What each Project's issues waited for at the last poll that found them waiting.
     waiting: Mutex<BTreeMap<String, String>>,
 }
@@ -248,7 +249,7 @@ impl<S: Store + Failures> Poller<S> {
         Self {
             store,
             projects: Arc::new(Projects(tracked)),
-            outposts: Vec::new(),
+            outposts: Outposts::default(),
             waiting: Mutex::new(BTreeMap::new()),
         }
     }
@@ -257,6 +258,13 @@ impl<S: Store + Failures> Poller<S> {
     /// that cannot would be sent a Worker it must refuse. With no Outpost named, every issue is registered.
     #[must_use]
     pub fn with_outposts(mut self, outposts: Vec<String>) -> Self {
+        self.outposts = Outposts::fixed(outposts);
+        self
+    }
+
+    /// The poller, registering an issue only when one of the Outposts that are registered, as that copy keeps them, can run it.
+    #[must_use]
+    pub fn registered_by(mut self, outposts: Outposts) -> Self {
         self.outposts = outposts;
         self
     }
@@ -267,7 +275,7 @@ impl<S: Store + Failures> Poller<S> {
         if self.store.issue(id).map_err(|e| e.to_string())?.is_some() {
             return Ok(false);
         }
-        if !self.outposts.is_empty() {
+        if !self.outposts.ids().is_empty() {
             runs.get_or_insert_with(|| self.triage_runs(id)).clone()?;
         }
         Ok(true)
@@ -280,7 +288,7 @@ impl<S: Store + Failures> Poller<S> {
             .kind
             .name();
         let mut runnable = false;
-        for outpost in &self.outposts {
+        for outpost in &self.outposts.ids() {
             let said = self.store.kinds(outpost).map_err(|e| e.to_string())?;
             runnable |= said.iter().any(|said| said == kind);
         }

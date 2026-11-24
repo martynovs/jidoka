@@ -1,7 +1,6 @@
 //! The Factory: one process that serves the link to the registered Outposts and the UI API. It is configured by its environment, which is
 //! how a container starts it, and by flags of the same names.
 
-use std::collections::BTreeSet;
 use std::future::Future;
 use std::io::Write;
 use std::path::PathBuf;
@@ -11,10 +10,11 @@ use anyhow::{Context as _, Result};
 use clap::{Args, Parser};
 use jidoka_factory_store::{Dynamic, Pendings, Registry, SignIns};
 use jidoka_secrets::Vault;
-use jidoka_transport::{ALPN, Config, EndpointId, SecretKey, bind};
+use jidoka_transport::{ALPN, Config, SecretKey, bind};
 
 use crate::drive::Driver;
 use crate::layers::Files;
+use crate::outposts::Outposts;
 use crate::{clock, cookie, engine, poll, service, ui};
 
 /// The Factory.
@@ -64,9 +64,6 @@ pub struct Serve {
         value_delimiter = ','
     )]
     pub secret_seed_previous: Vec<jidoka_secrets::Secret>,
-    /// The endpoint id of the registered Outpost; every Command is routed to it.
-    #[arg(long, env = "JIDOKA_OUTPOST", value_delimiter = ',')]
-    pub outpost: Vec<String>,
 }
 
 /// Run the Factory; `shutdown` ends it.
@@ -94,14 +91,11 @@ async fn serve(
     out: &mut (dyn Write + Send),
     shutdown: impl Future<Output = ()> + Send,
 ) -> Result<()> {
-    anyhow::ensure!(
-        args.outpost.len() <= 1,
-        "one Outpost per Factory for now: every Command goes to the one that is registered"
-    );
     let store = open_store(args.db.as_ref(), args.postgres.as_ref()).await?;
     let vault = vault_in(&args, &store).await?;
     let signing = sign_in_of(&args, &store, vault.clone())?;
-    let registered = registered_outposts(&args.outpost)?;
+    let registered = Outposts::default();
+    keep_outposts(&store, &signing.admins, &registered).await;
     let endpoint = bind(Config {
         alpn: ALPN.to_vec(),
         secret_key: Some(link_key(&store, vault.as_ref()).await?),
@@ -112,7 +106,7 @@ async fn serve(
     say_where(out, &endpoint)?;
     let poller = Arc::new(
         poll::Poller::from_store(Arc::clone(&store), vault.clone())
-            .with_outposts(registered.iter().map(ToString::to_string).collect()),
+            .registered_by(registered.clone()),
     );
     // The repositories of the Projects, which the configuration of a Role may be read from.
     let files = poller.projects() as Arc<dyn Files>;
@@ -122,6 +116,7 @@ async fn serve(
             tokio::time::sleep(poll_wait(&store).await).await;
         }
     };
+    let admins = signing.admins.clone();
     let api = match &args.http {
         Some(address) => Some(http(address, &store, &registered, signing, vault, out).await?),
         None => None,
@@ -138,22 +133,13 @@ async fn serve(
         () = polling => {}
         () = sweeping(Arc::clone(&store)) => {}
         () = driving(Arc::clone(&store), &registered, Arc::clone(&files)) => {}
+        () = keeping_outposts(Arc::clone(&store), admins, registered.clone()) => {}
         () = shutdown => {}
     }
     endpoint.close().await;
     // The Postgres client ends its connection by blocking, which a thread that drives tasks must not do.
     tokio::task::spawn_blocking(move || drop((store, poller, files))).await?;
     Ok(())
-}
-
-/// The Outposts that are registered, by the endpoint ids they were named with.
-fn registered_outposts(ids: &[String]) -> Result<BTreeSet<EndpointId>> {
-    ids.iter()
-        .map(|id| {
-            id.parse::<EndpointId>()
-                .map_err(|error| anyhow::anyhow!("{id}: {error}"))
-        })
-        .collect()
 }
 
 /// How a person signs in to the UI API.
@@ -246,7 +232,7 @@ pub async fn sweep_once(store: &Arc<Dynamic>) {
 async fn http(
     address: &str,
     store: &Arc<Dynamic>,
-    outposts: &BTreeSet<EndpointId>,
+    outposts: &Outposts,
     signing: SignIn,
     vault: Option<Arc<Vault>>,
     out: &mut (dyn Write + Send),
@@ -255,12 +241,12 @@ async fn http(
         .await
         .with_context(|| format!("the UI API address {address}"))?;
     writeln!(out, "http address {}", listener.local_addr()?)?;
-    // The Events are kept under the id as the link spells it, whatever spelling the command line used.
-    let outposts = outposts.iter().map(ToString::to_string).collect();
-    let mut api = ui::Ui::new(Arc::clone(store), outposts).signed_in_by(
-        Arc::new(cookie::CookieCallers::new(Arc::clone(store))),
-        signing.admins,
-    );
+    let mut api = ui::Ui::new(Arc::clone(store), std::collections::BTreeSet::new())
+        .registered_by(outposts.clone())
+        .signed_in_by(
+            Arc::new(cookie::CookieCallers::new(Arc::clone(store))),
+            signing.admins,
+        );
     if let Some(origin) = &signing.origin {
         api = api.at_origin(origin);
     }
@@ -355,9 +341,11 @@ fn say_where(out: &mut (dyn Write + Send), endpoint: &jidoka_transport::Endpoint
 }
 
 /// Move the Courses of the issues that the Agents of the registered Outposts work on, as their Events come in.
-async fn driving(store: Arc<Dynamic>, registered: &BTreeSet<EndpointId>, files: Arc<dyn Files>) {
+async fn driving(store: Arc<Dynamic>, registered: &Outposts, files: Arc<dyn Files>) {
     let driver = Arc::new(
-        Driver::new(store, registered.iter().map(ToString::to_string).collect()).with_files(files),
+        Driver::new(store, Vec::new())
+            .registered_by(registered.clone())
+            .with_files(files),
     );
     let mut ticks = tokio::time::interval(std::time::Duration::from_secs(1));
     loop {
@@ -405,4 +393,26 @@ async fn link_key(store: &Arc<Dynamic>, vault: Option<&Arc<Vault>>) -> Result<Se
     )?;
     let (store, vault) = (Arc::clone(store), Arc::clone(vault));
     tokio::task::spawn_blocking(move || crate::identity::node_key(&*store, &vault)).await?
+}
+
+/// Make the copy of the registered Outposts say what the Directory says now, on a thread of its own, with a failure logged.
+pub async fn keep_outposts(store: &Arc<Dynamic>, admins: &[(String, String)], outposts: &Outposts) {
+    let (store, admins, outposts) = (Arc::clone(store), admins.to_vec(), outposts.clone());
+    let kept = tokio::task::spawn_blocking(move || outposts.refresh(&*store, &admins))
+        .await
+        .map_err(|error| error.to_string())
+        .and_then(|done| done.map_err(|error| error.to_string()));
+    if let Err(error) = kept {
+        tracing::warn!(%error, "the registered Outposts could not be read");
+    }
+}
+
+/// Keep the copy of the registered Outposts up to date, as long as the Factory serves: an Outpost that a User registers is served within a
+/// second.
+async fn keeping_outposts(store: Arc<Dynamic>, admins: Vec<(String, String)>, outposts: Outposts) {
+    let mut ticks = tokio::time::interval(std::time::Duration::from_secs(1));
+    loop {
+        ticks.tick().await;
+        keep_outposts(&store, &admins, &outposts).await;
+    }
 }

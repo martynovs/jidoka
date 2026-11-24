@@ -201,29 +201,6 @@ async fn it_needs_one_engine_for_its_store_and_no_more() {
 }
 
 #[tokio::test]
-async fn a_second_outpost_is_refused_because_every_command_goes_to_one() {
-    let dir = dir("two-outposts");
-    let (result, _) = factory(&[
-        "--db",
-        &dir.join("factory.db").display().to_string(),
-        "--secret-seed",
-        SEED,
-        "--outpost",
-        "a",
-        "--outpost",
-        "b",
-    ])
-    .await;
-    assert!(
-        result
-            .unwrap_err()
-            .to_string()
-            .contains("one Outpost per Factory")
-    );
-    drop(std::fs::remove_dir_all(dir));
-}
-
-#[tokio::test]
 async fn the_seeds_of_the_environment_seal_the_secrets_and_a_new_seed_seals_the_old_ones_again_at_start()
  {
     use std::sync::Arc;

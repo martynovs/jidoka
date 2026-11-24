@@ -432,28 +432,6 @@ async fn serve_runs_the_ui_api_next_to_the_link_until_it_is_stopped() {
 }
 
 #[tokio::test]
-async fn an_outpost_id_that_is_not_one_stops_serve() {
-    use clap::Parser as _;
-    use jidoka_factory_cli::app::{Cli, run};
-
-    let dir = std::env::temp_dir().join(format!("jidoka-serve-bad-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let outcome = run(
-        Cli::parse_from([
-            "jidoka-factory",
-            "--db",
-            &dir.join("factory.db").display().to_string(),
-            "--outpost",
-            "nonsense",
-        ]),
-        std::future::pending(),
-    )
-    .await;
-    assert!(outcome.unwrap_err().to_string().contains("nonsense"));
-    drop(std::fs::remove_dir_all(dir));
-}
-
-#[tokio::test]
 async fn the_commands_are_listed_whole_however_many_pages_they_take() {
     let served = serve().await;
     for number in 0..1001 {
@@ -837,4 +815,38 @@ async fn what_has_ended_is_swept_and_a_sweep_that_fails_or_gives_way_is_logged_a
     // A store that fails, and one that gives way, are logged.
     sweep_once(&Arc::new(Dynamic::new(Unwell(false)))).await;
     sweep_once(&Arc::new(Dynamic::new(Unwell(true)))).await;
+}
+
+#[tokio::test]
+async fn the_registered_outposts_are_read_again_and_a_store_that_fails_or_gives_way_leaves_them_as_they_were()
+ {
+    use jidoka_factory_cli::app::keep_outposts;
+    use jidoka_factory_cli::outposts::Outposts;
+    use jidoka_factory_store::{Dynamic, People as _};
+
+    let outposts = Outposts::fixed(["kept".to_owned()]);
+    // A store that fails, and one that gives way, are logged, and what was there stays.
+    keep_outposts(&Arc::new(Dynamic::new(Unwell(false))), &[], &outposts).await;
+    keep_outposts(&Arc::new(Dynamic::new(Unwell(true))), &[], &outposts).await;
+    assert_eq!(outposts.ids(), ["kept"]);
+    assert!(outposts.contains("kept") && !outposts.contains("other"));
+
+    // A store that works says which Outposts a User registered, and no others.
+    let store = Arc::new(Dynamic::new(
+        jidoka_factory_store_sqlite::Sqlite::memory().unwrap(),
+    ));
+    let admins = [("gitlab".to_owned(), "root".to_owned())];
+    let root = jidoka_auth::Account {
+        forge: "gitlab".to_owned(),
+        id: "1".to_owned(),
+        username: "root".to_owned(),
+    };
+    store
+        .change_directory(&admins, 1, "set up", &mut |directory| {
+            let user = directory.forge_sign_in(&root, 1)?;
+            directory.register_outpost(user, "o1")
+        })
+        .unwrap();
+    keep_outposts(&store, &admins, &outposts).await;
+    assert_eq!(outposts.ids(), ["o1"]);
 }

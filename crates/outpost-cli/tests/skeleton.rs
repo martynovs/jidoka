@@ -13,7 +13,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
-use jidoka_factory_cli::service::serve;
+use jidoka_factory_cli::layers::NoFiles;
+use jidoka_factory_cli::outposts::Outposts;
+use jidoka_factory_cli::service::serve_with;
 use jidoka_factory_store::{Key, Store};
 use jidoka_factory_store_sqlite::Sqlite as FactoryDb;
 use jidoka_outpost_cli::sync::{Error, Outpost, Report, Settings, terminal_name};
@@ -22,7 +24,7 @@ use jidoka_outpost_store::{OutpostStore, WorkerId};
 use jidoka_outpost_store_sqlite::Sqlite as OutpostDb;
 use jidoka_protocol::irpc::jidoka_link::{Protocol, Remote};
 use jidoka_testkit::FakeDriver;
-use jidoka_transport::{ALPN, Config, Endpoint, EndpointId, bind, client};
+use jidoka_transport::{ALPN, Config, Endpoint, bind, client};
 
 static NEXT: AtomicU32 = AtomicU32::new(0);
 
@@ -66,15 +68,16 @@ async fn world(register_outpost: bool) -> World {
     let factory = Arc::new(FactoryDb::memory().unwrap());
     let factory_endpoint = bind(config()).await.unwrap();
     let outpost_endpoint = bind(config()).await.unwrap();
-    let registered: BTreeSet<EndpointId> = if register_outpost {
-        BTreeSet::from([outpost_endpoint.id()])
+    let registered = if register_outpost {
+        Outposts::fixed([outpost_endpoint.id().to_string()])
     } else {
-        BTreeSet::new()
+        Outposts::default()
     };
-    tokio::spawn(serve(
+    tokio::spawn(serve_with(
         factory_endpoint.clone(),
         Arc::clone(&factory),
         registered,
+        Arc::new(NoFiles),
     ));
     World {
         factory,

@@ -20,6 +20,7 @@ use jidoka_factory_store::{
 };
 
 use crate::clock;
+use crate::outposts::Outposts;
 
 mod config;
 mod forges;
@@ -57,7 +58,7 @@ impl<T: Store + Messages + Failures + People + SignIns + Pendings + Registry> Ba
 /// The UI API over a store and the Outposts registered with the Factory.
 pub struct Ui<S> {
     store: Arc<S>,
-    outposts: Arc<BTreeSet<String>>,
+    outposts: Outposts,
     callers: Arc<dyn Callers>,
     admins: Arc<Vec<(String, String)>>,
     origin: Option<Arc<str>>,
@@ -72,7 +73,7 @@ impl<S: Backing + 'static> Ui<S> {
     pub fn new(store: Arc<S>, outposts: BTreeSet<String>) -> Self {
         Self {
             store,
-            outposts: Arc::new(outposts),
+            outposts: Outposts::fixed(outposts),
             callers: Arc::new(Nobody),
             admins: Arc::new(Vec::new()),
             origin: None,
@@ -80,6 +81,13 @@ impl<S: Backing + 'static> Ui<S> {
             passkeys: None,
             vault: None,
         }
+    }
+
+    /// The Outposts that are registered, as that copy keeps them, and not those the API was made with.
+    #[must_use]
+    pub fn registered_by(mut self, outposts: Outposts) -> Self {
+        self.outposts = outposts;
+        self
     }
 
     /// The Forges a person may sign in with at the first sign-in, through the port to them. It needs the Factory's origin, which is where the
@@ -216,12 +224,12 @@ impl<S: Backing + 'static> jidoka_api::Health for Ui<S> {
 
 impl<S: Backing + 'static> jidoka_api::ListOutposts for Ui<S> {
     fn list_outposts_handler(&self) -> Option<jidoka_api::list_outposts::Call> {
-        let (store, outposts) = (Arc::clone(&self.store), Arc::clone(&self.outposts));
+        let (store, outposts) = (Arc::clone(&self.store), self.outposts.clone());
         Some(jidoka_api::list_outposts::call(move |_, _| {
-            let (store, outposts) = (Arc::clone(&store), Arc::clone(&outposts));
+            let (store, outposts) = (Arc::clone(&store), outposts.clone());
             async move {
                 let mut listed = Vec::new();
-                for id in outposts.iter() {
+                for id in outposts.ids() {
                     let name = id.clone();
                     let held = blocking(&store, move |store| store.held(&name)).await?;
                     listed.push(wire::Outpost {
@@ -271,9 +279,9 @@ impl<S: Backing + 'static> jidoka_api::ListCommands for Ui<S> {
 
 impl<S: Backing + 'static> jidoka_api::ListOutpostEvents for Ui<S> {
     fn list_outpost_events_handler(&self) -> Option<jidoka_api::list_outpost_events::Call> {
-        let (store, outposts) = (Arc::clone(&self.store), Arc::clone(&self.outposts));
+        let (store, outposts) = (Arc::clone(&self.store), self.outposts.clone());
         Some(jidoka_api::list_outpost_events::call(move |_, input| {
-            let (store, outposts) = (Arc::clone(&store), Arc::clone(&outposts));
+            let (store, outposts) = (Arc::clone(&store), outposts.clone());
             async move {
                 if !outposts.contains(&input.id) {
                     return Err(Refused(
