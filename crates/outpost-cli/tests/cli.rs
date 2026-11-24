@@ -27,6 +27,8 @@ async fn outpost(arguments: &[&str]) -> (anyhow::Result<()>, String) {
     (result, String::from_utf8(out).unwrap())
 }
 
+const SEED: &str = "q9ZtwP3xV7mK2dLr8HcBn5YaGfU1eJs4";
+
 fn dir(name: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!("jidoka-outpost-{name}-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -36,9 +38,8 @@ fn dir(name: &str) -> std::path::PathBuf {
 #[tokio::test]
 async fn run_says_the_endpoint_id_a_user_registers_and_it_is_the_same_at_every_start() {
     let dir = dir("id-in-process");
-    let (db, key, work) = (
+    let (db, work) = (
         dir.join("outpost.db").display().to_string(),
-        dir.join("key").display().to_string(),
         dir.join("work").display().to_string(),
     );
     // The Factory's id is not one, so the run ends there; the id of the Outpost was said before.
@@ -48,8 +49,8 @@ async fn run_says_the_endpoint_id_a_user_registers_and_it_is_the_same_at_every_s
             "--once",
             "--db",
             &db,
-            "--key-file",
-            &key,
+            "--secret-seed",
+            SEED,
             "--factory",
             "nonsense",
             "--work-dir",
@@ -80,7 +81,7 @@ async fn it_says_what_it_does_and_needs_an_agent_to_run() {
             "run",
             "--db",
             "x",
-            "--key-file",
+            "--secret-seed",
             "y",
             "--factory",
             "z",
@@ -123,7 +124,7 @@ fn what_the_flags_of_run_say_the_environment_can_say_too() {
         if with_env {
             command
                 .env("JIDOKA_OUTPOST_DB", dir.join("outpost.db"))
-                .env("JIDOKA_OUTPOST_KEY_FILE", dir.join("key"))
+                .env("JIDOKA_OUTPOST_SECRET_SEED", SEED)
                 .env("JIDOKA_OUTPOST_FACTORY", "not an endpoint id")
                 .env("JIDOKA_OUTPOST_WORK_DIR", dir.join("work"))
                 .env("JIDOKA_OUTPOST_MCP_BIND", "127.0.0.1:0");

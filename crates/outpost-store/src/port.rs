@@ -1,5 +1,7 @@
 use std::collections::BTreeSet;
 
+use crate::{Sealed, Secrets};
+
 pub use jidoka_domain::command::{Claim, CommandId, Outcome, WorkerId};
 
 /// A Command the Outpost has read: a start of one Worker for an issue and Role.
@@ -130,13 +132,28 @@ pub trait OutpostStore: Send + Sync {
 }
 
 /// A store of any engine, chosen when the Outpost starts: it passes every call to the engine it holds.
-pub struct Dynamic(Box<dyn OutpostStore>);
+pub struct Dynamic(Box<dyn Engine>);
+
+/// What an engine is: an [`OutpostStore`] that also keeps the [`Secrets`].
+trait Engine: OutpostStore + Secrets {}
+
+impl<T: OutpostStore + Secrets> Engine for T {}
 
 impl Dynamic {
     /// A store that is `engine`.
     #[must_use]
-    pub fn new(engine: impl OutpostStore + 'static) -> Self {
+    pub fn new(engine: impl OutpostStore + Secrets + 'static) -> Self {
         Self(Box::new(engine))
+    }
+}
+
+impl Secrets for Dynamic {
+    fn secret(&self, name: &str) -> Result<Option<Sealed>, Error> {
+        self.0.secret(name)
+    }
+
+    fn keep_secret(&self, name: &str, sealed: &Sealed) -> Result<bool, Error> {
+        self.0.keep_secret(name, sealed)
     }
 }
 

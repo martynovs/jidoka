@@ -3,5 +3,8 @@
 //! An Outpost records its Events as they happen, with or without a link to the Factory.
 
 mod port;
+mod secrets;
 
+pub use jidoka_secrets::Sealed;
 pub use port::*;
+pub use secrets::*;

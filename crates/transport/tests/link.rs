@@ -192,3 +192,15 @@ async fn serving_ends_when_the_endpoint_closes() {
         .expect("serving ends")
         .unwrap();
 }
+
+#[test]
+fn a_key_is_said_in_hexadecimal_and_read_back_and_other_text_is_no_key() {
+    let key = jidoka_transport::SecretKey::generate();
+    let text = jidoka_transport::key_to_hex(&key);
+    assert_eq!(text.len(), 64);
+    assert_eq!(
+        jidoka_transport::key_from_hex(&text).unwrap().public(),
+        key.public()
+    );
+    assert!(jidoka_transport::key_from_hex("abc").is_none());
+}

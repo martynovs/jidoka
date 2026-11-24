@@ -1,6 +1,8 @@
 use std::collections::BTreeSet;
 
-use jidoka_outpost_store::{Claim, CommandId, Known, Outcome, OutpostStore, WorkerId};
+use jidoka_outpost_store::{
+    Claim, CommandId, Known, Outcome, OutpostStore, Sealed, Secrets, WorkerId,
+};
 
 fn worker(name: &str) -> WorkerId {
     WorkerId(name.to_owned())
@@ -36,7 +38,7 @@ fn kinds(store: &impl OutpostStore) -> Vec<String> {
 ///
 /// # Panics
 /// When the store answers differently from the port's contract.
-pub fn conformance<S: OutpostStore>(make: impl Fn() -> S) {
+pub fn conformance<S: OutpostStore + Secrets>(make: impl Fn() -> S) {
     commands_are_read_by_cursor_and_start_unapplied(&make());
     a_start_is_recorded_with_its_command_and_event(&make());
     a_repeated_grant_starts_nothing(&make());
@@ -45,6 +47,7 @@ pub fn conformance<S: OutpostStore>(make: impl Fn() -> S) {
     events_are_numbered_without_a_gap(&make());
     an_ending_is_recorded_once(&make());
     what_runs_and_what_ended_is_remembered(&make());
+    a_secret_is_kept_once_and_the_first_stays(&make());
 }
 
 fn commands_are_read_by_cursor_and_start_unapplied(store: &impl OutpostStore) {
@@ -202,4 +205,31 @@ fn what_runs_and_what_ended_is_remembered(store: &impl OutpostStore) {
         "a supersession after the ending stops nothing"
     );
     assert_eq!(kinds(store), before, "and records no stop");
+}
+
+fn a_secret_is_kept_once_and_the_first_stays(store: &impl Secrets) {
+    let sealed = |key: &str| Sealed {
+        key: key.to_owned(),
+        wrapped: vec![1, 2, 3],
+        nonce: vec![4; 12],
+        ciphertext: vec![5, 6],
+        last_four: "WXYZ".to_owned(),
+    };
+    assert_eq!(store.secret("outpost/node_key").unwrap(), None);
+    assert!(
+        store
+            .keep_secret("outpost/node_key", &sealed("k1"))
+            .unwrap()
+    );
+    assert!(
+        !store
+            .keep_secret("outpost/node_key", &sealed("k2"))
+            .unwrap()
+    );
+    assert_eq!(
+        store.secret("outpost/node_key").unwrap(),
+        Some(sealed("k1")),
+        "the first stays"
+    );
+    assert_eq!(store.secret("another").unwrap(), None);
 }

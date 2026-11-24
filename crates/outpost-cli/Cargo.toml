@@ -23,6 +23,7 @@ jidoka-outpost-store = { path = "../outpost-store" }
 jidoka-outpost-store-pg = { path = "../outpost-store-pg" }
 jidoka-outpost-store-sqlite = { path = "../outpost-store-sqlite" }
 jidoka-protocol = { path = "../protocol" }
+jidoka-secrets = { path = "../secrets" }
 jidoka-transport = { path = "../transport" }
 rustix = { version = "1", features = ["fs"] }
 serde_json = "1"
@@ -38,7 +39,6 @@ jidoka-auth = { path = "../auth" }
 jidoka-factory-cli = { path = "../factory-cli" }
 jidoka-factory-store = { path = "../factory-store" }
 jidoka-factory-store-sqlite = { path = "../factory-store-sqlite" }
-jidoka-secrets = { path = "../secrets" }
 jidoka-testkit = { path = "../testkit" }
 ureq = { version = "3", features = ["json"] }
 

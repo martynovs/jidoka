@@ -18,7 +18,6 @@ use jidoka_outpost_cli::app::{Cli, run_with};
 use jidoka_outpost_cli::sync::terminal_name;
 use jidoka_outpost_driver::Driver as _;
 use jidoka_testkit::FakeDriver;
-use jidoka_transport::load_or_create_key;
 
 struct Dir(PathBuf);
 
@@ -57,8 +56,13 @@ fn free_port() -> u16 {
         .port()
 }
 
-fn id_of(key_file: &str) -> String {
-    load_or_create_key(Path::new(key_file))
+/// The endpoint id of the Outpost whose database is at `db`, made there as the Outpost makes it.
+fn id_of(db: &str) -> String {
+    let vault = jidoka_secrets::Vault::new(Arc::new(
+        jidoka_secrets::Seed::new(&[jidoka_secrets::Secret::new(SEED)]).unwrap(),
+    ));
+    let store = jidoka_outpost_store_sqlite::Sqlite::open(Path::new(db)).unwrap();
+    jidoka_outpost_cli::identity::node_key(&store, &vault)
         .unwrap()
         .public()
         .to_string()
@@ -112,8 +116,8 @@ fn outpost_cli(dir: &Dir, factory_id: &str, port: u16, extra: &[&str]) -> Cli {
         "run".to_owned(),
         "--db".to_owned(),
         dir.join("outpost.db"),
-        "--key-file".to_owned(),
-        dir.join("outpost.key"),
+        "--secret-seed".to_owned(),
+        SEED.to_owned(),
         "--factory".to_owned(),
         factory_id.to_owned(),
         "--factory-direct".to_owned(),
@@ -132,7 +136,7 @@ fn outpost_cli(dir: &Dir, factory_id: &str, port: u16, extra: &[&str]) -> Cli {
 async fn an_outpost_makes_one_pass_against_a_served_factory() {
     let dir = Dir::new("once");
     let factory_id = factory_id_of(&dir);
-    let outpost_id = id_of(&dir.join("outpost.key"));
+    let outpost_id = id_of(&dir.join("outpost.db"));
     place(&dir);
     let served = serve(&dir, &outpost_id);
 
@@ -175,7 +179,7 @@ async fn an_outpost_makes_one_pass_against_a_served_factory() {
 async fn an_outpost_keeps_passing_until_it_is_stopped() {
     let dir = Dir::new("loop");
     let factory_id = factory_id_of(&dir);
-    let outpost_id = id_of(&dir.join("outpost.key"));
+    let outpost_id = id_of(&dir.join("outpost.db"));
     place(&dir);
     let served = serve(&dir, &outpost_id);
 
@@ -209,7 +213,7 @@ async fn a_failed_pass_is_an_error_for_one_pass_and_survived_in_the_loop() {
     let dir = Dir::new("failing");
     let factory_id = factory_id_of(&dir);
     // The Outpost is not registered: every call is refused.
-    let served = serve(&dir, &id_of(&dir.join("someone.key")));
+    let served = serve(&dir, &id_of(&dir.join("someone.db")));
 
     let driver = Arc::new(FakeDriver::default());
     let given = Arc::clone(&driver);
@@ -248,7 +252,7 @@ async fn a_failed_pass_is_an_error_for_one_pass_and_survived_in_the_loop() {
 async fn an_outpost_serves_its_mcp_endpoint_and_a_bad_address_stops_it() {
     let dir = Dir::new("mcp");
     let factory_id = factory_id_of(&dir);
-    let outpost_id = id_of(&dir.join("outpost.key"));
+    let outpost_id = id_of(&dir.join("outpost.db"));
     place(&dir);
     let served = serve(&dir, &outpost_id);
 

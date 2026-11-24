@@ -2453,6 +2453,7 @@ name = "jidoka-outpost-store"
 version = "0.0.0"
 dependencies = [
  "jidoka-domain",
+ "jidoka-secrets",
  "thiserror 2.0.21",
 ]
 

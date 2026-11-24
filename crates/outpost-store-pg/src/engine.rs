@@ -14,6 +14,9 @@ CREATE TABLE IF NOT EXISTS seen (worker TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS agents (worker TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS exits (terminal TEXT NOT NULL, worker TEXT NOT NULL, PRIMARY KEY (terminal, worker));
 CREATE TABLE IF NOT EXISTS cursors (name TEXT PRIMARY KEY, value BIGINT NOT NULL);
+CREATE TABLE IF NOT EXISTS secrets (
+    name TEXT PRIMARY KEY, key TEXT NOT NULL, wrapped BYTEA NOT NULL, nonce BYTEA NOT NULL, ciphertext BYTEA NOT NULL, last_four TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS events (
     seq BIGINT PRIMARY KEY, at BIGINT NOT NULL, kind TEXT NOT NULL, body TEXT NOT NULL
 );
@@ -23,7 +26,7 @@ CREATE TABLE IF NOT EXISTS events (
     clippy::needless_pass_by_value,
     reason = "a function path for `map_err`, which hands the error over by value"
 )]
-fn storage(error: postgres::Error) -> Error {
+pub(crate) fn storage(error: postgres::Error) -> Error {
     Error::Storage(error.to_string())
 }
 
@@ -65,7 +68,7 @@ impl Postgres {
 
     /// The connection, made again first if the database ended it (a restart, a failover, a proxy that dropped it): the call that found it
     /// gone failed, and the next one finds it back.
-    fn lock(&self) -> Result<MutexGuard<'_, Client>, Error> {
+    pub(crate) fn lock(&self) -> Result<MutexGuard<'_, Client>, Error> {
         let mut client = self
             .client
             .lock()

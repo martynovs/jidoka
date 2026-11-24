@@ -146,6 +146,22 @@ pub fn load_or_create_key(path: &std::path::Path) -> Result<SecretKey, Error> {
     }
 }
 
+/// A key as 64 hexadecimal characters, the form in which it is kept sealed.
+#[must_use]
+pub fn key_to_hex(key: &SecretKey) -> String {
+    key.to_bytes()
+        .iter()
+        .flat_map(|byte| [byte >> 4, byte & 0xf])
+        .filter_map(|nibble| char::from_digit(u32::from(nibble), 16))
+        .collect()
+}
+
+/// The key that 64 hexadecimal characters say; none for any other text.
+#[must_use]
+pub fn key_from_hex(text: &str) -> Option<SecretKey> {
+    unhex(text).map(|bytes| SecretKey::from_bytes(&bytes))
+}
+
 fn unhex(text: &str) -> Option<[u8; 32]> {
     if text.len() != 64 || !text.is_ascii() {
         return None;

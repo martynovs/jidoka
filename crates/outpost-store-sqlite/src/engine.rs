@@ -15,6 +15,9 @@ CREATE TABLE IF NOT EXISTS seen (worker TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS agents (worker TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS exits (terminal TEXT NOT NULL, worker TEXT NOT NULL, PRIMARY KEY (terminal, worker));
 CREATE TABLE IF NOT EXISTS cursors (name TEXT PRIMARY KEY, value INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS secrets (
+    name TEXT PRIMARY KEY, key TEXT NOT NULL, wrapped BLOB NOT NULL, nonce BLOB NOT NULL, ciphertext BLOB NOT NULL, last_four TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS events (
     seq INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, kind TEXT NOT NULL, body TEXT NOT NULL
 );
@@ -24,7 +27,7 @@ CREATE TABLE IF NOT EXISTS events (
     clippy::needless_pass_by_value,
     reason = "a function path for `map_err`, which hands the error over by value"
 )]
-fn storage(error: rusqlite::Error) -> Error {
+pub(crate) fn storage(error: rusqlite::Error) -> Error {
     Error::Storage(error.to_string())
 }
 
@@ -71,7 +74,7 @@ impl Sqlite {
         })
     }
 
-    fn lock(&self) -> Result<MutexGuard<'_, Connection>, Error> {
+    pub(crate) fn lock(&self) -> Result<MutexGuard<'_, Connection>, Error> {
         self.connection
             .lock()
             .map_err(|error| Error::Storage(format!("the connection lock is poisoned: {error}")))

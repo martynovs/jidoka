@@ -13,7 +13,7 @@ use jidoka_outpost_driver::hc::Hc;
 use jidoka_outpost_store::{Dynamic, OutpostStore};
 use jidoka_protocol::client::jidoka_link::Api;
 use jidoka_protocol::irpc::jidoka_link::{Protocol, Remote};
-use jidoka_transport::{ALPN, Config, address, bind, client, load_or_create_key};
+use jidoka_transport::{ALPN, Config, address, bind, client};
 
 use crate::engine;
 use crate::hosts::{DiskFree, Host};
@@ -38,9 +38,10 @@ pub struct Run {
     /// A Postgres database to use instead, by URL.
     #[arg(long, env = "JIDOKA_OUTPOST_POSTGRES")]
     pub postgres: Option<String>,
-    /// The key file, made if it is not there.
-    #[arg(long, env = "JIDOKA_OUTPOST_KEY_FILE")]
-    pub key_file: PathBuf,
+    /// The seed that the key of this Outpost is kept sealed under in its database, which makes the key at the first start: the same seed
+    /// opens it at every other, and the endpoint id that a User registers is its public half.
+    #[arg(long, env = "JIDOKA_OUTPOST_SECRET_SEED", hide_env_values = true)]
+    pub secret_seed: jidoka_secrets::Secret,
     /// The Factory's endpoint id.
     #[arg(long, env = "JIDOKA_OUTPOST_FACTORY")]
     pub factory: String,
@@ -153,9 +154,16 @@ async fn run_agents<D: Driver + 'static>(
         tokio::task::spawn_blocking(move || engine::open(db.as_deref(), postgres.as_deref()))
             .await??,
     );
+    let key = {
+        let vault = jidoka_secrets::Vault::new(Arc::new(jidoka_secrets::Seed::new(
+            std::slice::from_ref(&args.secret_seed),
+        )?));
+        let store = Arc::clone(&store);
+        tokio::task::spawn_blocking(move || crate::identity::node_key(&*store, &vault)).await??
+    };
     let endpoint = bind(Config {
         alpn: ALPN.to_vec(),
-        secret_key: Some(load_or_create_key(&args.key_file)?),
+        secret_key: Some(key),
         relays: args.relay,
         bind: None,
     })
