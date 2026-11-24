@@ -1,7 +1,9 @@
 use jidoka_domain::pipeline::{
     Course, Next, Outcome, Pipeline, State as CourseState, Step, StepName,
 };
-use jidoka_factory_store::{AccessRefusal, Directory, Pendings, People, SignIns};
+use jidoka_factory_store::{
+    AccessRefusal, Directory, Pendings, People, ProjectRow, Registry, Sealed, SecretError, SignIns,
+};
 use jidoka_factory_store::{
     Advance, CommandId, CourseRow, Error, Event, FailureId, FailureRefusal, Failures, Inbox, Issue,
     Key, Kind, MessageId, MessageRefusal, Messages, Refusal, Replier, Resolution, RoleSetting,
@@ -41,7 +43,7 @@ fn kinds(store: &impl Store) -> Vec<String> {
 ///
 /// # Panics
 /// When the store answers differently from the port's contract.
-pub fn conformance<S: Store + Messages + Failures + People + SignIns + Pendings>(
+pub fn conformance<S: Store + Messages + Failures + People + SignIns + Pendings + Registry>(
     make: impl Fn() -> S,
 ) {
     placing_records_the_command_and_its_event(&make());
@@ -59,6 +61,7 @@ pub fn conformance<S: Store + Messages + Failures + People + SignIns + Pendings>
     what_an_outpost_can_run_is_what_it_last_said(&make());
     a_layer_says_of_a_role_what_it_was_last_told(&make());
     a_layer_holds_pipelines_by_name(&make());
+    the_projects_are_kept_with_their_sealed_tokens_and_a_key_is_rotated_all_together(&make());
     an_issue_is_found_by_the_id_the_factory_gave_it(&make());
     a_course_is_advanced_with_its_next_worker_and_the_place_looked_at(&make());
     the_end_of_a_course_closes_the_workers_of_its_issue(&make());
@@ -845,6 +848,116 @@ fn a_layer_holds_pipelines_by_name(store: &impl Store) {
     assert_eq!(store.pipeline_names("global").unwrap(), ["docs"]);
     store.set_pipeline("global", "missing", None).unwrap();
     assert_eq!(store.pipeline("project/p", "dev").unwrap(), Some(docs));
+}
+
+fn the_projects_are_kept_with_their_sealed_tokens_and_a_key_is_rotated_all_together(
+    store: &impl Registry,
+) {
+    let sealed = |key: &str, last_four: &str| Sealed {
+        key: key.to_owned(),
+        wrapped: vec![1, 2, 3],
+        nonce: vec![4; 12],
+        ciphertext: vec![5, 6],
+        last_four: last_four.to_owned(),
+    };
+    let project = |id: &str, repo: &str, last_four: &str| ProjectRow {
+        id: id.to_owned(),
+        forge: "forgejo".to_owned(),
+        url: "https://forge.example".to_owned(),
+        repo: repo.to_owned(),
+        close_on_completion: true,
+        token_last_four: last_four.to_owned(),
+    };
+    assert_eq!(store.projects().unwrap(), []);
+    store
+        .set_project(
+            &project("widgets", "acme/widgets", ""),
+            Some(&sealed("k1", "WXYZ")),
+        )
+        .unwrap();
+    store
+        .set_project(&project("gadgets", "acme/gadgets", ""), None)
+        .unwrap();
+    // What is shown of a token is its last four characters, and a Project with none shows none.
+    assert_eq!(
+        store.projects().unwrap(),
+        [
+            project("gadgets", "acme/gadgets", ""),
+            project("widgets", "acme/widgets", "WXYZ"),
+        ]
+    );
+    assert_eq!(
+        store.secret("project/widgets/token").unwrap(),
+        Some(sealed("k1", "WXYZ"))
+    );
+    assert_eq!(store.secret("project/gadgets/token").unwrap(), None);
+
+    // Without a token the one a Project had is kept; what else it says is replaced.
+    let mut again = project("widgets", "acme/widgets", "");
+    "gitea".clone_into(&mut again.forge);
+    again.close_on_completion = false;
+    store.set_project(&again, None).unwrap();
+    let kept = store.projects().unwrap();
+    assert_eq!(kept[1].forge, "gitea");
+    assert!(!kept[1].close_on_completion);
+    assert_eq!(kept[1].token_last_four, "WXYZ");
+    // The repository of one Project is not another's.
+    assert!(
+        store
+            .set_project(&project("clash", "acme/widgets", ""), None)
+            .is_err()
+    );
+    assert_eq!(store.projects().unwrap().len(), 2);
+
+    // A key is rotated for every secret that is under another key, all together, and what is under the current key is left.
+    store
+        .set_project(
+            &project("gadgets", "acme/gadgets", ""),
+            Some(&sealed("k2", "")),
+        )
+        .unwrap();
+    let wrap_again = |name: &str, old: &Sealed| {
+        Ok(Sealed {
+            key: "k2".to_owned(),
+            wrapped: name.as_bytes().to_vec(),
+            ..old.clone()
+        })
+    };
+    assert_eq!(store.rewrap_secrets("k2", &wrap_again).unwrap(), 1);
+    let rotated = store.secret("project/widgets/token").unwrap().unwrap();
+    assert_eq!(rotated.key, "k2");
+    assert_eq!(rotated.wrapped, b"project/widgets/token");
+    assert_eq!(rotated.ciphertext, vec![5, 6]);
+    assert_eq!(store.rewrap_secrets("k2", &wrap_again).unwrap(), 0);
+    // A secret that cannot be sealed again stops the rotation and changes none.
+    store
+        .set_project(&again, Some(&sealed("k1", "WXYZ")))
+        .unwrap();
+    store
+        .set_project(
+            &project("gadgets", "acme/gadgets", ""),
+            Some(&sealed("k1", "")),
+        )
+        .unwrap();
+    let failing = |name: &str, old: &Sealed| {
+        if name.contains("widgets") {
+            Err(SecretError::Unsealed)
+        } else {
+            wrap_again(name, old)
+        }
+    };
+    store.rewrap_secrets("k2", &failing).unwrap_err();
+    assert_eq!(
+        store.secret("project/gadgets/token").unwrap().unwrap().key,
+        "k1",
+        "gadgets was sealed again first, and is as it was"
+    );
+
+    // A Project is forgotten with its token, once.
+    assert!(store.remove_project("widgets").unwrap());
+    assert_eq!(store.secret("project/widgets/token").unwrap(), None);
+    assert!(!store.remove_project("widgets").unwrap());
+    assert_eq!(store.projects().unwrap().len(), 1);
 }
 
 fn agent() -> Sender {

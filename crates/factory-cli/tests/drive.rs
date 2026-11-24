@@ -1241,3 +1241,33 @@ impl jidoka_factory_store::Pendings for Panicking {
         panic!("sweep_pendings")
     }
 }
+
+impl jidoka_factory_store::Registry for Panicking {
+    fn projects(&self) -> Result<Vec<jidoka_factory_store::ProjectRow>, StoreError> {
+        panic!("projects")
+    }
+    fn set_project(
+        &self,
+        _: &jidoka_factory_store::ProjectRow,
+        _: Option<&jidoka_factory_store::Sealed>,
+    ) -> Result<(), StoreError> {
+        panic!("set_project")
+    }
+    fn remove_project(&self, _: &str) -> Result<bool, StoreError> {
+        panic!("remove_project")
+    }
+    fn secret(&self, _: &str) -> Result<Option<jidoka_factory_store::Sealed>, StoreError> {
+        panic!("secret")
+    }
+    fn rewrap_secrets(
+        &self,
+        _: &str,
+        _: &dyn Fn(
+            &str,
+            &jidoka_factory_store::Sealed,
+        )
+            -> Result<jidoka_factory_store::Sealed, jidoka_factory_store::SecretError>,
+    ) -> Result<usize, StoreError> {
+        panic!("rewrap_secrets")
+    }
+}

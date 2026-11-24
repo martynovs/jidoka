@@ -5,6 +5,7 @@ mod engine;
 mod failures;
 mod messages;
 mod pendings;
+mod registry;
 mod signins;
 
 pub use engine::*;

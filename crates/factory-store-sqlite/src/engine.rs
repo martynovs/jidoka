@@ -100,6 +100,13 @@ CREATE TABLE IF NOT EXISTS pipeline_routes (
     scope TEXT NOT NULL, name TEXT NOT NULL, step TEXT NOT NULL, outcome TEXT NOT NULL, next TEXT,
     PRIMARY KEY (scope, name, step, outcome)
 );
+CREATE TABLE IF NOT EXISTS projects (
+    id TEXT PRIMARY KEY, forge TEXT NOT NULL, url TEXT NOT NULL, repo TEXT NOT NULL, close_on_completion BOOLEAN NOT NULL,
+    UNIQUE (url, repo)
+);
+CREATE TABLE IF NOT EXISTS secrets (
+    name TEXT PRIMARY KEY, key TEXT NOT NULL, wrapped BLOB NOT NULL, nonce BLOB NOT NULL, ciphertext BLOB NOT NULL, last_four TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS kinds (
     outpost TEXT PRIMARY KEY, names TEXT NOT NULL
 );

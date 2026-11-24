@@ -11,6 +11,7 @@ layer = "services"
 [dependencies]
 jidoka-auth = { path = "../auth" }
 jidoka-domain = { path = "../domain" }
+jidoka-secrets = { path = "../secrets" }
 thiserror = "2"
 
 [lints]

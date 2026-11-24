@@ -2317,6 +2317,7 @@ version = "0.0.0"
 dependencies = [
  "jidoka-auth",
  "jidoka-domain",
+ "jidoka-secrets",
  "thiserror 2.0.21",
 ]
 

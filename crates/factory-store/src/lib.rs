@@ -8,11 +8,14 @@ mod failures;
 mod messages;
 mod pendings;
 mod port;
+mod registry;
 mod signins;
 
 pub use directory::*;
 pub use failures::*;
+pub use jidoka_secrets::{Error as SecretError, Sealed};
 pub use messages::*;
 pub use pendings::*;
 pub use port::*;
+pub use registry::*;
 pub use signins::*;

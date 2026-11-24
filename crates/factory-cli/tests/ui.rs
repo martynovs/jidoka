@@ -726,6 +726,41 @@ impl jidoka_factory_store::Pendings for Unwell {
     }
 }
 
+impl jidoka_factory_store::Registry for Unwell {
+    fn projects(
+        &self,
+    ) -> Result<Vec<jidoka_factory_store::ProjectRow>, jidoka_factory_store::Error> {
+        Err(sick())
+    }
+    fn set_project(
+        &self,
+        _: &jidoka_factory_store::ProjectRow,
+        _: Option<&jidoka_factory_store::Sealed>,
+    ) -> Result<(), jidoka_factory_store::Error> {
+        Err(sick())
+    }
+    fn remove_project(&self, _: &str) -> Result<bool, jidoka_factory_store::Error> {
+        Err(sick())
+    }
+    fn secret(
+        &self,
+        _: &str,
+    ) -> Result<Option<jidoka_factory_store::Sealed>, jidoka_factory_store::Error> {
+        Err(sick())
+    }
+    fn rewrap_secrets(
+        &self,
+        _: &str,
+        _: &dyn Fn(
+            &str,
+            &jidoka_factory_store::Sealed,
+        )
+            -> Result<jidoka_factory_store::Sealed, jidoka_factory_store::SecretError>,
+    ) -> Result<usize, jidoka_factory_store::Error> {
+        Err(sick())
+    }
+}
+
 #[tokio::test]
 async fn what_has_ended_is_swept_and_a_sweep_that_fails_or_gives_way_is_logged_and_goes_on() {
     use jidoka_auth::{Method, Pending, PendingId, SignInId, UserId};

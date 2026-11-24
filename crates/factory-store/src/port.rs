@@ -8,7 +8,9 @@ use jidoka_auth::UserId;
 use jidoka_domain::pipeline::{Course, Outcome, Pipeline, State as CourseState, StepName};
 
 use crate::AccessRefusal;
-use crate::{Admins, Directory, Failures, Messages, Pendings, People, SignIns};
+use crate::{
+    Admins, Directory, Failures, Messages, Pendings, People, ProjectRow, Registry, Sealed, SignIns,
+};
 
 /// The issue and Role that one record of Commands is for.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -397,18 +399,45 @@ pub trait Store: Send + Sync {
 /// A store of any engine, chosen when the Factory starts: it passes every call to the engine it holds.
 pub struct Dynamic(Box<dyn Engine>);
 
-/// What an engine is: a [`Store`] that also keeps the [`Messages`], the [`Failures`], the [`People`], the [`SignIns`] and the [`Pendings`].
-trait Engine: Store + Messages + Failures + People + SignIns + Pendings {}
+/// What an engine is: a [`Store`] that also keeps the [`Messages`], the [`Failures`], the [`People`], the [`SignIns`], the [`Pendings`] and the
+/// [`Registry`].
+trait Engine: Store + Messages + Failures + People + SignIns + Pendings + Registry {}
 
-impl<T: Store + Messages + Failures + People + SignIns + Pendings> Engine for T {}
+impl<T: Store + Messages + Failures + People + SignIns + Pendings + Registry> Engine for T {}
 
 impl Dynamic {
     /// A store that is `engine`.
     #[must_use]
     pub fn new(
-        engine: impl Store + Messages + Failures + People + SignIns + Pendings + 'static,
+        engine: impl Store + Messages + Failures + People + SignIns + Pendings + Registry + 'static,
     ) -> Self {
         Self(Box::new(engine))
+    }
+}
+
+impl Registry for Dynamic {
+    fn projects(&self) -> Result<Vec<ProjectRow>, Error> {
+        self.0.projects()
+    }
+
+    fn set_project(&self, project: &ProjectRow, token: Option<&Sealed>) -> Result<(), Error> {
+        self.0.set_project(project, token)
+    }
+
+    fn remove_project(&self, id: &str) -> Result<bool, Error> {
+        self.0.remove_project(id)
+    }
+
+    fn secret(&self, name: &str) -> Result<Option<Sealed>, Error> {
+        self.0.secret(name)
+    }
+
+    fn rewrap_secrets(
+        &self,
+        current: &str,
+        rewrap: &dyn Fn(&str, &Sealed) -> Result<Sealed, jidoka_secrets::Error>,
+    ) -> Result<usize, Error> {
+        self.0.rewrap_secrets(current, rewrap)
     }
 }
 
