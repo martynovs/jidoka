@@ -248,9 +248,18 @@ op reportEvents(@body batch: EventBatch): Held;
 @get
 op readHeld(): Held;
 
-/** The kinds of Agent an Outpost can run. */
+/** A Host of an Outpost: the name the Outpost gives it, and how many Workers it holds at once. */
+model HostSlots {
+  name: string;
+  slots: uint32;
+}
+
+/** What an Outpost can run and where: the kinds of Agent it can run, and the Hosts it has. */
 model Advertised {
   kinds: AgentKind[];
+
+  /** The Hosts of the Outpost, as it says them on every pass; an Outpost that does not say keeps the Hosts it said before. */
+  hosts?: HostSlots[];
 }
 
 /**

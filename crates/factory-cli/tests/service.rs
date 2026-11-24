@@ -9,7 +9,7 @@
 use std::sync::Arc;
 
 use jidoka_factory_cli::service::Service;
-use jidoka_factory_store::{Answer, CommandId, Event, Key, Store, Stored, WorkerId};
+use jidoka_factory_store::{Answer, CommandId, Event, Fleet as _, Key, Store, Stored, WorkerId};
 use jidoka_factory_store_sqlite::Sqlite;
 use jidoka_protocol::client::Error;
 use jidoka_protocol::client::jidoka_link::{
@@ -517,7 +517,8 @@ async fn a_store_that_fails_is_a_server_error_on_every_operation() {
         &service
             .advertise(advertise::Request {
                 body: wire::Advertised {
-                    kinds: vec![wire::AgentKind("codex".to_owned())]
+                    kinds: vec![wire::AgentKind("codex".to_owned())],
+                    hosts: None,
                 }
             })
             .await
@@ -780,6 +781,48 @@ async fn a_page_is_never_longer_than_the_most_and_never_empty_for_a_limit_of_zer
 }
 
 #[tokio::test]
+async fn an_outpost_says_its_hosts_and_what_it_does_not_say_stays() {
+    let (store, service) = service();
+    let said = |hosts: Option<&[(&str, u32)]>| advertise::Request {
+        body: wire::Advertised {
+            kinds: vec![],
+            hosts: hosts.map(|hosts| {
+                hosts
+                    .iter()
+                    .map(|(name, slots)| wire::HostSlots {
+                        name: (*name).to_owned(),
+                        slots: *slots,
+                    })
+                    .collect()
+            }),
+        },
+    };
+    let answered = service
+        .advertise(said(Some(&[("a", 2), ("b", 1)])))
+        .await
+        .unwrap();
+    assert_eq!(answered.hosts.map(|hosts| hosts.len()), Some(2));
+    assert_eq!(store.hosts().unwrap().len(), 2);
+    // An Outpost that says nothing of its Hosts keeps those it said.
+    assert_eq!(service.advertise(said(None)).await.unwrap().hosts, None);
+    assert_eq!(store.hosts().unwrap().len(), 2);
+    // A Host needs a name that is its own, and a slot.
+    let long = "h".repeat(65);
+    for refused in [
+        &[("", 1)][..],
+        &[("a", 0)],
+        &[("a", 1), ("a", 2)],
+        &[(long.as_str(), 1)],
+    ] {
+        let error = service.advertise(said(Some(refused))).await.unwrap_err();
+        assert!(request_message(error).contains("needs a name"));
+    }
+    assert_eq!(store.hosts().unwrap().len(), 2);
+    service.advertise(said(Some(&[]))).await.unwrap();
+    assert_eq!(store.hosts().unwrap(), []);
+}
+
+#[tokio::test]
 async fn an_outpost_says_which_kinds_of_agent_it_runs_and_only_kinds_are_taken() {
     let (store, service) = service();
     let said = |kinds: &[&str]| advertise::Request {
@@ -788,6 +831,7 @@ async fn an_outpost_says_which_kinds_of_agent_it_runs_and_only_kinds_are_taken()
                 .iter()
                 .map(|kind| wire::AgentKind((*kind).to_owned()))
                 .collect(),
+            hosts: None,
         },
     };
     let answered = service
@@ -1142,3 +1186,49 @@ macro_rules! failing_messages {
 }
 
 failing_messages!(Broken, Huge);
+
+impl jidoka_factory_store::Fleet for Broken {
+    fn set_hosts(&self, _: &str, _: &[(String, u32)]) -> Result<(), jidoka_factory_store::Error> {
+        Err(storage())
+    }
+    fn hosts(&self) -> Result<Vec<jidoka_factory_store::HostRow>, jidoka_factory_store::Error> {
+        Err(storage())
+    }
+    fn set_fault(
+        &self,
+        _: &str,
+        _: &str,
+        _: Option<i64>,
+    ) -> Result<bool, jidoka_factory_store::Error> {
+        Err(storage())
+    }
+    fn bind(&self, _: &WorkerId, _: &str, _: &str) -> Result<(), jidoka_factory_store::Error> {
+        Err(storage())
+    }
+    fn bound(&self) -> Result<Vec<jidoka_factory_store::Bound>, jidoka_factory_store::Error> {
+        Err(storage())
+    }
+}
+
+impl jidoka_factory_store::Fleet for Huge {
+    fn set_hosts(&self, _: &str, _: &[(String, u32)]) -> Result<(), jidoka_factory_store::Error> {
+        Err(storage())
+    }
+    fn hosts(&self) -> Result<Vec<jidoka_factory_store::HostRow>, jidoka_factory_store::Error> {
+        Err(storage())
+    }
+    fn set_fault(
+        &self,
+        _: &str,
+        _: &str,
+        _: Option<i64>,
+    ) -> Result<bool, jidoka_factory_store::Error> {
+        Err(storage())
+    }
+    fn bind(&self, _: &WorkerId, _: &str, _: &str) -> Result<(), jidoka_factory_store::Error> {
+        Err(storage())
+    }
+    fn bound(&self) -> Result<Vec<jidoka_factory_store::Bound>, jidoka_factory_store::Error> {
+        Err(storage())
+    }
+}

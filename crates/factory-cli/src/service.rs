@@ -5,7 +5,9 @@ use std::sync::Arc;
 use jidoka_domain::agent::AgentKind;
 use jidoka_domain::command::{CommandId, WorkerId};
 use jidoka_domain::message::Inbox;
-use jidoka_factory_store::{Answer, Event, MessageId, Messages, Sender, Status, Store, Stored};
+use jidoka_factory_store::{
+    Answer, Event, Fleet, MessageId, Messages, Sender, Status, Store, Stored,
+};
 use jidoka_protocol::client::Error;
 use jidoka_protocol::client::jidoka_link::{
     Api, advertise, answer_request, claim, decide_step, escalate_request, read_brief,
@@ -32,7 +34,7 @@ pub struct Service<S> {
     limits_files: Arc<dyn Files>,
 }
 
-impl<S: Store + Messages + 'static> Service<S> {
+impl<S: Store + Messages + Fleet + 'static> Service<S> {
     /// The service for the Outpost with endpoint id `outpost`.
     #[must_use]
     pub fn new(store: Arc<S>, outpost: String) -> Self {
@@ -63,6 +65,27 @@ impl<S: Store + Messages + 'static> Service<S> {
             .map_err(|error| format!("the store call did not finish: {error}"))?
             .map_err(|error| error.to_string())
     }
+}
+
+/// The longest name of a Host, in bytes.
+const MAX_HOST_NAME: usize = 64;
+
+/// The Hosts an Outpost says must each have a name that is its own, and room for a Worker.
+fn hosts_are_fit<R: std::fmt::Debug>(hosts: &[wire::HostSlots]) -> Result<(), Error<R>> {
+    let mut seen = std::collections::BTreeSet::new();
+    for host in hosts {
+        let fit = !host.name.is_empty()
+            && host.name.len() <= MAX_HOST_NAME
+            && host.slots > 0
+            && seen.insert(host.name.as_str());
+        if !fit {
+            return Err(Error::Request(format!(
+                "the Host {:?} needs a name of its own of at most {MAX_HOST_NAME} bytes and at least one slot",
+                host.name
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn internal<R: std::fmt::Debug>(message: &str) -> Error<R> {
@@ -132,7 +155,7 @@ fn stored_event<R>(event: &wire::Event) -> Result<Event, Error<R>> {
     })
 }
 
-impl<S: Store + Messages + 'static> Api for Service<S> {
+impl<S: Store + Messages + Fleet + 'static> Api for Service<S> {
     async fn read_commands(
         &self,
         request: read_commands::Request,
@@ -204,13 +227,28 @@ impl<S: Store + Messages + 'static> Api for Service<S> {
                 "{unknown:?} is not a kind of Agent"
             )));
         }
+        let hosts = request.body.hosts.clone();
+        if let Some(hosts) = &hosts {
+            hosts_are_fit(hosts)?;
+        }
         let outpost = self.outpost.clone();
         let recorded = kinds.clone();
-        self.call(move |store| store.set_kinds(&outpost, &recorded))
-            .await
-            .map_err(|message| internal(&message))?;
+        let said = hosts.clone();
+        self.call(move |store| {
+            store.set_kinds(&outpost, &recorded)?;
+            said.map_or(Ok(()), |hosts| {
+                let hosts: Vec<(String, u32)> = hosts
+                    .into_iter()
+                    .map(|host| (host.name, host.slots))
+                    .collect();
+                store.set_hosts(&outpost, &hosts)
+            })
+        })
+        .await
+        .map_err(|message| internal(&message))?;
         Ok(wire::Advertised {
             kinds: kinds.into_iter().map(wire::AgentKind).collect(),
+            hosts,
         })
     }
 
@@ -499,7 +537,7 @@ impl<S: Store + Messages + 'static> Api for Service<S> {
 
 /// Serve the link on `endpoint` to the registered Outposts, each with its own service over the one store, and the repositories of the
 /// Projects for the configuration of a Role that a Project keeps in its own.
-pub async fn serve_with<S: Store + Messages + 'static>(
+pub async fn serve_with<S: Store + Messages + Fleet + 'static>(
     endpoint: Endpoint,
     store: Arc<S>,
     registered: Outposts,

@@ -2108,6 +2108,13 @@ fn the_hosts_of_an_outpost_are_what_it_last_said_and_the_workers_are_bound_to_th
     assert!(!store.set_fault("o1", "gamma", Some(500)).unwrap());
     assert_eq!(store.hosts().unwrap()[1], host("o1", "beta", 2, Some(500)));
     assert_eq!(store.hosts().unwrap()[2], host("o2", "beta", 1, None));
+    // A fault that is noted again keeps its first time, and a clear ends it.
+    assert!(store.set_fault("o1", "beta", Some(900)).unwrap());
+    assert!(store.set_fault("o1", "beta", Some(100)).unwrap());
+    assert_eq!(store.hosts().unwrap()[1].faulty_since, Some(100));
+    assert!(store.set_fault("o1", "beta", None).unwrap());
+    assert_eq!(store.hosts().unwrap()[1].faulty_since, None);
+    assert!(store.set_fault("o1", "beta", Some(500)).unwrap());
 
     // A Worker is bound to a Host that is there, and to one Host at a time.
     store.bind(&worker("w1"), "o1", "beta").unwrap();

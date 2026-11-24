@@ -3,7 +3,7 @@
 //! is replaced or closed; a Failure of a Forge when the Forge answers again.
 
 use jidoka_domain::failure::{Failure, FailureId, Resolution, Subject, Thing};
-use jidoka_factory_store::{Error, Failures, Store, WorkerId};
+use jidoka_factory_store::{Error, Failures, Fleet, Store, WorkerId};
 use serde_json::Value;
 
 use crate::clock;
@@ -175,6 +175,77 @@ pub fn forge_accepted<S: Failures>(store: &S, address: &str, project: &str) -> R
     for (id, failure) in open_of(store, REFUSED)? {
         if failure.subject.name == address && failure.subject.seen_by.as_deref() == Some(project) {
             store.resolve_failure(id, Resolution::Cleared, clock::now_ms())?;
+        }
+    }
+    Ok(())
+}
+
+/// The kind of a Failure of a Host that an Outpost says has a fault.
+pub const HOST_FAULT: &str = "host_fault";
+
+/// The Host an Event of a Host's fault is of, and the reason it gives, if it says one.
+fn host_of(body: &str) -> Option<(String, Option<String>)> {
+    let Ok(Value::Object(said)) = serde_json::from_str::<Value>(body) else {
+        return None;
+    };
+    let host = said.get("host").and_then(Value::as_str)?;
+    let reason = said.get("reason").and_then(Value::as_str);
+    Some((host.to_owned(), reason.map(str::to_owned)))
+}
+
+fn host_subject(outpost: &str, host: &str) -> Subject {
+    Subject {
+        thing: Thing::Host,
+        name: host.to_owned(),
+        outpost: Some(outpost.to_owned()),
+        seen_by: None,
+    }
+}
+
+/// An Outpost said one of its Hosts has a fault, as of `at`: the Host keeps the time of its first fault, and the fault is one Failure of that
+/// Host, told to the Outpost's Inbox.
+///
+/// # Errors
+/// [`Error`] when the store fails.
+pub fn host_faulted<S: Failures + Fleet>(
+    store: &S,
+    outpost: &str,
+    body: &str,
+    at: i64,
+) -> Result<(), Error> {
+    let Some((host, reason)) = host_of(body) else {
+        return Ok(());
+    };
+    store.set_fault(outpost, &host, Some(at))?;
+    let why = reason.map_or_else(String::new, |reason| format!(": {reason}"));
+    store.report_failure(
+        HOST_FAULT,
+        &host_subject(outpost, &host),
+        &[],
+        &format!("the Host {host} of {outpost} has a fault{why}"),
+        at,
+    )?;
+    Ok(())
+}
+
+/// An Outpost said one of its Hosts has no fault now: the Host is open to work again and its Failure is over.
+///
+/// # Errors
+/// [`Error`] when the store fails.
+pub fn host_cleared<S: Failures + Fleet>(
+    store: &S,
+    outpost: &str,
+    body: &str,
+    at: i64,
+) -> Result<(), Error> {
+    let Some((host, _)) = host_of(body) else {
+        return Ok(());
+    };
+    store.set_fault(outpost, &host, None)?;
+    let subject = host_subject(outpost, &host);
+    for (id, failure) in open_of(store, HOST_FAULT)? {
+        if failure.subject == subject {
+            store.resolve_failure(id, Resolution::Cleared, at)?;
         }
     }
     Ok(())

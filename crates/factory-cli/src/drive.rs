@@ -13,7 +13,7 @@ use crate::outposts::Outposts;
 use crate::pipelines;
 use jidoka_domain::pipeline::{Course, Outcome, Pipeline, State, StepName};
 use jidoka_factory_store::{
-    Advance, CourseRow, Decision, Event, Failures, Messages, Store, WorkerId,
+    Advance, CourseRow, Decision, Event, Failures, Fleet, Messages, Store, WorkerId,
 };
 use serde_json::Value;
 
@@ -47,7 +47,7 @@ pub struct Driver<S> {
     waiting: Mutex<BTreeMap<String, (u64, String)>>,
 }
 
-impl<S: Store + Failures + Messages> Driver<S> {
+impl<S: Store + Failures + Messages + Fleet> Driver<S> {
     /// A driver of the Courses that the Agents of `outposts` move.
     #[must_use]
     pub fn new(store: Arc<S>, outposts: Vec<String>) -> Self {
@@ -120,7 +120,7 @@ impl<S: Store + Failures + Messages> Driver<S> {
                 return Ok(());
             }
             for event in &events {
-                self.note(event)?;
+                self.note(outpost, event)?;
                 let change = match self
                     .react(event)
                     .and_then(|change| self.runnable(outpost, change))
@@ -187,9 +187,11 @@ impl<S: Store + Failures + Messages> Driver<S> {
 
     /// What an Event says of what the Factory keeps: an Agent that could not be started is a Failure, a Worker that says it is done is a Worker
     /// whose Agent runs, and an Agent that asks is a Decision request.
-    fn note(&self, event: &Event) -> Result<(), jidoka_factory_store::Error> {
+    fn note(&self, outpost: &str, event: &Event) -> Result<(), jidoka_factory_store::Error> {
         match event.kind.as_str() {
             "worker_start_failed" => faults::start_failed(&*self.store, &event.body),
+            "host_fault" => faults::host_faulted(&*self.store, outpost, &event.body, event.at),
+            "host_clear" => faults::host_cleared(&*self.store, outpost, &event.body, event.at),
             "agent_asked" => {
                 working(&*self.store, &event.body)?;
                 crate::asks::asked(&*self.store, &event.body).map(drop)
@@ -262,7 +264,7 @@ impl<S: Store + Failures + Messages> Driver<S> {
     }
 }
 
-impl<S: Store + Failures + Messages> Driver<S> {
+impl<S: Store + Failures + Messages + Fleet> Driver<S> {
     /// Triage said which Pipeline an issue goes through, by a name: the Pipeline of that name that the layers give the issue's Project, and
     /// the Course begins at its first Step.
     fn begin(&self, issue: &str, outcome: &str) -> Result<Option<Advance>, Reaction> {

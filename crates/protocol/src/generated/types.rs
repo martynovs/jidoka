@@ -541,15 +541,19 @@ fn literal_workerstatus_kind<'de, D: serde::Deserializer<'de>>(
     one_of(deserializer, &["worker_status"])
 }
 
-/// The kinds of Agent an Outpost can run.
+/// What an Outpost can run and where: the kinds of Agent it can run, and the Hosts it has.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Advertised {
     #[serde(rename = "kinds")]
     pub kinds: Vec<AgentKind>,
+    /// The Hosts of the Outpost, as it says them on every pass; an Outpost that does not say keeps the Hosts it said before.
+    #[serde(rename = "hosts", default, skip_serializing_if = "Option::is_none")]
+    pub hosts: Option<Vec<HostSlots>>,
 }
 
 impl Advertised {
-    pub const DESCRIPTION: &'static str = r#"The kinds of Agent an Outpost can run."#;
+    pub const DESCRIPTION: &'static str = r#"What an Outpost can run and where: the kinds of Agent it can run, and the Hosts it has."#;
+    pub const HOSTS_DESCRIPTION: &'static str = r#"The Hosts of the Outpost, as it says them on every pass; an Outpost that does not say keeps the Hosts it said before."#;
 }
 
 /// The name of a kind of Agent: `claude-code`, `codex` or `pi`.
@@ -567,6 +571,19 @@ impl AgentKind {
     pub const MAX_LENGTH: usize = 32;
     pub const DESCRIPTION: &'static str =
         r#"The name of a kind of Agent: `claude-code`, `codex` or `pi`."#;
+}
+
+/// A Host of an Outpost: the name the Outpost gives it, and how many Workers it holds at once.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HostSlots {
+    #[serde(rename = "name")]
+    pub name: String,
+    #[serde(rename = "slots")]
+    pub slots: u32,
+}
+
+impl HostSlots {
+    pub const DESCRIPTION: &'static str = r#"A Host of an Outpost: the name the Outpost gives it, and how many Workers it holds at once."#;
 }
 
 /// What an Outpost needs to start the Agent of a Worker whose start it was granted: the kind of Agent, its Brief and the tools of its Role.

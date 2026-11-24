@@ -1330,3 +1330,76 @@ impl jidoka_factory_store::Fleet for Panicking {
         panic!("fleet")
     }
 }
+
+#[test]
+fn a_host_that_an_outpost_says_has_a_fault_is_one_failure_and_is_open_to_work_again_when_it_says_it_is_clear()
+ {
+    use jidoka_factory_store::{Fleet, Inbox, MessageId, Messages, Thing};
+    let mut world = world();
+    world
+        .store
+        .set_hosts("o1", &[("a".to_owned(), 2), ("b".to_owned(), 1)])
+        .unwrap();
+    let faulty_since = |world: &World| -> Vec<Option<i64>> {
+        world
+            .store
+            .hosts()
+            .unwrap()
+            .into_iter()
+            .map(|host| host.faulty_since)
+            .collect()
+    };
+
+    world.report(
+        "host_fault",
+        &serde_json::json!({"host": "a", "reason": "disk full"}).to_string(),
+    );
+    assert_eq!(faulty_since(&world), [Some(1), None]);
+    let open = open_failures(&world);
+    assert_eq!(open.len(), 1);
+    assert_eq!(
+        (open[0].kind.as_str(), open[0].subject.thing),
+        ("host_fault", Thing::Host)
+    );
+    assert_eq!(
+        (
+            open[0].subject.name.as_str(),
+            open[0].subject.outpost.as_deref()
+        ),
+        ("a", Some("o1"))
+    );
+    let outpost_inbox = |world: &World| {
+        world
+            .store
+            .inbox(
+                None,
+                &Inbox::Outpost("o1".to_owned()),
+                false,
+                MessageId(0),
+                100,
+            )
+            .unwrap()
+            .len()
+    };
+    assert_eq!(outpost_inbox(&world), 1);
+
+    // Said again, it joins the Failure and tells no one more; a body that says no Host is no fault.
+    world.report("host_fault", &serde_json::json!({"host": "a"}).to_string());
+    world.report("host_fault", "not json");
+    world.report("host_fault", &serde_json::json!({"disk": "a"}).to_string());
+    assert_eq!(open_failures(&world)[0].events, 2);
+    assert_eq!(outpost_inbox(&world), 1);
+
+    // A Host that was never said is a fault all the same, and the other Host is not affected.
+    world.report("host_fault", &serde_json::json!({"host": "z"}).to_string());
+    assert_eq!(open_failures(&world).len(), 2);
+    assert_eq!(faulty_since(&world), [Some(1), None]);
+
+    // A clear opens the Host to work again and ends its Failure only.
+    world.report("host_clear", &serde_json::json!({"host": "a"}).to_string());
+    world.report("host_clear", "not json");
+    assert_eq!(faulty_since(&world), [None, None]);
+    let open = open_failures(&world);
+    assert_eq!(open.len(), 1);
+    assert_eq!(open[0].subject.name, "z");
+}

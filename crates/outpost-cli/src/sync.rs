@@ -381,7 +381,7 @@ impl<A: Api, S: OutpostStore + 'static, D: Driver + 'static> Outpost<A, S, D> {
             .collect();
         self.link
             .advertise(advertise::Request {
-                body: wire::Advertised { kinds },
+                body: wire::Advertised { kinds, hosts: None },
             })
             .await
             .map_err(|error| link(&error))?;

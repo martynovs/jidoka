@@ -87,6 +87,7 @@ fn silent() -> Link {
         advertise: |request| {
             Ok(wire::Advertised {
                 kinds: request.body.kinds.clone(),
+                hosts: None,
             })
         },
         read_brief: || Err(LinkError::Refused(read_brief::Refusal::Status404)),

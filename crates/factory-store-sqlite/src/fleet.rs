@@ -69,7 +69,8 @@ impl Fleet for Sqlite {
         let changed = self
             .lock()?
             .execute(
-                "UPDATE hosts SET faulty_since = ?3 WHERE outpost = ?1 AND name = ?2",
+                "UPDATE hosts SET faulty_since = CASE WHEN ?3 IS NULL THEN NULL ELSE MIN(COALESCE(faulty_since, ?3), ?3) END
+                 WHERE outpost = ?1 AND name = ?2",
                 params![outpost, host, since],
             )
             .map_err(storage)?;

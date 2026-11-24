@@ -75,7 +75,8 @@ impl Fleet for Postgres {
         let changed = self
             .lock()?
             .execute(
-                "UPDATE hosts SET faulty_since = $3 WHERE outpost = $1 AND name = $2",
+                "UPDATE hosts SET faulty_since = CASE WHEN $3::BIGINT IS NULL THEN NULL ELSE LEAST(COALESCE(faulty_since, $3::BIGINT), $3::BIGINT) END
+                 WHERE outpost = $1 AND name = $2",
                 &[&outpost, &host, &since],
             )
             .map_err(storage)?;

@@ -44,7 +44,8 @@ pub trait Fleet: Send + Sync {
     /// [`Error::Storage`] when the database fails.
     fn hosts(&self) -> Result<Vec<HostRow>, Error>;
 
-    /// Note that a Host has a fault since `since`, or, with none, that it has none. Whether the Host is there.
+    /// Note that a Host has a fault since `since`, or, with none, that it has none. A Host that has a fault keeps the earlier time. Whether the
+    /// Host is there.
     ///
     /// # Errors
     /// [`Error::Storage`] when the database fails.
