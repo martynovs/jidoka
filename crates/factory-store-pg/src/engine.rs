@@ -922,38 +922,38 @@ fn read_pipeline(
     if held.is_none() {
         return Ok(None);
     }
-    let mut routes: BTreeMap<String, BTreeMap<Outcome, Next>> = BTreeMap::new();
-    for row in client
+    // The Steps in their order, each with its routes: a Step with none has one row, with no outcome.
+    let rows = client
         .query(
-            "SELECT step, outcome, next FROM pipeline_routes WHERE scope = $1 AND name = $2",
+            "SELECT steps.step, steps.role, steps.optional, routes.outcome, routes.next
+             FROM pipeline_steps AS steps
+             LEFT JOIN pipeline_routes AS routes
+               ON routes.scope = steps.scope AND routes.name = steps.name AND routes.step = steps.step
+             WHERE steps.scope = $1 AND steps.name = $2
+             ORDER BY steps.position, routes.outcome",
             &[&scope, &name],
         )
-        .map_err(storage)?
-    {
-        let next: Option<String> = row.get(2);
-        routes.entry(row.get(0)).or_default().insert(
-            Outcome(row.get(1)),
-            next.map_or(Next::End, |target| Next::Step(StepName(target))),
-        );
-    }
-    let steps = client
-        .query(
-            "SELECT step, role, optional FROM pipeline_steps
-             WHERE scope = $1 AND name = $2 ORDER BY position",
-            &[&scope, &name],
-        )
-        .map_err(storage)?
-        .iter()
-        .map(|row| {
-            let step: String = row.get(0);
-            Step {
-                routes: routes.remove(&step).unwrap_or_default(),
+        .map_err(storage)?;
+    let mut steps: Vec<Step> = Vec::new();
+    for row in &rows {
+        let step: String = row.get(0);
+        if steps.last().is_none_or(|last| last.name.0 != step) {
+            steps.push(Step {
                 name: StepName(step),
                 role: row.get(1),
                 optional: row.get(2),
-            }
-        })
-        .collect();
+                routes: BTreeMap::new(),
+            });
+        }
+        let outcome: Option<String> = row.get(3);
+        let next: Option<String> = row.get(4);
+        if let (Some(outcome), Some(last)) = (outcome, steps.last_mut()) {
+            last.routes.insert(
+                Outcome(outcome),
+                next.map_or(Next::End, |target| Next::Step(StepName(target))),
+            );
+        }
+    }
     Pipeline::new(steps)
         .map(Some)
         .map_err(|invalid| Error::Storage(format!("a stored Pipeline is not one: {invalid:?}")))
@@ -1019,10 +1019,16 @@ fn write_course_rows(
             &[&issue, &course.pipeline, &state, &step],
         )
         .map_err(storage)?;
-    transaction
-        .execute("DELETE FROM course_visits WHERE issue = $1", &[&issue])
-        .map_err(storage)?;
-    for (position, (step, outcome)) in course.visits.iter().enumerate() {
+    // The visits of a Course only grow, and the Pipeline it follows is the one it began with: only what is new is written.
+    let kept: i64 = transaction
+        .query_one(
+            "SELECT COUNT(*) FROM course_visits WHERE issue = $1",
+            &[&issue],
+        )
+        .map_err(storage)?
+        .get(0);
+    let kept = usize::try_from(kept).map_err(|error| Error::Storage(error.to_string()))?;
+    for (position, (step, outcome)) in course.visits.iter().enumerate().skip(kept) {
         let position = i32::try_from(position)
             .map_err(|error| Error::Storage(format!("a Course has too many visits: {error}")))?;
         transaction
@@ -1032,12 +1038,22 @@ fn write_course_rows(
             )
             .map_err(storage)?;
     }
-    write_pipeline(
-        transaction,
-        &course_scope(issue),
-        &course.pipeline,
-        Some(&course.definition),
-    )
+    let scope = course_scope(issue);
+    let followed = transaction
+        .query_opt(
+            "SELECT 1 FROM pipelines WHERE scope = $1 AND name = $2",
+            &[&scope, &course.pipeline],
+        )
+        .map_err(storage)?;
+    if followed.is_none() {
+        write_pipeline(
+            transaction,
+            &scope,
+            &course.pipeline,
+            Some(&course.definition),
+        )?;
+    }
+    Ok(())
 }
 
 /// Close the current Worker of every Role of an issue, with an Event each, in the caller's transaction.

@@ -1,0 +1,53 @@
+{
+  "spec": "hosts.qnt",
+  "max_steps": 30,
+  "samples": 20000,
+  "invariants": [
+    "SlotsAreNotExceeded",
+    "NoNewWorkPastTheFastThreshold",
+    "NoReplacementBeforeTheSlowThreshold",
+    "OnlyAffectedHostsAreLeft",
+    "ReplacementsGoToHostsWithRoom",
+    "EveryWorkerPastTheSlowThresholdIsMovedOrHasNowhereToGo"
+  ],
+  "witnesses": [
+    "NeverMoved",
+    "NeverAffected",
+    "NeverRefused",
+    "NeverStuck"
+  ],
+  "mutants": [
+    {
+      "knob": "STOPS_PLACING",
+      "to": "false",
+      "violates": "NoNewWorkPastTheFastThreshold"
+    },
+    {
+      "knob": "RESPECTS_SLOTS",
+      "to": "false",
+      "violates": "SlotsAreNotExceeded"
+    },
+    {
+      "knob": "REPLACES",
+      "to": "false",
+      "violates": "EveryWorkerPastTheSlowThresholdIsMovedOrHasNowhereToGo"
+    },
+    {
+      "knob": "WAITS_FOR_SLOW",
+      "to": "false",
+      "violates": "NoReplacementBeforeTheSlowThreshold"
+    },
+    {
+      "knob": "ONLY_AFFECTED",
+      "to": "false",
+      "violates": "OnlyAffectedHostsAreLeft"
+    },
+    {
+      "knob": "AVOIDS_AFFECTED_HOSTS",
+      "to": "false",
+      "violates": "ReplacementsGoToHostsWithRoom"
+    }
+  ],
+  "crate": "jidoka-domain",
+  "replay": "hosts_replay"
+}

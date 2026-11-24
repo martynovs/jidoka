@@ -948,51 +948,47 @@ fn read_pipeline(
     if held.is_none() {
         return Ok(None);
     }
-    let mut steps = connection
-        .prepare(
-            "SELECT step, role, optional FROM pipeline_steps
-             WHERE scope = ?1 AND name = ?2 ORDER BY position",
+    // The Steps in their order, each with its routes: a Step with none has one row, with no outcome.
+    let mut statement = connection
+        .prepare_cached(
+            "SELECT steps.step, steps.role, steps.optional, routes.outcome, routes.next
+             FROM pipeline_steps AS steps
+             LEFT JOIN pipeline_routes AS routes
+               ON routes.scope = steps.scope AND routes.name = steps.name AND routes.step = steps.step
+             WHERE steps.scope = ?1 AND steps.name = ?2
+             ORDER BY steps.position, routes.outcome",
         )
         .map_err(storage)?;
-    let mut routes = connection
-        .prepare(
-            "SELECT outcome, next FROM pipeline_routes
-             WHERE scope = ?1 AND name = ?2 AND step = ?3",
-        )
-        .map_err(storage)?;
-    let rows = steps
+    let rows = statement
         .query_map(params![scope, name], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
                 row.get::<_, bool>(2)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, Option<String>>(4)?,
             ))
         })
         .map_err(storage)?;
-    let mut held_steps = Vec::new();
+    let mut steps: Vec<Step> = Vec::new();
     for row in rows {
-        let (step, role, optional) = row.map_err(storage)?;
-        let to = routes
-            .query_map(params![scope, name, step], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
-            })
-            .map_err(storage)?;
-        let mut held_routes = BTreeMap::new();
-        for route in to {
-            let (outcome, next) = route.map_err(storage)?;
-            held_routes.insert(
+        let (step, role, optional, outcome, next) = row.map_err(storage)?;
+        if steps.last().is_none_or(|last| last.name.0 != step) {
+            steps.push(Step {
+                name: StepName(step),
+                role,
+                optional,
+                routes: BTreeMap::new(),
+            });
+        }
+        if let (Some(outcome), Some(last)) = (outcome, steps.last_mut()) {
+            last.routes.insert(
                 Outcome(outcome),
                 next.map_or(Next::End, |target| Next::Step(StepName(target))),
             );
         }
-        held_steps.push(Step {
-            name: StepName(step),
-            role,
-            optional,
-            routes: held_routes,
-        });
     }
-    Pipeline::new(held_steps)
+    Pipeline::new(steps)
         .map(Some)
         .map_err(|invalid| Error::Storage(format!("a stored Pipeline is not one: {invalid:?}")))
 }
@@ -1058,10 +1054,16 @@ fn write_course_rows(
             params![issue, course.pipeline, state, step],
         )
         .map_err(storage)?;
-    transaction
-        .execute("DELETE FROM course_visits WHERE issue = ?1", params![issue])
+    // The visits of a Course only grow, and the Pipeline it follows is the one it began with: only what is new is written.
+    let kept: i64 = transaction
+        .query_row(
+            "SELECT COUNT(*) FROM course_visits WHERE issue = ?1",
+            params![issue],
+            |row| row.get(0),
+        )
         .map_err(storage)?;
-    for (position, (step, outcome)) in course.visits.iter().enumerate() {
+    let kept = usize::try_from(kept).map_err(|error| Error::Storage(error.to_string()))?;
+    for (position, (step, outcome)) in course.visits.iter().enumerate().skip(kept) {
         let position =
             i64::try_from(position).map_err(|error| Error::Storage(error.to_string()))?;
         transaction
@@ -1071,12 +1073,24 @@ fn write_course_rows(
             )
             .map_err(storage)?;
     }
-    write_pipeline(
-        transaction,
-        &course_scope(issue),
-        &course.pipeline,
-        Some(&course.definition),
-    )
+    let scope = course_scope(issue);
+    let followed = transaction
+        .query_row(
+            "SELECT 1 FROM pipelines WHERE scope = ?1 AND name = ?2",
+            params![scope, course.pipeline],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()
+        .map_err(storage)?;
+    if followed.is_none() {
+        write_pipeline(
+            transaction,
+            &scope,
+            &course.pipeline,
+            Some(&course.definition),
+        )?;
+    }
+    Ok(())
 }
 
 /// Close the current Worker of every Role of an issue, with an Event each, in the caller's transaction.

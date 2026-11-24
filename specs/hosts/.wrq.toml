@@ -1,0 +1,8 @@
+[jobs.hosts]
+kind = "quint"
+model = "hosts.qnt"
+module = "hosts"
+init = "init"
+step = "step"
+invariants = ["SlotsAreNotExceeded", "NoNewWorkPastTheFastThreshold", "NoReplacementBeforeTheSlowThreshold", "OnlyAffectedHostsAreLeft", "ReplacementsGoToHostsWithRoom", "EveryWorkerPastTheSlowThresholdIsMovedOrHasNowhereToGo"]
+size = "small"

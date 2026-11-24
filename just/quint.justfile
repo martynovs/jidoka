@@ -25,7 +25,7 @@ quint-run:
         return "$status"
     }
     check_types() { quint typecheck "$1" >/dev/null; }
-    run_replay() { cargo nextest run -p "$1" --run-ignored only --no-tests=fail -E "binary($2)" >"tmp/quint/$name-replay.log" 2>&1; }
+    run_replay() { cargo nextest run -p "$1" --profile itest --run-ignored only --no-tests=fail -E "binary($2)" >"tmp/quint/$name-replay.log" 2>&1; }
     for cfg in "${models[@]}"; do
         dir="$(dirname "$cfg")"; name="$(basename "$dir")"
         spec="$dir/$(jq -er '.spec' "$cfg")"

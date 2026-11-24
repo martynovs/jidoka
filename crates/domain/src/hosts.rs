@@ -1,0 +1,114 @@
+//! A Host that fails ([events](../../../docs/events.md#a-host-or-an-outpost-that-fails)): the Outpost reports a fault of one Host, and the work of
+//! each Role is held to two thresholds counted from the fault. Past the fast one no new work of that Role is placed on the Host; past the slow
+//! one a new Worker takes the place of each affected Worker of that Role on another Host that is not affected and has a slot free, and the old
+//! Worker is superseded. A Worker that has nowhere to go stays where it is. The capacity of a Host is its slots: a Worker holds one.
+
+use std::collections::BTreeMap;
+
+/// Where a current Worker is, and the two thresholds of its Role.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Placed {
+    /// The Host it is on.
+    pub host: String,
+    /// How long after a fault of its Host, in milliseconds, new work of its Role is still placed there.
+    pub fast: i64,
+    /// How long after a fault of its Host, in milliseconds, it stays there: past this it is replaced if some Host can take it.
+    pub slow: i64,
+}
+
+/// A Worker that a look replaces, and the Host that its replacement goes to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Move {
+    /// The Worker that is superseded.
+    pub worker: String,
+    /// The Host of its replacement.
+    pub to: String,
+}
+
+/// The Hosts, with their slots and their faults, and the current Workers on them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Hosts {
+    slots: BTreeMap<String, usize>,
+    faulty_since: BTreeMap<String, i64>,
+    workers: BTreeMap<String, Placed>,
+}
+
+impl Hosts {
+    /// The Hosts as the store has them: their slots, the Hosts that have a fault and when it began, and the current Workers.
+    #[must_use]
+    pub fn restore(
+        slots: BTreeMap<String, usize>,
+        faulty_since: BTreeMap<String, i64>,
+        workers: BTreeMap<String, Placed>,
+    ) -> Self {
+        Self {
+            slots,
+            faulty_since,
+            workers,
+        }
+    }
+
+    /// How long a Host has had its fault at `now`: nothing for one that has none.
+    fn age(&self, host: &str, now: i64) -> i64 {
+        self.faulty_since
+            .get(host)
+            .map_or(0, |since| now.saturating_sub(*since))
+    }
+
+    fn affected(&self, host: &str) -> bool {
+        self.faulty_since.contains_key(host)
+    }
+
+    /// How many Workers hold a slot of a Host, given where the Workers are.
+    fn held(occupied: &BTreeMap<String, usize>, host: &str) -> usize {
+        occupied.get(host).copied().unwrap_or(0)
+    }
+
+    fn occupancy(&self) -> BTreeMap<String, usize> {
+        let mut occupied = BTreeMap::new();
+        for placed in self.workers.values() {
+            *occupied.entry(placed.host.clone()).or_insert(0) += 1;
+        }
+        occupied
+    }
+
+    /// Whether a Host takes new work of a Role with this fast threshold at `now`: its fault is not older than the threshold, and a slot is free.
+    #[must_use]
+    pub fn takes(&self, host: &str, fast: i64, now: i64) -> bool {
+        let Some(slots) = self.slots.get(host) else {
+            return false;
+        };
+        let open = !self.affected(host) || self.age(host, now) <= fast;
+        open && Self::held(&self.occupancy(), host) < *slots
+    }
+
+    /// The Workers to replace at `now`, in the order of their ids, each with the Host of its replacement: the one with the lowest name that is
+    /// not affected and has a slot free after the replacements before it. A Worker with no such Host is not in the list.
+    #[must_use]
+    pub fn sweep(&self, now: i64) -> Vec<Move> {
+        let mut occupied = self.occupancy();
+        let mut moves = Vec::new();
+        for (worker, placed) in &self.workers {
+            let due = self.affected(&placed.host) && self.age(&placed.host, now) > placed.slow;
+            if !due {
+                continue;
+            }
+            let to = self.slots.iter().find(|(host, slots)| {
+                **host != placed.host
+                    && !self.affected(host)
+                    && Self::held(&occupied, host) < **slots
+            });
+            if let Some((host, _)) = to {
+                *occupied.entry(host.clone()).or_insert(0) += 1;
+                if let Some(held) = occupied.get_mut(&placed.host) {
+                    *held = held.saturating_sub(1);
+                }
+                moves.push(Move {
+                    worker: worker.clone(),
+                    to: host.clone(),
+                });
+            }
+        }
+        moves
+    }
+}
