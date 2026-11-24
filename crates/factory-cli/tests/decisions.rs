@@ -12,7 +12,7 @@ use jidoka_domain::message::{Refusal, Sender};
 use jidoka_domain::pipeline::State;
 use jidoka_factory_cli::coordinator;
 use jidoka_factory_cli::decisions::{decide, is_about_a_step};
-use jidoka_factory_cli::drive::{Driver, from_json};
+use jidoka_factory_cli::drive::Driver;
 use jidoka_factory_store::{
     Error, Event, Inbox, Issue, Kind, MessageId, Messages, Replier, Store, WorkerId,
 };
@@ -53,11 +53,7 @@ fn world() -> World {
             "ui",
             Some(
                 &jidoka_factory_cli::pipelines::parse(
-                    r#"{"steps": [
-                    {"name": "write", "role": "writer", "routes": {"written": "look"}},
-                    {"name": "look", "role": "ui_reviewer", "optional": true,
-                     "routes": {"approved": null, "not_run": null}}
-                ]}"#,
+                    "[[steps]]\nname = \"write\"\nrole = \"writer\"\nroutes = { written = \"look\" }\n\n[[steps]]\nname = \"look\"\nrole = \"ui_reviewer\"\noptional = true\nends = [\"approved\", \"not_run\"]\n",
                 )
                 .unwrap(),
             ),
@@ -112,10 +108,7 @@ impl World {
     }
 
     fn state(&self) -> State {
-        from_json(&self.store.course("p#1").unwrap().unwrap().state)
-            .unwrap()
-            .state()
-            .clone()
+        self.store.course("p#1").unwrap().unwrap().state
     }
 
     fn roles(&self) -> Vec<String> {
@@ -179,8 +172,11 @@ fn deciding_that_the_step_does_not_run_follows_its_route_for_that_and_ends_the_c
         ["coordinator"],
         "every Worker of the issue ended with the Course"
     );
-    let state = world.store.course("p#1").unwrap().unwrap().state;
-    assert!(state.contains("not_run"), "{state}");
+    let visits = world.store.course("p#1").unwrap().unwrap().visits;
+    assert!(
+        visits.iter().any(|(_, outcome)| outcome.0 == "not_run"),
+        "{visits:?}"
+    );
 }
 
 #[test]
@@ -357,25 +353,16 @@ async fn the_coordinator_decides_over_the_link_and_only_what_is_its_own_to_decid
 }
 
 #[test]
-fn a_decision_on_a_course_that_is_not_a_pipelines_or_is_not_at_the_step_is_refused() {
+fn a_decision_on_a_course_that_is_not_at_the_step_is_refused() {
+    use jidoka_domain::pipeline::{Course, State, StepName, dev};
     use jidoka_factory_cli::drive::decided;
     use jidoka_factory_store::CourseRow;
 
-    let row = |pipeline: &str, state: &str| CourseRow {
-        pipeline: pipeline.to_owned(),
-        state: state.to_owned(),
-    };
-    let deciding = r#"{"state":{"deciding":"look"},"visits":[]}"#;
-    decided("p#1", &row("nothing", deciding), "look", true).unwrap_err();
-    decided("p#1", &row("dev", "not json"), "look", true).unwrap_err();
-    decided(
-        "p#1",
-        &row("dev", r#"{"state":{"at":"plan"},"visits":[]}"#),
-        "look",
-        true,
-    )
-    .unwrap_err();
-    decided("p#1", &row("dev", deciding), "plan", true).unwrap_err();
+    let row = |state: State| CourseRow::of("dev", &dev(), &Course::restore(state, Vec::new()));
+    let step = |name: &str| StepName(name.to_owned());
+    let deciding = row(State::Deciding(step("look")));
     // The Step is not one of the Pipeline's: the Course cannot follow the route for not running it.
-    decided("p#1", &row("dev", deciding), "look", false).unwrap_err();
+    decided("p#1", &deciding, "look", false).unwrap_err();
+    decided("p#1", &row(State::At(step("plan"))), "look", true).unwrap_err();
+    decided("p#1", &deciding, "plan", true).unwrap_err();
 }

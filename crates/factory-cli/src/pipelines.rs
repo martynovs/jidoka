@@ -2,14 +2,12 @@
 //! layer, the default in the code, the global default in the database, the Project's file in its repository (`.jidoka/pipelines.toml`) and
 //! the Project's override in the database. A Pipeline is taken whole from the highest layer that has one of its name and that is one.
 //! A Project's file is TOML, a table by Pipeline name, each a list of `[[<name>.steps]]` with a `name`, a `role`, whether it is `optional`, its
-//! `routes` from an outcome to the Step it goes on to, and the outcomes it `ends` the Pipeline with. The JSON of [`parse`] and [`body`] is the
-//! form in which a Pipeline crosses to what only machines read: the UI API and the Course's own copy.
+//! `routes` from an outcome to the Step it goes on to, and the outcomes it `ends` the Pipeline with.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use jidoka_domain::pipeline::{Next, Outcome, Pipeline, Step, StepName};
 use jidoka_factory_store::{Error, GLOBAL, Store, project_scope};
-use serde_json::{Map, Value, json};
 
 use crate::layers::{Files, LayerError, project_of, read_file};
 
@@ -25,80 +23,14 @@ pub fn built_in() -> BTreeMap<String, Pipeline> {
     BTreeMap::from([("dev".to_owned(), jidoka_domain::pipeline::dev())])
 }
 
-/// A Pipeline from the JSON a layer holds.
+/// A Pipeline from the TOML that holds one: its `[[steps]]`.
 ///
 /// # Errors
 /// What is wrong with the text, or with the Pipeline it describes.
 pub fn parse(text: &str) -> Result<Pipeline, String> {
-    let value: Value = serde_json::from_str(text).map_err(|error| format!("not JSON: {error}"))?;
-    from_value(&value)
-}
-
-fn from_value(value: &Value) -> Result<Pipeline, String> {
-    let steps = value
-        .get("steps")
-        .and_then(Value::as_array)
-        .ok_or("a Pipeline has a list of steps")?;
-    if steps.len() > MAX_STEPS {
-        return Err(format!("a Pipeline has at most {MAX_STEPS} steps"));
-    }
-    let steps = steps.iter().map(step_of).collect::<Result<Vec<_>, _>>()?;
-    Pipeline::new(steps).map_err(|invalid| format!("not a Pipeline: {invalid:?}"))
-}
-
-fn step_of(value: &Value) -> Result<Step, String> {
-    let text = |key: &str| {
-        value
-            .get(key)
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-            .ok_or_else(|| format!("a step has a {key}"))
-    };
-    let routes = value
-        .get("routes")
-        .and_then(Value::as_object)
-        .ok_or("a step has routes")?
-        .iter()
-        .map(|(outcome, next)| match next {
-            Value::Null => Ok((Outcome(outcome.clone()), Next::End)),
-            Value::String(step) => {
-                Ok((Outcome(outcome.clone()), Next::Step(StepName(step.clone()))))
-            }
-            other => Err(format!("a route is a step or null, not {other}")),
-        })
-        .collect::<Result<BTreeMap<_, _>, String>>()?;
-    Ok(Step {
-        name: StepName(text("name")?),
-        role: text("role")?,
-        optional: value
-            .get("optional")
-            .and_then(Value::as_bool)
-            .unwrap_or(false),
-        routes,
-    })
-}
-
-/// A Pipeline as a layer holds it, which [`parse`] reads back.
-#[must_use]
-pub fn body(pipeline: &Pipeline) -> String {
-    let steps: Vec<Value> = pipeline
-        .steps()
-        .map(|step| {
-            let routes: Map<String, Value> = step
-                .routes
-                .iter()
-                .map(|(outcome, next)| {
-                    let to = match next {
-                        Next::End => Value::Null,
-                        Next::Step(target) => Value::String(target.0.clone()),
-                    };
-                    (outcome.0.clone(), to)
-                })
-                .collect();
-            json!({"name": step.name.0, "role": step.role, "optional": step.optional, "routes": routes})
-        })
-        .collect();
-    json!({"steps": steps}).to_string()
+    let table =
+        toml::from_str::<toml::Table>(text).map_err(|error| format!("not TOML: {error}"))?;
+    from_table(&table)
 }
 
 /// A Pipeline from the table of a repository's file.
@@ -206,8 +138,7 @@ fn named<S: Store>(store: &S, scope: &str) -> Result<BTreeMap<String, Pipeline>,
     Ok(found)
 }
 
-/// The Pipeline an issue's Project has by a name, and the text a Course keeps of it ([`body`]): the highest layer's that has one of that name.
-/// `None` when no layer has.
+/// The Pipeline an issue's Project has by a name: the highest layer's that has one of that name. `None` when no layer has.
 ///
 /// # Errors
 /// [`LayerError`] when the store fails or a file of the repository could not be read.
@@ -216,14 +147,10 @@ pub fn resolve<S: Store>(
     files: &dyn Files,
     issue: &str,
     name: &str,
-) -> Result<Option<(Pipeline, String)>, LayerError> {
+) -> Result<Option<Pipeline>, LayerError> {
     Ok(layers(store, files, issue)?
         .into_iter()
-        .find_map(|mut layer| layer.remove(name))
-        .map(|pipeline| {
-            let text = body(&pipeline);
-            (pipeline, text)
-        }))
+        .find_map(|mut layer| layer.remove(name)))
 }
 
 /// The names of the Pipelines an issue's Project has, whatever layer they are in.

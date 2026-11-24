@@ -9,14 +9,20 @@ use std::sync::Mutex;
 
 use jidoka_domain::pipeline::dev;
 use jidoka_factory_cli::layers::{Files, NoFiles};
-use jidoka_factory_cli::pipelines::{PIPELINES_FILE, body, built_in, names, parse, resolve};
+use jidoka_factory_cli::pipelines::{PIPELINES_FILE, built_in, names, parse, resolve};
 use jidoka_factory_store::{GLOBAL, Store, project_scope};
 use jidoka_factory_store_sqlite::Sqlite;
 
-const DOCS: &str = r#"{"steps": [
-    {"name": "write", "role": "writer", "routes": {"written": "publish"}},
-    {"name": "publish", "role": "merger", "routes": {"published": null}}
-]}"#;
+const DOCS: &str = r#"[[steps]]
+name = "write"
+role = "writer"
+routes = { written = "publish" }
+
+[[steps]]
+name = "publish"
+role = "merger"
+ends = ["published"]
+"#;
 
 /// The same Pipeline as a Project's repository holds it, named `docs`.
 const DOCS_FILE: &str = r#"[[docs.steps]]
@@ -42,27 +48,30 @@ impl Files for Repo {
 }
 
 #[test]
-fn a_pipeline_is_written_and_read_back_as_json() {
-    assert_eq!(parse(&body(&dev())).unwrap(), dev());
-    assert!(built_in().contains_key("dev"));
+fn the_code_has_the_dev_pipeline_and_a_pipeline_is_read_from_toml() {
+    assert_eq!(built_in()["dev"], dev());
     let docs = parse(DOCS).unwrap();
-    assert_eq!(parse(&body(&docs)).unwrap(), docs);
+    assert_eq!(docs.steps().count(), 2);
+    assert_eq!(docs.role_of(docs.first_step()), Some("writer"));
 }
 
 #[test]
 fn what_is_not_a_pipeline_is_refused_with_why() {
     for text in [
-        "not json",
-        "{}",
-        r#"{"steps": []}"#,
-        r#"{"steps": [{"role": "r", "routes": {"a": null}}]}"#,
-        r#"{"steps": [{"name": "a", "routes": {"x": null}}]}"#,
-        r#"{"steps": [{"name": "a", "role": "r"}]}"#,
-        r#"{"steps": [{"name": "a", "role": "r", "routes": {"x": 3}}]}"#,
+        "not toml",
+        "",
+        "steps = []",
+        "[[steps]]\nrole = \"r\"\nends = [\"a\"]\n",
+        "[[steps]]\nname = \"a\"\nends = [\"x\"]\n",
+        "[[steps]]\nname = \"a\"\nrole = \"r\"\n",
+        "[[steps]]\nname = \"a\"\nrole = \"r\"\nroutes = { x = 3 }\n",
+        "[[steps]]\nname = \"a\"\nrole = \"r\"\nends = [3]\n",
         // A route to a Step that is not there.
-        r#"{"steps": [{"name": "a", "role": "r", "routes": {"x": "nowhere"}}]}"#,
+        "[[steps]]\nname = \"a\"\nrole = \"r\"\nroutes = { x = \"nowhere\" }\n",
         // A Step that only leads back to itself has no way out.
-        r#"{"steps": [{"name": "a", "role": "r", "routes": {"x": "a"}}]}"#,
+        "[[steps]]\nname = \"a\"\nrole = \"r\"\nroutes = { x = \"a\" }\n",
+        // An outcome that both goes on and ends the Pipeline.
+        "[[steps]]\nname = \"a\"\nrole = \"r\"\nroutes = { x = \"a\" }\nends = [\"x\"]\n",
     ] {
         assert!(parse(text).is_err(), "{text}");
     }
@@ -75,7 +84,7 @@ fn each_layer_wins_over_the_ones_below_it_by_name() {
     let first_role = |store: &Sqlite, repo: &Repo, name: &str| {
         resolve(store, repo, "widgets#1", name)
             .unwrap()
-            .map(|(pipeline, _)| pipeline.role_of(pipeline.first_step()).unwrap().to_owned())
+            .map(|pipeline| pipeline.role_of(pipeline.first_step()).unwrap().to_owned())
     };
     assert_eq!(first_role(&store, &repo, "dev").as_deref(), Some("planner"));
     assert_eq!(
@@ -117,7 +126,7 @@ fn each_layer_wins_over_the_ones_below_it_by_name() {
     assert_eq!(
         resolve(&store, &repo, "gadgets#1", "docs")
             .unwrap()
-            .map(|(p, _)| p.role_of(p.first_step()).unwrap().to_owned())
+            .map(|p| p.role_of(p.first_step()).unwrap().to_owned())
             .as_deref(),
         Some("writer")
     );
@@ -135,7 +144,7 @@ fn a_file_whose_pipeline_is_not_one_says_nothing_and_the_next_layer_does() {
     let found = resolve(&store, &repo, "widgets#1", "docs")
         .unwrap()
         .unwrap();
-    assert_eq!(found.0.role_of(found.0.first_step()), Some("writer"));
+    assert_eq!(found.role_of(found.first_step()), Some("writer"));
     assert!(
         resolve(&store, &repo, "widgets#1", "other")
             .unwrap()
@@ -168,17 +177,18 @@ fn a_repository_file_that_is_not_an_object_of_pipelines_says_nothing() {
 fn a_pipeline_with_more_steps_than_a_layer_may_hold_is_no_pipeline() {
     use jidoka_factory_cli::pipelines::MAX_STEPS;
     let chain = |count: usize| {
-        let steps: Vec<String> = (0..count)
+        (0..count)
             .map(|number| {
-                let next = if number + 1 < count {
-                    format!("\"s{}\"", number + 1)
+                if number + 1 < count {
+                    format!(
+                        "[[steps]]\nname = \"s{number}\"\nrole = \"r\"\nroutes = {{ done = \"s{}\" }}\n",
+                        number + 1
+                    )
                 } else {
-                    "null".to_owned()
-                };
-                format!(r#"{{"name": "s{number}", "role": "r", "routes": {{"done": {next}}}}}"#)
+                    format!("[[steps]]\nname = \"s{number}\"\nrole = \"r\"\nends = [\"done\"]\n")
+                }
             })
-            .collect();
-        format!(r#"{{"steps": [{}]}}"#, steps.join(","))
+            .collect::<String>()
     };
     parse(&chain(MAX_STEPS)).unwrap();
     assert!(
@@ -222,5 +232,5 @@ fn a_file_that_could_not_be_read_is_not_a_file_that_says_nothing() {
     let found = resolve(&store, &huge, "widgets#1", "docs")
         .unwrap()
         .unwrap();
-    assert_eq!(found.0.role_of(found.0.first_step()), Some("writer"));
+    assert_eq!(found.role_of(found.first_step()), Some("writer"));
 }

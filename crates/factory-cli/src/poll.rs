@@ -15,7 +15,6 @@ use jidoka_forge_gitlab::Gitlab;
 use serde::Deserialize;
 
 use crate::clock;
-use crate::drive::from_json;
 use crate::faults;
 use crate::layers::{Files, resolve};
 use jidoka_domain::pipeline::State;
@@ -293,7 +292,7 @@ impl<S: Store + Failures> Poller<S> {
             Ok(None) => return None,
             Err(error) => return Some(trouble(error.to_string())),
         };
-        if from_json(&row.state).map_or(true, |course| *course.state() != State::Completed) {
+        if row.state != State::Completed {
             return None;
         }
         let mut labels = issue.labels.clone();

@@ -3,7 +3,6 @@
 
 #![expect(
     clippy::unwrap_used,
-    clippy::unwrap_in_result,
     clippy::indexing_slicing,
     reason = "the helpers of a test: a failed step is a failed test"
 )]
@@ -12,7 +11,7 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use jidoka_domain::pipeline::State as CourseState;
-use jidoka_factory_cli::drive::{Driver as FactoryDriver, from_json, worker_for};
+use jidoka_factory_cli::drive::{Driver as FactoryDriver, worker_for};
 use jidoka_factory_store::{Event, Issue, Store, WorkerId};
 use jidoka_factory_store_sqlite::Sqlite;
 use quint_connect::{Config, Driver, State, Step, quint_run, switch};
@@ -88,7 +87,7 @@ impl Replay {
     /// The Step the Course stands at, numbered as the model numbers it, and 4 for a completed Course.
     fn at(&self) -> usize {
         let row = self.store.course(ISSUE).unwrap().unwrap();
-        match from_json(&row.state).unwrap().state() {
+        match &row.state {
             CourseState::At(step) => STEPS.iter().position(|name| *name == step.0).unwrap(),
             CourseState::Completed => 4,
             // No Step of `dev` is optional, so this is a state the model does not have: it must not match.
@@ -129,7 +128,7 @@ impl State<Replay> for Observed {
         let row = driver.store.course(ISSUE)?.unwrap();
         Ok(Self {
             at: i64::try_from(driver.at())?,
-            visits: i64::try_from(from_json(&row.state).unwrap().visits().len())?,
+            visits: i64::try_from(row.visits.len())?,
             c0: driver.current(0),
             c1: driver.current(1),
             c2: driver.current(2),

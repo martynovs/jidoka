@@ -14,28 +14,13 @@ use jidoka_domain::pipeline::{Course, Outcome, Pipeline, State, StepName};
 use jidoka_factory_store::{
     Advance, CourseRow, Decision, Event, Failures, Messages, Store, WorkerId,
 };
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use crate::clock;
 use crate::faults;
 use crate::poll::TRIAGE;
 
 const PAGE: u32 = 100;
-
-/// The Pipeline a Course is following: the one it was begun with, as its state keeps it, so that a layer changing a Pipeline does not change
-/// the Courses already begun on it; a Course stored without one follows the Pipeline of the code of its name.
-#[must_use]
-pub fn pipeline_of(row: &CourseRow) -> Option<Pipeline> {
-    snapshot(&row.state)
-        .and_then(|text| pipelines::parse(&text).ok())
-        .or_else(|| pipelines::built_in().remove(&row.pipeline))
-}
-
-/// The Pipeline a stored Course was begun with, as the text of the layer it came from.
-fn snapshot(state: &str) -> Option<String> {
-    let value: Value = serde_json::from_str(state).ok()?;
-    value.get("definition").map(Value::to_string)
-}
 
 /// What a pass found wrong with an Event that it then went past.
 #[derive(Debug, PartialEq, Eq)]
@@ -272,15 +257,13 @@ impl<S: Store + Failures + Messages> Driver<S> {
     /// Triage said which Pipeline an issue goes through, by a name: the Pipeline of that name that the layers give the issue's Project, and
     /// the Course begins at its first Step.
     fn begin(&self, issue: &str, outcome: &str) -> Result<Option<Advance>, Reaction> {
-        let Some((pipeline, text)) =
-            pipelines::resolve(&*self.store, &*self.files, issue, outcome)?
-        else {
+        let Some(pipeline) = pipelines::resolve(&*self.store, &*self.files, issue, outcome)? else {
             return Err(Reaction::nothing(format!(
                 "Triage named {outcome:?}, which is not a Pipeline"
             )));
         };
         let course = Course::begin(&pipeline);
-        Ok(Some(advance(issue, outcome, &pipeline, &text, &course)))
+        Ok(Some(advance(issue, outcome, &pipeline, &course)))
     }
 }
 
@@ -291,13 +274,8 @@ fn carry_on(
     row: &CourseRow,
     outcome: &str,
 ) -> Result<Option<Advance>, Reaction> {
-    let pipeline = pipeline_of(row).ok_or_else(|| {
-        Reaction::nothing(format!(
-            "a Course of {:?}, which is not a Pipeline",
-            row.pipeline
-        ))
-    })?;
-    let mut course = from_json(&row.state).map_err(Reaction::nothing)?;
+    let pipeline = &row.definition;
+    let mut course = row.course();
     if let State::At(step) = course.state()
         && pipeline.role_of(step) != Some(role)
     {
@@ -307,26 +285,13 @@ fn carry_on(
         )));
     }
     course
-        .done(&pipeline, &Outcome(outcome.to_owned()))
+        .done(pipeline, &Outcome(outcome.to_owned()))
         .map_err(|refusal| Reaction::nothing(format!("{refusal:?}: {outcome:?}")))?;
-    let text = snapshot(&row.state).unwrap_or_else(|| pipelines::body(&pipeline));
-    Ok(Some(advance(
-        issue,
-        &row.pipeline,
-        &pipeline,
-        &text,
-        &course,
-    )))
+    Ok(Some(advance(issue, &row.pipeline, pipeline, &course)))
 }
 
 /// The change that a Course in its new state makes: stored, and with the Worker of the Step it stands at.
-fn advance(
-    issue: &str,
-    pipeline_name: &str,
-    pipeline: &Pipeline,
-    definition: &str,
-    course: &Course,
-) -> Advance {
+fn advance(issue: &str, pipeline_name: &str, pipeline: &Pipeline, course: &Course) -> Advance {
     let next = match course.state() {
         State::At(step) => pipeline.role_of(step).map(|role| {
             (
@@ -351,10 +316,7 @@ fn advance(
     };
     Advance {
         issue: issue.to_owned(),
-        course: CourseRow {
-            pipeline: pipeline_name.to_owned(),
-            state: to_json_with(course, definition),
-        },
+        course: CourseRow::of(pipeline_name, pipeline, course),
         next,
         // Every Worker of the issue ends with the Course.
         close: *course.state() == State::Completed,
@@ -367,17 +329,14 @@ fn advance(
 /// # Errors
 /// What is wrong: the Course is not at that Step's decision, or is not one.
 pub fn decided(issue: &str, row: &CourseRow, step: &str, run: bool) -> Result<Advance, String> {
-    let pipeline = pipeline_of(row)
-        .ok_or_else(|| format!("a Course of {:?}, which is not a Pipeline", row.pipeline))?;
-    let mut course = from_json(&row.state)?;
+    let mut course = row.course();
     if *course.state() != State::Deciding(StepName(step.to_owned())) {
         return Err(format!("the Course is not deciding the Step {step}"));
     }
     course
-        .decide(&pipeline, run)
+        .decide(&row.definition, run)
         .map_err(|refusal| format!("{refusal:?}"))?;
-    let text = snapshot(&row.state).unwrap_or_else(|| pipelines::body(&pipeline));
-    Ok(advance(issue, &row.pipeline, &pipeline, &text, &course))
+    Ok(advance(issue, &row.pipeline, &row.definition, &course))
 }
 
 /// The Worker of the visit of a Step that a Course has reached: its id is the Factory's own, and each visit's is another.
@@ -389,54 +348,6 @@ fn fnv(text: &str) -> u64 {
     text.bytes().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
         (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
     })
-}
-
-/// The state of a Course and its visits, as the store keeps them.
-fn course_parts(course: &Course) -> (Value, Vec<Value>) {
-    let state = match course.state() {
-        State::At(step) => json!({"at": step.0}),
-        State::Deciding(step) => json!({"deciding": step.0}),
-        State::Completed => json!("completed"),
-    };
-    let visits: Vec<Value> = course
-        .visits()
-        .iter()
-        .map(|(step, outcome)| json!([step.0, outcome.0]))
-        .collect();
-    (state, visits)
-}
-
-/// A Course from what the store keeps of it.
-///
-/// # Errors
-/// What is wrong with the text.
-pub fn from_json(text: &str) -> Result<Course, String> {
-    let value: Value = serde_json::from_str(text)
-        .map_err(|error| format!("a Course that is not JSON: {error}"))?;
-    let state = match value.get("state") {
-        Some(Value::String(done)) if done == "completed" => State::Completed,
-        Some(state) => match (state.get("at"), state.get("deciding")) {
-            (Some(Value::String(step)), None) => State::At(StepName(step.clone())),
-            (None, Some(Value::String(step))) => State::Deciding(StepName(step.clone())),
-            _ => return Err(format!("a Course in a state that is not one: {state}")),
-        },
-        None => return Err("a Course without a state".to_owned()),
-    };
-    let visits = value
-        .get("visits")
-        .and_then(Value::as_array)
-        .ok_or("a Course without visits")?
-        .iter()
-        .map(|visit| match visit.as_array().map(Vec::as_slice) {
-            Some([Value::String(step), Value::String(outcome)]) => {
-                Ok((StepName(step.clone()), Outcome(outcome.clone())))
-            }
-            _ => Err(format!(
-                "a visit that is not a Step and an outcome: {visit}"
-            )),
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(Course::restore(state, visits))
 }
 
 /// Why an Event moves nothing, or why it could not be looked at.
@@ -457,13 +368,6 @@ impl From<jidoka_factory_store::Error> for Reaction {
     fn from(error: jidoka_factory_store::Error) -> Self {
         Self::Store(error)
     }
-}
-
-/// A Course as the store keeps it, with the Pipeline it follows as the text of the layer that gave it.
-fn to_json_with(course: &Course, definition: &str) -> String {
-    let (state, visits) = course_parts(course);
-    let definition: Option<Value> = serde_json::from_str(definition).ok();
-    json!({"state": state, "visits": visits, "definition": definition}).to_string()
 }
 
 impl From<LayerError> for Reaction {

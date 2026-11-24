@@ -1,4 +1,6 @@
-use jidoka_domain::pipeline::{Next, Outcome, Pipeline, Step, StepName};
+use jidoka_domain::pipeline::{
+    Course, Next, Outcome, Pipeline, State as CourseState, Step, StepName,
+};
 use jidoka_factory_store::{AccessRefusal, Directory, Pendings, People, SignIns};
 use jidoka_factory_store::{
     Advance, CommandId, CourseRow, Error, Event, FailureId, FailureRefusal, Failures, Inbox, Issue,
@@ -481,20 +483,26 @@ fn a_course_is_advanced_with_its_next_worker_and_the_place_looked_at(store: &imp
         Some((triage.clone(), true))
     );
 
-    let step = |state: &str, next: Option<(&str, &str)>| Advance {
+    let step = |state: CourseState, next: Option<(&str, &str)>| Advance {
         issue: "i1".to_owned(),
-        course: CourseRow {
-            pipeline: "dev".to_owned(),
-            state: state.to_owned(),
-        },
+        course: row(state),
         next: next.map(|(role, name)| (role.to_owned(), worker(name))),
         close: false,
         decision: None,
     };
     store
-        .advance("o1", 3, Some(&step("s1", Some(("planner", "w2")))), 10)
+        .advance(
+            "o1",
+            3,
+            Some(&step(at("write"), Some(("planner", "w2")))),
+            10,
+        )
         .unwrap();
-    assert_eq!(store.course("i1").unwrap().unwrap().state, "s1");
+    assert_eq!(
+        store.course("i1").unwrap().unwrap(),
+        row(at("write")),
+        "where it stands, its visits and the Pipeline it follows, as they were written"
+    );
     assert_eq!(store.driven("o1").unwrap(), 3);
     let planner = Key {
         issue: "i1".to_owned(),
@@ -507,7 +515,12 @@ fn a_course_is_advanced_with_its_next_worker_and_the_place_looked_at(store: &imp
 
     // A later visit of the Role replaces its Worker, as a supersession does.
     store
-        .advance("o1", 4, Some(&step("s2", Some(("planner", "w3")))), 11)
+        .advance(
+            "o1",
+            4,
+            Some(&step(at("review"), Some(("planner", "w3")))),
+            11,
+        )
         .unwrap();
     assert_eq!(
         store.worker_standing(&worker("w2")).unwrap(),
@@ -517,7 +530,7 @@ fn a_course_is_advanced_with_its_next_worker_and_the_place_looked_at(store: &imp
         store.worker_standing(&worker("w3")).unwrap(),
         Some((planner, true))
     );
-    assert_eq!(store.course("i1").unwrap().unwrap().state, "s2");
+    assert_eq!(store.course("i1").unwrap().unwrap().state, at("review"));
     assert_eq!(
         kinds(store),
         [
@@ -537,23 +550,25 @@ fn a_course_is_advanced_with_its_next_worker_and_the_place_looked_at(store: &imp
     assert_eq!(store.driven("o2").unwrap(), 0, "each Outpost has its own");
 
     // A refused step writes nothing: not the Course, not the Events, not the place.
-    let refused = store.advance("o1", 20, Some(&step("s3", Some(("planner", "w1")))), 14);
+    let refused = store.advance(
+        "o1",
+        20,
+        Some(&step(at("polish"), Some(("planner", "w1")))),
+        14,
+    );
     assert!(matches!(
         refused,
         Err(Error::Refused(Refusal::UsedElsewhere))
     ));
-    assert_eq!(store.course("i1").unwrap().unwrap().state, "s2");
+    assert_eq!(store.course("i1").unwrap().unwrap().state, at("review"));
     assert_eq!(store.driven("o1").unwrap(), 9);
     assert_eq!(kinds(store).len(), 5);
 }
 
 fn the_end_of_a_course_closes_the_workers_of_its_issue(store: &impl Store) {
-    let step = |state: &str, next: Option<(&str, &str)>, close: bool| Advance {
+    let step = |state: CourseState, next: Option<(&str, &str)>, close: bool| Advance {
         issue: "i1".to_owned(),
-        course: CourseRow {
-            pipeline: "dev".to_owned(),
-            state: state.to_owned(),
-        },
+        course: row(state),
         next: next.map(|(role, name)| (role.to_owned(), worker(name))),
         close,
         decision: None,
@@ -562,7 +577,7 @@ fn the_end_of_a_course_closes_the_workers_of_its_issue(store: &impl Store) {
         .advance(
             "o1",
             1,
-            Some(&step("s1", Some(("ui_reviewer", "w1")), false)),
+            Some(&step(at("write"), Some(("ui_reviewer", "w1")), false)),
             10,
         )
         .unwrap();
@@ -578,7 +593,7 @@ fn the_end_of_a_course_closes_the_workers_of_its_issue(store: &impl Store) {
         )
         .unwrap();
     let before = kinds(store).len();
-    let over = step("completed", None, true);
+    let over = step(CourseState::Completed, None, true);
     store.advance("o1", 2, Some(&over), 13).unwrap();
     for (name, current) in [("w1", false), ("w2", false), ("w9", true)] {
         assert_eq!(
@@ -779,6 +794,22 @@ fn docs() -> Pipeline {
         ),
     ])
     .unwrap()
+}
+
+/// Where a Course stands, at a Step of `docs`.
+fn at(step: &str) -> CourseState {
+    CourseState::At(StepName(step.to_owned()))
+}
+
+/// Where a Course stands when a decision on a Step of `docs` is waited for.
+fn deciding(step: &str) -> CourseState {
+    CourseState::Deciding(StepName(step.to_owned()))
+}
+
+/// A Course of `docs` as the store keeps it: where it stands, one visit, and the Pipeline it follows.
+fn row(state: CourseState) -> CourseRow {
+    let visits = vec![(StepName("write".to_owned()), Outcome("written".to_owned()))];
+    CourseRow::of("docs", &docs(), &Course::restore(state, visits))
 }
 
 fn a_layer_holds_pipelines_by_name(store: &impl Store) {
@@ -1217,12 +1248,9 @@ fn a_course_that_reaches_an_optional_step_asks_and_the_decision_moves_the_course
 ) {
     use jidoka_factory_store::Decision;
 
-    let step = |state: &str, decision: bool| Advance {
+    let step = |state: CourseState, decision: bool| Advance {
         issue: "p#1".to_owned(),
-        course: CourseRow {
-            pipeline: "ui".to_owned(),
-            state: state.to_owned(),
-        },
+        course: row(state),
         next: None,
         close: false,
         decision: decision.then(|| Decision {
@@ -1233,7 +1261,7 @@ fn a_course_that_reaches_an_optional_step_asks_and_the_decision_moves_the_course
     };
     // The request is written with the Course, in one transaction, and is the Factory's own: nothing is delivered for its answer.
     store
-        .advance("o1", 1, Some(&step("deciding", true)), 10)
+        .advance("o1", 1, Some(&step(deciding("polish"), true)), 10)
         .unwrap();
     let asked = store
         .inbox(Some("p"), &Inbox::Coordinator, true, MessageId(0), 10)
@@ -1247,15 +1275,28 @@ fn a_course_that_reaches_an_optional_step_asks_and_the_decision_moves_the_course
             step: "look".to_owned()
         })
     );
-    assert_eq!(store.course("p#1").unwrap().unwrap().state, "deciding");
+    assert_eq!(
+        store.course("p#1").unwrap().unwrap().state,
+        deciding("polish")
+    );
     let id = asked[0].0;
 
     // A reply the rules refuse (a person, before it was passed to them) changes neither the Message nor the Course.
     assert!(matches!(
-        store.decide(id, &step("run", false), Replier::Person, None, "run", 11),
+        store.decide(
+            id,
+            &step(at("polish"), false),
+            Replier::Person,
+            None,
+            "run",
+            11
+        ),
         Err(Error::Message(MessageRefusal::NotYours))
     ));
-    assert_eq!(store.course("p#1").unwrap().unwrap().state, "deciding");
+    assert_eq!(
+        store.course("p#1").unwrap().unwrap().state,
+        deciding("polish")
+    );
     assert_eq!(
         store
             .inbox(Some("p"), &Inbox::Coordinator, true, MessageId(0), 10)
@@ -1269,7 +1310,7 @@ fn a_course_that_reaches_an_optional_step_asks_and_the_decision_moves_the_course
     let replied = store
         .decide(
             id,
-            &step("run", false),
+            &step(at("polish"), false),
             Replier::Coordinator,
             None,
             "run",
@@ -1278,7 +1319,7 @@ fn a_course_that_reaches_an_optional_step_asks_and_the_decision_moves_the_course
         .unwrap();
     assert_eq!(replied.closed, [id]);
     assert_eq!(replied.delivered, None);
-    assert_eq!(store.course("p#1").unwrap().unwrap().state, "run");
+    assert_eq!(store.course("p#1").unwrap().unwrap().state, at("polish"));
     assert_eq!(
         store
             .inbox(Some("p"), &Inbox::Coordinator, true, MessageId(0), 10)
@@ -1296,7 +1337,7 @@ fn a_course_that_reaches_an_optional_step_asks_and_the_decision_moves_the_course
     assert!(matches!(
         store.decide(
             id,
-            &step("again", false),
+            &step(at("review"), false),
             Replier::Coordinator,
             None,
             "run",
@@ -1304,7 +1345,7 @@ fn a_course_that_reaches_an_optional_step_asks_and_the_decision_moves_the_course
         ),
         Err(Error::Message(MessageRefusal::NotOpen))
     ));
-    assert_eq!(store.course("p#1").unwrap().unwrap().state, "run");
+    assert_eq!(store.course("p#1").unwrap().unwrap().state, at("polish"));
 }
 
 fn what_was_heard_of_the_current_workers_only_moves_forward(store: &impl Store) {

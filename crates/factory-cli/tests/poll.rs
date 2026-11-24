@@ -707,6 +707,7 @@ fn forgejo_that_writes(model: &mut Model, request: &Request) -> Reply {
 
 #[test]
 fn an_issue_whose_pipeline_completed_is_labelled_and_closed_on_the_forge() {
+    use jidoka_domain::pipeline::{State, StepName, dev};
     use jidoka_factory_store::{Advance, CourseRow};
 
     let dir = Dir::new("completed");
@@ -727,11 +728,13 @@ fn an_issue_whose_pipeline_completed_is_labelled_and_closed_on_the_forge() {
     .to_string();
     let poller = Poller::new(Arc::clone(&store), projects(&list).unwrap());
     assert_eq!(poller.poll().0.len(), 2);
-    let course = |issue: &str, state: &str| Advance {
+    let course = |issue: &str, state: State| Advance {
         issue: issue.to_owned(),
         course: CourseRow {
             pipeline: "dev".to_owned(),
-            state: state.to_owned(),
+            definition: dev(),
+            state,
+            visits: Vec::new(),
         },
         next: None,
         close: false,
@@ -741,20 +744,12 @@ fn an_issue_whose_pipeline_completed_is_labelled_and_closed_on_the_forge() {
         .advance(
             "o1",
             0,
-            Some(&course(
-                "widgets#1",
-                r#"{"state":{"at":"plan"},"visits":[]}"#,
-            )),
+            Some(&course("widgets#1", State::At(StepName("plan".to_owned())))),
             1,
         )
         .unwrap();
     store
-        .advance(
-            "o1",
-            0,
-            Some(&course("widgets#2", r#"{"state":"completed","visits":[]}"#)),
-            2,
-        )
+        .advance("o1", 0, Some(&course("widgets#2", State::Completed)), 2)
         .unwrap();
 
     let (registered, troubles) = poller.poll();
@@ -768,6 +763,7 @@ fn an_issue_whose_pipeline_completed_is_labelled_and_closed_on_the_forge() {
 
 #[test]
 fn what_could_not_be_written_to_the_forge_is_written_at_the_next_poll() {
+    use jidoka_domain::pipeline::{State, dev};
     use jidoka_factory_store::{Advance, CourseRow};
 
     let dir = Dir::new("closing");
@@ -805,7 +801,9 @@ fn what_could_not_be_written_to_the_forge_is_written_at_the_next_poll() {
                 issue: "widgets#1".to_owned(),
                 course: CourseRow {
                     pipeline: "dev".to_owned(),
-                    state: r#"{"state":"completed","visits":[]}"#.to_owned(),
+                    definition: dev(),
+                    state: State::Completed,
+                    visits: Vec::new(),
                 },
                 next: None,
                 close: false,
@@ -840,6 +838,7 @@ fn what_could_not_be_written_to_the_forge_is_written_at_the_next_poll() {
 
 #[test]
 fn a_project_that_closes_no_issue_has_its_completed_issues_labelled_and_left_open() {
+    use jidoka_domain::pipeline::{State, dev};
     use jidoka_factory_store::{Advance, CourseRow};
 
     let dir = Dir::new("keeps-open");
@@ -868,7 +867,9 @@ fn a_project_that_closes_no_issue_has_its_completed_issues_labelled_and_left_ope
                 issue: "widgets#1".to_owned(),
                 course: CourseRow {
                     pipeline: "dev".to_owned(),
-                    state: r#"{"state":"completed","visits":[]}"#.to_owned(),
+                    definition: dev(),
+                    state: State::Completed,
+                    visits: Vec::new(),
                 },
                 next: None,
                 close: false,

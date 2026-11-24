@@ -595,11 +595,7 @@ fn deciding(served: &Served) -> jidoka_factory_store::MessageId {
             "ui",
             Some(
                 &jidoka_factory_cli::pipelines::parse(
-                    r#"{"steps": [
-                    {"name": "write", "role": "writer", "routes": {"written": "look"}},
-                    {"name": "look", "role": "ui_reviewer", "optional": true,
-                     "routes": {"approved": null, "not_run": null}}
-                ]}"#,
+                    "[[steps]]\nname = \"write\"\nrole = \"writer\"\nroutes = { written = \"look\" }\n\n[[steps]]\nname = \"look\"\nrole = \"ui_reviewer\"\noptional = true\nends = [\"approved\", \"not_run\"]\n",
                 )
                 .unwrap(),
             ),
@@ -733,7 +729,7 @@ async fn a_person_decides_a_step_once_it_was_passed_to_them_and_cannot_answer_it
 
     // The Course went on past the Step, and it is decided once.
     let course = served.store.course("widgets#1").unwrap().unwrap().state;
-    assert!(course.contains("completed"), "{course}");
+    assert_eq!(course, jidoka_domain::pipeline::State::Completed);
     let (status, _) = call(&served.base, "POST", &decide, Some(DAN), Some(run)).await;
     assert_eq!(status, 409);
     let (status, _) = call(

@@ -5,7 +5,7 @@ pub use jidoka_domain::message::{
 };
 
 use jidoka_auth::UserId;
-use jidoka_domain::pipeline::Pipeline;
+use jidoka_domain::pipeline::{Course, Outcome, Pipeline, State as CourseState, StepName};
 
 use crate::AccessRefusal;
 use crate::{Admins, Directory, Failures, Messages, Pendings, People, SignIns};
@@ -65,13 +65,37 @@ pub struct Event {
     pub body: String,
 }
 
-/// How an issue's Course stands, as the store keeps it: the name of its Pipeline and its state as JSON text, which the store does not read.
+/// How an issue's Course stands, as the store keeps it: the name of its Pipeline, the Pipeline as it was when the Course began (a layer
+/// changing a Pipeline does not change the Courses already begun on it), where the Course stands and the visits so far.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CourseRow {
     /// The Pipeline's name.
     pub pipeline: String,
-    /// Where the Course stands and the visits so far, as JSON.
-    pub state: String,
+    /// The Pipeline the Course follows.
+    pub definition: Pipeline,
+    /// Where the Course stands.
+    pub state: CourseState,
+    /// The Steps marked done so far, with their outcomes.
+    pub visits: Vec<(StepName, Outcome)>,
+}
+
+impl CourseRow {
+    /// The row of a Course that follows a Pipeline of a name.
+    #[must_use]
+    pub fn of(pipeline: &str, definition: &Pipeline, course: &Course) -> Self {
+        Self {
+            pipeline: pipeline.to_owned(),
+            definition: definition.clone(),
+            state: course.state().clone(),
+            visits: course.visits().to_vec(),
+        }
+    }
+
+    /// The Course the row says.
+    #[must_use]
+    pub fn course(&self) -> Course {
+        Course::restore(self.state.clone(), self.visits.clone())
+    }
 }
 
 /// What one done changes: the Course, and the Worker of the Step it moves to, if that Step has one.
@@ -144,6 +168,12 @@ pub const GLOBAL: &str = "global";
 #[must_use]
 pub fn project_scope(project: &str) -> String {
     format!("project/{project}")
+}
+
+/// The layer, under the name of the Pipeline, that holds the Pipeline an issue's Course follows.
+#[must_use]
+pub fn course_scope(issue: &str) -> String {
+    format!("course/{issue}")
 }
 
 /// Why a call failed.

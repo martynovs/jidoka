@@ -149,6 +149,8 @@ fn a_role_the_factory_has_no_words_for_is_told_to_do_its_role() {
 
 #[test]
 fn a_course_that_stands_nowhere_a_done_could_move_it_says_nothing_to_report() {
+    use jidoka_domain::pipeline::{State, StepName, dev};
+
     let store = store();
     store
         .place(
@@ -160,10 +162,10 @@ fn a_course_that_stands_nowhere_a_done_could_move_it_says_nothing_to_report() {
             1,
         )
         .unwrap();
-    for (pipeline, state) in [
-        ("nowhere", r#"{"state":{"at":"plan"},"visits":[]}"#),
-        ("dev", "garbage"),
-        ("dev", r#"{"state":"completed","visits":[]}"#),
+    for state in [
+        State::Completed,
+        State::Deciding(StepName("plan".to_owned())),
+        State::At(StepName("develop".to_owned())),
     ] {
         store
             .advance(
@@ -172,8 +174,10 @@ fn a_course_that_stands_nowhere_a_done_could_move_it_says_nothing_to_report() {
                 Some(&jidoka_factory_store::Advance {
                     issue: "widgets#12".to_owned(),
                     course: jidoka_factory_store::CourseRow {
-                        pipeline: pipeline.to_owned(),
-                        state: state.to_owned(),
+                        pipeline: "dev".to_owned(),
+                        definition: dev(),
+                        state: state.clone(),
+                        visits: Vec::new(),
                     },
                     next: None,
                     close: false,
@@ -187,7 +191,7 @@ fn a_course_that_stands_nowhere_a_done_could_move_it_says_nothing_to_report() {
             .unwrap();
         assert!(
             !brief.text.contains("Reporting"),
-            "{pipeline} {state}: {}",
+            "{state:?}: {}",
             brief.text
         );
     }
@@ -247,7 +251,12 @@ fn triage_is_told_every_pipeline_the_layers_give_the_project() {
         .set_pipeline(
             &jidoka_factory_store::project_scope("widgets"),
             "docs",
-            Some(&jidoka_factory_cli::pipelines::parse(r#"{"steps": [{"name": "write", "role": "writer", "routes": {"written": null}}]}"#).unwrap()),
+            Some(
+                &jidoka_factory_cli::pipelines::parse(
+                    "[[steps]]\nname = \"write\"\nrole = \"writer\"\nends = [\"written\"]\n",
+                )
+                .unwrap(),
+            ),
         )
         .unwrap();
     let brief = build(&*store, &NoFiles, &WorkerId("triage-widgets-12".into()))
@@ -264,7 +273,12 @@ fn a_name_that_could_end_its_quotation_is_a_json_string_in_the_brief() {
         .set_pipeline(
             &jidoka_factory_store::project_scope("widgets"),
             nasty,
-            Some(&jidoka_factory_cli::pipelines::parse(r#"{"steps": [{"name": "write", "role": "writer", "routes": {"written": null}}]}"#).unwrap()),
+            Some(
+                &jidoka_factory_cli::pipelines::parse(
+                    "[[steps]]\nname = \"write\"\nrole = \"writer\"\nends = [\"written\"]\n",
+                )
+                .unwrap(),
+            ),
         )
         .unwrap();
     let brief = build(&*store, &NoFiles, &WorkerId("triage-widgets-12".into()))
@@ -287,9 +301,7 @@ fn a_triage_step_of_a_course_is_done_by_its_outcomes_and_names_no_pipeline() {
             "screened",
             Some(
                 &jidoka_factory_cli::pipelines::parse(
-                    r#"{"steps": [
-                    {"name": "screen", "role": "triage", "routes": {"fine": null, "unfit": null}}
-                ]}"#,
+                    "[[steps]]\nname = \"screen\"\nrole = \"triage\"\nends = [\"fine\", \"unfit\"]\n",
                 )
                 .unwrap(),
             ),

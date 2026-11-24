@@ -7,7 +7,6 @@ use jidoka_domain::pipeline::State;
 use jidoka_factory_store::{Error, Store, WorkerId};
 
 use crate::coordinator;
-use crate::drive::{from_json, pipeline_of};
 use crate::layers::{Files, resolve};
 use crate::pipelines;
 use crate::poll::TRIAGE;
@@ -97,10 +96,8 @@ fn outcomes_of_step<S: Store>(store: &S, issue: &str, role: &str) -> Result<Vec<
     let Some(row) = store.course(issue)? else {
         return Ok(Vec::new());
     };
-    let (Some(pipeline), Ok(course)) = (pipeline_of(&row), from_json(&row.state)) else {
-        return Ok(Vec::new());
-    };
-    let State::At(step) = course.state() else {
+    let pipeline = &row.definition;
+    let State::At(step) = &row.state else {
         return Ok(Vec::new());
     };
     if pipeline.role_of(step) != Some(role) {

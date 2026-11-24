@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use jidoka_domain::pipeline::State;
 use jidoka_factory_cli::app::drive_once;
-use jidoka_factory_cli::drive::{Driver, from_json};
+use jidoka_factory_cli::drive::Driver;
 use jidoka_factory_store::{
     Advance, Answer, CommandId, CourseRow, Dynamic, Error as StoreError, Event, Issue, Key, Store,
     Stored, WorkerId,
@@ -96,10 +96,7 @@ impl World {
     }
 
     fn stands(&self) -> State {
-        from_json(&self.store.course("p#1").unwrap().unwrap().state)
-            .unwrap()
-            .state()
-            .clone()
+        self.store.course("p#1").unwrap().unwrap().state
     }
 }
 
@@ -228,37 +225,17 @@ fn what_moves_nothing_is_gone_past_with_its_reason() {
 }
 
 #[test]
-fn a_course_that_cannot_be_read_back_is_refused_with_what_is_wrong_with_it() {
-    for text in [
-        "not json",
-        r#"{"visits": []}"#,
-        r#"{"state": {"nowhere": "x"}, "visits": []}"#,
-        r#"{"state": {"at": "plan", "deciding": "plan"}, "visits": []}"#,
-        r#"{"state": "completed"}"#,
-        r#"{"state": "completed", "visits": [["plan"]]}"#,
-    ] {
-        assert!(from_json(text).is_err(), "{text}");
-    }
-    let course =
-        from_json(r#"{"state": {"deciding": "ui"}, "visits": [["plan", "planned"]]}"#).unwrap();
-    assert_eq!(
-        course.state(),
-        &State::Deciding(jidoka_domain::pipeline::StepName("ui".to_owned()))
-    );
-    assert_eq!(course.visits().len(), 1);
-}
-
-#[test]
 fn a_course_that_stands_where_no_done_moves_it_goes_past_the_done() {
     let mut world = world();
     world.done("triage-p-1", "dev");
     let planner = world.latest("planner");
-    let stored = |pipeline: &str, state: &str| jidoka_factory_store::Advance {
+    let stored = |state: State| jidoka_factory_store::Advance {
         issue: "p#1".to_owned(),
-        course: jidoka_factory_store::CourseRow {
-            pipeline: pipeline.to_owned(),
-            state: state.to_owned(),
-        },
+        course: jidoka_factory_store::CourseRow::of(
+            "dev",
+            &jidoka_domain::pipeline::dev(),
+            &jidoka_domain::pipeline::Course::restore(state, Vec::new()),
+        ),
         next: None,
         close: false,
         decision: None,
@@ -268,33 +245,12 @@ fn a_course_that_stands_where_no_done_moves_it_goes_past_the_done() {
         world.done(&planner, "planned")
     };
     assert_eq!(
-        say(
-            &mut world,
-            &stored("nowhere", r#"{"state":{"at":"plan"},"visits":[]}"#)
-        ),
-        ["a Course of \"nowhere\", which is not a Pipeline"]
-    );
-    assert_eq!(
-        say(
-            &mut world,
-            &stored("dev", r#"{"state":"completed","visits":[]}"#)
-        ),
+        say(&mut world, &stored(State::Completed)),
         ["NotAwaitingDone: \"planned\""]
-    );
-    assert_eq!(
-        say(&mut world, &stored("dev", "garbage")).len(),
-        1,
-        "a Course that cannot be read is gone past"
     );
     // The Course is at the development Step, and the planner, still the current Worker of its Role, says done again.
     assert_eq!(
-        say(
-            &mut world,
-            &stored(
-                "dev",
-                r#"{"state":{"at":"develop"},"visits":[["plan","planned"]]}"#
-            )
-        ),
+        say(&mut world, &stored(at("develop"))),
         ["the done of the planner Role on a Course at develop"]
     );
 }
@@ -551,7 +507,7 @@ fn a_course_that_waits_for_the_coordinator_is_stored_and_read_back() {
     }])
     .unwrap();
     let course = Course::begin(&optional);
-    let back = from_json(r#"{"state":{"deciding":"ui"},"visits":[]}"#).unwrap();
+    let back = jidoka_factory_store::CourseRow::of("ui", &optional, &course).course();
     assert_eq!(back, course);
     assert!(matches!(back.state(), State::Deciding(_)));
 }
@@ -708,10 +664,16 @@ fn the_kind_a_project_configures_for_a_role_is_the_one_the_outpost_must_run() {
     assert_eq!(world.stands(), at("develop"));
 }
 
-const DOCS: &str = r#"{"steps": [
-    {"name": "write", "role": "writer", "routes": {"written": "publish"}},
-    {"name": "publish", "role": "merger", "routes": {"published": null}}
-]}"#;
+const DOCS: &str = r#"[[steps]]
+name = "write"
+role = "writer"
+routes = { written = "publish" }
+
+[[steps]]
+name = "publish"
+role = "merger"
+ends = ["published"]
+"#;
 
 /// The same Pipeline as a Project's repository holds it, named `docs`.
 const DOCS_FILE: &str = r#"[[docs.steps]]
@@ -783,8 +745,7 @@ fn a_course_keeps_the_pipeline_it_began_with_when_a_layer_changes_it() {
         .unwrap();
     world.done("triage-q-1", "dev");
     let row = world.store.course("q#1").unwrap().unwrap();
-    let course = from_json(&row.state).unwrap();
-    assert_eq!(course.state(), &at("write"));
+    assert_eq!(row.state, at("write"));
 }
 
 #[test]
@@ -880,11 +841,7 @@ fn a_course_that_reaches_an_optional_step_waits_with_no_worker_for_a_decision() 
             "ui",
             Some(
                 &jidoka_factory_cli::pipelines::parse(
-                    r#"{"steps": [
-                    {"name": "write", "role": "writer", "routes": {"written": "look"}},
-                    {"name": "look", "role": "ui_reviewer", "optional": true,
-                     "routes": {"approved": null, "not_run": null}}
-                ]}"#,
+                    "[[steps]]\nname = \"write\"\nrole = \"writer\"\nroutes = { written = \"look\" }\n\n[[steps]]\nname = \"look\"\nrole = \"ui_reviewer\"\noptional = true\nends = [\"approved\", \"not_run\"]\n",
                 )
                 .unwrap(),
             ),
@@ -895,9 +852,7 @@ fn a_course_that_reaches_an_optional_step_waits_with_no_worker_for_a_decision() 
     let writer = world.latest("writer");
     assert_eq!(world.done(&writer, "written"), Vec::<String>::new());
     assert!(matches!(
-        from_json(&world.store.course("p#1").unwrap().unwrap().state)
-            .unwrap()
-            .state(),
+        world.store.course("p#1").unwrap().unwrap().state,
         State::Deciding(_)
     ));
     // No Worker is placed for a Step that nothing has decided: the one Command is the Coordinator's, which is asked.
