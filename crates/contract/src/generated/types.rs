@@ -481,14 +481,231 @@ pub struct Anon20 {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct Anon21 {
-    /// The options of `navigator.credentials.create` or `.get`, as JSON text.
-    #[serde(rename = "challenge")]
-    pub challenge: String,
+    #[serde(rename = "publicKey")]
+    pub public_key: PasskeyCreationOptions,
 }
 
-impl Anon21 {
-    pub const CHALLENGE_DESCRIPTION: &'static str =
-        r#"The options of `navigator.credentials.create` or `.get`, as JSON text."#;
+/// The options of `navigator.credentials.create`. Binary values are base64url.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct PasskeyCreationOptions {
+    #[serde(rename = "rp")]
+    pub rp: PasskeyRelyingParty,
+    #[serde(rename = "user")]
+    pub user: PasskeyUser,
+    /// The challenge, base64url.
+    #[serde(rename = "challenge")]
+    pub challenge: String,
+    #[serde(rename = "pubKeyCredParams")]
+    pub pub_key_cred_params: Vec<PasskeyKeyKind>,
+    /// Milliseconds.
+    #[schema(value_type = i32, required = false)]
+    #[serde(rename = "timeout", default, skip_serializing_if = "Option::is_none")]
+    pub timeout: Option<i32>,
+    #[schema(value_type = Vec<PasskeyCredentialRef>, required = false)]
+    #[serde(
+        rename = "excludeCredentials",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub exclude_credentials: Option<Vec<PasskeyCredentialRef>>,
+    #[schema(value_type = PasskeyAuthenticatorSelection, required = false)]
+    #[serde(
+        rename = "authenticatorSelection",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub authenticator_selection: Option<PasskeyAuthenticatorSelection>,
+    #[schema(value_type = Vec<String>, required = false)]
+    #[serde(rename = "hints", default, skip_serializing_if = "Option::is_none")]
+    pub hints: Option<Vec<String>>,
+    /// `none`, `indirect` or `direct`.
+    #[schema(value_type = String, required = false)]
+    #[serde(
+        rename = "attestation",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub attestation: Option<String>,
+    #[schema(value_type = Vec<String>, required = false)]
+    #[serde(
+        rename = "attestationFormats",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub attestation_formats: Option<Vec<String>>,
+    #[schema(value_type = PasskeyRegistrationExtensions, required = false)]
+    #[serde(
+        rename = "extensions",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub extensions: Option<PasskeyRegistrationExtensions>,
+}
+
+impl PasskeyCreationOptions {
+    pub const DESCRIPTION: &'static str =
+        r#"The options of `navigator.credentials.create`. Binary values are base64url."#;
+    pub const CHALLENGE_DESCRIPTION: &'static str = r#"The challenge, base64url."#;
+    pub const TIMEOUT_DESCRIPTION: &'static str = r#"Milliseconds."#;
+    pub const ATTESTATION_DESCRIPTION: &'static str = r#"`none`, `indirect` or `direct`."#;
+}
+
+/// The relying party of a ceremony: the Factory, at the host of its origin.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct PasskeyRelyingParty {
+    #[serde(rename = "name")]
+    pub name: String,
+    #[serde(rename = "id")]
+    pub id: String,
+}
+
+impl PasskeyRelyingParty {
+    pub const DESCRIPTION: &'static str =
+        r#"The relying party of a ceremony: the Factory, at the host of its origin."#;
+}
+
+/// The User a passkey is made for, as `navigator.credentials.create` takes it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct PasskeyUser {
+    /// An opaque handle, base64url.
+    #[serde(rename = "id")]
+    pub id: String,
+    #[serde(rename = "name")]
+    pub name: String,
+    #[serde(rename = "displayName")]
+    pub display_name: String,
+}
+
+impl PasskeyUser {
+    pub const DESCRIPTION: &'static str =
+        r#"The User a passkey is made for, as `navigator.credentials.create` takes it."#;
+    pub const ID_DESCRIPTION: &'static str = r#"An opaque handle, base64url."#;
+}
+
+/// A kind of public key the Factory accepts.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct PasskeyKeyKind {
+    /// `public-key`.
+    #[serde(rename = "type")]
+    pub r#type: String,
+    /// The COSE algorithm: -7 is ES256, -257 is RS256.
+    #[serde(rename = "alg")]
+    pub alg: i64,
+}
+
+impl PasskeyKeyKind {
+    pub const DESCRIPTION: &'static str = r#"A kind of public key the Factory accepts."#;
+    pub const TYPE_DESCRIPTION: &'static str = r#"`public-key`."#;
+    pub const ALG_DESCRIPTION: &'static str = r#"The COSE algorithm: -7 is ES256, -257 is RS256."#;
+}
+
+/// A credential that a ceremony names: one to leave out of a registration, or one that may answer a sign-in.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct PasskeyCredentialRef {
+    /// `public-key`.
+    #[serde(rename = "type")]
+    pub r#type: String,
+    /// The credential's id, base64url.
+    #[serde(rename = "id")]
+    pub id: String,
+    /// How the authenticator can be reached: `usb`, `nfc`, `ble`, `internal`, `hybrid`.
+    #[schema(value_type = Vec<String>, required = false)]
+    #[serde(
+        rename = "transports",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub transports: Option<Vec<String>>,
+}
+
+impl PasskeyCredentialRef {
+    pub const DESCRIPTION: &'static str = r#"A credential that a ceremony names: one to leave out of a registration, or one that may answer a sign-in."#;
+    pub const TYPE_DESCRIPTION: &'static str = r#"`public-key`."#;
+    pub const ID_DESCRIPTION: &'static str = r#"The credential's id, base64url."#;
+    pub const TRANSPORTS_DESCRIPTION: &'static str =
+        r#"How the authenticator can be reached: `usb`, `nfc`, `ble`, `internal`, `hybrid`."#;
+}
+
+/// What kind of authenticator a registration asks for.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct PasskeyAuthenticatorSelection {
+    /// `platform` or `cross-platform`.
+    #[schema(value_type = String, required = false)]
+    #[serde(
+        rename = "authenticatorAttachment",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub authenticator_attachment: Option<String>,
+    /// `discouraged`, `preferred` or `required`.
+    #[schema(value_type = String, required = false)]
+    #[serde(
+        rename = "residentKey",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub resident_key: Option<String>,
+    #[serde(rename = "requireResidentKey")]
+    pub require_resident_key: bool,
+    /// `discouraged`, `preferred` or `required`.
+    #[serde(rename = "userVerification")]
+    pub user_verification: String,
+}
+
+impl PasskeyAuthenticatorSelection {
+    pub const DESCRIPTION: &'static str = r#"What kind of authenticator a registration asks for."#;
+    pub const AUTHENTICATOR_ATTACHMENT_DESCRIPTION: &'static str =
+        r#"`platform` or `cross-platform`."#;
+    pub const RESIDENT_KEY_DESCRIPTION: &'static str =
+        r#"`discouraged`, `preferred` or `required`."#;
+    pub const USER_VERIFICATION_DESCRIPTION: &'static str =
+        r#"`discouraged`, `preferred` or `required`."#;
+}
+
+/// The extensions that a registration asks the authenticator for.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct PasskeyRegistrationExtensions {
+    /// How well the credential is protected: `userVerificationOptional`, `userVerificationOptionalWithCredentialIDList` or `userVerificationRequired`.
+    #[schema(value_type = String, required = false)]
+    #[serde(
+        rename = "credentialProtectionPolicy",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub credential_protection_policy: Option<String>,
+    #[schema(value_type = bool, required = false)]
+    #[serde(
+        rename = "enforceCredentialProtectionPolicy",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub enforce_credential_protection_policy: Option<bool>,
+    #[schema(value_type = bool, required = false)]
+    #[serde(rename = "uvm", default, skip_serializing_if = "Option::is_none")]
+    pub uvm: Option<bool>,
+    #[schema(value_type = bool, required = false)]
+    #[serde(rename = "credProps", default, skip_serializing_if = "Option::is_none")]
+    pub cred_props: Option<bool>,
+    #[schema(value_type = bool, required = false)]
+    #[serde(
+        rename = "minPinLength",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub min_pin_length: Option<bool>,
+    #[schema(value_type = bool, required = false)]
+    #[serde(
+        rename = "hmacCreateSecret",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub hmac_create_secret: Option<bool>,
+}
+
+impl PasskeyRegistrationExtensions {
+    pub const DESCRIPTION: &'static str =
+        r#"The extensions that a registration asks the authenticator for."#;
+    pub const CREDENTIAL_PROTECTION_POLICY_DESCRIPTION: &'static str = r#"How well the credential is protected: `userVerificationOptional`, `userVerificationOptionalWithCredentialIDList` or `userVerificationRequired`."#;
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
@@ -515,31 +732,195 @@ pub struct Anon25 {
     pub message: String,
 }
 
-/// What the browser's authenticator answered, as JSON text.
+/// The credential `navigator.credentials.create` made, as `PublicKeyCredential.toJSON()` says it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
-pub struct PasskeyAnswer {
-    /// The credential `navigator.credentials` made, as JSON text.
-    #[serde(rename = "answer")]
-    pub answer: String,
+pub struct PasskeyRegistration {
+    #[serde(rename = "id")]
+    pub id: String,
+    /// base64url.
+    #[serde(rename = "rawId")]
+    pub raw_id: String,
+    /// `public-key`.
+    #[serde(rename = "type")]
+    pub r#type: String,
+    #[serde(rename = "response")]
+    pub response: PasskeyAttestation,
+    #[schema(value_type = PasskeyRegistrationOutputs, required = false)]
+    #[serde(
+        rename = "clientExtensionResults",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub client_extension_results: Option<PasskeyRegistrationOutputs>,
 }
 
-impl PasskeyAnswer {
+impl PasskeyRegistration {
+    pub const DESCRIPTION: &'static str = r#"The credential `navigator.credentials.create` made, as `PublicKeyCredential.toJSON()` says it."#;
+    pub const RAW_ID_DESCRIPTION: &'static str = r#"base64url."#;
+    pub const TYPE_DESCRIPTION: &'static str = r#"`public-key`."#;
+}
+
+/// What the authenticator made when it registered. Binary values are base64url.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct PasskeyAttestation {
+    #[serde(rename = "attestationObject")]
+    pub attestation_object: String,
+    #[serde(rename = "clientDataJSON")]
+    pub client_data_json: String,
+    #[schema(value_type = Vec<String>, required = false)]
+    #[serde(
+        rename = "transports",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub transports: Option<Vec<String>>,
+}
+
+impl PasskeyAttestation {
     pub const DESCRIPTION: &'static str =
-        r#"What the browser's authenticator answered, as JSON text."#;
-    pub const ANSWER_DESCRIPTION: &'static str =
-        r#"The credential `navigator.credentials` made, as JSON text."#;
+        r#"What the authenticator made when it registered. Binary values are base64url."#;
+}
+
+/// What the extensions of a registration answered.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct PasskeyRegistrationOutputs {
+    #[schema(value_type = bool, required = false)]
+    #[serde(rename = "appid", default, skip_serializing_if = "Option::is_none")]
+    pub appid: Option<bool>,
+    #[schema(value_type = PasskeyCredProps, required = false)]
+    #[serde(rename = "credProps", default, skip_serializing_if = "Option::is_none")]
+    pub cred_props: Option<PasskeyCredProps>,
+    #[schema(value_type = bool, required = false)]
+    #[serde(
+        rename = "hmacSecret",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub hmac_secret: Option<bool>,
+    #[schema(value_type = String, required = false)]
+    #[serde(
+        rename = "credProtect",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub cred_protect: Option<String>,
+    #[schema(value_type = i32, required = false)]
+    #[serde(
+        rename = "minPinLength",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub min_pin_length: Option<i32>,
+}
+
+impl PasskeyRegistrationOutputs {
+    pub const DESCRIPTION: &'static str = r#"What the extensions of a registration answered."#;
+}
+
+/// Whether the credential is discoverable.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct PasskeyCredProps {
+    #[schema(value_type = bool, required = false)]
+    #[serde(rename = "rk", default, skip_serializing_if = "Option::is_none")]
+    pub rk: Option<bool>,
+}
+
+impl PasskeyCredProps {
+    pub const DESCRIPTION: &'static str = r#"Whether the credential is discoverable."#;
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct Anon26 {
-    /// The options of `navigator.credentials.create` or `.get`, as JSON text.
-    #[serde(rename = "challenge")]
-    pub challenge: String,
+    #[serde(rename = "publicKey")]
+    pub public_key: PasskeyRequestOptions,
+    /// `conditional`, if the sign-in is offered in a form.
+    #[schema(value_type = String, required = false)]
+    #[serde(rename = "mediation", default, skip_serializing_if = "Option::is_none")]
+    pub mediation: Option<String>,
 }
 
 impl Anon26 {
-    pub const CHALLENGE_DESCRIPTION: &'static str =
-        r#"The options of `navigator.credentials.create` or `.get`, as JSON text."#;
+    pub const MEDIATION_DESCRIPTION: &'static str =
+        r#"`conditional`, if the sign-in is offered in a form."#;
+}
+
+/// The options of `navigator.credentials.get`. Binary values are base64url.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct PasskeyRequestOptions {
+    /// The challenge, base64url.
+    #[serde(rename = "challenge")]
+    pub challenge: String,
+    /// Milliseconds.
+    #[schema(value_type = i32, required = false)]
+    #[serde(rename = "timeout", default, skip_serializing_if = "Option::is_none")]
+    pub timeout: Option<i32>,
+    #[serde(rename = "rpId")]
+    pub rp_id: String,
+    #[serde(rename = "allowCredentials")]
+    pub allow_credentials: Vec<PasskeyCredentialRef>,
+    /// `discouraged`, `preferred` or `required`.
+    #[serde(rename = "userVerification")]
+    pub user_verification: String,
+    #[schema(value_type = Vec<String>, required = false)]
+    #[serde(rename = "hints", default, skip_serializing_if = "Option::is_none")]
+    pub hints: Option<Vec<String>>,
+    #[schema(value_type = PasskeyAssertionExtensions, required = false)]
+    #[serde(
+        rename = "extensions",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub extensions: Option<PasskeyAssertionExtensions>,
+}
+
+impl PasskeyRequestOptions {
+    pub const DESCRIPTION: &'static str =
+        r#"The options of `navigator.credentials.get`. Binary values are base64url."#;
+    pub const CHALLENGE_DESCRIPTION: &'static str = r#"The challenge, base64url."#;
+    pub const TIMEOUT_DESCRIPTION: &'static str = r#"Milliseconds."#;
+    pub const USER_VERIFICATION_DESCRIPTION: &'static str =
+        r#"`discouraged`, `preferred` or `required`."#;
+}
+
+/// The extensions that a sign-in asks the authenticator for.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct PasskeyAssertionExtensions {
+    #[schema(value_type = String, required = false)]
+    #[serde(rename = "appid", default, skip_serializing_if = "Option::is_none")]
+    pub appid: Option<String>,
+    #[schema(value_type = bool, required = false)]
+    #[serde(rename = "uvm", default, skip_serializing_if = "Option::is_none")]
+    pub uvm: Option<bool>,
+    #[schema(value_type = PasskeyHmacInput, required = false)]
+    #[serde(
+        rename = "hmacGetSecret",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub hmac_get_secret: Option<PasskeyHmacInput>,
+}
+
+impl PasskeyAssertionExtensions {
+    pub const DESCRIPTION: &'static str =
+        r#"The extensions that a sign-in asks the authenticator for."#;
+}
+
+/// The input of the extension that makes the authenticator keep a secret for the credential.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct PasskeyHmacInput {
+    /// base64url.
+    #[serde(rename = "output1")]
+    pub output1: String,
+    /// base64url.
+    #[schema(value_type = String, required = false)]
+    #[serde(rename = "output2", default, skip_serializing_if = "Option::is_none")]
+    pub output2: Option<String>,
+}
+
+impl PasskeyHmacInput {
+    pub const DESCRIPTION: &'static str = r#"The input of the extension that makes the authenticator keep a secret for the credential."#;
+    pub const OUTPUT1_DESCRIPTION: &'static str = r#"base64url."#;
+    pub const OUTPUT2_DESCRIPTION: &'static str = r#"base64url."#;
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
@@ -570,6 +951,69 @@ impl PasskeyAccount {
 pub struct Anon28 {
     #[serde(rename = "message")]
     pub message: String,
+}
+
+/// The credential `navigator.credentials.get` made, as `PublicKeyCredential.toJSON()` says it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct PasskeySignIn {
+    #[serde(rename = "id")]
+    pub id: String,
+    /// base64url.
+    #[serde(rename = "rawId")]
+    pub raw_id: String,
+    /// `public-key`.
+    #[serde(rename = "type")]
+    pub r#type: String,
+    #[serde(rename = "response")]
+    pub response: PasskeyAssertion,
+    #[schema(value_type = PasskeyAssertionOutputs, required = false)]
+    #[serde(
+        rename = "clientExtensionResults",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub client_extension_results: Option<PasskeyAssertionOutputs>,
+}
+
+impl PasskeySignIn {
+    pub const DESCRIPTION: &'static str = r#"The credential `navigator.credentials.get` made, as `PublicKeyCredential.toJSON()` says it."#;
+    pub const RAW_ID_DESCRIPTION: &'static str = r#"base64url."#;
+    pub const TYPE_DESCRIPTION: &'static str = r#"`public-key`."#;
+}
+
+/// What the authenticator said when it signed in. Binary values are base64url.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct PasskeyAssertion {
+    #[serde(rename = "authenticatorData")]
+    pub authenticator_data: String,
+    #[serde(rename = "clientDataJSON")]
+    pub client_data_json: String,
+    #[serde(rename = "signature")]
+    pub signature: String,
+    #[schema(value_type = String, required = false)]
+    #[serde(
+        rename = "userHandle",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub user_handle: Option<String>,
+}
+
+impl PasskeyAssertion {
+    pub const DESCRIPTION: &'static str =
+        r#"What the authenticator said when it signed in. Binary values are base64url."#;
+}
+
+/// What the extensions of a sign-in answered.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct PasskeyAssertionOutputs {
+    #[schema(value_type = bool, required = false)]
+    #[serde(rename = "appid", default, skip_serializing_if = "Option::is_none")]
+    pub appid: Option<bool>,
+}
+
+impl PasskeyAssertionOutputs {
+    pub const DESCRIPTION: &'static str = r#"What the extensions of a sign-in answered."#;
 }
 
 /// What a Project's own layer of the configuration says of a Role: each setting absent unless the Project sets it.

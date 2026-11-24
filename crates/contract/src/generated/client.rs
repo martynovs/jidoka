@@ -1758,7 +1758,7 @@ pub mod jidoka_api {
         /// What the operation is called with: its parameters, as text, and its body.
         #[derive(Debug)]
         pub struct Request {
-            pub body: crate::types::PasskeyAnswer,
+            pub body: crate::types::PasskeyRegistration,
         }
 
         pub type Answer = ();
@@ -1951,7 +1951,7 @@ pub mod jidoka_api {
         /// What the operation is called with: its parameters, as text, and its body.
         #[derive(Debug)]
         pub struct Request {
-            pub body: crate::types::PasskeyAnswer,
+            pub body: crate::types::PasskeySignIn,
         }
 
         #[derive(Debug)]

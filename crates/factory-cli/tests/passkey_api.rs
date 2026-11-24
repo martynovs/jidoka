@@ -142,15 +142,14 @@ fn origin() -> Url {
 async fn register(served: &Served, session: &str, authenticator: &mut SoftPasskey) -> Answer {
     let begun = call(served, "/api/passkeys/register/start", Some(session), None).await;
     assert_eq!(begun.status, 200, "{}", begun.body);
-    let challenge: CreationChallengeResponse =
-        serde_json::from_str(begun.body["challenge"].as_str().unwrap()).unwrap();
+    let challenge: CreationChallengeResponse = serde_json::from_value(begun.body.clone()).unwrap();
     let answer = authenticator.do_registration(origin(), challenge).unwrap();
     let held = format!("{session}; {}", pair(&begun.headers["set-cookie"]));
     call(
         served,
         "/api/passkeys/register/finish",
         Some(&held),
-        Some(json!({"answer": serde_json::to_string(&answer).unwrap()})),
+        Some(browser_form(&answer)),
     )
     .await
 }
@@ -196,7 +195,7 @@ async fn a_user_registers_an_authenticator_and_then_signs_in_with_it() {
         .await;
         assert_eq!(begun.status, 200, "{}", begun.body);
         let challenge: RequestChallengeResponse =
-            serde_json::from_str(begun.body["challenge"].as_str().unwrap()).unwrap();
+            serde_json::from_value(begun.body.clone()).unwrap();
         let answer = authenticator
             .do_authentication(origin(), challenge)
             .unwrap();
@@ -205,7 +204,7 @@ async fn a_user_registers_an_authenticator_and_then_signs_in_with_it() {
             &served,
             "/api/passkeys/sign-in/finish",
             Some(&ceremony),
-            Some(json!({"answer": serde_json::to_string(&answer).unwrap()})),
+            Some(browser_form(&answer)),
         )
         .await;
         assert_eq!(signed.status, 204, "{}", signed.body);
@@ -218,7 +217,7 @@ async fn a_user_registers_an_authenticator_and_then_signs_in_with_it() {
             &served,
             "/api/passkeys/sign-in/finish",
             Some(&ceremony),
-            Some(json!({"answer": serde_json::to_string(&answer).unwrap()})),
+            Some(browser_form(&answer)),
         )
         .await;
         assert_eq!(again.status, 403);
@@ -252,7 +251,7 @@ async fn what_is_not_the_ceremony_of_this_browser_and_this_user_is_refused() {
             .status,
         401
     );
-    let answer = json!({"answer": "{}"});
+    let answer = nothing_made();
     assert_eq!(
         call(
             &served,
@@ -290,12 +289,11 @@ async fn what_is_not_the_ceremony_of_this_browser_and_this_user_is_refused() {
 
     // A ceremony begun by bob is not finished by carol, even with bob's cookie of it; and what carol's finish took is used up.
     let begun = call(&served, "/api/passkeys/register/start", Some(&bob), None).await;
-    let challenge: CreationChallengeResponse =
-        serde_json::from_str(begun.body["challenge"].as_str().unwrap()).unwrap();
+    let challenge: CreationChallengeResponse = serde_json::from_value(begun.body.clone()).unwrap();
     let answered = SoftPasskey::new(true)
         .do_registration(origin(), challenge)
         .unwrap();
-    let body = json!({"answer": serde_json::to_string(&answered).unwrap()});
+    let body = browser_form(&answered);
     let held = pair(&begun.headers["set-cookie"]);
     let theirs = format!("{carol}; {held}");
     let stolen = call(
@@ -343,7 +341,7 @@ async fn an_answer_that_is_not_understood_and_an_account_without_a_passkey_are_r
         &served,
         "/api/passkeys/register/finish",
         Some(&held),
-        Some(json!({"answer": "not json"})),
+        Some(nothing_made()),
     )
     .await;
     assert_eq!(garbage.status, 403);
@@ -361,7 +359,7 @@ async fn an_answer_that_is_not_understood_and_an_account_without_a_passkey_are_r
         &served,
         "/api/passkeys/sign-in/finish",
         None,
-        Some(json!({"answer": "{}"})),
+        Some(nothing_sign_in()),
     )
     .await;
     assert_eq!(finish.status, 403);
@@ -378,8 +376,7 @@ async fn an_answer_for_another_ceremony_does_not_sign_in_and_dropped_passkeys_ar
     );
     let first = begin_sign_in(&served).await;
     let second = begin_sign_in(&served).await;
-    let challenge: RequestChallengeResponse =
-        serde_json::from_str(first.body["challenge"].as_str().unwrap()).unwrap();
+    let challenge: RequestChallengeResponse = serde_json::from_value(first.body.clone()).unwrap();
     let answer = authenticator
         .do_authentication(origin(), challenge)
         .unwrap();
@@ -388,7 +385,7 @@ async fn an_answer_for_another_ceremony_does_not_sign_in_and_dropped_passkeys_ar
         &served,
         "/api/passkeys/sign-in/finish",
         Some(&pair(&second.headers["set-cookie"])),
-        Some(json!({"answer": serde_json::to_string(&answer).unwrap()})),
+        Some(browser_form(&answer)),
     )
     .await;
     assert_eq!(mixed.status, 403);
@@ -474,4 +471,92 @@ async fn a_port_that_fails_or_gives_way_is_a_failure_of_the_factory_not_of_the_p
         let begun = call(&served, "/api/passkeys/register/start", Some(&bob), None).await;
         assert_eq!(begun.status, 500, "{}", begun.body);
     }
+}
+
+/// What an authenticator answered, as a browser writes it: the extensions of its client are `clientExtensionResults`, where the library of the
+/// authenticators' protocol writes `extensions`.
+fn browser_form(credential: &impl serde::Serialize) -> Value {
+    let mut value = serde_json::to_value(credential).unwrap();
+    if let Some(fields) = value.as_object_mut()
+        && let Some(extensions) = fields.remove("extensions")
+    {
+        fields.insert("clientExtensionResults".to_owned(), extensions);
+    }
+    value
+}
+
+/// A credential of the shape a registration has and of no authenticator: nothing in it verifies.
+fn nothing_made() -> Value {
+    json!({"id": "AA", "rawId": "AA", "type": "public-key",
+        "response": {"attestationObject": "AA", "clientDataJSON": "AA"}})
+}
+
+/// A credential of the shape a sign-in has and of no authenticator: nothing in it verifies.
+fn nothing_sign_in() -> Value {
+    json!({"id": "AA", "rawId": "AA", "type": "public-key",
+        "response": {"authenticatorData": "AA", "clientDataJSON": "AA", "signature": "AA"}})
+}
+
+#[tokio::test]
+async fn an_answer_that_is_not_the_shape_of_a_credential_is_refused_by_the_contract() {
+    let served = serve(true).await;
+    let bob = signed_in_with_the_forge(&served, 2);
+    for (path, wrong) in [
+        ("/api/passkeys/register/finish", json!({"answer": "{}"})),
+        ("/api/passkeys/register/finish", json!({})),
+        ("/api/passkeys/sign-in/finish", json!({"id": "AA"})),
+    ] {
+        let said = call(&served, path, Some(&bob), Some(wrong.clone())).await;
+        assert!(
+            (400..500).contains(&said.status),
+            "{path} {wrong}: {}",
+            said.status
+        );
+    }
+}
+
+/// A port whose options are not the shape the authenticators' protocol writes.
+struct Strange;
+
+impl Passkeys for Strange {
+    fn start_registration(
+        &self,
+        _: u64,
+        _: &str,
+        _: &[Vec<u8>],
+    ) -> Result<jidoka_auth::Ceremony, jidoka_auth::PasskeyFailure> {
+        Ok(jidoka_auth::Ceremony {
+            challenge: "{}".to_owned(),
+            state: "{}".to_owned(),
+        })
+    }
+    fn finish_registration(
+        &self,
+        _: &str,
+        _: &str,
+    ) -> Result<jidoka_auth::Registered, jidoka_auth::PasskeyFailure> {
+        panic!("not begun")
+    }
+    fn start_sign_in(
+        &self,
+        _: &[String],
+    ) -> Result<jidoka_auth::Ceremony, jidoka_auth::PasskeyFailure> {
+        panic!("no record")
+    }
+    fn finish_sign_in(
+        &self,
+        _: &str,
+        _: &str,
+        _: &[String],
+    ) -> Result<jidoka_auth::Asserted, jidoka_auth::PasskeyFailure> {
+        panic!("not begun")
+    }
+}
+
+#[tokio::test]
+async fn options_that_are_not_the_shape_of_the_contract_are_a_failure_of_the_factory() {
+    let served = serve_with(Some(Arc::new(Strange))).await;
+    let bob = signed_in_with_the_forge(&served, 2);
+    let begun = call(&served, "/api/passkeys/register/start", Some(&bob), None).await;
+    assert_eq!(begun.status, 500, "{}", begun.body);
 }

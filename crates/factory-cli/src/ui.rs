@@ -788,9 +788,7 @@ impl<S: Backing + 'static> jidoka_api::StartPasskeyRegistration for Ui<S> {
                         ceremony(ceremonies, move |passkey| passkey.start_registration(user))
                             .await?;
                     Ok(jidoka_api::start_passkey_registration::Answer {
-                        body: wire::Anon21 {
-                            challenge: started.challenge,
-                        },
+                        body: options_of(&started.challenge)?,
                         set_cookie: started.set_cookie,
                     })
                 }
@@ -821,8 +819,9 @@ impl<S: Backing + 'static> jidoka_api::FinishPasskeyRegistration for Ui<S> {
                     let (user, _) = caller(&store, &callers, &admins, &request).await?;
                     let held =
                         crate::cookie::value_named(&request.headers, crate::cookie::CEREMONY_NAME);
+                    let answer = answer_of(&input.body);
                     ceremony(ceremonies, move |passkey| {
-                        passkey.finish_registration(user, held.as_deref(), &input.body.answer)
+                        passkey.finish_registration(user, held.as_deref(), &answer)
                     })
                     .await
                 }
@@ -842,9 +841,7 @@ impl<S: Backing + 'static> jidoka_api::StartPasskeySignIn for Ui<S> {
                 })
                 .await?;
                 Ok(jidoka_api::start_passkey_sign_in::Answer {
-                    body: wire::Anon26 {
-                        challenge: started.challenge,
-                    },
+                    body: options_of(&started.challenge)?,
                     set_cookie: started.set_cookie,
                 })
             }
@@ -861,8 +858,9 @@ impl<S: Backing + 'static> jidoka_api::FinishPasskeySignIn for Ui<S> {
                 async move {
                     let held =
                         crate::cookie::value_named(&request.headers, crate::cookie::CEREMONY_NAME);
+                    let answer = answer_of(&input.body);
                     let set_cookie = ceremony(ceremonies, move |passkey| {
-                        passkey.finish_sign_in(held.as_deref(), &input.body.answer)
+                        passkey.finish_sign_in(held.as_deref(), &answer)
                     })
                     .await?;
                     Ok(jidoka_api::finish_passkey_sign_in::Answer { set_cookie })
@@ -920,4 +918,19 @@ impl<S: Backing + 'static> jidoka_api::DecideStep for Ui<S> {
             }
         }))
     }
+}
+
+/// What a ceremony asks of the browser, from the text the port to the authenticators' protocol gives: the options as that protocol writes
+/// them, which the contract's models mirror.
+fn options_of<T: serde::de::DeserializeOwned>(text: &str) -> Result<T, Refused> {
+    serde_json::from_str(text).map_err(|error| {
+        tracing::warn!(%error, "the options of a passkey ceremony are not what the contract says");
+        failure("the options of the ceremony could not be made")
+    })
+}
+
+/// What the authenticator answered, as the text the port to the authenticators' protocol reads. A credential of the contract's shapes
+/// always writes: were it not to, the empty text is an answer that the port does not understand and refuses.
+fn answer_of<T: serde::Serialize>(credential: &T) -> String {
+    serde_json::to_string(credential).unwrap_or_default()
 }

@@ -300,18 +300,204 @@ op signOut(): SignedOut | NotSignedIn;
 @get
 op whoAmI(): Me | NotSignedIn;
 
-/** What a ceremony asks of the browser: the options for `navigator.credentials`, as JSON text, and a cookie that names the ceremony. */
-model PasskeyChallenge {
-  /** The options of `navigator.credentials.create` or `.get`, as JSON text. */
+/** The relying party of a ceremony: the Factory, at the host of its origin. */
+model PasskeyRelyingParty {
+  name: string;
+  id: string;
+}
+
+/** The User a passkey is made for, as `navigator.credentials.create` takes it. */
+model PasskeyUser {
+  /** An opaque handle, base64url. */
+  id: string;
+  name: string;
+  displayName: string;
+}
+
+/** A kind of public key the Factory accepts. */
+model PasskeyKeyKind {
+  /** `public-key`. */
+  type: string;
+
+  /** The COSE algorithm: -7 is ES256, -257 is RS256. */
+  alg: int64;
+}
+
+/** A credential that a ceremony names: one to leave out of a registration, or one that may answer a sign-in. */
+model PasskeyCredentialRef {
+  /** `public-key`. */
+  type: string;
+
+  /** The credential's id, base64url. */
+  id: string;
+
+  /** How the authenticator can be reached: `usb`, `nfc`, `ble`, `internal`, `hybrid`. */
+  transports?: string[];
+}
+
+/** What kind of authenticator a registration asks for. */
+model PasskeyAuthenticatorSelection {
+  /** `platform` or `cross-platform`. */
+  authenticatorAttachment?: string;
+
+  /** `discouraged`, `preferred` or `required`. */
+  residentKey?: string;
+
+  requireResidentKey: boolean;
+
+  /** `discouraged`, `preferred` or `required`. */
+  userVerification: string;
+}
+
+/** The extensions that a registration asks the authenticator for. */
+model PasskeyRegistrationExtensions {
+  /** How well the credential is protected: `userVerificationOptional`, `userVerificationOptionalWithCredentialIDList` or `userVerificationRequired`. */
+  credentialProtectionPolicy?: string;
+
+  enforceCredentialProtectionPolicy?: boolean;
+  uvm?: boolean;
+  credProps?: boolean;
+  minPinLength?: boolean;
+  hmacCreateSecret?: boolean;
+}
+
+/** The options of `navigator.credentials.create`. Binary values are base64url. */
+model PasskeyCreationOptions {
+  rp: PasskeyRelyingParty;
+  user: PasskeyUser;
+
+  /** The challenge, base64url. */
   challenge: string;
 
+  pubKeyCredParams: PasskeyKeyKind[];
+
+  /** Milliseconds. */
+  timeout?: int32;
+
+  excludeCredentials?: PasskeyCredentialRef[];
+  authenticatorSelection?: PasskeyAuthenticatorSelection;
+  hints?: string[];
+
+  /** `none`, `indirect` or `direct`. */
+  attestation?: string;
+
+  attestationFormats?: string[];
+  extensions?: PasskeyRegistrationExtensions;
+}
+
+/** What a registration asks of the browser. */
+model PasskeyCreation {
+  publicKey: PasskeyCreationOptions;
+
+  /** The cookie that names the ceremony. */
   @header("set-cookie") setCookie: string;
 }
 
-/** What the browser's authenticator answered, as JSON text. */
-model PasskeyAnswer {
-  /** The credential `navigator.credentials` made, as JSON text. */
-  answer: string;
+/** The input of the extension that makes the authenticator keep a secret for the credential. */
+model PasskeyHmacInput {
+  /** base64url. */
+  output1: string;
+
+  /** base64url. */
+  output2?: string;
+}
+
+/** The extensions that a sign-in asks the authenticator for. */
+model PasskeyAssertionExtensions {
+  appid?: string;
+  uvm?: boolean;
+  hmacGetSecret?: PasskeyHmacInput;
+}
+
+/** The options of `navigator.credentials.get`. Binary values are base64url. */
+model PasskeyRequestOptions {
+  /** The challenge, base64url. */
+  challenge: string;
+
+  /** Milliseconds. */
+  timeout?: int32;
+
+  rpId: string;
+  allowCredentials: PasskeyCredentialRef[];
+
+  /** `discouraged`, `preferred` or `required`. */
+  userVerification: string;
+
+  hints?: string[];
+  extensions?: PasskeyAssertionExtensions;
+}
+
+/** What a sign-in asks of the browser. */
+model PasskeyRequest {
+  publicKey: PasskeyRequestOptions;
+
+  /** `conditional`, if the sign-in is offered in a form. */
+  mediation?: string;
+
+  /** The cookie that names the ceremony. */
+  @header("set-cookie") setCookie: string;
+}
+
+/** What the authenticator made when it registered. Binary values are base64url. */
+model PasskeyAttestation {
+  attestationObject: string;
+  clientDataJSON: string;
+  transports?: string[];
+}
+
+/** What the extensions of a registration answered. */
+model PasskeyRegistrationOutputs {
+  appid?: boolean;
+  credProps?: PasskeyCredProps;
+  hmacSecret?: boolean;
+  credProtect?: string;
+  minPinLength?: int32;
+}
+
+/** Whether the credential is discoverable. */
+model PasskeyCredProps {
+  rk?: boolean;
+}
+
+/** The credential `navigator.credentials.create` made, as `PublicKeyCredential.toJSON()` says it. */
+model PasskeyRegistration {
+  id: string;
+
+  /** base64url. */
+  rawId: string;
+
+  /** `public-key`. */
+  type: string;
+
+  response: PasskeyAttestation;
+  clientExtensionResults?: PasskeyRegistrationOutputs;
+}
+
+/** What the authenticator said when it signed in. Binary values are base64url. */
+model PasskeyAssertion {
+  authenticatorData: string;
+  clientDataJSON: string;
+  signature: string;
+  userHandle?: string;
+}
+
+/** What the extensions of a sign-in answered. */
+model PasskeyAssertionOutputs {
+  appid?: boolean;
+}
+
+/** The credential `navigator.credentials.get` made, as `PublicKeyCredential.toJSON()` says it. */
+model PasskeySignIn {
+  id: string;
+
+  /** base64url. */
+  rawId: string;
+
+  /** `public-key`. */
+  type: string;
+
+  response: PasskeyAssertion;
+  clientExtensionResults?: PasskeyAssertionOutputs;
 }
 
 /** The account whose passkey signs in. */
@@ -344,22 +530,22 @@ model PasskeyRefused {
 /** A signed-in User begins to register an authenticator. */
 @route("/api/passkeys/register/start")
 @post
-op startPasskeyRegistration(): PasskeyChallenge | NotSignedIn | PasskeyRefused;
+op startPasskeyRegistration(): PasskeyCreation | NotSignedIn | PasskeyRefused;
 
 /** The authenticator's answer: the passkey is the User's from then on, and the Forge sign-in is closed to them. */
 @route("/api/passkeys/register/finish")
 @post
-op finishPasskeyRegistration(@body answer: PasskeyAnswer): PasskeyRegistered | NotSignedIn | PasskeyRefused;
+op finishPasskeyRegistration(@body credential: PasskeyRegistration): PasskeyRegistered | NotSignedIn | PasskeyRefused;
 
 /** A person begins to sign in with a passkey of the account they name. */
 @route("/api/passkeys/sign-in/start")
 @post
-op startPasskeySignIn(@body account: PasskeyAccount): PasskeyChallenge | PasskeyRefused;
+op startPasskeySignIn(@body account: PasskeyAccount): PasskeyRequest | PasskeyRefused;
 
 /** The authenticator's answer: if it is a passkey of the account's User and it verifies, the browser is signed in. */
 @route("/api/passkeys/sign-in/finish")
 @post
-op finishPasskeySignIn(@body answer: PasskeyAnswer): PasskeySignedIn | PasskeyRefused;
+op finishPasskeySignIn(@body credential: PasskeySignIn): PasskeySignedIn | PasskeyRefused;
 
 /** What a Project's own layer of the configuration says of a Role: each setting absent unless the Project sets it. */
 model RoleView {

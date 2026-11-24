@@ -2492,7 +2492,7 @@ pub mod jidoka_api {
             /// How many query pairs name a parameter this operation does not list.
             pub unknown: usize,
 
-            pub body: crate::types::PasskeyAnswer,
+            pub body: crate::types::PasskeyRegistration,
         }
 
         pub type Answer = ();
@@ -2558,7 +2558,7 @@ pub mod jidoka_api {
             path = "/api/passkeys/register/finish",
             operation_id = "finishPasskeyRegistration",
             description = "The authenticator's answer: the passkey is the User's from then on, and the Forge sign-in is closed to them.",
-            request_body(content = crate::types::PasskeyAnswer, content_type = "application/json"),
+            request_body(content = crate::types::PasskeyRegistration, content_type = "application/json"),
             responses((status = 204, description = "The authenticator is registered for the signed-in User."), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon24, content_type = "application/json"), (status = 403, description = "The ceremony is not completed: the account has no passkey, this browser did not begin it, it took too long, or the answer was not accepted.", body = crate::types::Anon25, content_type = "application/json")),
         )]
         pub(crate) async fn run(AxState(call): AxState<Call>, request: AxRequest) -> AxResponse {
@@ -2587,7 +2587,8 @@ pub mod jidoka_api {
                     "the request body must be JSON",
                 );
             }
-            let AxJson(body) = match AxJson::<crate::types::PasskeyAnswer>::from_bytes(&bytes) {
+            let AxJson(body) = match AxJson::<crate::types::PasskeyRegistration>::from_bytes(&bytes)
+            {
                 Ok(body) => body,
                 Err(error) => {
                     return reject(
@@ -2731,7 +2732,7 @@ pub mod jidoka_api {
             /// How many query pairs name a parameter this operation does not list.
             pub unknown: usize,
 
-            pub body: crate::types::PasskeyAnswer,
+            pub body: crate::types::PasskeySignIn,
         }
 
         pub struct Answer {
@@ -2805,7 +2806,7 @@ pub mod jidoka_api {
             path = "/api/passkeys/sign-in/finish",
             operation_id = "finishPasskeySignIn",
             description = "The authenticator's answer: if it is a passkey of the account's User and it verifies, the browser is signed in.",
-            request_body(content = crate::types::PasskeyAnswer, content_type = "application/json"),
+            request_body(content = crate::types::PasskeySignIn, content_type = "application/json"),
             responses((status = 204, description = "The passkey is accepted: the browser is signed in, by a cookie.", headers(("set-cookie" = String))), (status = 403, description = "The ceremony is not completed: the account has no passkey, this browser did not begin it, it took too long, or the answer was not accepted.", body = crate::types::Anon28, content_type = "application/json")),
         )]
         pub(crate) async fn run(AxState(call): AxState<Call>, request: AxRequest) -> AxResponse {
@@ -2834,7 +2835,7 @@ pub mod jidoka_api {
                     "the request body must be JSON",
                 );
             }
-            let AxJson(body) = match AxJson::<crate::types::PasskeyAnswer>::from_bytes(&bytes) {
+            let AxJson(body) = match AxJson::<crate::types::PasskeySignIn>::from_bytes(&bytes) {
                 Ok(body) => body,
                 Err(error) => return error.into_response(),
             };
@@ -6068,7 +6069,23 @@ pub mod jidoka_api {
             crate::types::StepDecision,
             crate::types::ForgeView,
             crate::types::Me,
-            crate::types::PasskeyAnswer,
+            crate::types::PasskeyRelyingParty,
+            crate::types::PasskeyUser,
+            crate::types::PasskeyKeyKind,
+            crate::types::PasskeyCredentialRef,
+            crate::types::PasskeyAuthenticatorSelection,
+            crate::types::PasskeyRegistrationExtensions,
+            crate::types::PasskeyCreationOptions,
+            crate::types::PasskeyHmacInput,
+            crate::types::PasskeyAssertionExtensions,
+            crate::types::PasskeyRequestOptions,
+            crate::types::PasskeyAttestation,
+            crate::types::PasskeyRegistrationOutputs,
+            crate::types::PasskeyCredProps,
+            crate::types::PasskeyRegistration,
+            crate::types::PasskeyAssertion,
+            crate::types::PasskeyAssertionOutputs,
+            crate::types::PasskeySignIn,
             crate::types::PasskeyAccount,
             crate::types::RoleView,
             crate::types::PipelineRoute,
