@@ -260,19 +260,28 @@ impl<S: Store + Messages + Fleet + 'static> Api for Service<S> {
     ) -> Result<read_brief::Answer, read_brief::Error> {
         let worker = WorkerId(request.id);
         let files = Arc::clone(&self.files);
+        let outpost = self.outpost.clone();
         let built = self
             .call(move |store| match store.worker_standing(&worker)? {
                 // Only the Worker now current for its Role on the issue is told what to do: one that was superseded has no work left.
-                Some((_, true)) => brief::build(store, &*files, &worker),
+                Some((_, true)) => {
+                    let host = store
+                        .bound()?
+                        .into_iter()
+                        .find(|bound| bound.worker == worker && bound.outpost == outpost)
+                        .map(|bound| bound.host);
+                    Ok(brief::build(store, &*files, &worker)?.map(|built| (built, host)))
+                }
                 _ => Ok(None),
             })
             .await
             .map_err(|message| internal(&message))?;
         built
-            .map(|built| wire::Brief {
+            .map(|(built, host)| wire::Brief {
                 kind: wire::AgentKind(built.kind.name().to_owned()),
                 tools: built.tools,
                 text: built.text,
+                host,
             })
             .ok_or(Error::Refused(read_brief::Refusal::Status404))
     }

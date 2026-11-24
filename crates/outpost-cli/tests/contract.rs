@@ -803,6 +803,7 @@ fn brief_of(kind: &str) -> wire::Brief {
         tools: vec!["done".to_owned()],
         kind: wire::AgentKind(kind.to_owned()),
         text: "Do it.".to_owned(),
+        host: None,
     }
 }
 
@@ -818,6 +819,85 @@ async fn a_kind_of_agent_this_outpost_does_not_run_is_not_started() {
     }
     let refused = kinds_outpost(granting(|| Err(LinkError::Request("down".to_owned()))));
     assert!(matches!(refused.pass().await, Err(Error::Link(_))));
+}
+
+/// A probe that finds no fault.
+struct Well;
+
+impl jidoka_outpost_cli::hosts::Probe for Well {
+    fn fault(&self, _: &jidoka_outpost_cli::hosts::Host) -> Option<String> {
+        None
+    }
+}
+
+#[tokio::test]
+async fn an_agent_works_in_the_directory_of_the_host_the_factory_bound_it_to_when_this_outpost_has_it()
+ {
+    use jidoka_outpost_cli::hosts::Host;
+    use jidoka_outpost_cli::sync::terminal_name;
+
+    let worker = jidoka_domain::command::WorkerId("w1".to_owned());
+    let root = std::env::temp_dir().join(format!("jidoka-hosts-{}", std::process::id()));
+    let host_dir = root.join("big");
+    let outpost = |link: Link| {
+        kinds_outpost(link).with_hosts(
+            vec![Host {
+                name: "big".to_owned(),
+                slots: 1,
+                dir: host_dir.clone(),
+            }],
+            Arc::new(Well),
+        )
+    };
+    let bound =
+        |name: Option<&'static str>| -> fn() -> Result<read_brief::Answer, read_brief::Error> {
+            match name {
+                Some("big") => || {
+                    Ok(wire::Brief {
+                        host: Some("big".to_owned()),
+                        ..brief_of("claude-code")
+                    })
+                },
+                Some(_) => || {
+                    Ok(wire::Brief {
+                        host: Some("elsewhere".to_owned()),
+                        ..brief_of("claude-code")
+                    })
+                },
+                None => || Ok(brief_of("claude-code")),
+            }
+        };
+
+    // A Host that the Factory named and this Outpost has is where the Worker's directory is made; one it does not have, or none, is not.
+    outpost(granting(bound(Some("elsewhere"))))
+        .pass()
+        .await
+        .unwrap();
+    assert!(!host_dir.join(terminal_name(&worker)).exists());
+    outpost(granting(bound(None))).pass().await.unwrap();
+    assert!(!host_dir.join(terminal_name(&worker)).exists());
+    outpost(granting(bound(Some("big")))).pass().await.unwrap();
+    assert!(host_dir.join(terminal_name(&worker)).exists());
+    drop(std::fs::remove_dir_all(root));
+}
+
+#[tokio::test]
+async fn an_outpost_with_hosts_and_a_program_asks_for_the_host_and_starts_where_it_is_not_named() {
+    use jidoka_outpost_cli::hosts::Host;
+    let hosts = vec![Host {
+        name: "big".to_owned(),
+        slots: 1,
+        dir: std::env::temp_dir().join(format!("jidoka-hosts-program-{}", std::process::id())),
+    }];
+    let with_hosts = |link: Link| outpost(link).with_hosts(hosts.clone(), Arc::new(Well));
+    // A Worker the Factory has no Brief for goes where Workers go without a Host.
+    let refused = with_hosts(granting(|| {
+        Err(LinkError::Refused(read_brief::Refusal::Status404))
+    }));
+    assert_eq!(refused.pass().await.unwrap().started, 1);
+    // A Factory that cannot be asked is a link that failed, and the start is tried again on the next pass.
+    let down = with_hosts(granting(|| Err(LinkError::Request("down".to_owned()))));
+    assert!(matches!(down.pass().await, Err(Error::Link(_))));
 }
 
 #[tokio::test]

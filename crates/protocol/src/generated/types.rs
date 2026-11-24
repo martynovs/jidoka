@@ -639,6 +639,9 @@ pub struct Brief {
     /// The Brief as text: the fixed sections the Factory supplies and the configured ones.
     #[serde(rename = "text")]
     pub text: String,
+    /// The Host of the Outpost that the Factory bound the Worker to, when the Outpost said its Hosts and the Worker was placed on one: its Agent works in the directory of that Host.
+    #[serde(rename = "host", default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
 }
 
 impl Brief {
@@ -646,6 +649,7 @@ impl Brief {
     pub const TOOLS_DESCRIPTION: &'static str = r#"The MCP tools the Agent is granted: the Factory decides them per Role, and the Outpost grants those it serves."#;
     pub const TEXT_DESCRIPTION: &'static str =
         r#"The Brief as text: the fixed sections the Factory supplies and the configured ones."#;
+    pub const HOST_DESCRIPTION: &'static str = r#"The Host of the Outpost that the Factory bound the Worker to, when the Outpost said its Hosts and the Worker was placed on one: its Agent works in the directory of that Host."#;
 }
 
 /// A stretch of an Agent's Inbox.

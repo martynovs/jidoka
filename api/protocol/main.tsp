@@ -294,6 +294,9 @@ model Brief {
 
   /** The Brief as text: the fixed sections the Factory supplies and the configured ones. */
   text: string;
+
+  /** The Host of the Outpost that the Factory bound the Worker to, when the Outpost said its Hosts and the Worker was placed on one: its Agent works in the directory of that Host. */
+  host?: string;
 }
 
 /** The Factory has no Worker of that id. */

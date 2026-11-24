@@ -99,6 +99,8 @@ struct Launched {
     argv: Vec<String>,
     env: BTreeMap<String, String>,
     tools: Option<Vec<String>>,
+    /// The Host of this Outpost that the Factory bound the Worker to: where its directory is made.
+    host: Option<String>,
 }
 
 /// What lives only as long as the process: claims already refused are not asked for again, and the driver's changes are read once.
@@ -302,7 +304,7 @@ impl<A: Api, S: OutpostStore + 'static, D: Driver + 'static> Outpost<A, S, D> {
         let open = Open {
             name: terminal_name(worker),
             argv,
-            cwd: self.settings.work_dir.join(terminal_name(worker)),
+            cwd: self.directory(self.known_host(launched.host.as_deref()), worker),
             env,
             labels,
         };
@@ -337,6 +339,7 @@ impl<A: Api, S: OutpostStore + 'static, D: Driver + 'static> Outpost<A, S, D> {
                 argv: self.settings.agent.clone(),
                 env: BTreeMap::new(),
                 tools: None,
+                host: self.host_of(worker).await?,
             });
         }
         let Some(mcp) = &self.settings.mcp else {
@@ -353,9 +356,9 @@ impl<A: Api, S: OutpostStore + 'static, D: Driver + 'static> Outpost<A, S, D> {
             .map_err(|error| link(&error))?;
         let kind = AgentKind::from_name(&brief.kind.0)
             .ok_or_else(|| Error::Driver(format!("this Outpost cannot run {}", brief.kind.0)))?;
+        let host = self.known_host(brief.host.as_deref());
         if kind == AgentKind::Codex
-            && let files =
-                agent::codex_config_files(&self.settings.work_dir.join(terminal_name(worker)))
+            && let files = agent::codex_config_files(&self.directory(host, worker))
             && let Some(file) = agent::defines_jidoka(&files)
         {
             return Err(Error::Driver(format!(
@@ -391,7 +394,45 @@ impl<A: Api, S: OutpostStore + 'static, D: Driver + 'static> Outpost<A, S, D> {
             argv,
             env,
             tools: Some(brief.tools),
+            host: host.map(|host| host.name.clone()),
         })
+    }
+
+    /// The Host of this Outpost with this name, if the Factory named one and this Outpost has it.
+    fn known_host(&self, name: Option<&str>) -> Option<&Host> {
+        let name = name?;
+        self.provided
+            .as_ref()?
+            .hosts
+            .iter()
+            .find(|host| host.name == name)
+    }
+
+    /// The directory of a Worker: under the directory of its Host when it has one, and under the Outpost's work directory otherwise.
+    fn directory(&self, host: Option<&Host>, worker: &WorkerId) -> PathBuf {
+        host.map_or(&self.settings.work_dir, |host| &host.dir)
+            .join(terminal_name(worker))
+    }
+
+    /// The Host the Factory bound a Worker to, asked of its Brief when the Outpost has Hosts and was given a program of its own, which does
+    /// not ask for the Brief otherwise. A Worker with no Brief has none.
+    async fn host_of(&self, worker: &WorkerId) -> Result<Option<String>, Error> {
+        if self.provided.is_none() {
+            return Ok(None);
+        }
+        match self
+            .link
+            .read_brief(read_brief::Request {
+                id: worker.0.clone(),
+            })
+            .await
+        {
+            Ok(brief) => Ok(brief
+                .host
+                .filter(|name| self.known_host(Some(name)).is_some())),
+            Err(LinkError::Refused(_)) => Ok(None),
+            Err(error) => Err(link(&error)),
+        }
     }
 
     /// Say which kinds of Agent this Outpost can run, so that the Factory sends it only Workers of those.

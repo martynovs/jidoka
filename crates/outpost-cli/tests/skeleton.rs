@@ -1215,6 +1215,41 @@ impl Probe for Said {
 }
 
 #[tokio::test]
+async fn a_worker_the_factory_bound_to_a_host_works_in_its_directory_even_when_the_outpost_runs_one_program()
+ {
+    let world = world(true).await;
+    let id = world.outpost_endpoint.id().to_string();
+    let dir = world.work.join("big-host");
+    let outpost = world.outpost().with_hosts(
+        vec![Host {
+            name: "big".to_owned(),
+            slots: 1,
+            dir: dir.clone(),
+        }],
+        Arc::new(Said(std::sync::Mutex::new(None))) as Arc<dyn Probe>,
+    );
+    // The Outpost says its Host; then the Factory binds a Worker to it, and one it does not bind stays in the work directory.
+    pass(&outpost).await.unwrap();
+    world.factory.place(&key(), worker("w1"), 1).unwrap();
+    world.factory.bind(&worker("w1"), &id, "big").unwrap();
+    world.factory.place(&key_of("i2"), worker("w2"), 2).unwrap();
+    pass(&outpost).await.unwrap();
+    assert_eq!(world.driver.started(), 2);
+    assert!(
+        dir.join(terminal_name(&jidoka_domain::command::WorkerId(
+            "w1".to_owned()
+        )))
+        .exists()
+    );
+    assert!(
+        !dir.join(terminal_name(&jidoka_domain::command::WorkerId(
+            "w2".to_owned()
+        )))
+        .exists()
+    );
+}
+
+#[tokio::test]
 async fn an_outpost_says_its_hosts_and_tells_of_a_fault_when_it_begins_and_when_it_ends_and_again_after_a_restart()
  {
     use jidoka_factory_cli::drive::Driver;
