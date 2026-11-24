@@ -322,6 +322,10 @@ pub mod jidoka_api {
         SetPipeline(super::Route),
         ReadRole(super::Route),
         SetRole(super::Route),
+        ListSignInForges(super::Route),
+        RemoveSignInForge(super::Route),
+        ReadSignInForge(super::Route),
+        SetSignInForge(super::Route),
         FinishSignIn(super::Route),
         StartSignIn(super::Route),
         SignOut(super::Route),
@@ -486,6 +490,26 @@ pub mod jidoka_api {
             path: "/api/projects/{project}/roles/{role}",
             extensions: &[],
         });
+        pub const LIST_SIGN_IN_FORGES: Operation = Operation::ListSignInForges(super::Route {
+            method: AxMethod::GET,
+            path: "/api/sign-in-forges",
+            extensions: &[],
+        });
+        pub const REMOVE_SIGN_IN_FORGE: Operation = Operation::RemoveSignInForge(super::Route {
+            method: AxMethod::DELETE,
+            path: "/api/sign-in-forges/{name}",
+            extensions: &[],
+        });
+        pub const READ_SIGN_IN_FORGE: Operation = Operation::ReadSignInForge(super::Route {
+            method: AxMethod::GET,
+            path: "/api/sign-in-forges/{name}",
+            extensions: &[],
+        });
+        pub const SET_SIGN_IN_FORGE: Operation = Operation::SetSignInForge(super::Route {
+            method: AxMethod::PUT,
+            path: "/api/sign-in-forges/{name}",
+            extensions: &[],
+        });
         pub const FINISH_SIGN_IN: Operation = Operation::FinishSignIn(super::Route {
             method: AxMethod::GET,
             path: "/api/sign-in/{forge}/callback",
@@ -502,7 +526,7 @@ pub mod jidoka_api {
             extensions: &[],
         });
 
-        pub const ALL: [Operation; 34] = [
+        pub const ALL: [Operation; 38] = [
             Self::LIST_COMMANDS,
             Self::LIST_FORGES,
             Self::LIST_GLOBAL_PIPELINES,
@@ -534,6 +558,10 @@ pub mod jidoka_api {
             Self::SET_PIPELINE,
             Self::READ_ROLE,
             Self::SET_ROLE,
+            Self::LIST_SIGN_IN_FORGES,
+            Self::REMOVE_SIGN_IN_FORGE,
+            Self::READ_SIGN_IN_FORGE,
+            Self::SET_SIGN_IN_FORGE,
             Self::FINISH_SIGN_IN,
             Self::START_SIGN_IN,
             Self::SIGN_OUT,
@@ -574,6 +602,10 @@ pub mod jidoka_api {
                 | Self::SetPipeline(route)
                 | Self::ReadRole(route)
                 | Self::SetRole(route)
+                | Self::ListSignInForges(route)
+                | Self::RemoveSignInForge(route)
+                | Self::ReadSignInForge(route)
+                | Self::SetSignInForge(route)
                 | Self::FinishSignIn(route)
                 | Self::StartSignIn(route)
                 | Self::SignOut(route) => route,
@@ -4581,6 +4613,504 @@ pub mod jidoka_api {
         }
     }
 
+    pub trait ListSignInForges: Send + Sync {
+        /// The handler of this operation, or `None` when this node cannot serve it, so the router does not mount the route. The handler
+        /// takes only what it needs from the node (`list_sign_in_forges::call` boxes a function of the request).
+        fn list_sign_in_forges_handler(&self) -> Option<list_sign_in_forges::Call>;
+    }
+
+    pub mod list_sign_in_forges {
+        use super::*;
+        use axum::extract::FromRequest as _;
+        use axum::response::IntoResponse as _;
+
+        pub const DESCRIPTION: &'static str =
+            r#"The Forges a person may sign in with, as a Factory admin sees them."#;
+
+        #[derive(Debug)]
+        pub struct Input {
+            /// How many query pairs name a parameter this operation does not list.
+            pub unknown: usize,
+        }
+
+        pub type Answer = crate::types::SignInForgeList;
+
+        fn respond(answer: Answer) -> AxResponse {
+            let mut response = AxJson(answer).into_response();
+            *response.status_mut() = AxStatusCode::from_u16(200).expect("contract status");
+            response
+        }
+
+        pub type Call = std::sync::Arc<
+            dyn std::ops::Fn(
+                    AxParts,
+                    Input,
+                ) -> std::pin::Pin<
+                    std::boxed::Box<
+                        dyn std::future::Future<Output = Result<Answer, super::super::Refused>>
+                            + Send,
+                    >,
+                > + Send
+                + Sync,
+        >;
+
+        /// A handler made of a function of the request: boxes the function's future.
+        pub fn call<F, Fut>(handler: F) -> Call
+        where
+            F: Fn(AxParts, Input) -> Fut + Send + Sync + 'static,
+            Fut: std::future::Future<Output = Result<Answer, super::super::Refused>>
+                + Send
+                + 'static,
+        {
+            std::sync::Arc::new(move |parts, input| std::boxed::Box::pin(handler(parts, input)))
+        }
+
+        /// A handler made of a function of a state and the request, such as `State::list_sign_in_forges` for an `async fn list_sign_in_forges(self: Arc<Self>, ..)`:
+        /// each request gets a clone of the `Arc`.
+        pub fn call_with_state<T, F, Fut>(state: std::sync::Arc<T>, handler: F) -> Call
+        where
+            T: Send + Sync + 'static,
+            F: Fn(std::sync::Arc<T>, AxParts, Input) -> Fut + Send + Sync + 'static,
+            Fut: std::future::Future<Output = Result<Answer, super::super::Refused>>
+                + Send
+                + 'static,
+        {
+            std::sync::Arc::new(move |parts, input| {
+                std::boxed::Box::pin(handler(state.clone(), parts, input))
+            })
+        }
+
+        /// Mounts this operation's route on `router` when the node has a handler for it, and leaves `router` as it is when not.
+        pub fn mount<S: ListSignInForges>(router: AxRouter, api: &S) -> AxRouter {
+            match api.list_sign_in_forges_handler() {
+                Some(call) => router.route(
+                    Operation::LIST_SIGN_IN_FORGES.as_ref().path,
+                    axum::routing::get(run).with_state(call),
+                ),
+                None => router,
+            }
+        }
+
+        #[utoipa::path(
+            get,
+            path = "/api/sign-in-forges",
+            operation_id = "listSignInForges",
+            description = "The Forges a person may sign in with, as a Factory admin sees them.",
+            responses((status = 200, description = "The request has succeeded.", body = crate::types::SignInForgeList, content_type = "application/json"), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon72, content_type = "application/json"), (status = 403, description = "The signed-in User has not the Access that this needs.", body = crate::types::Anon73, content_type = "application/json")),
+        )]
+        pub(crate) async fn run(AxState(call): AxState<Call>, request: AxRequest) -> AxResponse {
+            let (mut parts, body) = request.into_parts();
+            if let Err(message) = query_within_bounds(&parts.uri) {
+                return reject(AxStatusCode::UNAUTHORIZED, message);
+            }
+            let unknown =
+                form_urlencoded::parse(parts.uri.query().unwrap_or("").as_bytes()).count();
+            let input = Input { unknown };
+            match call(parts, input).await {
+                Ok(answer) => respond(answer),
+                Err(refused) => refused.into_response(),
+            }
+        }
+    }
+
+    pub trait RemoveSignInForge: Send + Sync {
+        /// The handler of this operation, or `None` when this node cannot serve it, so the router does not mount the route. The handler
+        /// takes only what it needs from the node (`remove_sign_in_forge::call` boxes a function of the request).
+        fn remove_sign_in_forge_handler(&self) -> Option<remove_sign_in_forge::Call>;
+    }
+
+    pub mod remove_sign_in_forge {
+        use super::*;
+        use axum::extract::FromRequest as _;
+        use axum::response::IntoResponse as _;
+
+        /// Where `name` sits in `/api/sign-in-forges/{name}`: its index among the path's `/`-separated texts, the empty text before the first `/` being 0.
+        const NAME_SEGMENT: usize = 3;
+        pub const DESCRIPTION: &'static str = r#"A person may sign in with the Forge no more, and its secret is forgotten; for a Factory admin."#;
+
+        #[derive(Debug)]
+        pub struct Input {
+            /// How many query pairs name a parameter this operation does not list.
+            pub unknown: usize,
+            pub name: String,
+        }
+
+        pub type Answer = ();
+
+        fn respond(answer: Answer) -> AxResponse {
+            let mut response = ().into_response();
+            *response.status_mut() = AxStatusCode::from_u16(204).expect("contract status");
+            response
+        }
+
+        pub type Call = std::sync::Arc<
+            dyn std::ops::Fn(
+                    AxParts,
+                    Input,
+                ) -> std::pin::Pin<
+                    std::boxed::Box<
+                        dyn std::future::Future<Output = Result<Answer, super::super::Refused>>
+                            + Send,
+                    >,
+                > + Send
+                + Sync,
+        >;
+
+        /// A handler made of a function of the request: boxes the function's future.
+        pub fn call<F, Fut>(handler: F) -> Call
+        where
+            F: Fn(AxParts, Input) -> Fut + Send + Sync + 'static,
+            Fut: std::future::Future<Output = Result<Answer, super::super::Refused>>
+                + Send
+                + 'static,
+        {
+            std::sync::Arc::new(move |parts, input| std::boxed::Box::pin(handler(parts, input)))
+        }
+
+        /// A handler made of a function of a state and the request, such as `State::remove_sign_in_forge` for an `async fn remove_sign_in_forge(self: Arc<Self>, ..)`:
+        /// each request gets a clone of the `Arc`.
+        pub fn call_with_state<T, F, Fut>(state: std::sync::Arc<T>, handler: F) -> Call
+        where
+            T: Send + Sync + 'static,
+            F: Fn(std::sync::Arc<T>, AxParts, Input) -> Fut + Send + Sync + 'static,
+            Fut: std::future::Future<Output = Result<Answer, super::super::Refused>>
+                + Send
+                + 'static,
+        {
+            std::sync::Arc::new(move |parts, input| {
+                std::boxed::Box::pin(handler(state.clone(), parts, input))
+            })
+        }
+
+        /// Mounts this operation's route on `router` when the node has a handler for it, and leaves `router` as it is when not.
+        pub fn mount<S: RemoveSignInForge>(router: AxRouter, api: &S) -> AxRouter {
+            match api.remove_sign_in_forge_handler() {
+                Some(call) => router.route(
+                    Operation::REMOVE_SIGN_IN_FORGE.as_ref().path,
+                    axum::routing::delete(run).with_state(call),
+                ),
+                None => router,
+            }
+        }
+
+        #[utoipa::path(
+            delete,
+            path = "/api/sign-in-forges/{name}",
+            operation_id = "removeSignInForge",
+            description = "A person may sign in with the Forge no more, and its secret is forgotten; for a Factory admin.",
+            params(("name" = String, Path)),
+            responses((status = 204, description = "The layer says nothing more: what it held is removed."), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon80, content_type = "application/json"), (status = 403, description = "The signed-in User has not the Access that this needs.", body = crate::types::Anon81, content_type = "application/json"), (status = 404, description = "There is no such Forge to sign in with.", body = crate::types::Anon82, content_type = "application/json")),
+        )]
+        pub(crate) async fn run(AxState(call): AxState<Call>, request: AxRequest) -> AxResponse {
+            let (mut parts, body) = request.into_parts();
+            if let Err(message) = query_within_bounds(&parts.uri) {
+                return reject(AxStatusCode::UNAUTHORIZED, message);
+            }
+            let mut path_param0: Option<String> = None;
+            for (index, segment) in parts.uri.path().split('/').enumerate() {
+                match index {
+                    NAME_SEGMENT => {
+                        path_param0 = Some(match decode_segment(segment) {
+                            Ok(text) => text,
+                            Err(message) => return reject(AxStatusCode::UNAUTHORIZED, message),
+                        })
+                    }
+                    _ => {}
+                }
+            }
+            let Some(path_param0) = path_param0 else {
+                return missing_segment();
+            };
+            let unknown =
+                form_urlencoded::parse(parts.uri.query().unwrap_or("").as_bytes()).count();
+            let input = Input {
+                unknown,
+                name: path_param0,
+            };
+            match call(parts, input).await {
+                Ok(answer) => respond(answer),
+                Err(refused) => refused.into_response(),
+            }
+        }
+    }
+
+    pub trait ReadSignInForge: Send + Sync {
+        /// The handler of this operation, or `None` when this node cannot serve it, so the router does not mount the route. The handler
+        /// takes only what it needs from the node (`read_sign_in_forge::call` boxes a function of the request).
+        fn read_sign_in_forge_handler(&self) -> Option<read_sign_in_forge::Call>;
+    }
+
+    pub mod read_sign_in_forge {
+        use super::*;
+        use axum::extract::FromRequest as _;
+        use axum::response::IntoResponse as _;
+
+        /// Where `name` sits in `/api/sign-in-forges/{name}`: its index among the path's `/`-separated texts, the empty text before the first `/` being 0.
+        const NAME_SEGMENT: usize = 3;
+        pub const DESCRIPTION: &'static str =
+            r#"A Forge a person may sign in with; for a Factory admin."#;
+
+        #[derive(Debug)]
+        pub struct Input {
+            /// How many query pairs name a parameter this operation does not list.
+            pub unknown: usize,
+            pub name: String,
+        }
+
+        pub type Answer = crate::types::SignInForgeView;
+
+        fn respond(answer: Answer) -> AxResponse {
+            let mut response = AxJson(answer).into_response();
+            *response.status_mut() = AxStatusCode::from_u16(200).expect("contract status");
+            response
+        }
+
+        pub type Call = std::sync::Arc<
+            dyn std::ops::Fn(
+                    AxParts,
+                    Input,
+                ) -> std::pin::Pin<
+                    std::boxed::Box<
+                        dyn std::future::Future<Output = Result<Answer, super::super::Refused>>
+                            + Send,
+                    >,
+                > + Send
+                + Sync,
+        >;
+
+        /// A handler made of a function of the request: boxes the function's future.
+        pub fn call<F, Fut>(handler: F) -> Call
+        where
+            F: Fn(AxParts, Input) -> Fut + Send + Sync + 'static,
+            Fut: std::future::Future<Output = Result<Answer, super::super::Refused>>
+                + Send
+                + 'static,
+        {
+            std::sync::Arc::new(move |parts, input| std::boxed::Box::pin(handler(parts, input)))
+        }
+
+        /// A handler made of a function of a state and the request, such as `State::read_sign_in_forge` for an `async fn read_sign_in_forge(self: Arc<Self>, ..)`:
+        /// each request gets a clone of the `Arc`.
+        pub fn call_with_state<T, F, Fut>(state: std::sync::Arc<T>, handler: F) -> Call
+        where
+            T: Send + Sync + 'static,
+            F: Fn(std::sync::Arc<T>, AxParts, Input) -> Fut + Send + Sync + 'static,
+            Fut: std::future::Future<Output = Result<Answer, super::super::Refused>>
+                + Send
+                + 'static,
+        {
+            std::sync::Arc::new(move |parts, input| {
+                std::boxed::Box::pin(handler(state.clone(), parts, input))
+            })
+        }
+
+        /// Mounts this operation's route on `router` when the node has a handler for it, and leaves `router` as it is when not.
+        pub fn mount<S: ReadSignInForge>(router: AxRouter, api: &S) -> AxRouter {
+            match api.read_sign_in_forge_handler() {
+                Some(call) => router.route(
+                    Operation::READ_SIGN_IN_FORGE.as_ref().path,
+                    axum::routing::get(run).with_state(call),
+                ),
+                None => router,
+            }
+        }
+
+        #[utoipa::path(
+            get,
+            path = "/api/sign-in-forges/{name}",
+            operation_id = "readSignInForge",
+            description = "A Forge a person may sign in with; for a Factory admin.",
+            params(("name" = String, Path)),
+            responses((status = 200, description = "The request has succeeded.", body = crate::types::SignInForgeView, content_type = "application/json"), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon74, content_type = "application/json"), (status = 403, description = "The signed-in User has not the Access that this needs.", body = crate::types::Anon75, content_type = "application/json"), (status = 404, description = "There is no such Forge to sign in with.", body = crate::types::Anon76, content_type = "application/json")),
+        )]
+        pub(crate) async fn run(AxState(call): AxState<Call>, request: AxRequest) -> AxResponse {
+            let (mut parts, body) = request.into_parts();
+            if let Err(message) = query_within_bounds(&parts.uri) {
+                return reject(AxStatusCode::UNAUTHORIZED, message);
+            }
+            let mut path_param0: Option<String> = None;
+            for (index, segment) in parts.uri.path().split('/').enumerate() {
+                match index {
+                    NAME_SEGMENT => {
+                        path_param0 = Some(match decode_segment(segment) {
+                            Ok(text) => text,
+                            Err(message) => return reject(AxStatusCode::UNAUTHORIZED, message),
+                        })
+                    }
+                    _ => {}
+                }
+            }
+            let Some(path_param0) = path_param0 else {
+                return missing_segment();
+            };
+            let unknown =
+                form_urlencoded::parse(parts.uri.query().unwrap_or("").as_bytes()).count();
+            let input = Input {
+                unknown,
+                name: path_param0,
+            };
+            match call(parts, input).await {
+                Ok(answer) => respond(answer),
+                Err(refused) => refused.into_response(),
+            }
+        }
+    }
+
+    pub trait SetSignInForge: Send + Sync {
+        /// The handler of this operation, or `None` when this node cannot serve it, so the router does not mount the route. The handler
+        /// takes only what it needs from the node (`set_sign_in_forge::call` boxes a function of the request).
+        fn set_sign_in_forge_handler(&self) -> Option<set_sign_in_forge::Call>;
+    }
+
+    pub mod set_sign_in_forge {
+        use super::*;
+        use axum::extract::FromRequest as _;
+        use axum::response::IntoResponse as _;
+
+        /// Where `name` sits in `/api/sign-in-forges/{name}`: its index among the path's `/`-separated texts, the empty text before the first `/` being 0.
+        const NAME_SEGMENT: usize = 3;
+        pub const DESCRIPTION: &'static str = r#"A person may sign in with the Forge as this says from now on, replacing what it was told of it; for a Factory admin."#;
+
+        #[derive(Debug)]
+        pub struct Input {
+            /// How many query pairs name a parameter this operation does not list.
+            pub unknown: usize,
+            pub name: String,
+            pub body: crate::types::SignInForgeSetting,
+        }
+
+        pub type Answer = crate::types::SignInForgeView;
+
+        fn respond(answer: Answer) -> AxResponse {
+            let mut response = AxJson(answer).into_response();
+            *response.status_mut() = AxStatusCode::from_u16(200).expect("contract status");
+            response
+        }
+
+        pub type Call = std::sync::Arc<
+            dyn std::ops::Fn(
+                    AxParts,
+                    Input,
+                ) -> std::pin::Pin<
+                    std::boxed::Box<
+                        dyn std::future::Future<Output = Result<Answer, super::super::Refused>>
+                            + Send,
+                    >,
+                > + Send
+                + Sync,
+        >;
+
+        /// A handler made of a function of the request: boxes the function's future.
+        pub fn call<F, Fut>(handler: F) -> Call
+        where
+            F: Fn(AxParts, Input) -> Fut + Send + Sync + 'static,
+            Fut: std::future::Future<Output = Result<Answer, super::super::Refused>>
+                + Send
+                + 'static,
+        {
+            std::sync::Arc::new(move |parts, input| std::boxed::Box::pin(handler(parts, input)))
+        }
+
+        /// A handler made of a function of a state and the request, such as `State::set_sign_in_forge` for an `async fn set_sign_in_forge(self: Arc<Self>, ..)`:
+        /// each request gets a clone of the `Arc`.
+        pub fn call_with_state<T, F, Fut>(state: std::sync::Arc<T>, handler: F) -> Call
+        where
+            T: Send + Sync + 'static,
+            F: Fn(std::sync::Arc<T>, AxParts, Input) -> Fut + Send + Sync + 'static,
+            Fut: std::future::Future<Output = Result<Answer, super::super::Refused>>
+                + Send
+                + 'static,
+        {
+            std::sync::Arc::new(move |parts, input| {
+                std::boxed::Box::pin(handler(state.clone(), parts, input))
+            })
+        }
+
+        /// Mounts this operation's route on `router` when the node has a handler for it, and leaves `router` as it is when not.
+        pub fn mount<S: SetSignInForge>(router: AxRouter, api: &S) -> AxRouter {
+            match api.set_sign_in_forge_handler() {
+                Some(call) => router.route(
+                    Operation::SET_SIGN_IN_FORGE.as_ref().path,
+                    axum::routing::put(run).with_state(call),
+                ),
+                None => router,
+            }
+        }
+
+        #[utoipa::path(
+            put,
+            path = "/api/sign-in-forges/{name}",
+            operation_id = "setSignInForge",
+            description = "A person may sign in with the Forge as this says from now on, replacing what it was told of it; for a Factory admin.",
+            params(("name" = String, Path)),
+            request_body(content = crate::types::SignInForgeSetting, content_type = "application/json"),
+            responses((status = 200, description = "The request has succeeded.", body = crate::types::SignInForgeView, content_type = "application/json"), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon77, content_type = "application/json"), (status = 403, description = "The signed-in User has not the Access that this needs.", body = crate::types::Anon78, content_type = "application/json"), (status = 422, description = "What was sent is not a setting or a Pipeline the Factory can use.", body = crate::types::Anon79, content_type = "application/json")),
+        )]
+        pub(crate) async fn run(AxState(call): AxState<Call>, request: AxRequest) -> AxResponse {
+            let (mut parts, body) = request.into_parts();
+            if let Err(message) = query_within_bounds(&parts.uri) {
+                return reject(AxStatusCode::UNPROCESSABLE_ENTITY, message);
+            }
+            let mut path_param0: Option<String> = None;
+            for (index, segment) in parts.uri.path().split('/').enumerate() {
+                match index {
+                    NAME_SEGMENT => {
+                        path_param0 = Some(match decode_segment(segment) {
+                            Ok(text) => text,
+                            Err(message) => {
+                                return reject(AxStatusCode::UNPROCESSABLE_ENTITY, message);
+                            }
+                        })
+                    }
+                    _ => {}
+                }
+            }
+            let Some(path_param0) = path_param0 else {
+                return missing_segment();
+            };
+            let unknown =
+                form_urlencoded::parse(parts.uri.query().unwrap_or("").as_bytes()).count();
+            let mut body_request = AxRequest::new(body);
+            *body_request.extensions_mut() = parts.extensions.clone();
+            let bytes = match AxBytes::from_request(body_request, &()).await {
+                Ok(bytes) => bytes,
+                // A body that cannot be read (too large, say) is axum's own answer, whatever the application refuses with.
+                Err(error) => return error.into_response(),
+            };
+            if !json_depth_within(&bytes, MAX_JSON_DEPTH) {
+                return reject(
+                    AxStatusCode::UNPROCESSABLE_ENTITY,
+                    "the request body nests deeper than this API accepts",
+                );
+            }
+            if !json_content_type(&parts.headers) {
+                return reject(
+                    AxStatusCode::UNSUPPORTED_MEDIA_TYPE,
+                    "the request body must be JSON",
+                );
+            }
+            let AxJson(body) = match AxJson::<crate::types::SignInForgeSetting>::from_bytes(&bytes)
+            {
+                Ok(body) => body,
+                Err(error) => {
+                    return reject(
+                        AxStatusCode::UNPROCESSABLE_ENTITY,
+                        "the request body does not match the API contract",
+                    );
+                }
+            };
+            let input = Input {
+                unknown,
+                name: path_param0,
+                body,
+            };
+            match call(parts, input).await {
+                Ok(answer) => respond(answer),
+                Err(refused) => refused.into_response(),
+            }
+        }
+    }
+
     pub trait FinishSignIn: Send + Sync {
         /// The handler of this operation, or `None` when this node cannot serve it, so the router does not mount the route. The handler
         /// takes only what it needs from the node (`finish_sign_in::call` boxes a function of the request).
@@ -5015,6 +5545,10 @@ pub mod jidoka_api {
             + SetPipeline
             + ReadRole
             + SetRole
+            + ListSignInForges
+            + RemoveSignInForge
+            + ReadSignInForge
+            + SetSignInForge
             + FinishSignIn
             + StartSignIn
             + SignOut,
@@ -5050,6 +5584,10 @@ pub mod jidoka_api {
         let router = set_pipeline::mount(router, api);
         let router = read_role::mount(router, api);
         let router = set_role::mount(router, api);
+        let router = list_sign_in_forges::mount(router, api);
+        let router = remove_sign_in_forge::mount(router, api);
+        let router = read_sign_in_forge::mount(router, api);
+        let router = set_sign_in_forge::mount(router, api);
         let router = finish_sign_in::mount(router, api);
         let router = start_sign_in::mount(router, api);
         let router = sign_out::mount(router, api);
@@ -5095,6 +5633,10 @@ pub mod jidoka_api {
             set_pipeline::run,
             read_role::run,
             set_role::run,
+            list_sign_in_forges::run,
+            remove_sign_in_forge::run,
+            read_sign_in_forge::run,
+            set_sign_in_forge::run,
             finish_sign_in::run,
             start_sign_in::run,
             sign_out::run
@@ -5121,6 +5663,9 @@ pub mod jidoka_api {
             crate::types::ProjectView,
             crate::types::ProjectSetting,
             crate::types::ProjectList,
+            crate::types::SignInForgeView,
+            crate::types::SignInForgeSetting,
+            crate::types::SignInForgeList,
             crate::types::OutpostId,
             crate::types::Seq,
             crate::types::Anon50,
@@ -5190,6 +5735,17 @@ pub mod jidoka_api {
             crate::types::Anon31,
             crate::types::Anon32,
             crate::types::Anon33,
+            crate::types::Anon72,
+            crate::types::Anon73,
+            crate::types::Anon80,
+            crate::types::Anon81,
+            crate::types::Anon82,
+            crate::types::Anon74,
+            crate::types::Anon75,
+            crate::types::Anon76,
+            crate::types::Anon77,
+            crate::types::Anon78,
+            crate::types::Anon79,
             crate::types::Anon17,
             crate::types::Anon18,
             crate::types::Anon16,
@@ -5237,6 +5793,10 @@ pub mod jidoka_api {
                 ("setPipeline", &[], false, Some(true)),
                 ("readRole", &[], false, None),
                 ("setRole", &[], false, Some(true)),
+                ("listSignInForges", &[], false, None),
+                ("removeSignInForge", &[], false, None),
+                ("readSignInForge", &[], false, None),
+                ("setSignInForge", &[], false, Some(true)),
                 ("finishSignIn", &[], false, None),
                 ("startSignIn", &[], false, None),
                 ("signOut", &[], false, None),

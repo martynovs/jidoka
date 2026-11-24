@@ -22,6 +22,7 @@ use jidoka_factory_store::{
 use crate::clock;
 
 mod config;
+mod forges;
 mod projects;
 
 const PAGE: u32 = 1000;
@@ -597,8 +598,11 @@ impl<S: Backing + 'static> jidoka_api::ListForges for Ui<S> {
         Some(jidoka_api::list_forges::call(move |_, _| {
             let login = login.clone();
             async move {
-                Ok(login
-                    .map_or_else(Vec::new, |login| login.forges())
+                // The Forges are the store's, which is read on a thread of its own.
+                let listed =
+                    signing_in(move || Ok(login.map_or_else(Vec::new, |login| login.forges())))
+                        .await?;
+                Ok(listed
                     .into_iter()
                     .map(|(name, kind)| wire::ForgeView { name, kind })
                     .collect())

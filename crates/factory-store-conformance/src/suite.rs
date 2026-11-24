@@ -2,7 +2,8 @@ use jidoka_domain::pipeline::{
     Course, Next, Outcome, Pipeline, State as CourseState, Step, StepName,
 };
 use jidoka_factory_store::{
-    AccessRefusal, Directory, Pendings, People, ProjectRow, Registry, Sealed, SecretError, SignIns,
+    AccessRefusal, Directory, ForgeRow, Pendings, People, ProjectRow, Registry, Sealed,
+    SecretError, SignIns,
 };
 use jidoka_factory_store::{
     Advance, CommandId, CourseRow, Error, Event, FailureId, FailureRefusal, Failures, Inbox, Issue,
@@ -62,6 +63,7 @@ pub fn conformance<S: Store + Messages + Failures + People + SignIns + Pendings 
     a_layer_says_of_a_role_what_it_was_last_told(&make());
     a_layer_holds_pipelines_by_name(&make());
     the_projects_are_kept_with_their_sealed_tokens_and_a_key_is_rotated_all_together(&make());
+    the_forges_to_sign_in_with_are_kept_with_their_sealed_secrets(&make());
     an_issue_is_found_by_the_id_the_factory_gave_it(&make());
     a_course_is_advanced_with_its_next_worker_and_the_place_looked_at(&make());
     the_end_of_a_course_closes_the_workers_of_its_issue(&make());
@@ -958,6 +960,59 @@ fn the_projects_are_kept_with_their_sealed_tokens_and_a_key_is_rotated_all_toget
     assert_eq!(store.secret("project/widgets/token").unwrap(), None);
     assert!(!store.remove_project("widgets").unwrap());
     assert_eq!(store.projects().unwrap().len(), 1);
+}
+
+fn the_forges_to_sign_in_with_are_kept_with_their_sealed_secrets(store: &impl Registry) {
+    let sealed = |last_four: &str| Sealed {
+        key: "k1".to_owned(),
+        wrapped: vec![1, 2, 3],
+        nonce: vec![4; 12],
+        ciphertext: vec![5, 6],
+        last_four: last_four.to_owned(),
+    };
+    let forge = |name: &str, last_four: &str| ForgeRow {
+        name: name.to_owned(),
+        kind: "gitlab".to_owned(),
+        url: "https://gitlab.example".to_owned(),
+        api: None,
+        client_id: "abc".to_owned(),
+        issuer: Some("https://issuer.example".to_owned()),
+        pkce: true,
+        secret_last_four: last_four.to_owned(),
+    };
+    assert_eq!(store.sign_in_forges().unwrap(), []);
+    store
+        .set_sign_in_forge(&forge("work", ""), Some(&sealed("WXYZ")))
+        .unwrap();
+    let mut github = forge("gh", "");
+    "github".clone_into(&mut github.kind);
+    github.api = Some("https://api.github.com".to_owned());
+    github.issuer = None;
+    github.pkce = false;
+    store.set_sign_in_forge(&github, None).unwrap();
+    github.secret_last_four = String::new();
+    assert_eq!(
+        store.sign_in_forges().unwrap(),
+        [github.clone(), forge("work", "WXYZ")]
+    );
+    assert_eq!(
+        store.secret("forge/work/client_secret").unwrap(),
+        Some(sealed("WXYZ"))
+    );
+
+    // Without a secret the one a Forge had is kept; what else it says is replaced.
+    let mut again = forge("work", "");
+    "def".clone_into(&mut again.client_id);
+    store.set_sign_in_forge(&again, None).unwrap();
+    let kept = store.sign_in_forges().unwrap();
+    assert_eq!(kept[1].client_id, "def");
+    assert_eq!(kept[1].secret_last_four, "WXYZ");
+
+    // A Forge is forgotten with its secret, once.
+    assert!(store.remove_sign_in_forge("work").unwrap());
+    assert_eq!(store.secret("forge/work/client_secret").unwrap(), None);
+    assert!(!store.remove_sign_in_forge("work").unwrap());
+    assert_eq!(store.sign_in_forges().unwrap().len(), 1);
 }
 
 fn agent() -> Sender {

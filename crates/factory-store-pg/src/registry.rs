@@ -1,6 +1,8 @@
 //! The Projects the Factory tracks and the secrets it holds, in Postgres.
 
-use jidoka_factory_store::{Error, ProjectRow, Registry, Sealed, SecretError, project_token};
+use jidoka_factory_store::{
+    Error, ForgeRow, ProjectRow, Registry, Sealed, SecretError, forge_secret, project_token,
+};
 use postgres::{GenericClient, Row};
 
 use crate::engine::{Postgres, storage};
@@ -89,6 +91,71 @@ impl Registry for Postgres {
                 .map_err(storage)?;
             let removed = transaction
                 .execute("DELETE FROM projects WHERE id = $1", &[&id])
+                .map_err(storage)?;
+            Ok(removed > 0)
+        })
+    }
+
+    fn sign_in_forges(&self) -> Result<Vec<ForgeRow>, Error> {
+        let mut client = self.lock()?;
+        Ok(client
+            .query(
+                "SELECT forges.name, forges.kind, forges.url, forges.api, forges.client_id, forges.issuer, forges.pkce,
+                        COALESCE(secrets.last_four, '')
+                 FROM sign_in_forges AS forges LEFT JOIN secrets ON secrets.name = 'forge/' || forges.name || '/client_secret'
+                 ORDER BY forges.name",
+                &[],
+            )
+            .map_err(storage)?
+            .iter()
+            .map(|row| ForgeRow {
+                name: row.get(0),
+                kind: row.get(1),
+                url: row.get(2),
+                api: row.get(3),
+                client_id: row.get(4),
+                issuer: row.get(5),
+                pkce: row.get(6),
+                secret_last_four: row.get(7),
+            })
+            .collect())
+    }
+
+    fn set_sign_in_forge(&self, forge: &ForgeRow, secret: Option<&Sealed>) -> Result<(), Error> {
+        self.transact(|transaction| {
+            transaction
+                .execute(
+                    "INSERT INTO sign_in_forges (name, kind, url, api, client_id, issuer, pkce) VALUES ($1, $2, $3, $4, $5, $6, $7)
+                     ON CONFLICT (name) DO UPDATE SET kind = excluded.kind, url = excluded.url, api = excluded.api,
+                         client_id = excluded.client_id, issuer = excluded.issuer, pkce = excluded.pkce",
+                    &[
+                        &forge.name,
+                        &forge.kind,
+                        &forge.url,
+                        &forge.api,
+                        &forge.client_id,
+                        &forge.issuer,
+                        &forge.pkce,
+                    ],
+                )
+                .map_err(storage)?;
+            if let Some(secret) = secret {
+                write_secret(transaction, &forge_secret(&forge.name), secret)?;
+            }
+            Ok(())
+        })
+    }
+
+    fn remove_sign_in_forge(&self, name: &str) -> Result<bool, Error> {
+        self.transact(|transaction| {
+            transaction
+                .execute(
+                    "DELETE FROM secrets WHERE name = $1",
+                    &[&forge_secret(name)],
+                )
+                .map_err(storage)?;
+            let removed = transaction
+                .execute("DELETE FROM sign_in_forges WHERE name = $1", &[&name])
                 .map_err(storage)?;
             Ok(removed > 0)
         })

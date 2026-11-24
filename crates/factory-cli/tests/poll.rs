@@ -1258,6 +1258,21 @@ fn gone() -> jidoka_factory_store::Error {
 }
 
 impl jidoka_factory_store::Registry for Gone {
+    fn sign_in_forges(
+        &self,
+    ) -> Result<Vec<jidoka_factory_store::ForgeRow>, jidoka_factory_store::Error> {
+        Err(gone())
+    }
+    fn set_sign_in_forge(
+        &self,
+        _: &jidoka_factory_store::ForgeRow,
+        _: Option<&jidoka_factory_store::Sealed>,
+    ) -> Result<(), jidoka_factory_store::Error> {
+        Err(gone())
+    }
+    fn remove_sign_in_forge(&self, _: &str) -> Result<bool, jidoka_factory_store::Error> {
+        Err(gone())
+    }
     fn projects(&self) -> Result<Vec<ProjectRow>, jidoka_factory_store::Error> {
         Err(gone())
     }

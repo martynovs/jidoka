@@ -727,6 +727,21 @@ impl jidoka_factory_store::Pendings for Unwell {
 }
 
 impl jidoka_factory_store::Registry for Unwell {
+    fn sign_in_forges(
+        &self,
+    ) -> Result<Vec<jidoka_factory_store::ForgeRow>, jidoka_factory_store::Error> {
+        Err(sick())
+    }
+    fn set_sign_in_forge(
+        &self,
+        _: &jidoka_factory_store::ForgeRow,
+        _: Option<&jidoka_factory_store::Sealed>,
+    ) -> Result<(), jidoka_factory_store::Error> {
+        Err(sick())
+    }
+    fn remove_sign_in_forge(&self, _: &str) -> Result<bool, jidoka_factory_store::Error> {
+        Err(sick())
+    }
     fn projects(
         &self,
     ) -> Result<Vec<jidoka_factory_store::ProjectRow>, jidoka_factory_store::Error> {

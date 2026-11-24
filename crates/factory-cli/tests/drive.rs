@@ -1243,6 +1243,21 @@ impl jidoka_factory_store::Pendings for Panicking {
 }
 
 impl jidoka_factory_store::Registry for Panicking {
+    fn sign_in_forges(
+        &self,
+    ) -> Result<Vec<jidoka_factory_store::ForgeRow>, jidoka_factory_store::Error> {
+        panic!("forges")
+    }
+    fn set_sign_in_forge(
+        &self,
+        _: &jidoka_factory_store::ForgeRow,
+        _: Option<&jidoka_factory_store::Sealed>,
+    ) -> Result<(), jidoka_factory_store::Error> {
+        panic!("forges")
+    }
+    fn remove_sign_in_forge(&self, _: &str) -> Result<bool, jidoka_factory_store::Error> {
+        panic!("forges")
+    }
     fn projects(&self) -> Result<Vec<jidoka_factory_store::ProjectRow>, StoreError> {
         panic!("projects")
     }

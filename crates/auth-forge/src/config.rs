@@ -1,12 +1,7 @@
-//! The Forges a person may sign in with, as the deployment's configuration names them.
-
-use std::path::Path;
-
-use serde::Deserialize;
+//! The Forges a person may sign in with, as the Factory is told them.
 
 /// The kind of a Forge: what its endpoints are called, and whether it answers with an ID token.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
     /// GitHub, github.com or an Enterprise Server: OAuth, and the API is asked who the token is.
     Github,
@@ -28,6 +23,14 @@ impl Kind {
             Self::Forgejo => "forgejo",
             Self::Gitea => "gitea",
         }
+    }
+
+    /// The kind that a name says: `github`, `gitlab`, `forgejo` or `gitea`.
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        [Self::Github, Self::Gitlab, Self::Forgejo, Self::Gitea]
+            .into_iter()
+            .find(|kind| kind.name() == name)
     }
 
     /// Whether the Forge answers with an ID token.
@@ -86,25 +89,6 @@ impl std::fmt::Display for ConfigError {
 
 impl std::error::Error for ConfigError {}
 
-#[derive(Deserialize)]
-struct Entry {
-    name: String,
-    kind: Kind,
-    url: String,
-    #[serde(default)]
-    api: Option<String>,
-    client_id: String,
-    client_secret_file: String,
-    #[serde(default)]
-    issuer: Option<String>,
-    #[serde(default = "yes")]
-    pkce: bool,
-}
-
-fn yes() -> bool {
-    true
-}
-
 /// Whether an address is `https`, or `http` to this machine, which the Factory's own tests and a Forge beside it may be.
 #[must_use]
 pub fn secure(url: &str) -> bool {
@@ -124,72 +108,77 @@ pub fn secure(url: &str) -> bool {
             })
 }
 
-/// The Forges of a configuration: a JSON list of `{name, kind, url, client_id, client_secret_file, issuer?, api?, pkce?}`, the secret read by
-/// `read_secret` from the file named.
+/// What a Forge to sign in with is told to be, before its secret is joined to it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Draft {
+    /// The name the Factory gives it: letters, digits, `.`, `_` and `-`.
+    pub name: String,
+    /// The name of its kind: `github`, `gitlab`, `forgejo` or `gitea`.
+    pub kind: String,
+    /// Its address.
+    pub url: String,
+    /// The API of a GitHub that is not github.com.
+    pub api: Option<String>,
+    /// The id of the OAuth application registered on the Forge for the Factory.
+    pub client_id: String,
+    /// What the Forge says its ID tokens are issued by, if it is not its address.
+    pub issuer: Option<String>,
+    /// Whether the Forge takes a PKCE challenge.
+    pub pkce: bool,
+}
+
+/// The Forge to sign in with that a draft and a secret make.
 ///
 /// # Errors
-/// [`ConfigError`] when the text is not such a list, a name is empty or twice, an address is not `https` (or `http` to this machine), or a
-/// secret cannot be read.
-pub fn from_json(
-    text: &str,
-    read_secret: impl Fn(&Path) -> std::io::Result<String>,
-) -> Result<Vec<Config>, ConfigError> {
-    let entries: Vec<Entry> = serde_json::from_str(text).map_err(|error| {
-        ConfigError(format!(
-            "the Forges to sign in with are a JSON list: {error}"
-        ))
-    })?;
-    let mut seen = std::collections::BTreeSet::new();
-    entries
-        .into_iter()
-        .map(|entry| {
-            // A name is a segment of a path of the UI API and the `forge` of an invitation: letters, digits, `.`, `_` and `-`.
-            let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-');
-            if entry.name.is_empty()
-                || !entry.name.chars().all(plain)
-                || !seen.insert(entry.name.clone())
-            {
-                return Err(ConfigError(format!(
-                    "{:?}: a Forge needs a name of its own, of letters, digits, `.`, `_` and `-`",
-                    entry.name
-                )));
-            }
-            let url = entry.url.trim_end_matches('/').to_owned();
-            if !secure(&url) {
-                return Err(ConfigError(format!("{}: {url} is not https", entry.name)));
-            }
-            let api = entry.api.map(|api| api.trim_end_matches('/').to_owned());
-            // GitHub's API is not at its address: the one of github.com is known, and an Enterprise Server's is said.
-            if entry.kind == Kind::Github && api.is_none() && url != "https://github.com" {
-                return Err(ConfigError(format!(
-                    "{}: a GitHub that is not github.com says where its API is",
-                    entry.name
-                )));
-            }
-            if let Some(api) = &api
-                && !secure(api)
-            {
-                return Err(ConfigError(format!("{}: {api} is not https", entry.name)));
-            }
-            let secret = read_secret(Path::new(&entry.client_secret_file)).map_err(|error| {
-                ConfigError(format!(
-                    "{}: {}: {error}",
-                    entry.name, entry.client_secret_file
-                ))
-            })?;
-            Ok(Config {
-                name: entry.name,
-                kind: entry.kind,
-                issuer: entry.issuer.map_or_else(
-                    || url.clone(),
-                    |issuer| issuer.trim_end_matches('/').to_owned(),
-                ),
-                url,
-                api,
-                client_id: entry.client_id,
-                client_secret: secret.trim().to_owned(),
-                pkce: entry.pkce,
-            })
-        })
-        .collect()
+/// [`ConfigError`] when the name is empty or does not fit a path, the kind is not one, an address is not `https` (or `http` to this machine),
+/// the client id or the secret is empty, or a GitHub that is not github.com does not say where its API is.
+pub fn config_of(draft: &Draft, client_secret: &str) -> Result<Config, ConfigError> {
+    // A name is a segment of a path of the UI API and the `forge` of an invitation: letters, digits, `.`, `_` and `-`.
+    let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-');
+    if draft.name.is_empty() || !draft.name.chars().all(plain) {
+        return Err(ConfigError(format!(
+            "{:?}: a Forge needs a name of its own, of letters, digits, `.`, `_` and `-`",
+            draft.name
+        )));
+    }
+    let name = &draft.name;
+    let kind = Kind::from_name(&draft.kind)
+        .ok_or_else(|| ConfigError(format!("{name}: {:?} is not a kind of Forge", draft.kind)))?;
+    let url = draft.url.trim_end_matches('/').to_owned();
+    if !secure(&url) {
+        return Err(ConfigError(format!("{name}: {url} is not https")));
+    }
+    let api = draft
+        .api
+        .as_ref()
+        .map(|api| api.trim_end_matches('/').to_owned());
+    // GitHub's API is not at its address: the one of github.com is known, and an Enterprise Server's is said.
+    if kind == Kind::Github && api.is_none() && url != "https://github.com" {
+        return Err(ConfigError(format!(
+            "{name}: a GitHub that is not github.com says where its API is"
+        )));
+    }
+    if let Some(api) = &api
+        && !secure(api)
+    {
+        return Err(ConfigError(format!("{name}: {api} is not https")));
+    }
+    if draft.client_id.trim().is_empty() || client_secret.trim().is_empty() {
+        return Err(ConfigError(format!(
+            "{name}: a Forge needs the id and the secret of its OAuth application"
+        )));
+    }
+    Ok(Config {
+        name: draft.name.clone(),
+        kind,
+        issuer: draft.issuer.as_ref().map_or_else(
+            || url.clone(),
+            |issuer| issuer.trim_end_matches('/').to_owned(),
+        ),
+        url,
+        api,
+        client_id: draft.client_id.clone(),
+        client_secret: client_secret.trim().to_owned(),
+        pkce: draft.pkce,
+    })
 }

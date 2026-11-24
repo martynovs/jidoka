@@ -559,3 +559,86 @@ op setProject(@path project: string, @body setting: ProjectSetting): ProjectView
 @route("/api/projects/{project}")
 @delete
 op removeProject(@path project: string): Removed | NotSignedIn | Forbidden | ProjectNotFound;
+
+/** A Forge a person may sign in with, as a Factory admin sees it. The secret of its application is never shown, only the last four characters. */
+model SignInForgeView {
+  /** The name the Factory gives it: the `forge` of an invitation and of an account. */
+  name: string;
+
+  /** The kind of Forge: `github`, `gitlab`, `forgejo` or `gitea`. */
+  kind: string;
+
+  /** Its address. */
+  url: string;
+
+  /** The API of a GitHub that is not github.com. */
+  api?: string;
+
+  /** The id of the OAuth application registered on the Forge for the Factory. */
+  clientId: string;
+
+  /** What the Forge says its ID tokens are issued by, when it is not its address. */
+  issuer?: string;
+
+  /** Whether the Forge takes a PKCE challenge. */
+  pkce: boolean;
+
+  /** The last four characters of the secret of the application, or nothing when it has none or it is too short to show any of. */
+  secretLastFour: string;
+}
+
+/** What a Forge to sign in with is told to be. */
+model SignInForgeSetting {
+  /** The kind of Forge: `github`, `gitlab`, `forgejo` or `gitea`. */
+  kind: string;
+
+  /** Its address: `https`, or `http` to this machine. */
+  url: string;
+
+  /** The API of a GitHub that is not github.com: `https`. */
+  api?: string;
+
+  /** The id of the OAuth application registered on the Forge for the Factory. */
+  clientId: string;
+
+  /** What the Forge says its ID tokens are issued by, when it is not its address. */
+  issuer?: string;
+
+  /** Whether the Forge takes a PKCE challenge: all do but an Enterprise Server of GitHub. True when left out. */
+  pkce?: boolean;
+
+  /** The secret of the application. It is kept sealed and never read back; left out, the secret the Forge has is kept, and a new Forge needs one. */
+  clientSecret?: string;
+}
+
+/** The Forges a person may sign in with. */
+model SignInForgeList {
+  forges: SignInForgeView[];
+}
+
+/** There is no such Forge to sign in with. */
+@error
+model SignInForgeNotFound {
+  @statusCode _: 404;
+  message: string;
+}
+
+/** The Forges a person may sign in with, as a Factory admin sees them. */
+@route("/api/sign-in-forges")
+@get
+op listSignInForges(): SignInForgeList | NotSignedIn | Forbidden;
+
+/** A Forge a person may sign in with; for a Factory admin. */
+@route("/api/sign-in-forges/{name}")
+@get
+op readSignInForge(@path name: string): SignInForgeView | NotSignedIn | Forbidden | SignInForgeNotFound;
+
+/** A person may sign in with the Forge as this says from now on, replacing what it was told of it; for a Factory admin. */
+@route("/api/sign-in-forges/{name}")
+@put
+op setSignInForge(@path name: string, @body setting: SignInForgeSetting): SignInForgeView | NotSignedIn | Forbidden | ConfigRefused;
+
+/** A person may sign in with the Forge no more, and its secret is forgotten; for a Factory admin. */
+@route("/api/sign-in-forges/{name}")
+@delete
+op removeSignInForge(@path name: string): Removed | NotSignedIn | Forbidden | SignInForgeNotFound;

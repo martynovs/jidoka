@@ -30,6 +30,33 @@ pub fn project_token(id: &str) -> String {
     format!("project/{id}/token")
 }
 
+/// A Forge a person may sign in with, as it is kept.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForgeRow {
+    /// The name the Factory gives it: the `forge` of an invitation and of an account.
+    pub name: String,
+    /// The kind of Forge: `github`, `gitlab`, `forgejo` or `gitea`.
+    pub kind: String,
+    /// Its address.
+    pub url: String,
+    /// The API of a GitHub that is not github.com.
+    pub api: Option<String>,
+    /// The id of the OAuth application registered on the Forge for the Factory.
+    pub client_id: String,
+    /// What the Forge says its ID tokens are issued by, when it is not its address.
+    pub issuer: Option<String>,
+    /// Whether the Forge takes a PKCE challenge.
+    pub pkce: bool,
+    /// The last four characters of the secret of the application, which is all that is ever shown of it. Read, and not written.
+    pub secret_last_four: String,
+}
+
+/// The name of the secret that is the client secret of a Forge to sign in with: the context it is sealed for.
+#[must_use]
+pub fn forge_secret(name: &str) -> String {
+    format!("forge/{name}/client_secret")
+}
+
 /// The Projects and the secrets.
 pub trait Registry: Send + Sync {
     /// The Projects, by id.
@@ -50,6 +77,25 @@ pub trait Registry: Send + Sync {
     /// # Errors
     /// [`Error::Storage`] when the database fails.
     fn remove_project(&self, id: &str) -> Result<bool, Error>;
+
+    /// The Forges a person may sign in with, by name.
+    ///
+    /// # Errors
+    /// [`Error::Storage`] when the database fails.
+    fn sign_in_forges(&self) -> Result<Vec<ForgeRow>, Error>;
+
+    /// Make a Forge one that a person may sign in with, as `forge` says, replacing what it was; with a `secret`, that is the secret of its
+    /// application from now on, and without one the secret it had is kept. The two are written together.
+    ///
+    /// # Errors
+    /// [`Error::Storage`] when the database fails.
+    fn set_sign_in_forge(&self, forge: &ForgeRow, secret: Option<&Sealed>) -> Result<(), Error>;
+
+    /// Stop offering a Forge, and forget its secret. Whether there was one.
+    ///
+    /// # Errors
+    /// [`Error::Storage`] when the database fails.
+    fn remove_sign_in_forge(&self, name: &str) -> Result<bool, Error>;
 
     /// A secret, sealed, by its name; `None` when there is none.
     ///

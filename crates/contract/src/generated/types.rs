@@ -1019,3 +1019,176 @@ pub struct Anon71 {
     #[serde(rename = "message")]
     pub message: String,
 }
+
+/// The Forges a person may sign in with.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct SignInForgeList {
+    #[serde(rename = "forges")]
+    pub forges: Vec<SignInForgeView>,
+}
+
+impl SignInForgeList {
+    pub const DESCRIPTION: &'static str = r#"The Forges a person may sign in with."#;
+}
+
+/// A Forge a person may sign in with, as a Factory admin sees it. The secret of its application is never shown, only the last four characters.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct SignInForgeView {
+    /// The name the Factory gives it: the `forge` of an invitation and of an account.
+    #[serde(rename = "name")]
+    pub name: String,
+    /// The kind of Forge: `github`, `gitlab`, `forgejo` or `gitea`.
+    #[serde(rename = "kind")]
+    pub kind: String,
+    /// Its address.
+    #[serde(rename = "url")]
+    pub url: String,
+    /// The API of a GitHub that is not github.com.
+    #[schema(value_type = String, required = false)]
+    #[serde(rename = "api", default, skip_serializing_if = "Option::is_none")]
+    pub api: Option<String>,
+    /// The id of the OAuth application registered on the Forge for the Factory.
+    #[serde(rename = "clientId")]
+    pub client_id: String,
+    /// What the Forge says its ID tokens are issued by, when it is not its address.
+    #[schema(value_type = String, required = false)]
+    #[serde(rename = "issuer", default, skip_serializing_if = "Option::is_none")]
+    pub issuer: Option<String>,
+    /// Whether the Forge takes a PKCE challenge.
+    #[serde(rename = "pkce")]
+    pub pkce: bool,
+    /// The last four characters of the secret of the application, or nothing when it has none or it is too short to show any of.
+    #[serde(rename = "secretLastFour")]
+    pub secret_last_four: String,
+}
+
+impl SignInForgeView {
+    pub const DESCRIPTION: &'static str = r#"A Forge a person may sign in with, as a Factory admin sees it. The secret of its application is never shown, only the last four characters."#;
+    pub const NAME_DESCRIPTION: &'static str =
+        r#"The name the Factory gives it: the `forge` of an invitation and of an account."#;
+    pub const KIND_DESCRIPTION: &'static str =
+        r#"The kind of Forge: `github`, `gitlab`, `forgejo` or `gitea`."#;
+    pub const URL_DESCRIPTION: &'static str = r#"Its address."#;
+    pub const API_DESCRIPTION: &'static str = r#"The API of a GitHub that is not github.com."#;
+    pub const CLIENT_ID_DESCRIPTION: &'static str =
+        r#"The id of the OAuth application registered on the Forge for the Factory."#;
+    pub const ISSUER_DESCRIPTION: &'static str =
+        r#"What the Forge says its ID tokens are issued by, when it is not its address."#;
+    pub const PKCE_DESCRIPTION: &'static str = r#"Whether the Forge takes a PKCE challenge."#;
+    pub const SECRET_LAST_FOUR_DESCRIPTION: &'static str = r#"The last four characters of the secret of the application, or nothing when it has none or it is too short to show any of."#;
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Anon72 {
+    #[serde(rename = "message")]
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Anon73 {
+    #[serde(rename = "message")]
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Anon74 {
+    #[serde(rename = "message")]
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Anon75 {
+    #[serde(rename = "message")]
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Anon76 {
+    #[serde(rename = "message")]
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Anon77 {
+    #[serde(rename = "message")]
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Anon78 {
+    #[serde(rename = "message")]
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Anon79 {
+    #[serde(rename = "message")]
+    pub message: String,
+}
+
+/// What a Forge to sign in with is told to be.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct SignInForgeSetting {
+    /// The kind of Forge: `github`, `gitlab`, `forgejo` or `gitea`.
+    #[serde(rename = "kind")]
+    pub kind: String,
+    /// Its address: `https`, or `http` to this machine.
+    #[serde(rename = "url")]
+    pub url: String,
+    /// The API of a GitHub that is not github.com: `https`.
+    #[schema(value_type = String, required = false)]
+    #[serde(rename = "api", default, skip_serializing_if = "Option::is_none")]
+    pub api: Option<String>,
+    /// The id of the OAuth application registered on the Forge for the Factory.
+    #[serde(rename = "clientId")]
+    pub client_id: String,
+    /// What the Forge says its ID tokens are issued by, when it is not its address.
+    #[schema(value_type = String, required = false)]
+    #[serde(rename = "issuer", default, skip_serializing_if = "Option::is_none")]
+    pub issuer: Option<String>,
+    /// Whether the Forge takes a PKCE challenge: all do but an Enterprise Server of GitHub. True when left out.
+    #[schema(value_type = bool, required = false)]
+    #[serde(rename = "pkce", default, skip_serializing_if = "Option::is_none")]
+    pub pkce: Option<bool>,
+    /// The secret of the application. It is kept sealed and never read back; left out, the secret the Forge has is kept, and a new Forge needs one.
+    #[schema(value_type = String, required = false)]
+    #[serde(
+        rename = "clientSecret",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub client_secret: Option<String>,
+}
+
+impl SignInForgeSetting {
+    pub const DESCRIPTION: &'static str = r#"What a Forge to sign in with is told to be."#;
+    pub const KIND_DESCRIPTION: &'static str =
+        r#"The kind of Forge: `github`, `gitlab`, `forgejo` or `gitea`."#;
+    pub const URL_DESCRIPTION: &'static str = r#"Its address: `https`, or `http` to this machine."#;
+    pub const API_DESCRIPTION: &'static str =
+        r#"The API of a GitHub that is not github.com: `https`."#;
+    pub const CLIENT_ID_DESCRIPTION: &'static str =
+        r#"The id of the OAuth application registered on the Forge for the Factory."#;
+    pub const ISSUER_DESCRIPTION: &'static str =
+        r#"What the Forge says its ID tokens are issued by, when it is not its address."#;
+    pub const PKCE_DESCRIPTION: &'static str = r#"Whether the Forge takes a PKCE challenge: all do but an Enterprise Server of GitHub. True when left out."#;
+    pub const CLIENT_SECRET_DESCRIPTION: &'static str = r#"The secret of the application. It is kept sealed and never read back; left out, the secret the Forge has is kept, and a new Forge needs one."#;
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Anon80 {
+    #[serde(rename = "message")]
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Anon81 {
+    #[serde(rename = "message")]
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Anon82 {
+    #[serde(rename = "message")]
+    pub message: String,
+}

@@ -5,5 +5,5 @@
 mod config;
 mod flow;
 
-pub use config::{Config, ConfigError, Kind, from_json, secure};
+pub use config::{Config, ConfigError, Draft, Kind, config_of, secure};
 pub use flow::Forges;

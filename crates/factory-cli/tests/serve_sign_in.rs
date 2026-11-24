@@ -1,4 +1,4 @@
-//! `serve` with `--sign-in`: a person signs in with an account of a Forge, through the UI API that `serve` runs.
+//! `serve`: a person signs in with an account of a Forge that the store holds, through the UI API that `serve` runs.
 
 #![expect(
     clippy::unwrap_used,
@@ -12,7 +12,10 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use clap::Parser as _;
 use jidoka_factory_cli::app::{Cli, run};
+use jidoka_factory_store::{ForgeRow, Registry as _};
+use jidoka_factory_store_sqlite::Sqlite;
 use jidoka_forge_conformance::{Reply, Stub};
+use jidoka_secrets::{Secret, Seed, Vault};
 use serde_json::{Value, json};
 
 struct Answer {
@@ -57,6 +60,7 @@ fn query_of(location: &str, name: &str) -> String {
 }
 
 const ISSUER: &str = "https://forge.example";
+const SEED: &str = "q9ZtwP3xV7mK2dLr8HcBn5YaGfU1eJs4";
 
 /// An unsigned ID token: the signature is not read.
 fn id_token(claims: &Value) -> String {
@@ -124,8 +128,8 @@ async fn serving(
     (stop, serving)
 }
 
-/// The Forge, which says that the code is the account `root`, id 7, in an ID token for the nonce that the browser was given, and the files
-/// that name it and its secret for `serve`.
+/// The Forge, which says that the code is the account `root`, id 7, in an ID token for the nonce that the browser was given, and the store
+/// that holds it with its secret sealed under `SEED`.
 fn the_forge(dir: &std::path::Path) -> (Stub, Arc<Mutex<String>>) {
     let nonce: Arc<Mutex<String>> = Arc::default();
     let said = Arc::clone(&nonce);
@@ -136,16 +140,22 @@ fn the_forge(dir: &std::path::Path) -> (Stub, Arc<Mutex<String>>) {
             "exp": 4_000_000_000_i64, "nonce": said.lock().unwrap_or_else(PoisonError::into_inner).clone(),
         }))}),
     });
-    std::fs::write(dir.join("secret"), "the-secret\n").unwrap();
-    std::fs::write(
-        dir.join("forges.json"),
-        json!([{
-            "name": "forge", "kind": "forgejo", "url": forge.url(), "issuer": ISSUER,
-            "client_id": "client", "client_secret_file": dir.join("secret"),
-        }])
-        .to_string(),
-    )
-    .unwrap();
+    let store = Sqlite::open(&dir.join("factory.db")).unwrap();
+    let vault = Vault::new(Arc::new(Seed::new(&[Secret::new(SEED)]).unwrap()));
+    let row = ForgeRow {
+        name: "forge".to_owned(),
+        kind: "forgejo".to_owned(),
+        url: forge.url().to_owned(),
+        api: None,
+        client_id: "client".to_owned(),
+        issuer: Some(ISSUER.to_owned()),
+        pkce: true,
+        secret_last_four: String::new(),
+    };
+    let sealed = vault
+        .seal("forge/forge/client_secret", &Secret::new("the-secret"))
+        .unwrap();
+    store.set_sign_in_forge(&row, Some(&sealed)).unwrap();
     (forge, nonce)
 }
 
@@ -162,8 +172,8 @@ async fn a_person_signs_in_to_the_ui_api_that_serve_runs_with_an_account_of_a_fo
         &[
             "--origin",
             &origin,
-            "--sign-in",
-            &dir.join("forges.json").display().to_string(),
+            "--secret-seed",
+            SEED,
             "--admin",
             "forge:root",
         ],
@@ -248,14 +258,10 @@ async fn a_person_signs_in_to_the_ui_api_that_serve_runs_with_an_account_of_a_fo
 }
 
 #[tokio::test]
-async fn serve_refuses_a_sign_in_that_has_nowhere_to_send_a_person_back_to_and_an_origin_that_is_not_safe()
- {
+async fn serve_refuses_an_origin_that_is_not_safe_and_an_admin_that_is_not_a_name() {
     let dir = std::env::temp_dir().join(format!("jidoka-serve-sign-in-bad-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("forges.json"), "[]").unwrap();
-    let forges = dir.join("forges.json").display().to_string();
     for (extra, said) in [
-        (vec!["--sign-in", forges.as_str()], "needs --origin"),
         (vec!["--origin", "http://forge.example"], "https"),
         (vec!["--origin", "http://localhost.evil.example"], "https"),
         (vec!["--origin", "http://127.0.0.1.evil.example"], "https"),
@@ -274,23 +280,5 @@ async fn serve_refuses_a_sign_in_that_has_nowhere_to_send_a_person_back_to_and_a
         .unwrap_err();
         assert!(error.to_string().contains(said), "{extra:?}: {error}");
     }
-    let broken = dir.join("broken.json");
-    std::fs::write(&broken, "not json").unwrap();
-    let error = run(
-        Cli::parse_from(arguments(
-            &dir,
-            free_port(),
-            &[
-                "--origin",
-                "http://127.0.0.1",
-                "--sign-in",
-                &broken.display().to_string(),
-            ],
-        )),
-        std::future::pending(),
-    )
-    .await
-    .unwrap_err();
-    assert!(error.to_string().contains("JSON list"), "{error}");
     drop(std::fs::remove_dir_all(dir));
 }

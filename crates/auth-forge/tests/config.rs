@@ -1,74 +1,107 @@
 //! The configuration of the Forges to sign in with.
 
-use std::io::{Error, ErrorKind};
-use std::path::Path;
+use jidoka_auth_forge::{Draft, Kind, config_of};
 
-use jidoka_auth_forge::{Kind, from_json};
-
-fn secret(path: &Path) -> std::io::Result<String> {
-    match path.to_str() {
-        Some("secret.txt") => Ok("  the-secret\n".to_owned()),
-        _ => Err(Error::new(ErrorKind::NotFound, "no such file")),
+fn draft(name: &str, kind: &str, url: &str) -> Draft {
+    Draft {
+        name: name.to_owned(),
+        kind: kind.to_owned(),
+        url: url.to_owned(),
+        api: None,
+        client_id: "a".to_owned(),
+        issuer: None,
+        pkce: true,
     }
 }
 
 #[test]
-fn forges_are_read_with_their_secrets_and_what_the_forge_does_not_say_is_its_address() {
-    let forges = from_json(
-        r#"[
-            {"name": "gitlab", "kind": "gitlab", "url": "https://gitlab.example/", "client_id": "a", "client_secret_file": "secret.txt"},
-            {"name": "gh", "kind": "github", "url": "https://github.com", "api": "https://api.github.com/", "client_id": "b", "client_secret_file": "secret.txt", "pkce": true},
-            {"name": "ghes", "kind": "github", "url": "https://ghes.example", "api": "https://ghes.example/api/v3", "client_id": "c", "client_secret_file": "secret.txt", "pkce": false},
-            {"name": "own", "kind": "forgejo", "url": "http://127.0.0.1:3000", "client_id": "d", "client_secret_file": "secret.txt", "issuer": "https://forge.example/"}
-        ]"#,
-        secret,
+fn a_forge_is_made_with_its_secret_and_what_the_forge_does_not_say_is_its_address() {
+    let gitlab = config_of(
+        &draft("gitlab", "gitlab", "https://gitlab.example/"),
+        "  the-secret\n",
     )
     .unwrap();
-    assert_eq!(forges.len(), 4);
-    assert_eq!(forges[0].url, "https://gitlab.example");
-    assert_eq!(forges[0].issuer, "https://gitlab.example");
-    assert_eq!(forges[0].client_secret, "the-secret");
-    assert!(forges[0].pkce && forges[0].kind.openid());
-    assert_eq!(forges[1].api.as_deref(), Some("https://api.github.com"));
-    assert!(!forges[1].kind.openid());
-    assert!(!forges[2].pkce);
-    assert_eq!(forges[3].issuer, "https://forge.example");
+    assert_eq!(gitlab.url, "https://gitlab.example");
+    assert_eq!(gitlab.issuer, "https://gitlab.example");
+    assert_eq!(gitlab.client_secret, "the-secret");
+    assert!(gitlab.pkce && gitlab.kind.openid());
+
+    let github = Draft {
+        api: Some("https://api.github.com/".to_owned()),
+        ..draft("gh", "github", "https://github.com")
+    };
+    let github = config_of(&github, "s").unwrap();
+    assert_eq!(github.api.as_deref(), Some("https://api.github.com"));
+    assert!(!github.kind.openid());
+
+    let own = Draft {
+        issuer: Some("https://forge.example/".to_owned()),
+        pkce: false,
+        ..draft("own", "forgejo", "http://127.0.0.1:3000")
+    };
+    let own = config_of(&own, "s").unwrap();
+    assert_eq!(own.issuer, "https://forge.example");
+    assert!(!own.pkce);
     assert_eq!(
         [Kind::Github, Kind::Gitlab, Kind::Forgejo, Kind::Gitea].map(Kind::name),
         ["github", "gitlab", "forgejo", "gitea"]
     );
+    assert_eq!(Kind::from_name("gitea"), Some(Kind::Gitea));
+    assert_eq!(Kind::from_name("svn"), None);
 }
 
 #[test]
-fn what_is_not_a_configuration_of_forges_is_refused_with_what_is_wrong() {
-    let entry = |name: &str, url: &str, secret: &str| {
-        format!(
-            r#"[{{"name": "{name}", "kind": "gitlab", "url": "{url}", "client_id": "a", "client_secret_file": "{secret}"}}]"#
-        )
+fn what_is_not_a_forge_to_sign_in_with_is_refused_with_what_is_wrong() {
+    let with_api = |api: &str| Draft {
+        api: Some(api.to_owned()),
+        ..draft("a", "github", "https://github.com")
     };
-    for (text, said) in [
-        ("not json".to_owned(), "JSON list"),
-        (entry("", "https://x.example", "secret.txt"), "name of its own"),
-        (entry("a", "http://forge.example", "secret.txt"), "not https"),
-        (entry("a", "http://127.0.0.1.evil.example", "secret.txt"), "not https"),
-        (entry("a", "http://localhost:x@evil.example", "secret.txt"), "not https"),
-        (entry("a", "http://127.0.0.1:80@evil.example/", "secret.txt"), "not https"),
-        (entry("a", "https://good.example@evil.example", "secret.txt"), "not https"),
-        (entry("a", "https://x.example", "missing.txt"), "no such file"),
+    let with_id = |id: &str| Draft {
+        client_id: id.to_owned(),
+        ..draft("a", "gitlab", "https://x.example")
+    };
+    for (made, secret, said) in [
         (
-            r#"[{"name":"a","kind":"gitlab","url":"https://x.example","client_id":"a","client_secret_file":"secret.txt"},
-                {"name":"a","kind":"gitea","url":"https://y.example","client_id":"b","client_secret_file":"secret.txt"}]"#
-                .to_owned(),
+            draft("", "gitlab", "https://x.example"),
+            "s",
             "name of its own",
         ),
+        (draft("a", "svn", "https://x.example"), "s", "not a kind"),
         (
-            r#"[{"name":"a","kind":"github","url":"https://github.com","api":"http://api.example","client_id":"a","client_secret_file":"secret.txt"}]"#
-                .to_owned(),
+            draft("a", "gitlab", "http://forge.example"),
+            "s",
             "not https",
         ),
+        (
+            draft("a", "gitlab", "http://127.0.0.1.evil.example"),
+            "s",
+            "not https",
+        ),
+        (
+            draft("a", "gitlab", "http://localhost:x@evil.example"),
+            "s",
+            "not https",
+        ),
+        (
+            draft("a", "gitlab", "http://127.0.0.1:80@evil.example/"),
+            "s",
+            "not https",
+        ),
+        (
+            draft("a", "gitlab", "https://good.example@evil.example"),
+            "s",
+            "not https",
+        ),
+        (
+            draft("a", "gitlab", "https://x.example"),
+            "  ",
+            "id and the secret",
+        ),
+        (with_id(" "), "s", "id and the secret"),
+        (with_api("http://api.example"), "s", "not https"),
     ] {
-        let error = from_json(&text, secret).unwrap_err();
-        assert!(error.to_string().contains(said), "{text}: {error}");
+        let error = config_of(&made, secret).unwrap_err();
+        assert!(error.to_string().contains(said), "{made:?}: {error}");
     }
     // Loopback over plain http is allowed, as a Forge beside the Factory and the tests are.
     for url in [
@@ -77,45 +110,39 @@ fn what_is_not_a_configuration_of_forges_is_refused_with_what_is_wrong() {
         "http://[::1]:3000",
         "http://127.0.0.1",
     ] {
-        from_json(&entry("a", url, "secret.txt"), secret).unwrap();
+        config_of(&draft("a", "gitlab", url), "s").unwrap();
     }
 }
 
 #[test]
 fn a_name_that_does_not_fit_a_path_is_refused_and_the_secret_is_never_shown() {
-    let named = |name: &str| {
-        format!(
-            r#"[{{"name": "{name}", "kind": "gitlab", "url": "https://x.example", "client_id": "a", "client_secret_file": "secret.txt"}}]"#
-        )
-    };
     for bad in ["a/b", "a b", "a?b", "a#b", "é", "a%2Fb"] {
-        assert!(from_json(&named(bad), secret).is_err(), "{bad}");
+        assert!(
+            config_of(&draft(bad, "gitlab", "https://x.example"), "s").is_err(),
+            "{bad}"
+        );
     }
-    let forges = from_json(&named("my-forge_2.example"), secret).unwrap();
-    let shown = format!("{:?}", forges[0]);
+    let forge = config_of(
+        &draft("my-forge_2.example", "gitlab", "https://x.example"),
+        "the-secret",
+    )
+    .unwrap();
+    let shown = format!("{forge:?}");
     assert!(!shown.contains("the-secret"), "{shown}");
     assert!(shown.contains("hidden") && shown.contains("my-forge_2.example"));
 }
 
 #[test]
 fn a_github_that_is_not_github_com_says_where_its_api_is() {
-    let github = |url: &str, api: &str| {
-        format!(
-            r#"[{{"name": "gh", "kind": "github", "url": "{url}", {api} "client_id": "a", "client_secret_file": "secret.txt"}}]"#
-        )
-    };
-    from_json(&github("https://github.com", ""), secret).unwrap();
-    let error = from_json(&github("https://ghes.example", ""), secret).unwrap_err();
+    config_of(&draft("gh", "github", "https://github.com"), "s").unwrap();
+    let error = config_of(&draft("gh", "github", "https://ghes.example"), "s").unwrap_err();
     assert!(
         error.to_string().contains("says where its API is"),
         "{error}"
     );
-    from_json(
-        &github(
-            "https://ghes.example",
-            r#""api": "https://ghes.example/api/v3","#,
-        ),
-        secret,
-    )
-    .unwrap();
+    let ghes = Draft {
+        api: Some("https://ghes.example/api/v3".to_owned()),
+        ..draft("gh", "github", "https://ghes.example")
+    };
+    config_of(&ghes, "s").unwrap();
 }

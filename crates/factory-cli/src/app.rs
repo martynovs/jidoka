@@ -53,10 +53,6 @@ pub struct Serve {
     /// origin from which a request that changes something is taken.
     #[arg(long, env = "JIDOKA_ORIGIN")]
     pub origin: Option<String>,
-    /// A JSON list of the Forges a person may sign in with: `{"name", "kind", "url", "client_id", "client_secret_file"}` each, and optionally
-    /// `issuer`, `api` and `pkce`; none means no one can sign in. It needs `--origin`.
-    #[arg(long, env = "JIDOKA_SIGN_IN")]
-    pub sign_in: Option<PathBuf>,
     /// A Factory admin the deployment names, `forge:username` (repeatable): the first of them to sign in as that name is one.
     #[arg(long, env = "JIDOKA_ADMIN", value_delimiter = ',')]
     pub admin: Vec<String>,
@@ -109,8 +105,8 @@ async fn serve(
         "one Outpost per Factory for now: every Command goes to the one that is registered"
     );
     let store = open_store(args.db.as_ref(), args.postgres.as_ref()).await?;
-    let signing = sign_in_of(&args)?;
     let vault = vault_in(&args, &store).await?;
+    let signing = sign_in_of(&args, &store, vault.clone())?;
     let registered = registered_outposts(&args.outpost)?;
     let endpoint = bind(Config {
         alpn: ALPN.to_vec(),
@@ -176,8 +172,8 @@ struct SignIn {
     admins: Vec<(String, String)>,
 }
 
-/// What the command line says of signing in: the origin, the Forges, and the Factory admins by name.
-fn sign_in_of(args: &Serve) -> Result<SignIn> {
+/// What the command line says of signing in: the origin and the Factory admins by name; the Forges are what the store holds.
+fn sign_in_of(args: &Serve, store: &Arc<Dynamic>, vault: Option<Arc<Vault>>) -> Result<SignIn> {
     let admins = args
         .admin
         .iter()
@@ -203,20 +199,11 @@ fn sign_in_of(args: &Serve) -> Result<SignIn> {
             "{origin}: the origin is https (or http to this machine), a scheme and a host"
         );
     }
-    let forges = match &args.sign_in {
-        Some(file) => {
-            anyhow::ensure!(
-                args.origin.is_some(),
-                "--sign-in needs --origin: it is where the Forges send a person back to"
-            );
-            let text = std::fs::read_to_string(file).with_context(|| file.display().to_string())?;
-            let configs =
-                jidoka_auth_forge::from_json(&text, |path| std::fs::read_to_string(path))?;
-            Some(Arc::new(jidoka_auth_forge::Forges::new(configs))
-                as Arc<dyn jidoka_auth::ForgeLogin>)
-        }
-        None => None,
-    };
+    // A person signs in with a Forge that the store holds, and the Forge sends the browser back to the origin: with none, no one signs in.
+    let forges = origin.map(|_| {
+        Arc::new(crate::forges::Stored::new(Arc::clone(store), vault))
+            as Arc<dyn jidoka_auth::ForgeLogin>
+    });
     // A passkey belongs to the host of the origin: it signs in nowhere else, and an origin that is an address has no host to belong to, so
     // there a person signs in with the Forge only.
     let passkeys =
