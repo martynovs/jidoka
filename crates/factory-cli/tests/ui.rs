@@ -6,6 +6,8 @@
     reason = "the helpers of a test: a failed step is a failed test, and a store that gives way is the case"
 )]
 
+const SEED: &str = "q9ZtwP3xV7mK2dLr8HcBn5YaGfU1eJs4";
+
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -393,8 +395,8 @@ async fn serve_runs_the_ui_api_next_to_the_link_until_it_is_stopped() {
         "jidoka-factory".to_owned(),
         "--db".to_owned(),
         dir.join("factory.db").display().to_string(),
-        "--key-file".to_owned(),
-        dir.join("key").display().to_string(),
+        "--secret-seed".to_owned(),
+        SEED.to_owned(),
         "--bind".to_owned(),
         "127.0.0.1:0".to_owned(),
         "--http".to_owned(),
@@ -441,8 +443,6 @@ async fn an_outpost_id_that_is_not_one_stops_serve() {
             "jidoka-factory",
             "--db",
             &dir.join("factory.db").display().to_string(),
-            "--key-file",
-            &dir.join("key").display().to_string(),
             "--outpost",
             "nonsense",
         ]),
@@ -727,6 +727,13 @@ impl jidoka_factory_store::Pendings for Unwell {
 }
 
 impl jidoka_factory_store::Registry for Unwell {
+    fn keep_secret(
+        &self,
+        _: &str,
+        _: &jidoka_factory_store::Sealed,
+    ) -> Result<bool, jidoka_factory_store::Error> {
+        Err(sick())
+    }
     fn settings(&self) -> Result<jidoka_factory_store::Settings, jidoka_factory_store::Error> {
         Err(sick())
     }

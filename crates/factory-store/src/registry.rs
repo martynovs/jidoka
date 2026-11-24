@@ -128,6 +128,13 @@ pub trait Registry: Send + Sync {
     /// [`Error::Storage`] when the database fails.
     fn secret(&self, name: &str) -> Result<Option<Sealed>, Error>;
 
+    /// Keep a secret under a name that has none: whether it was kept. A secret that is there is left as it is, so that of two Factories that
+    /// make one at once, one wins and both read the winner.
+    ///
+    /// # Errors
+    /// [`Error::Storage`] when the database fails.
+    fn keep_secret(&self, name: &str, sealed: &Sealed) -> Result<bool, Error>;
+
     /// Seal again every secret that is not sealed under the key-encryption key `current`, as `rewrap` says, all together. How many.
     ///
     /// # Errors

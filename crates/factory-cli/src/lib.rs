@@ -11,6 +11,7 @@ pub mod drive;
 pub mod engine;
 pub mod faults;
 pub mod forges;
+pub mod identity;
 pub mod layers;
 pub mod login;
 pub mod passkey;

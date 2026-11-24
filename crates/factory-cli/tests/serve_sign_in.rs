@@ -73,8 +73,8 @@ fn arguments(dir: &std::path::Path, port: u16, extra: &[&str]) -> Vec<String> {
         "jidoka-factory",
         "--db",
         &dir.join("factory.db").display().to_string(),
-        "--key-file",
-        &dir.join("key").display().to_string(),
+        "--secret-seed",
+        SEED,
         "--bind",
         "127.0.0.1:0",
         "--http",
@@ -166,18 +166,7 @@ async fn a_person_signs_in_to_the_ui_api_that_serve_runs_with_an_account_of_a_fo
     let (forge, nonce) = the_forge(&dir);
     let port = free_port();
     let origin = format!("http://127.0.0.1:{port}");
-    let arguments = arguments(
-        &dir,
-        port,
-        &[
-            "--origin",
-            &origin,
-            "--secret-seed",
-            SEED,
-            "--admin",
-            "forge:root",
-        ],
-    );
+    let arguments = arguments(&dir, port, &["--origin", &origin, "--admin", "forge:root"]);
     let (stop, serving) = serving(arguments, &origin).await;
 
     let forges = call("GET", format!("{origin}/api/forges"), vec![]).await;

@@ -83,14 +83,14 @@ struct Served {
     port: u16,
 }
 
-fn serve(dir: &Dir, factory_key: &str, outpost_id: &str) -> Served {
+fn serve(dir: &Dir, outpost_id: &str) -> Served {
     let port = free_port();
     let arguments = vec![
         "jidoka-factory".to_owned(),
         "--db".to_owned(),
         dir.join("factory.db"),
-        "--key-file".to_owned(),
-        factory_key.to_owned(),
+        "--secret-seed".to_owned(),
+        SEED.to_owned(),
         "--bind".to_owned(),
         format!("127.0.0.1:{port}"),
         "--outpost".to_owned(),
@@ -132,11 +132,10 @@ fn outpost_cli(dir: &Dir, factory_id: &str, port: u16, extra: &[&str]) -> Cli {
 #[tokio::test]
 async fn an_outpost_makes_one_pass_against_a_served_factory() {
     let dir = Dir::new("once");
-    let factory_key = dir.join("factory.key");
-    let factory_id = id_of(&factory_key);
+    let factory_id = factory_id_of(&dir);
     let outpost_id = id_of(&dir.join("outpost.key"));
     place(&dir);
-    let served = serve(&dir, &factory_key, &outpost_id);
+    let served = serve(&dir, &outpost_id);
 
     let driver = Arc::new(FakeDriver::default());
     let given = Arc::clone(&driver);
@@ -176,11 +175,10 @@ async fn an_outpost_makes_one_pass_against_a_served_factory() {
 #[tokio::test]
 async fn an_outpost_keeps_passing_until_it_is_stopped() {
     let dir = Dir::new("loop");
-    let factory_key = dir.join("factory.key");
-    let factory_id = id_of(&factory_key);
+    let factory_id = factory_id_of(&dir);
     let outpost_id = id_of(&dir.join("outpost.key"));
     place(&dir);
-    let served = serve(&dir, &factory_key, &outpost_id);
+    let served = serve(&dir, &outpost_id);
 
     let driver = Arc::new(FakeDriver::default());
     let watched = Arc::clone(&driver);
@@ -210,10 +208,9 @@ async fn an_outpost_keeps_passing_until_it_is_stopped() {
 #[tokio::test]
 async fn a_failed_pass_is_an_error_for_one_pass_and_survived_in_the_loop() {
     let dir = Dir::new("failing");
-    let factory_key = dir.join("factory.key");
-    let factory_id = id_of(&factory_key);
+    let factory_id = factory_id_of(&dir);
     // The Outpost is not registered: every call is refused.
-    let served = serve(&dir, &factory_key, &id_of(&dir.join("someone.key")));
+    let served = serve(&dir, &id_of(&dir.join("someone.key")));
 
     let driver = Arc::new(FakeDriver::default());
     let given = Arc::clone(&driver);
@@ -251,11 +248,10 @@ async fn a_failed_pass_is_an_error_for_one_pass_and_survived_in_the_loop() {
 #[tokio::test]
 async fn an_outpost_serves_its_mcp_endpoint_and_a_bad_address_stops_it() {
     let dir = Dir::new("mcp");
-    let factory_key = dir.join("factory.key");
-    let factory_id = id_of(&factory_key);
+    let factory_id = factory_id_of(&dir);
     let outpost_id = id_of(&dir.join("outpost.key"));
     place(&dir);
-    let served = serve(&dir, &factory_key, &outpost_id);
+    let served = serve(&dir, &outpost_id);
 
     let driver = Arc::new(FakeDriver::default());
     let given = Arc::clone(&driver);
@@ -316,4 +312,18 @@ async fn an_outpost_serves_its_mcp_endpoint_and_a_bad_address_stops_it() {
 
     served.stop.send(()).unwrap();
     served.task.await.unwrap();
+}
+
+const SEED: &str = "q9ZtwP3xV7mK2dLr8HcBn5YaGfU1eJs4";
+
+/// The endpoint id the Factory over the database of `dir` is known by: its key is kept in that database, sealed under the seed.
+fn factory_id_of(dir: &Dir) -> String {
+    let store = Sqlite::open(Path::new(&dir.join("factory.db"))).unwrap();
+    let vault = jidoka_secrets::Vault::new(Arc::new(
+        jidoka_secrets::Seed::new(&[jidoka_secrets::Secret::new(SEED)]).unwrap(),
+    ));
+    jidoka_factory_cli::identity::node_key(&store, &vault)
+        .unwrap()
+        .public()
+        .to_string()
 }

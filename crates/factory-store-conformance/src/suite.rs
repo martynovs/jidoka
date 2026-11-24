@@ -65,6 +65,7 @@ pub fn conformance<S: Store + Messages + Failures + People + SignIns + Pendings 
     the_projects_are_kept_with_their_sealed_tokens_and_a_key_is_rotated_all_together(&make());
     the_forges_to_sign_in_with_are_kept_with_their_sealed_secrets(&make());
     what_the_factory_is_set_to_do_is_the_default_until_it_is_set(&make());
+    a_secret_is_kept_once_and_the_first_stays(&make());
     an_issue_is_found_by_the_id_the_factory_gave_it(&make());
     a_course_is_advanced_with_its_next_worker_and_the_place_looked_at(&make());
     the_end_of_a_course_closes_the_workers_of_its_issue(&make());
@@ -1023,6 +1024,19 @@ fn what_the_factory_is_set_to_do_is_the_default_until_it_is_set(store: &impl Reg
     assert_eq!(store.settings().unwrap().poll_secs, 5);
     store.set_settings(&Settings { poll_secs: 300 }).unwrap();
     assert_eq!(store.settings().unwrap().poll_secs, 300);
+}
+
+fn a_secret_is_kept_once_and_the_first_stays(store: &impl Registry) {
+    let sealed = |key: &str| Sealed {
+        key: key.to_owned(),
+        wrapped: vec![1],
+        nonce: vec![2; 12],
+        ciphertext: vec![3],
+        last_four: String::new(),
+    };
+    assert!(store.keep_secret("factory/key", &sealed("k1")).unwrap());
+    assert!(!store.keep_secret("factory/key", &sealed("k2")).unwrap());
+    assert_eq!(store.secret("factory/key").unwrap(), Some(sealed("k1")));
 }
 
 fn agent() -> Sender {

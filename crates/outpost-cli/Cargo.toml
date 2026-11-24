@@ -36,6 +36,7 @@ tracing-subscriber = "0.3"
 jidoka-factory-cli = { path = "../factory-cli" }
 jidoka-factory-store = { path = "../factory-store" }
 jidoka-factory-store-sqlite = { path = "../factory-store-sqlite" }
+jidoka-secrets = { path = "../secrets" }
 jidoka-testkit = { path = "../testkit" }
 ureq = { version = "3", features = ["json"] }
 

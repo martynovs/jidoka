@@ -1243,6 +1243,13 @@ impl jidoka_factory_store::Pendings for Panicking {
 }
 
 impl jidoka_factory_store::Registry for Panicking {
+    fn keep_secret(
+        &self,
+        _: &str,
+        _: &jidoka_factory_store::Sealed,
+    ) -> Result<bool, jidoka_factory_store::Error> {
+        panic!("keep_secret")
+    }
     fn settings(&self) -> Result<jidoka_factory_store::Settings, jidoka_factory_store::Error> {
         panic!("settings")
     }

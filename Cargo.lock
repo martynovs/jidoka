@@ -2424,6 +2424,7 @@ dependencies = [
  "jidoka-outpost-store-pg",
  "jidoka-outpost-store-sqlite",
  "jidoka-protocol",
+ "jidoka-secrets",
  "jidoka-testkit",
  "jidoka-transport",
  "serde_json",

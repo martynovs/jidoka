@@ -292,8 +292,6 @@ async fn serve_polls_the_projects_its_store_holds_and_a_project_it_cannot_reach_
         "jidoka-factory".to_owned(),
         "--db".to_owned(),
         database.display().to_string(),
-        "--key-file".to_owned(),
-        dir.0.join("key").display().to_string(),
         "--bind".to_owned(),
         "127.0.0.1:0".to_owned(),
         "--secret-seed".to_owned(),
@@ -1256,6 +1254,13 @@ fn gone() -> jidoka_factory_store::Error {
 }
 
 impl jidoka_factory_store::Registry for Gone {
+    fn keep_secret(
+        &self,
+        _: &str,
+        _: &jidoka_factory_store::Sealed,
+    ) -> Result<bool, jidoka_factory_store::Error> {
+        Err(gone())
+    }
     fn settings(&self) -> Result<jidoka_factory_store::Settings, jidoka_factory_store::Error> {
         Err(gone())
     }

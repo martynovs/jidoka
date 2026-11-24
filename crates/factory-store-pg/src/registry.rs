@@ -200,6 +200,25 @@ impl Registry for Postgres {
             .map(|row| sealed_of(&row, 0)))
     }
 
+    fn keep_secret(&self, name: &str, sealed: &Sealed) -> Result<bool, Error> {
+        let kept = self
+            .lock()?
+            .execute(
+                "INSERT INTO secrets (name, key, wrapped, nonce, ciphertext, last_four) VALUES ($1, $2, $3, $4, $5, $6)
+                 ON CONFLICT (name) DO NOTHING",
+                &[
+                    &name,
+                    &sealed.key,
+                    &sealed.wrapped,
+                    &sealed.nonce,
+                    &sealed.ciphertext,
+                    &sealed.last_four,
+                ],
+            )
+            .map_err(storage)?;
+        Ok(kept > 0)
+    }
+
     fn rewrap_secrets(
         &self,
         current: &str,

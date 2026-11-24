@@ -13,6 +13,8 @@ use std::process::{Command, Stdio};
 use clap::Parser as _;
 use jidoka_factory_cli::app::{Cli, run_to};
 
+const SEED: &str = "q9ZtwP3xV7mK2dLr8HcBn5YaGfU1eJs4";
+
 /// A run, in process: what it said, and how it ended (a refused command line is an error too). It ends as soon as it is up.
 async fn factory(arguments: &[&str]) -> (anyhow::Result<()>, String) {
     let all = std::iter::once("jidoka-factory").chain(arguments.iter().copied());
@@ -36,7 +38,7 @@ fn dir(name: &str) -> PathBuf {
 fn started_by_its_environment(dir: &std::path::Path) -> String {
     let mut child = Command::new(env!("CARGO_BIN_EXE_jidoka-factory"))
         .env("JIDOKA_DB", dir.join("factory.db"))
-        .env("JIDOKA_KEY_FILE", dir.join("key"))
+        .env("JIDOKA_SECRET_SEED", SEED)
         .env("JIDOKA_BIND", "127.0.0.1:0")
         .env("JIDOKA_HTTP", "127.0.0.1:0")
         .stdout(Stdio::piped())
@@ -82,18 +84,13 @@ fn the_binary_is_started_by_its_environment_and_keeps_its_endpoint_id() {
 #[tokio::test]
 async fn it_says_what_it_does_and_refuses_what_it_does_not_know() {
     let (help, _) = factory(&["--help"]).await;
-    assert!(help.unwrap_err().to_string().contains("JIDOKA_KEY_FILE"));
+    assert!(help.unwrap_err().to_string().contains("JIDOKA_SECRET_SEED"));
     assert!(factory(&["nonsense"]).await.0.is_err());
     assert!(
-        factory(&[
-            "--db",
-            "/nonexistent/x/y.db",
-            "--key-file",
-            "/nonexistent/k"
-        ])
-        .await
-        .0
-        .is_err()
+        factory(&["--db", "/nonexistent/x/y.db", "--secret-seed", SEED])
+            .await
+            .0
+            .is_err()
     );
 }
 
@@ -118,8 +115,8 @@ async fn it_serves_the_ui_api_and_says_where() {
         "jidoka-factory",
         "--db",
         &dir.join("factory.db").display().to_string(),
-        "--key-file",
-        &dir.join("key").display().to_string(),
+        "--secret-seed",
+        SEED,
         "--bind",
         "127.0.0.1:0",
         "--http",
@@ -167,8 +164,8 @@ async fn a_ui_address_that_cannot_be_bound_stops_it() {
     let (result, _) = factory(&[
         "--db",
         &dir.join("factory.db").display().to_string(),
-        "--key-file",
-        &dir.join("key").display().to_string(),
+        "--secret-seed",
+        SEED,
         "--http",
         "not an address",
     ])
@@ -184,7 +181,7 @@ async fn a_ui_address_that_cannot_be_bound_stops_it() {
 
 #[tokio::test]
 async fn it_needs_one_engine_for_its_store_and_no_more() {
-    let (neither, _) = factory(&["--key-file", "k"]).await;
+    let (neither, _) = factory(&["--secret-seed", SEED]).await;
     assert!(
         neither
             .unwrap_err()
@@ -192,8 +189,8 @@ async fn it_needs_one_engine_for_its_store_and_no_more() {
             .contains("--db (SQLite) or --postgres")
     );
     let (both, _) = factory(&[
-        "--key-file",
-        "k",
+        "--secret-seed",
+        SEED,
         "--db",
         "x.db",
         "--postgres",
@@ -209,8 +206,8 @@ async fn a_second_outpost_is_refused_because_every_command_goes_to_one() {
     let (result, _) = factory(&[
         "--db",
         &dir.join("factory.db").display().to_string(),
-        "--key-file",
-        &dir.join("key").display().to_string(),
+        "--secret-seed",
+        SEED,
         "--outpost",
         "a",
         "--outpost",
@@ -243,10 +240,7 @@ async fn the_seeds_of_the_environment_seal_the_secrets_and_a_new_seed_seals_the_
     };
     let dir = dir("seeds");
     let db = dir.join("factory.db");
-    let (db_text, key) = (
-        db.display().to_string(),
-        dir.join("key").display().to_string(),
-    );
+    let db_text = db.display().to_string();
     {
         let store = Sqlite::open(&db).unwrap();
         let project = ProjectRow {
@@ -270,8 +264,6 @@ async fn the_seeds_of_the_environment_seal_the_secrets_and_a_new_seed_seals_the_
     let (started, _) = factory(&[
         "--db",
         &db_text,
-        "--key-file",
-        &key,
         "--secret-seed",
         NEW,
         "--secret-seed-previous",
@@ -310,21 +302,26 @@ async fn the_seeds_of_the_environment_seal_the_secrets_and_a_new_seed_seals_the_
             .unwrap();
         store.set_project(&gadgets, Some(&lost)).unwrap();
     }
-    let (started, _) = factory(&["--db", &db_text, "--key-file", &key, "--secret-seed", NEW]).await;
+    let (started, _) = factory(&["--db", &db_text, "--secret-seed", NEW]).await;
     started.unwrap();
 
     // Old seeds without the one that seals now, and a seed that says nothing, are refused.
-    let (refused, _) = factory(&[
-        "--db",
-        &db_text,
-        "--key-file",
-        &key,
-        "--secret-seed-previous",
-        OLD,
-    ])
-    .await;
+    let (refused, _) = factory(&["--db", &db_text, "--secret-seed-previous", OLD]).await;
     assert!(refused.unwrap_err().to_string().contains("need the seed"));
-    let (empty, _) = factory(&["--db", &db_text, "--key-file", &key, "--secret-seed", "  "]).await;
+    let (empty, _) = factory(&["--db", &db_text, "--secret-seed", "  "]).await;
     assert!(empty.unwrap_err().to_string().contains("empty"));
+    drop(std::fs::remove_dir_all(dir));
+}
+
+#[tokio::test]
+async fn the_link_to_the_outposts_needs_the_seed_that_its_key_is_sealed_under() {
+    let dir = dir("no-seed");
+    let (result, _) = factory(&["--db", &dir.join("factory.db").display().to_string()]).await;
+    assert!(
+        result
+            .unwrap_err()
+            .to_string()
+            .contains("needs a secret seed")
+    );
     drop(std::fs::remove_dir_all(dir));
 }

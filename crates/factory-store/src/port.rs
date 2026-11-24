@@ -453,6 +453,10 @@ impl Registry for Dynamic {
         self.0.secret(name)
     }
 
+    fn keep_secret(&self, name: &str, sealed: &Sealed) -> Result<bool, Error> {
+        self.0.keep_secret(name, sealed)
+    }
+
     fn rewrap_secrets(
         &self,
         current: &str,

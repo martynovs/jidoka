@@ -11,7 +11,7 @@ use anyhow::{Context as _, Result};
 use clap::{Args, Parser};
 use jidoka_factory_store::{Dynamic, Pendings, Registry, SignIns};
 use jidoka_secrets::Vault;
-use jidoka_transport::{ALPN, Config, EndpointId, bind, load_or_create_key};
+use jidoka_transport::{ALPN, Config, EndpointId, SecretKey, bind};
 
 use crate::drive::Driver;
 use crate::layers::Files;
@@ -36,9 +36,6 @@ pub struct Serve {
     /// A Postgres database to use instead, by URL.
     #[arg(long, env = "JIDOKA_POSTGRES")]
     pub postgres: Option<String>,
-    /// The key file, made if it is not there. The endpoint id of its key is printed at start: the id an Outpost is told the Factory by.
-    #[arg(long, env = "JIDOKA_KEY_FILE")]
-    pub key_file: PathBuf,
     /// A relay server, by URL (repeatable); none means direct addresses only.
     #[arg(long, env = "JIDOKA_RELAY", value_delimiter = ',')]
     pub relay: Vec<String>,
@@ -107,7 +104,7 @@ async fn serve(
     let registered = registered_outposts(&args.outpost)?;
     let endpoint = bind(Config {
         alpn: ALPN.to_vec(),
-        secret_key: Some(load_or_create_key(&args.key_file)?),
+        secret_key: Some(link_key(&store, vault.as_ref()).await?),
         relays: args.relay,
         bind: args.bind,
     })
@@ -398,4 +395,14 @@ async fn poll_wait(store: &Arc<Dynamic>) -> std::time::Duration {
         .and_then(Result::ok)
         .unwrap_or_default();
     std::time::Duration::from_secs(u64::from(settings.poll_secs.max(1)))
+}
+
+/// The key of the link, on a thread of its own: it is kept in the store, sealed, and the Factory has none without a seed to seal it with.
+/// Its endpoint id is printed at start: the id an Outpost is told the Factory by.
+async fn link_key(store: &Arc<Dynamic>, vault: Option<&Arc<Vault>>) -> Result<SecretKey> {
+    let vault = vault.context(
+        "the link to the Outposts needs a secret seed: the key that the Factory is known by is kept sealed",
+    )?;
+    let (store, vault) = (Arc::clone(store), Arc::clone(vault));
+    tokio::task::spawn_blocking(move || crate::identity::node_key(&*store, &vault)).await?
 }
