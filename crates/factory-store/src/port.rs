@@ -9,8 +9,8 @@ use jidoka_domain::pipeline::{Course, Outcome, Pipeline, State as CourseState, S
 
 use crate::AccessRefusal;
 use crate::{
-    Admins, Bound, Directory, Failures, Fleet, ForgeRow, HostRow, Messages, Pendings, People,
-    ProjectRow, Registry, Sealed, Settings, SignIns,
+    Admins, Bound, Directory, Failures, Fleet, ForgeRow, HostRow, Manager, ManagerRequest,
+    Managers, Messages, Pendings, People, ProjectRow, Registry, Sealed, Settings, SignIns,
 };
 
 /// The issue and Role that one record of Commands is for.
@@ -405,10 +405,16 @@ pub trait Store: Send + Sync {
 pub struct Dynamic(Box<dyn Engine>);
 
 /// What an engine is: a [`Store`] that also keeps the [`Messages`], the [`Failures`], the [`People`], the [`SignIns`], the [`Pendings`], the
-/// [`Registry`] and the [`Fleet`].
-trait Engine: Store + Messages + Failures + People + SignIns + Pendings + Registry + Fleet {}
+/// [`Registry`], the [`Fleet`] and the [`Managers`].
+trait Engine:
+    Store + Messages + Failures + People + SignIns + Pendings + Registry + Fleet + Managers
+{
+}
 
-impl<T: Store + Messages + Failures + People + SignIns + Pendings + Registry + Fleet> Engine for T {}
+impl<T> Engine for T where
+    T: Store + Messages + Failures + People + SignIns + Pendings + Registry + Fleet + Managers
+{
+}
 
 impl Dynamic {
     /// A store that is `engine`.
@@ -422,6 +428,7 @@ impl Dynamic {
         + Pendings
         + Registry
         + Fleet
+        + Managers
         + 'static,
     ) -> Self {
         Self(Box::new(engine))
@@ -835,5 +842,31 @@ impl Fleet for Dynamic {
 
     fn routed_to(&self, command: CommandId) -> Result<Option<String>, Error> {
         self.0.routed_to(command)
+    }
+}
+
+impl Managers for Dynamic {
+    fn open_request(&self, request: &ManagerRequest) -> Result<(), Error> {
+        self.0.open_request(request)
+    }
+
+    fn manager_request(&self, id: &str) -> Result<Option<ManagerRequest>, Error> {
+        self.0.manager_request(id)
+    }
+
+    fn pending_requests(&self) -> Result<Vec<ManagerRequest>, Error> {
+        self.0.pending_requests()
+    }
+
+    fn answer_request(&self, id: &str, by: Option<UserId>, at: i64) -> Result<bool, Error> {
+        self.0.answer_request(id, by, at)
+    }
+
+    fn issue_token(&self, id: &str, outpost: &str, hash: &str, at: i64) -> Result<bool, Error> {
+        self.0.issue_token(id, outpost, hash, at)
+    }
+
+    fn manager_of(&self, hash: &str, outpost: &str, at: i64) -> Result<Option<Manager>, Error> {
+        self.0.manager_of(hash, outpost, at)
     }
 }

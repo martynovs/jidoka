@@ -2,8 +2,8 @@ use jidoka_domain::pipeline::{
     Course, Next, Outcome, Pipeline, State as CourseState, Step, StepName,
 };
 use jidoka_factory_store::{
-    AccessRefusal, Bound, Directory, Fleet, ForgeRow, HostRow, Pendings, People, ProjectRow,
-    Registry, Sealed, SecretError, Settings, SignIns,
+    AccessRefusal, Bound, Consent, Directory, Fleet, ForgeRow, HostRow, ManagerRequest, Managers,
+    Pendings, People, ProjectRow, Registry, Sealed, SecretError, Settings, SignIns,
 };
 use jidoka_factory_store::{
     Advance, CommandId, CourseRow, Error, Event, FailureId, FailureRefusal, Failures, Inbox, Issue,
@@ -45,7 +45,7 @@ fn kinds(store: &impl Store) -> Vec<String> {
 /// # Panics
 /// When the store answers differently from the port's contract.
 pub fn conformance<
-    S: Store + Messages + Failures + People + SignIns + Pendings + Registry + Fleet,
+    S: Store + Messages + Failures + People + SignIns + Pendings + Registry + Fleet + Managers,
 >(
     make: impl Fn() -> S,
 ) {
@@ -71,6 +71,9 @@ pub fn conformance<
     a_secret_is_kept_once_and_the_first_stays(&make());
     the_hosts_of_an_outpost_are_what_it_last_said_and_the_workers_are_bound_to_them(&make());
     a_command_is_read_by_the_outpost_of_its_worker_and_by_any_when_the_worker_is_bound_to_none(
+        &make(),
+    );
+    a_manager_is_authorized_by_an_owner_who_approves_and_the_token_is_taken_once_and_runs_out(
         &make(),
     );
     an_issue_is_found_by_the_id_the_factory_gave_it(&make());
@@ -2181,4 +2184,94 @@ fn a_command_is_read_by_the_outpost_of_its_worker_and_by_any_when_the_worker_is_
     assert_eq!(store.routed_to(second).unwrap().as_deref(), Some("o2"));
     assert_eq!(store.routed_to(third).unwrap(), None);
     assert_eq!(store.routed_to(CommandId(99)).unwrap(), None);
+}
+
+fn a_manager_is_authorized_by_an_owner_who_approves_and_the_token_is_taken_once_and_runs_out(
+    store: &impl Managers,
+) {
+    use jidoka_auth::UserId;
+    const MINUTE: i64 = 60_000;
+    let request = |id: &str, outpost: &str| ManagerRequest {
+        id: id.to_owned(),
+        outpost: outpost.to_owned(),
+        projects: vec!["widgets".to_owned(), "gadgets".to_owned()],
+        minutes: 30,
+        created: 10,
+        consent: Consent::Pending,
+        taken: false,
+    };
+    assert_eq!(store.manager_request("r1").unwrap(), None);
+    store.open_request(&request("r1", "o1")).unwrap();
+    assert!(
+        store.open_request(&request("r1", "o1")).is_err(),
+        "an id is one request's"
+    );
+    let kept = store.manager_request("r1").unwrap().unwrap();
+    assert_eq!(kept.projects, ["gadgets", "widgets"]);
+    assert_eq!((kept.consent, kept.taken), (Consent::Pending, false));
+    assert_eq!(store.pending_requests().unwrap().len(), 1);
+
+    // A token is not issued before the owner approves, and the owner answers once.
+    assert!(!store.issue_token("r1", "o1", "h1", 100).unwrap());
+    assert!(store.answer_request("r1", Some(UserId(7)), 100).unwrap());
+    assert!(!store.answer_request("r1", None, 101).unwrap());
+    assert_eq!(
+        store.manager_request("r1").unwrap().unwrap().consent,
+        Consent::Approved {
+            by: UserId(7),
+            at: 100
+        }
+    );
+    assert_eq!(store.pending_requests().unwrap(), []);
+
+    // Only the Outpost that asked takes it, once, and not unknown requests.
+    assert!(!store.issue_token("r1", "o2", "h1", 100).unwrap());
+    assert!(!store.issue_token("nobody", "o1", "h1", 100).unwrap());
+    assert!(store.issue_token("r1", "o1", "h1", 100).unwrap());
+    assert!(!store.issue_token("r1", "o1", "h2", 101).unwrap());
+    assert!(store.manager_request("r1").unwrap().unwrap().taken);
+
+    // The token stands for the Manager of the owner who approved, for the Outpost and until the minutes have passed from the approval.
+    let manager = store.manager_of("h1", "o1", 101).unwrap().unwrap();
+    assert_eq!(
+        (
+            manager.request.as_str(),
+            manager.user,
+            manager.projects.as_slice()
+        ),
+        (
+            "r1",
+            UserId(7),
+            ["gadgets".to_owned(), "widgets".to_owned()].as_slice()
+        )
+    );
+    assert_eq!(store.manager_of("h1", "o2", 101).unwrap(), None);
+    assert_eq!(store.manager_of("other", "o1", 101).unwrap(), None);
+    assert!(
+        store
+            .manager_of("h1", "o1", 100 + 30 * MINUTE - 1)
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(
+        store.manager_of("h1", "o1", 100 + 30 * MINUTE).unwrap(),
+        None
+    );
+
+    // An approval that nobody took a token for runs out, and a request that was refused has none.
+    store.open_request(&request("r2", "o1")).unwrap();
+    store.answer_request("r2", Some(UserId(7)), 100).unwrap();
+    assert!(
+        !store
+            .issue_token("r2", "o1", "h3", 100 + 30 * MINUTE)
+            .unwrap()
+    );
+    store.open_request(&request("r3", "o1")).unwrap();
+    assert!(store.answer_request("r3", None, 5).unwrap());
+    assert_eq!(
+        store.manager_request("r3").unwrap().unwrap().consent,
+        Consent::Denied
+    );
+    assert!(!store.issue_token("r3", "o1", "h4", 6).unwrap());
+    assert_eq!(store.pending_requests().unwrap(), []);
 }

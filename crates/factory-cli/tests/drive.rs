@@ -1559,3 +1559,48 @@ fn a_worker_on_a_host_with_a_fault_is_not_silent_for_it_and_is_when_the_fault_is
     sweep(&*world.store, &NoFiles, &outposts, at).unwrap();
     assert_eq!(silent(&world), 1);
 }
+
+impl jidoka_factory_store::Managers for Panicking {
+    fn open_request(
+        &self,
+        _: &jidoka_factory_store::ManagerRequest,
+    ) -> Result<(), jidoka_factory_store::Error> {
+        panic!("managers")
+    }
+    fn manager_request(
+        &self,
+        _: &str,
+    ) -> Result<Option<jidoka_factory_store::ManagerRequest>, jidoka_factory_store::Error> {
+        panic!("managers")
+    }
+    fn pending_requests(
+        &self,
+    ) -> Result<Vec<jidoka_factory_store::ManagerRequest>, jidoka_factory_store::Error> {
+        panic!("managers")
+    }
+    fn answer_request(
+        &self,
+        _: &str,
+        _: Option<jidoka_auth::UserId>,
+        _: i64,
+    ) -> Result<bool, jidoka_factory_store::Error> {
+        panic!("managers")
+    }
+    fn issue_token(
+        &self,
+        _: &str,
+        _: &str,
+        _: &str,
+        _: i64,
+    ) -> Result<bool, jidoka_factory_store::Error> {
+        panic!("managers")
+    }
+    fn manager_of(
+        &self,
+        _: &str,
+        _: &str,
+        _: i64,
+    ) -> Result<Option<jidoka_factory_store::Manager>, jidoka_factory_store::Error> {
+        panic!("managers")
+    }
+}

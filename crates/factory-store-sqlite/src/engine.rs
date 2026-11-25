@@ -120,6 +120,14 @@ CREATE TABLE IF NOT EXISTS hosts (
 CREATE TABLE IF NOT EXISTS worker_hosts (
     worker TEXT PRIMARY KEY, outpost TEXT NOT NULL, host TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS manager_requests (
+    id TEXT PRIMARY KEY, outpost TEXT NOT NULL, minutes INTEGER NOT NULL, created INTEGER NOT NULL, state TEXT NOT NULL,
+    decided_by INTEGER, decided_at INTEGER, token_hash TEXT UNIQUE
+);
+CREATE TABLE IF NOT EXISTS manager_projects (
+    request TEXT NOT NULL, project TEXT NOT NULL,
+    PRIMARY KEY (request, project)
+);
 CREATE TABLE IF NOT EXISTS kinds (
     outpost TEXT PRIMARY KEY, names TEXT NOT NULL
 );

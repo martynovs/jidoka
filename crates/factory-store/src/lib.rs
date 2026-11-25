@@ -6,6 +6,7 @@
 mod directory;
 mod failures;
 mod fleet;
+mod managers;
 mod messages;
 mod pendings;
 mod port;
@@ -16,6 +17,7 @@ pub use directory::*;
 pub use failures::*;
 pub use fleet::*;
 pub use jidoka_secrets::{Error as SecretError, Sealed};
+pub use managers::*;
 pub use messages::*;
 pub use pendings::*;
 pub use port::*;

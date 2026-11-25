@@ -1480,3 +1480,93 @@ impl jidoka_factory_store::Registry for Huge {
         Err(storage())
     }
 }
+
+impl jidoka_factory_store::Managers for Broken {
+    fn open_request(
+        &self,
+        _: &jidoka_factory_store::ManagerRequest,
+    ) -> Result<(), jidoka_factory_store::Error> {
+        Err(storage())
+    }
+    fn manager_request(
+        &self,
+        _: &str,
+    ) -> Result<Option<jidoka_factory_store::ManagerRequest>, jidoka_factory_store::Error> {
+        Err(storage())
+    }
+    fn pending_requests(
+        &self,
+    ) -> Result<Vec<jidoka_factory_store::ManagerRequest>, jidoka_factory_store::Error> {
+        Err(storage())
+    }
+    fn answer_request(
+        &self,
+        _: &str,
+        _: Option<jidoka_auth::UserId>,
+        _: i64,
+    ) -> Result<bool, jidoka_factory_store::Error> {
+        Err(storage())
+    }
+    fn issue_token(
+        &self,
+        _: &str,
+        _: &str,
+        _: &str,
+        _: i64,
+    ) -> Result<bool, jidoka_factory_store::Error> {
+        Err(storage())
+    }
+    fn manager_of(
+        &self,
+        _: &str,
+        _: &str,
+        _: i64,
+    ) -> Result<Option<jidoka_factory_store::Manager>, jidoka_factory_store::Error> {
+        Err(storage())
+    }
+}
+
+impl jidoka_factory_store::Managers for Huge {
+    fn open_request(
+        &self,
+        _: &jidoka_factory_store::ManagerRequest,
+    ) -> Result<(), jidoka_factory_store::Error> {
+        Err(storage())
+    }
+    fn manager_request(
+        &self,
+        _: &str,
+    ) -> Result<Option<jidoka_factory_store::ManagerRequest>, jidoka_factory_store::Error> {
+        Err(storage())
+    }
+    fn pending_requests(
+        &self,
+    ) -> Result<Vec<jidoka_factory_store::ManagerRequest>, jidoka_factory_store::Error> {
+        Err(storage())
+    }
+    fn answer_request(
+        &self,
+        _: &str,
+        _: Option<jidoka_auth::UserId>,
+        _: i64,
+    ) -> Result<bool, jidoka_factory_store::Error> {
+        Err(storage())
+    }
+    fn issue_token(
+        &self,
+        _: &str,
+        _: &str,
+        _: &str,
+        _: i64,
+    ) -> Result<bool, jidoka_factory_store::Error> {
+        Err(storage())
+    }
+    fn manager_of(
+        &self,
+        _: &str,
+        _: &str,
+        _: i64,
+    ) -> Result<Option<jidoka_factory_store::Manager>, jidoka_factory_store::Error> {
+        Err(storage())
+    }
+}

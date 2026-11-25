@@ -5,6 +5,7 @@ mod directory;
 mod engine;
 mod failures;
 mod fleet;
+mod managers;
 mod messages;
 mod pendings;
 mod registry;
