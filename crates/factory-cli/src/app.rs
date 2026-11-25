@@ -53,6 +53,20 @@ pub struct Serve {
     /// A Factory admin the deployment names, `forge:username` (repeatable): the first of them to sign in as that name is one.
     #[arg(long, env = "JIDOKA_ADMIN", value_delimiter = ',')]
     pub admin: Vec<String>,
+    /// The address of the Forge of the first sign-in, `https://host` (or `http://localhost:port`): used only while the Factory has no sign-in
+    /// Forge, with `--initial-user`, `--initial-client-id` and `--initial-client-secret`, which register the Factory on it.
+    #[arg(long, env = "JIDOKA_INITIAL_FORGE")]
+    pub initial_forge: Option<String>,
+    /// The username on that Forge of the first Factory admin, who signs in with it and sets the rest through the UI API.
+    #[arg(long, env = "JIDOKA_INITIAL_USER")]
+    pub initial_user: Option<String>,
+    /// The id of the OAuth application registered on that Forge for the Factory, whose redirect address is the origin and
+    /// `/api/sign-in/<host of the Forge>/callback`.
+    #[arg(long, env = "JIDOKA_INITIAL_CLIENT_ID")]
+    pub initial_client_id: Option<String>,
+    /// The secret of that application.
+    #[arg(long, env = "JIDOKA_INITIAL_CLIENT_SECRET", hide_env_values = true)]
+    pub initial_client_secret: Option<jidoka_secrets::Secret>,
     /// The seed of the key that secrets are sealed under: at least 32 random bytes, as text. Without it the Factory takes no token.
     #[arg(long, env = "JIDOKA_SECRET_SEED", hide_env_values = true)]
     pub secret_seed: Option<jidoka_secrets::Secret>,
@@ -93,7 +107,16 @@ async fn serve(
 ) -> Result<()> {
     let store = open_store(args.db.as_ref(), args.postgres.as_ref()).await?;
     let vault = vault_in(&args, &store).await?;
-    let signing = sign_in_of(&args, &store, vault.clone())?;
+    let initial = crate::initial::Initial::of(
+        args.initial_forge.as_ref(),
+        args.initial_user.as_ref(),
+        args.initial_client_id.as_ref(),
+        args.initial_client_secret.as_ref(),
+    )?;
+    if let Some(initial) = &initial {
+        keep_initial(&store, vault.as_ref(), initial).await?;
+    }
+    let signing = sign_in_of(&args, &store, vault.clone(), initial.as_ref())?;
     let registered = Outposts::default();
     keep_outposts(&store, &signing.admins, &registered).await;
     let endpoint = bind(Config {
@@ -151,8 +174,13 @@ struct SignIn {
 }
 
 /// What the command line says of signing in: the origin and the Factory admins by name; the Forges are what the store holds.
-fn sign_in_of(args: &Serve, store: &Arc<Dynamic>, vault: Option<Arc<Vault>>) -> Result<SignIn> {
-    let admins = args
+fn sign_in_of(
+    args: &Serve,
+    store: &Arc<Dynamic>,
+    vault: Option<Arc<Vault>>,
+    initial: Option<&crate::initial::Initial>,
+) -> Result<SignIn> {
+    let mut admins = args
         .admin
         .iter()
         .map(|admin| {
@@ -163,6 +191,10 @@ fn sign_in_of(args: &Serve, store: &Arc<Dynamic>, vault: Option<Arc<Vault>>) -> 
                 .with_context(|| format!("{admin}: an admin is forge:username"))
         })
         .collect::<Result<Vec<_>>>()?;
+    // The first sign-in's user is a Factory admin, for as long as the environment names them: they set the rest.
+    if let Some(initial) = initial {
+        admins.push(initial.admin()?);
+    }
     // The origin is a scheme and a host, as a browser says it in `Origin`: no path, no trailing slash.
     let origin = args
         .origin
@@ -300,6 +332,21 @@ pub async fn rotate_secrets(store: &Arc<Dynamic>, vault: &Arc<Vault>) {
         Ok(count) => tracing::info!(count, "secrets were sealed under the current key"),
         Err(error) => tracing::warn!(%error, "secrets could not be sealed under the current key"),
     }
+}
+
+/// Keep the Forge of the first sign-in when the Factory has none, on a thread of its own, saying so.
+async fn keep_initial(
+    store: &Arc<Dynamic>,
+    vault: Option<&Arc<Vault>>,
+    initial: &crate::initial::Initial,
+) -> Result<()> {
+    let (store, vault, initial) = (Arc::clone(store), vault.cloned(), initial.clone());
+    let kept =
+        tokio::task::spawn_blocking(move || initial.keep(&*store, vault.as_deref())).await??;
+    if kept {
+        tracing::info!("the Forge of the first sign-in was kept");
+    }
+    Ok(())
 }
 
 /// Open the store on a thread of its own: the Postgres client runs a runtime of its own, which cannot start inside this one.

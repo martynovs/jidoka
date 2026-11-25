@@ -13,6 +13,7 @@ pub mod faults;
 pub mod forges;
 pub mod hosts;
 pub mod identity;
+pub mod initial;
 pub mod layers;
 pub mod login;
 pub mod managers;

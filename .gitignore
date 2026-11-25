@@ -6,3 +6,6 @@
 /*.db-wal
 /*.db-shm
 /work
+
+# What a run of jidoka on itself keeps: its databases, the working directories of its Workers and its secrets (docs/self-hosting.md).
+/self/

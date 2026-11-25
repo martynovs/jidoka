@@ -1,0 +1,70 @@
+# Jidoka develops itself
+
+How to run a Factory and an Outpost on this machine so that Claude Code and Pi work on the issues of this repository. It is the
+runbook of the first run; what it needs is what no test could give: a Forge, and the logins of the Agents.
+
+## What it needs
+
+- The two programs, `jidoka-factory` and `jidoka-outpost`, built for this machine: `cargo build --release -p jidoka-factory-cli -p
+  jidoka-outpost-cli` is the one build that Rust's rule of "wrq only" allows here, and `target/release/` then holds them.
+- `claude` and `pi` installed and logged in, `hc` on the `PATH` (the Outpost's terminal driver), and `git` with the credentials that clone and
+  push `sergey/jidoka` from this machine: the Outpost makes the Worktrees with them.
+- On the Forge (`https://git.pve.local`, Forgejo): an OAuth2 application for the Factory, whose redirect address is
+  `http://localhost:8088/api/sign-in/git.pve.local/callback`, and an API token of `sergey/jidoka` that reads and writes its issues and
+  repository.
+- Issues in the repository. The Roles and the Agent of each are in `.jidoka/roles.toml`: Claude Code triages, plans, develops and merges,
+  and Pi reviews.
+
+## The Factory
+
+```sh
+export JIDOKA_DB=self/factory.db JIDOKA_BIND=127.0.0.1:47123
+export JIDOKA_SECRET_SEED='<32 random bytes as text, kept: it opens every secret>'
+export JIDOKA_HTTP=127.0.0.1:8088 JIDOKA_ORIGIN=http://localhost:8088
+export JIDOKA_INITIAL_FORGE=https://git.pve.local JIDOKA_INITIAL_USER='<your username on it>'
+export JIDOKA_INITIAL_CLIENT_ID='<the application's id>' JIDOKA_INITIAL_CLIENT_SECRET='<its secret>'
+target/release/jidoka-factory
+```
+
+It says `endpoint id <64 hex digits>` (what the Outpost dials) and `http address`. The four `JIDOKA_INITIAL_` variables are read only while
+the Factory has no sign-in Forge: they make `git.pve.local` the Forge a person signs in with, and the user its first admin.
+
+Sign in by opening `http://localhost:8088/api/sign-in/git.pve.local/start`. The answer sets the cookie `__Host-signin`; the calls below send
+it. The UI API has no screen yet, so this is `curl` with that cookie (`-H 'cookie: __Host-signin=…'`, and `-H 'content-type:
+application/json'` for a body).
+
+Track the repository, with the token, which is sealed at once:
+
+```sh
+curl -X PUT localhost:8088/api/projects/jidoka -d '{"forge":"forgejo","url":"https://git.pve.local","repo":"sergey/jidoka","token":"…"}'
+```
+
+## The Outpost
+
+```sh
+export JIDOKA_OUTPOST_DB=self/outpost.db JIDOKA_OUTPOST_SECRET_SEED='<another seed>'
+export JIDOKA_OUTPOST_FACTORY='<the Factory's endpoint id>' JIDOKA_OUTPOST_FACTORY_DIRECT=127.0.0.1:47123
+export JIDOKA_OUTPOST_WORK_DIR=self/work JIDOKA_OUTPOST_MCP_BIND=127.0.0.1:47200
+export JIDOKA_OUTPOST_HOSTS=mac:2:self/hosts/mac
+target/release/jidoka-outpost run
+```
+
+It says its own `endpoint id`. Register it, as its owner:
+
+```sh
+curl -X PUT localhost:8088/api/outposts/<the Outpost's endpoint id>
+```
+
+Within a second the Factory serves it. `JIDOKA_OUTPOST_HOSTS` is `name:slots:directory`: two Workers at once, in directories under `self/hosts/mac`.
+
+## What happens
+
+The Factory polls the repository every minute. An issue it has no record of is registered, and its Triage Worker is a Claude Code in a terminal
+of `hc`, which names a Pipeline; the Course goes on through the Steps of `dev` (plan, develop, review, merge), each Worker in a Worktree of
+the issue and Role, the reviewer a Pi. What stops for a person is a Message in an Inbox, read with `GET /api/projects/jidoka/inboxes/human/messages` and answered
+with `POST /api/messages/{id}/reply`; a Failure of a Worker or a Host is under `GET /api/projects/jidoka/failures`.
+
+## What has not been run
+
+All of it was tested with stand-ins: no real Forge, Claude Code, Codex or Pi has run under the Outpost. Expect the first run to find
+what the stand-ins did not: the flags of each Agent, how `hc` shows its state, and the first sign-in.
