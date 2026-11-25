@@ -832,16 +832,53 @@ fn brief_of(kind: &str) -> wire::Brief {
 
 #[tokio::test]
 async fn a_kind_of_agent_this_outpost_does_not_run_is_not_started() {
-    for link in [
-        granting(|| Ok(brief_of("pi"))),
-        granting(|| Ok(brief_of("gemini"))),
-    ] {
+    for link in [granting(|| Ok(brief_of("gemini")))] {
         let error = kinds_outpost(link).pass().await.unwrap_err();
         assert!(matches!(error, Error::Driver(_)), "{error}");
         assert!(error.to_string().contains("cannot run"), "{error}");
     }
     let refused = kinds_outpost(granting(|| Err(LinkError::Request("down".to_owned()))));
     assert!(matches!(refused.pass().await, Err(Error::Link(_))));
+}
+
+#[tokio::test]
+async fn a_pi_agent_is_started_with_a_file_that_registers_the_endpoint_and_the_session_of_its_issue_and_role()
+ {
+    use jidoka_outpost_cli::sync::{Mcp, terminal_name};
+    let driver = Arc::new(FakeDriver::default());
+    let outpost = Outpost::new(
+        granting(|| Ok(brief_of("pi"))),
+        Arc::new(Sqlite::memory().unwrap()),
+        Arc::clone(&driver),
+        Settings {
+            agent: vec![],
+            mcp: Some(Mcp {
+                tokens: Arc::new(jidoka_outpost_cli::mcp::Tokens::default()),
+                url: "http://127.0.0.1:1/mcp".to_owned(),
+                tools: vec!["done".to_owned()],
+            }),
+            ..settings()
+        },
+    );
+    outpost.pass().await.unwrap();
+    let terminal = driver.list().unwrap().remove(0).id;
+    let argv = driver.argv(&terminal).unwrap();
+    assert_eq!(argv.first().map(String::as_str), Some("pi"));
+    let after = |flag: &str| {
+        argv.iter()
+            .position(|argument| argument == flag)
+            .and_then(|at| argv.get(at + 1))
+            .cloned()
+            .unwrap_or_default()
+    };
+    let session = terminal_name(&jidoka_domain::command::WorkerId("i1-developer".to_owned()));
+    assert_eq!(after("--session-id"), session);
+    let text = std::fs::read_to_string(after("-e")).unwrap();
+    assert!(
+        text.contains("registerMcpServer") && text.contains("header --file"),
+        "{text}"
+    );
+    assert!(text.contains("--raw"), "{text}");
 }
 
 /// A probe that finds no fault.

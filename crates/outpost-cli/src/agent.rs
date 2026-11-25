@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 
 use jidoka_domain::agent::AgentKind;
 
-/// The kinds of Agent this Outpost advertises: Pi is not among them until it can be given the MCP endpoint.
-pub const ADVERTISED: [AgentKind; 2] = [AgentKind::ClaudeCode, AgentKind::Codex];
+/// The kinds of Agent this Outpost advertises.
+pub const ADVERTISED: [AgentKind; 3] = [AgentKind::ClaudeCode, AgentKind::Codex, AgentKind::Pi];
 
 /// What an Agent is started with.
 #[derive(Debug, Clone, Copy)]
@@ -22,28 +22,43 @@ pub struct Launch<'a> {
     pub brief: &'a Path,
     /// Whether the Worktree already holds a conversation of an Agent of this kind: it goes on from where it stands.
     pub resume: bool,
+    /// The id of the Session of the issue and Role, which Pi opens or makes in the directory it runs in.
+    pub session: &'a str,
+    /// The file that registers the MCP endpoint with Pi for this run (`pi_extension`).
+    pub extension: &'a Path,
 }
 
-/// The kind has no command line here.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Unsupported(pub AgentKind);
+/// The extension that gives a Pi run the Outpost's MCP endpoint, as research found Pi takes one for a single run and with nothing in the
+/// repository: the endpoint is registered when Pi loads it, its tools are declared to the model, and the bearer is what `bearer_helper`
+/// prints when Pi asks for it, so that none is in the file or the argument list.
+#[must_use]
+pub fn pi_extension(mcp_url: &str, bearer_helper: &str) -> String {
+    let text = |value: &str| serde_json::to_string(value).unwrap_or_default();
+    format!(
+        "export default function (pi) {{\n  pi.registerMcpServer(\"jidoka\", {{\n    url: {},\n    headers: {{ Authorization: {} }},\n    exposure: \"direct\",\n  }});\n}}\n",
+        text(mcp_url),
+        text(&format!("!{bearer_helper}")),
+    )
+}
 
 /// The program, its arguments and its environment for the Agent of a kind. A Session is the conversation of the directory the Agent is run
 /// in, which is the Worktree of an issue and a Role: a run that resumes goes on with the latest of it, and so a Worker that replaces another
 /// one continues what the other had begun.
 ///
-/// # Errors
-/// [`Unsupported`] for a kind this Outpost does not advertise.
-pub fn command(
-    kind: AgentKind,
-    launch: &Launch<'_>,
-) -> Result<(Vec<String>, BTreeMap<String, String>), Unsupported> {
-    let (mut argv, env) = started(kind, launch)?;
+#[must_use]
+pub fn command(kind: AgentKind, launch: &Launch<'_>) -> (Vec<String>, BTreeMap<String, String>) {
+    let (mut argv, env) = started(kind, launch);
     // The last argument is the first prompt: a run that resumes says another.
     if launch.resume {
         drop(argv.pop());
         if kind == AgentKind::ClaudeCode {
             argv.insert(1, "--continue".to_owned());
+            argv.push(
+                "Go on with the work described in your Brief, from where the conversation stands."
+                    .to_owned(),
+            );
+        } else if kind == AgentKind::Pi {
+            // The session id opens the conversation of the directory when there is one, so the same arguments start and resume.
             argv.push(
                 "Go on with the work described in your Brief, from where the conversation stands."
                     .to_owned(),
@@ -57,16 +72,13 @@ pub fn command(
             ));
         }
     }
-    Ok((argv, env))
+    (argv, env)
 }
 
-fn started(
-    kind: AgentKind,
-    launch: &Launch<'_>,
-) -> Result<(Vec<String>, BTreeMap<String, String>), Unsupported> {
+fn started(kind: AgentKind, launch: &Launch<'_>) -> (Vec<String>, BTreeMap<String, String>) {
     let brief = launch.brief.display().to_string();
     match kind {
-        AgentKind::ClaudeCode => Ok((
+        AgentKind::ClaudeCode => (
             vec![
                 "claude".to_owned(),
                 "--mcp-config".to_owned(),
@@ -86,12 +98,12 @@ fn started(
                 "Begin the work described in your Brief.".to_owned(),
             ],
             BTreeMap::from([("DISABLE_UPDATES".to_owned(), "1".to_owned())]),
-        )),
+        ),
         AgentKind::Codex => {
             let setting = |key: &str, value: &str| {
                 format!("{key}={}", serde_json::to_string(value).unwrap_or_default())
             };
-            Ok((
+            (
                 vec![
                     "codex".to_owned(),
                     "-c".to_owned(),
@@ -109,9 +121,27 @@ fn started(
                     format!("Your Brief is in {brief}: read it first, and follow it."),
                 ],
                 BTreeMap::new(),
-            ))
+            )
         }
-        AgentKind::Pi => Err(Unsupported(kind)),
+        AgentKind::Pi => (
+            vec![
+                "pi".to_owned(),
+                // No dialog may wait for a person, and a repository's own extensions do not run inside the Agent.
+                "--no-approve".to_owned(),
+                "--session-id".to_owned(),
+                launch.session.to_owned(),
+                "-e".to_owned(),
+                launch.extension.display().to_string(),
+                "--append-system-prompt".to_owned(),
+                brief,
+                "Begin the work described in your Brief.".to_owned(),
+            ],
+            // The version check would ask the network; the program status is how the Factory's driver sees whether it works.
+            BTreeMap::from([
+                ("PI_SKIP_VERSION_CHECK".to_owned(), "1".to_owned()),
+                ("PI_PROGRAM_STATUS".to_owned(), "1".to_owned()),
+            ]),
+        ),
     }
 }
 

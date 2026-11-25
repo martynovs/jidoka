@@ -91,6 +91,9 @@ pub enum Command {
         /// The file that holds the bearer.
         #[arg(long)]
         file: PathBuf,
+        /// Print the value of the header alone, `Bearer <the bearer>`, as an Agent that runs a command for it and not for JSON takes it.
+        #[arg(long)]
+        raw: bool,
     },
     /// Dial the Factory and run Agents until interrupted.
     Run(Box<Run>),
@@ -127,14 +130,15 @@ pub async fn run_to<D: Driver + 'static>(
     driver: impl FnOnce(&str) -> Arc<D> + Send,
 ) -> Result<()> {
     match cli.command {
-        Command::Header { file } => {
+        Command::Header { file, raw } => {
             let bearer =
                 std::fs::read_to_string(&file).with_context(|| file.display().to_string())?;
-            writeln!(
-                out,
-                "{}",
-                serde_json::json!({"Authorization": format!("Bearer {}", bearer.trim())})
-            )?;
+            let value = format!("Bearer {}", bearer.trim());
+            if raw {
+                writeln!(out, "{value}")?;
+            } else {
+                writeln!(out, "{}", serde_json::json!({"Authorization": value}))?;
+            }
         }
         Command::Run(args) => run_agents(*args, out, shutdown, driver).await?,
     }

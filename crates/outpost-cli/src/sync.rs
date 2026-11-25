@@ -413,6 +413,22 @@ impl<A: Api, S: OutpostStore + 'static, D: Driver + 'static> Outpost<A, S, D> {
             quoted(&program.display().to_string()),
             quoted(&self.bearer_file(worker).display().to_string())
         );
+        // Pi is given the endpoint by a file it loads for this one run, and its Session is the one of the issue and Role.
+        let extension = self
+            .settings
+            .work_dir
+            .join(format!("{}.pi.mjs", terminal_name(worker)));
+        if kind == AgentKind::Pi {
+            write_private(
+                &extension,
+                &agent::pi_extension(&mcp.url, &format!("{helper} --raw")),
+            )
+            .map_err(|error| Error::Driver(format!("{}: {error}", extension.display())))?;
+        }
+        let session = known.map_or_else(
+            || terminal_name(worker),
+            |known| terminal_name(&WorkerId(format!("{}-{}", known.issue, known.role))),
+        );
         let (argv, env) = agent::command(
             kind,
             &Launch {
@@ -420,11 +436,10 @@ impl<A: Api, S: OutpostStore + 'static, D: Driver + 'static> Outpost<A, S, D> {
                 bearer_helper: &helper,
                 brief: &file,
                 resume: worktree && Worktrees::resumable(&directory),
+                session: &session,
+                extension: &extension,
             },
-        )
-        .map_err(|unsupported| {
-            Error::Driver(format!("this Outpost cannot run {}", unsupported.0.name()))
-        })?;
+        );
         Ok(Launched {
             argv,
             env,

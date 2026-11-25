@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use jidoka_domain::agent::AgentKind;
-use jidoka_outpost_cli::agent::{ADVERTISED, Launch, Unsupported, command};
+use jidoka_outpost_cli::agent::{ADVERTISED, Launch, command};
 
 fn launch() -> Launch<'static> {
     Launch {
@@ -11,12 +11,14 @@ fn launch() -> Launch<'static> {
         bearer_helper: "/bin/jidoka-outpost header --file /run/w1.bearer",
         brief: Path::new("/run/w1.brief.md"),
         resume: false,
+        session: "i1-developer-1a2b",
+        extension: Path::new("/run/w1.pi.mjs"),
     }
 }
 
 #[test]
 fn claude_code_gets_the_endpoint_added_the_brief_in_a_file_and_no_bearer() {
-    let (argv, env) = command(AgentKind::ClaudeCode, &launch()).unwrap();
+    let (argv, env) = command(AgentKind::ClaudeCode, &launch());
     assert_eq!(argv[0], "claude");
     let config = &argv[argv.iter().position(|a| a == "--mcp-config").unwrap() + 1];
     assert!(
@@ -47,7 +49,7 @@ fn claude_code_gets_the_endpoint_added_the_brief_in_a_file_and_no_bearer() {
 
 #[test]
 fn codex_takes_its_configuration_as_overrides_and_the_brief_as_its_first_prompt() {
-    let (argv, env) = command(AgentKind::Codex, &launch()).unwrap();
+    let (argv, env) = command(AgentKind::Codex, &launch());
     assert_eq!(argv[0], "codex");
     assert!(argv.contains(&r#"mcp_servers.jidoka.url="http://127.0.0.1:18111/mcp""#.to_owned()));
     assert!(argv.last().unwrap().contains("/run/w1.brief.md"));
@@ -55,18 +57,50 @@ fn codex_takes_its_configuration_as_overrides_and_the_brief_as_its_first_prompt(
 }
 
 #[test]
-fn pi_is_not_advertised_and_has_no_command_line_here() {
-    assert_eq!(
-        command(AgentKind::Pi, &launch()),
-        Err(Unsupported(AgentKind::Pi))
+fn pi_is_given_the_endpoint_by_a_file_it_loads_and_its_session_by_id() {
+    let (argv, env) = command(AgentKind::Pi, &launch());
+    assert_eq!(argv[0], "pi");
+    let at = |flag: &str| argv.iter().position(|a| a == flag).unwrap();
+    assert_eq!(argv[at("--session-id") + 1], "i1-developer-1a2b");
+    assert_eq!(argv[at("-e") + 1], "/run/w1.pi.mjs");
+    assert!(argv.contains(&"--no-approve".to_owned()));
+    assert!(argv[at("--append-system-prompt") + 1].ends_with("w1.brief.md"));
+    assert_eq!(env.get("PI_PROGRAM_STATUS").map(String::as_str), Some("1"));
+    assert!(!argv.join(" ").contains("Bearer"));
+    // A run that resumes opens the same session with another first prompt.
+    let resumed = Launch {
+        resume: true,
+        ..launch()
+    };
+    let (again, _) = command(AgentKind::Pi, &resumed);
+    assert_eq!(again[..again.len() - 1], argv[..argv.len() - 1]);
+    assert!(again.last().unwrap().contains("Go on"));
+}
+
+#[test]
+fn the_extension_registers_the_endpoint_and_runs_a_command_for_the_bearer() {
+    use jidoka_outpost_cli::agent::pi_extension;
+    let text = pi_extension(
+        "http://127.0.0.1:18111/mcp",
+        "/bin/jidoka-outpost header --file /run/b --raw",
     );
-    assert_eq!(ADVERTISED, [AgentKind::ClaudeCode, AgentKind::Codex]);
+    assert!(text.contains(r#"pi.registerMcpServer("jidoka""#), "{text}");
+    assert!(
+        text.contains(r#"url: "http://127.0.0.1:18111/mcp""#),
+        "{text}"
+    );
+    assert!(
+        text.contains(r#"Authorization: "!/bin/jidoka-outpost header --file /run/b --raw""#),
+        "{text}"
+    );
+    assert!(text.contains(r#"exposure: "direct""#));
 }
 
 #[test]
 fn every_kind_the_outpost_advertises_has_a_command_line() {
     for kind in ADVERTISED {
-        assert!(command(kind, &launch()).is_ok(), "{kind:?}");
+        let (argv, _) = command(kind, &launch());
+        assert!(!argv.is_empty(), "{kind:?}");
     }
 }
 
@@ -107,12 +141,12 @@ fn an_agent_that_resumes_goes_on_with_the_conversation_of_its_directory() {
         resume: true,
         ..launch()
     };
-    let (argv, _) = command(AgentKind::ClaudeCode, &resumed).unwrap();
+    let (argv, _) = command(AgentKind::ClaudeCode, &resumed);
     assert_eq!(&argv[..2], ["claude", "--continue"]);
     assert!(argv.last().unwrap().contains("Go on"), "{argv:?}");
     assert!(argv.contains(&"--append-system-prompt-file".to_owned()));
 
-    let (argv, _) = command(AgentKind::Codex, &resumed).unwrap();
+    let (argv, _) = command(AgentKind::Codex, &resumed);
     let at = argv.iter().position(|a| a == "resume").unwrap();
     assert_eq!(argv[at + 1], "--last");
     assert!(argv.last().unwrap().contains("/run/w1.brief.md"));
@@ -122,10 +156,6 @@ fn an_agent_that_resumes_goes_on_with_the_conversation_of_its_directory() {
     assert!(argv[..at].contains(&"check_for_update_on_startup=false".to_owned()));
 
     // A first run is not one that resumes, and a kind with no command line has none either way.
-    let (argv, _) = command(AgentKind::ClaudeCode, &launch()).unwrap();
+    let (argv, _) = command(AgentKind::ClaudeCode, &launch());
     assert!(!argv.contains(&"--continue".to_owned()));
-    assert_eq!(
-        command(AgentKind::Pi, &resumed),
-        Err(Unsupported(AgentKind::Pi))
-    );
 }

@@ -1861,7 +1861,7 @@ async fn an_outpost_given_no_program_starts_the_agent_of_the_kind_the_factory_sa
             .factory
             .kinds(&world.outpost_endpoint.id().to_string())
             .unwrap(),
-        ["claude-code", "codex"]
+        ["claude-code", "codex", "pi"]
     );
     // The Agent of the kind the Factory named was started with the Brief in a file and the endpoint in its configuration.
     let terminal = world.driver.list().unwrap().remove(0).id;
