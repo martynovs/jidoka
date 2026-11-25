@@ -619,3 +619,44 @@ fn the_limits_a_projects_repository_says_count_and_what_cannot_be_read_does_not_
     let one = current.iter().find(|one| one.worker.0 == "w1").unwrap();
     assert_eq!(one.waiting_until, Some(LIMIT + 2 + WAIT));
 }
+
+#[test]
+fn a_quiet_outpost_suppresses_the_silence_of_its_own_workers_and_of_those_bound_to_none_and_no_others()
+ {
+    use jidoka_factory_store::Fleet;
+    let store = store();
+    store
+        .place(
+            &Key {
+                issue: "p#2".to_owned(),
+                role: "developer".to_owned(),
+            },
+            WorkerId("w3".to_owned()),
+            1,
+        )
+        .unwrap();
+    for outpost in ["o1", "o2"] {
+        store.set_hosts(outpost, &[("a".to_owned(), 3)]).unwrap();
+    }
+    store.bind(&WorkerId("w1".to_owned()), "o1", "a").unwrap();
+    store.bind(&WorkerId("c1".to_owned()), "o2", "a").unwrap();
+    let outposts = ["o1".to_owned(), "o2".to_owned()];
+
+    // The first look times every Worker from then. Then o1 calls as one that is up does, and o2 never does.
+    let mut at = 0;
+    sweep(&*store, &NoFiles, &outposts, at).unwrap();
+    while at < LIMIT + LINK {
+        at += LINK / 2;
+        store.touch_outpost("o1", at, LINK).unwrap();
+    }
+    sweep(&*store, &NoFiles, &outposts, at).unwrap();
+    // Only the Worker of the Outpost that is up is silent: that of o2 is its Outpost's to answer for, and so is the one bound to none, since
+    // any Outpost could be the one that runs it.
+    assert_eq!(names(&silent(&store, true)), ["w1"]);
+
+    // A Worker bound to an Outpost that is not registered has a link that is quiet.
+    store.set_hosts("gone", &[("a".to_owned(), 1)]).unwrap();
+    store.bind(&WorkerId("w3".to_owned()), "gone", "a").unwrap();
+    sweep(&*store, &NoFiles, &outposts, at).unwrap();
+    assert_eq!(names(&silent(&store, true)), ["w1"]);
+}

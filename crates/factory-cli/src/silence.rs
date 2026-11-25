@@ -104,18 +104,52 @@ pub fn heard<S: Store>(
     store.hear(&worker, now, waiting_until)
 }
 
-/// How the link to the Outposts stands: whether any has been quiet (one that has never called is, and so is one that has not for `LINK`, and
-/// with no Outpost there is no link), and when the latest run of calls of any began, before which no Worker can be said to have been quiet.
-fn link<S: Store>(store: &S, outposts: &[String], now: i64) -> Result<(bool, i64), Error> {
-    let mut quiet = outposts.is_empty();
-    let mut since = i64::MIN;
-    for outpost in outposts {
-        match store.outpost_contact(outpost)? {
-            Some(contact) if now - contact.at <= LINK => since = since.max(contact.since),
-            _ => quiet = true,
+/// How the link to each Outpost stands: which have been quiet (one that has never called is, and so is one that has not for `LINK`, and
+/// with no Outpost there is no link), and when each run of calls began, before which no Worker of that Outpost can be said to have been quiet.
+struct Links {
+    quiet: BTreeSet<String>,
+    any_quiet: bool,
+    since: BTreeMap<String, i64>,
+    latest: i64,
+}
+
+impl Links {
+    fn of(store: &impl Store, outposts: &[String], now: i64) -> Result<Self, Error> {
+        let mut links = Self {
+            quiet: BTreeSet::new(),
+            any_quiet: outposts.is_empty(),
+            since: BTreeMap::new(),
+            latest: i64::MIN,
+        };
+        for outpost in outposts {
+            match store.outpost_contact(outpost)? {
+                Some(contact) if now - contact.at <= LINK => {
+                    links.since.insert(outpost.clone(), contact.since);
+                    links.latest = links.latest.max(contact.since);
+                }
+                _ => {
+                    links.quiet.insert(outpost.clone());
+                    links.any_quiet = true;
+                }
+            }
         }
+        Ok(links)
     }
-    Ok((quiet, since))
+
+    /// Whether the link of a Worker is quiet: that of the Outpost it is bound to, which is quiet when it is not one that is registered, and
+    /// for a Worker bound to none, that of any Outpost.
+    fn quiet_for(&self, outpost: Option<&str>) -> bool {
+        outpost.map_or(self.any_quiet, |outpost| {
+            self.quiet.contains(outpost) || !self.since.contains_key(outpost)
+        })
+    }
+
+    /// When the latest run of calls of the Outpost of a Worker began, or of any Outpost for a Worker bound to none.
+    fn since_for(&self, outpost: Option<&str>) -> i64 {
+        outpost
+            .and_then(|outpost| self.since.get(outpost).copied())
+            .unwrap_or(self.latest)
+    }
 }
 
 /// The Failures of Outposts whose link is quiet ([events](../../../docs/events.md#a-host-or-an-outpost-that-fails)): one that has not called
@@ -192,7 +226,7 @@ fn watched<S: Store + Messages>(
     files: &dyn Files,
     current: &[Current],
     faulty: &BTreeSet<String>,
-    up_since: i64,
+    up_since: &dyn Fn(&Current) -> i64,
     now: i64,
 ) -> Result<Looked, Error> {
     let mut workers = BTreeMap::new();
@@ -212,7 +246,7 @@ fn watched<S: Store + Messages>(
             Watched {
                 limit,
                 // After a time out of reach every Worker is timed from when the link came back: what it did meanwhile is on its way.
-                heard: heard.max(up_since),
+                heard: heard.max(up_since(one)),
                 waiting_until: if idle_coordinator(store, one)? {
                     FOREVER
                 } else {
@@ -282,7 +316,13 @@ pub fn sweep<S: Store + Failures + Messages + Fleet>(
     now: i64,
 ) -> Result<(), Error> {
     let current = store.current_workers()?;
-    let (quiet, up_since) = link(store, outposts, now)?;
+    let links = Links::of(store, outposts, now)?;
+    let routes: BTreeMap<String, String> = store
+        .bound()?
+        .into_iter()
+        .map(|bound| (bound.worker.0, bound.outpost))
+        .collect();
+    let outpost_of = |one: &Current| routes.get(&one.worker.0).map(String::as_str);
     self::outposts(store, outposts, &current, now)?;
     let names = |kind: &str| -> Result<BTreeSet<String>, Error> {
         Ok(faults::open_of(store, kind)?
@@ -290,11 +330,19 @@ pub fn sweep<S: Store + Failures + Messages + Fleet>(
             .map(|(_, failure)| failure.subject.name)
             .collect())
     };
-    // What has a Failure of its own, or is on a Host that has one, is not silent for that: its Failure is the Host's or its start's.
+    // What has a Failure of its own, is on a Host that has one, or has a link that is quiet is not silent for that: its Failure is its start's,
+    // the Host's or the Outpost's.
     let mut faulty = names(START_FAILED)?;
     faulty.extend(on_faulty_hosts(store)?);
-    let Looked { workers, limits } = watched(store, files, &current, &faulty, up_since, now)?;
-    let swept = Watch::restore(workers, names(SILENT)?, quiet).sweep(now);
+    faulty.extend(
+        current
+            .iter()
+            .filter(|one| links.quiet_for(outpost_of(one)))
+            .map(|one| one.worker.0.clone()),
+    );
+    let since = |one: &Current| links.since_for(outpost_of(one));
+    let Looked { workers, limits } = watched(store, files, &current, &faulty, &since, now)?;
+    let swept = Watch::restore(workers, names(SILENT)?, false).sweep(now);
     for one in current
         .iter()
         .filter(|one| swept.opened.contains(&one.worker.0))
