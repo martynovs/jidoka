@@ -70,12 +70,16 @@ _Avoid_: orchestrator, main agent
 An Agent a User runs, acting as that User, to work with the Factory without the UI.
 _Avoid_: bot, admin
 
+**Authorization**:
+The approval, by the owner of an Outpost on the Factory's consent page with a tap of their passkey, of the Manager that acts for them through that Outpost: it names the Projects the Manager may act on and how long it lasts, and the owner may end it before its time. The Manager has exactly the Access of the owner who approved it.
+_Avoid_: grant (that is an Access of a User on a Project), login, token
+
 **Outpost**:
 A program a User runs that connects out to the Factory and provides one or more Hosts, running and driving the Agents on them. The User who registered it is its owner.
 _Avoid_: relay, gateway, runner, daemon
 
 **Host**:
-A machine Agents run on, provided by an Outpost, with a number of slots, one per Worker it can hold.
+A machine Agents run on, provided by an Outpost, with a number of slots, one per Worker it can hold. A Host that has a fault takes no new work of a Role past that Role's fast threshold, counted from the fault, and past its slow threshold the Workers of the Role on it are replaced on another Host that has room.
 _Avoid_: server, box, node
 
 **Brief**:
