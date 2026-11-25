@@ -232,10 +232,12 @@ impl<S: Backing + 'static> jidoka_api::Health for Ui<S> {
 
 impl<S: Backing + 'static> jidoka_api::ListOutposts for Ui<S> {
     fn list_outposts_handler(&self) -> Option<jidoka_api::list_outposts::Call> {
-        let (store, outposts) = (Arc::clone(&self.store), self.outposts.clone());
-        Some(jidoka_api::list_outposts::call(move |_, _| {
-            let (store, outposts) = (Arc::clone(&store), outposts.clone());
+        let (ui, outposts) = (self.shared(), self.outposts.clone());
+        Some(jidoka_api::list_outposts::call(move |request, _| {
+            let (ui, outposts) = (ui.clone(), outposts.clone());
             async move {
+                config::factory_admin(&ui, &request).await?;
+                let store = Arc::clone(&ui.store);
                 let mut listed = Vec::new();
                 for id in outposts.ids() {
                     let name = id.clone();
@@ -253,10 +255,12 @@ impl<S: Backing + 'static> jidoka_api::ListOutposts for Ui<S> {
 
 impl<S: Backing + 'static> jidoka_api::ListCommands for Ui<S> {
     fn list_commands_handler(&self) -> Option<jidoka_api::list_commands::Call> {
-        let store = Arc::clone(&self.store);
-        Some(jidoka_api::list_commands::call(move |_, _| {
-            let store = Arc::clone(&store);
+        let ui = self.shared();
+        Some(jidoka_api::list_commands::call(move |request, _| {
+            let ui = ui.clone();
             async move {
+                config::factory_admin(&ui, &request).await?;
+                let store = Arc::clone(&ui.store);
                 let commands = blocking(&store, |store| {
                     let (mut all, mut after) = (Vec::new(), 0);
                     loop {
@@ -287,12 +291,15 @@ impl<S: Backing + 'static> jidoka_api::ListCommands for Ui<S> {
 
 impl<S: Backing + 'static> jidoka_api::ListOutpostEvents for Ui<S> {
     fn list_outpost_events_handler(&self) -> Option<jidoka_api::list_outpost_events::Call> {
-        let (store, outposts) = (Arc::clone(&self.store), self.outposts.clone());
-        Some(jidoka_api::list_outpost_events::call(move |_, input| {
-            let (store, outposts) = (Arc::clone(&store), outposts.clone());
-            async move {
-                if !outposts.contains(&input.id) {
-                    return Err(Refused(
+        let (ui, outposts) = (self.shared(), self.outposts.clone());
+        Some(jidoka_api::list_outpost_events::call(
+            move |request, input| {
+                let (ui, outposts) = (ui.clone(), outposts.clone());
+                async move {
+                    config::factory_admin(&ui, &request).await?;
+                    let store = Arc::clone(&ui.store);
+                    if !outposts.contains(&input.id) {
+                        return Err(Refused(
                         (
                             StatusCode::NOT_FOUND,
                             axum::Json(
@@ -301,38 +308,40 @@ impl<S: Backing + 'static> jidoka_api::ListOutpostEvents for Ui<S> {
                         )
                             .into_response(),
                     ));
-                }
-                let after = input
-                    .after
-                    .as_deref()
-                    .map_or(Ok(0), str::parse::<u64>)
-                    .map_err(|error| {
-                        Refused(
-                            (
-                                StatusCode::BAD_REQUEST,
-                                axum::Json(
-                                    serde_json::json!({"message": format!("after: {error}")}),
-                                ),
+                    }
+                    let after = input
+                        .after
+                        .as_deref()
+                        .map_or(Ok(0), str::parse::<u64>)
+                        .map_err(|error| {
+                            Refused(
+                                (
+                                    StatusCode::BAD_REQUEST,
+                                    axum::Json(
+                                        serde_json::json!({"message": format!("after: {error}")}),
+                                    ),
+                                )
+                                    .into_response(),
                             )
-                                .into_response(),
-                        )
-                    })?;
-                let id = input.id;
-                let events =
-                    blocking(&store, move |store| store.outpost_events(&id, after, PAGE)).await?;
-                events
-                    .into_iter()
-                    .map(|event| {
-                        Ok(wire::EventView {
-                            seq: number(event.seq)?,
-                            at: event.at,
-                            kind: event.kind,
-                            body: event.body,
+                        })?;
+                    let id = input.id;
+                    let events =
+                        blocking(&store, move |store| store.outpost_events(&id, after, PAGE))
+                            .await?;
+                    events
+                        .into_iter()
+                        .map(|event| {
+                            Ok(wire::EventView {
+                                seq: number(event.seq)?,
+                                at: event.at,
+                                kind: event.kind,
+                                body: event.body,
+                            })
                         })
-                    })
-                    .collect()
-            }
-        }))
+                        .collect()
+                }
+            },
+        ))
     }
 }
 

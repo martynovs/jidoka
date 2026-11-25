@@ -368,7 +368,10 @@ pub mod jidoka_api {
 
         /// The refusals this operation lists, by status, with the body each carries.
         #[derive(Debug)]
-        pub enum Refusal {}
+        pub enum Refusal {
+            Status401(crate::types::Anon3),
+            Status403(crate::types::Anon4),
+        }
 
         pub type Error = super::super::Error<Refusal>;
 
@@ -410,7 +413,18 @@ pub mod jidoka_api {
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Ok(value)
                 }
-
+                401 => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    let value = serde_json::from_slice::<crate::types::Anon3>(&bytes)
+                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
+                    Err(Error::Refused(Refusal::Status401(value)))
+                }
+                403 => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    let value = serde_json::from_slice::<crate::types::Anon4>(&bytes)
+                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
+                    Err(Error::Refused(Refusal::Status403(value)))
+                }
                 _ => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
                     Err(Error::Unlisted {
@@ -521,8 +535,8 @@ pub mod jidoka_api {
         /// The refusals this operation lists, by status, with the body each carries.
         #[derive(Debug)]
         pub enum Refusal {
-            Status401(crate::types::Anon50),
-            Status403(crate::types::Anon51),
+            Status401(crate::types::Anon56),
+            Status403(crate::types::Anon57),
         }
 
         pub type Error = super::super::Error<Refusal>;
@@ -568,13 +582,13 @@ pub mod jidoka_api {
                 }
                 401 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon50>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon56>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status401(value)))
                 }
                 403 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon51>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon57>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status403(value)))
                 }
@@ -614,9 +628,9 @@ pub mod jidoka_api {
         /// The refusals this operation lists, by status, with the body each carries.
         #[derive(Debug)]
         pub enum Refusal {
-            Status401(crate::types::Anon58),
-            Status403(crate::types::Anon59),
-            Status404(crate::types::Anon60),
+            Status401(crate::types::Anon64),
+            Status403(crate::types::Anon65),
+            Status404(crate::types::Anon66),
         }
 
         pub type Error = super::super::Error<Refusal>;
@@ -658,19 +672,19 @@ pub mod jidoka_api {
                 204 => Ok(()),
                 401 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon58>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon64>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status401(value)))
                 }
                 403 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon59>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon65>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status403(value)))
                 }
                 404 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon60>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon66>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status404(value)))
                 }
@@ -710,9 +724,9 @@ pub mod jidoka_api {
         /// The refusals this operation lists, by status, with the body each carries.
         #[derive(Debug)]
         pub enum Refusal {
-            Status401(crate::types::Anon52),
-            Status403(crate::types::Anon53),
-            Status404(crate::types::Anon54),
+            Status401(crate::types::Anon58),
+            Status403(crate::types::Anon59),
+            Status404(crate::types::Anon60),
         }
 
         pub type Error = super::super::Error<Refusal>;
@@ -759,19 +773,19 @@ pub mod jidoka_api {
                 }
                 401 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon52>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon58>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status401(value)))
                 }
                 403 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon53>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon59>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status403(value)))
                 }
                 404 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon54>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon60>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status404(value)))
                 }
@@ -812,9 +826,9 @@ pub mod jidoka_api {
         /// The refusals this operation lists, by status, with the body each carries.
         #[derive(Debug)]
         pub enum Refusal {
-            Status401(crate::types::Anon55),
-            Status403(crate::types::Anon56),
-            Status422(crate::types::Anon57),
+            Status401(crate::types::Anon61),
+            Status403(crate::types::Anon62),
+            Status422(crate::types::Anon63),
         }
 
         pub type Error = super::super::Error<Refusal>;
@@ -865,19 +879,19 @@ pub mod jidoka_api {
                 }
                 401 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon55>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon61>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status401(value)))
                 }
                 403 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon56>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon62>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status403(value)))
                 }
                 422 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon57>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon63>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status422(value)))
                 }
@@ -917,8 +931,8 @@ pub mod jidoka_api {
         /// The refusals this operation lists, by status, with the body each carries.
         #[derive(Debug)]
         pub enum Refusal {
-            Status401(crate::types::Anon45),
-            Status403(crate::types::Anon46),
+            Status401(crate::types::Anon51),
+            Status403(crate::types::Anon52),
         }
 
         pub type Error = super::super::Error<Refusal>;
@@ -965,13 +979,13 @@ pub mod jidoka_api {
                 }
                 401 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon45>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon51>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status401(value)))
                 }
                 403 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon46>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon52>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status403(value)))
                 }
@@ -1012,9 +1026,9 @@ pub mod jidoka_api {
         /// The refusals this operation lists, by status, with the body each carries.
         #[derive(Debug)]
         pub enum Refusal {
-            Status401(crate::types::Anon47),
-            Status403(crate::types::Anon48),
-            Status422(crate::types::Anon49),
+            Status401(crate::types::Anon53),
+            Status403(crate::types::Anon54),
+            Status422(crate::types::Anon55),
         }
 
         pub type Error = super::super::Error<Refusal>;
@@ -1065,19 +1079,19 @@ pub mod jidoka_api {
                 }
                 401 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon47>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon53>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status401(value)))
                 }
                 403 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon48>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon54>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status403(value)))
                 }
                 422 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon49>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon55>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status422(value)))
                 }
@@ -1191,7 +1205,7 @@ pub mod jidoka_api {
         /// The refusals this operation lists, by status, with the body each carries.
         #[derive(Debug)]
         pub enum Refusal {
-            Status401(crate::types::Anon101),
+            Status401(crate::types::Anon107),
         }
 
         pub type Error = super::super::Error<Refusal>;
@@ -1239,7 +1253,7 @@ pub mod jidoka_api {
                 }
                 401 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon101>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon107>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status401(value)))
                 }
@@ -1279,8 +1293,8 @@ pub mod jidoka_api {
         /// The refusals this operation lists, by status, with the body each carries.
         #[derive(Debug)]
         pub enum Refusal {
-            Status401(crate::types::Anon102),
-            Status404(crate::types::Anon103),
+            Status401(crate::types::Anon108),
+            Status404(crate::types::Anon109),
         }
 
         pub type Error = super::super::Error<Refusal>;
@@ -1322,13 +1336,13 @@ pub mod jidoka_api {
                 204 => Ok(()),
                 401 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon102>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon108>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status401(value)))
                 }
                 404 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon103>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon109>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status404(value)))
                 }
@@ -1366,7 +1380,7 @@ pub mod jidoka_api {
         /// The refusals this operation lists, by status, with the body each carries.
         #[derive(Debug)]
         pub enum Refusal {
-            Status401(crate::types::Anon91),
+            Status401(crate::types::Anon97),
         }
 
         pub type Error = super::super::Error<Refusal>;
@@ -1412,7 +1426,7 @@ pub mod jidoka_api {
                 }
                 401 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon91>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon97>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status401(value)))
                 }
@@ -1453,9 +1467,9 @@ pub mod jidoka_api {
         /// The refusals this operation lists, by status, with the body each carries.
         #[derive(Debug)]
         pub enum Refusal {
-            Status401(crate::types::Anon96),
-            Status404(crate::types::Anon97),
-            Status403(crate::types::Anon98),
+            Status401(crate::types::Anon102),
+            Status404(crate::types::Anon103),
+            Status403(crate::types::Anon104),
         }
 
         pub type Error = super::super::Error<Refusal>;
@@ -1502,19 +1516,19 @@ pub mod jidoka_api {
                 204 => Ok(()),
                 401 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon96>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon102>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status401(value)))
                 }
                 404 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon97>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon103>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status404(value)))
                 }
                 403 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon98>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon104>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status403(value)))
                 }
@@ -1551,16 +1565,16 @@ pub mod jidoka_api {
 
         #[derive(Debug)]
         pub struct Answer {
-            pub body: crate::types::Anon92,
+            pub body: crate::types::Anon98,
             pub set_cookie: String,
         }
 
         /// The refusals this operation lists, by status, with the body each carries.
         #[derive(Debug)]
         pub enum Refusal {
-            Status401(crate::types::Anon93),
-            Status404(crate::types::Anon94),
-            Status403(crate::types::Anon95),
+            Status401(crate::types::Anon99),
+            Status404(crate::types::Anon100),
+            Status403(crate::types::Anon101),
         }
 
         pub type Error = super::super::Error<Refusal>;
@@ -1602,7 +1616,7 @@ pub mod jidoka_api {
             match parts.status.as_u16() {
                 200 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon92>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon98>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Ok(Answer {
                         body: value,
@@ -1612,19 +1626,19 @@ pub mod jidoka_api {
                 }
                 401 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon93>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon99>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status401(value)))
                 }
                 404 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon94>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon100>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status404(value)))
                 }
                 403 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon95>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon101>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status403(value)))
                 }
@@ -1664,8 +1678,8 @@ pub mod jidoka_api {
         /// The refusals this operation lists, by status, with the body each carries.
         #[derive(Debug)]
         pub enum Refusal {
-            Status401(crate::types::Anon99),
-            Status404(crate::types::Anon100),
+            Status401(crate::types::Anon105),
+            Status404(crate::types::Anon106),
         }
 
         pub type Error = super::super::Error<Refusal>;
@@ -1707,13 +1721,13 @@ pub mod jidoka_api {
                 204 => Ok(()),
                 401 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon99>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon105>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status401(value)))
                 }
                 404 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon100>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon106>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status404(value)))
                 }
@@ -1751,7 +1765,7 @@ pub mod jidoka_api {
         /// The refusals this operation lists, by status, with the body each carries.
         #[derive(Debug)]
         pub enum Refusal {
-            Status401(crate::types::Anon20),
+            Status401(crate::types::Anon26),
         }
 
         pub type Error = super::super::Error<Refusal>;
@@ -1796,7 +1810,7 @@ pub mod jidoka_api {
                 }
                 401 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon20>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon26>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status401(value)))
                 }
@@ -1837,10 +1851,10 @@ pub mod jidoka_api {
         /// The refusals this operation lists, by status, with the body each carries.
         #[derive(Debug)]
         pub enum Refusal {
-            Status401(crate::types::Anon12),
-            Status403(crate::types::Anon13),
-            Status404(crate::types::Anon14),
-            Status409(crate::types::Anon15),
+            Status401(crate::types::Anon18),
+            Status403(crate::types::Anon19),
+            Status404(crate::types::Anon20),
+            Status409(crate::types::Anon21),
         }
 
         pub type Error = super::super::Error<Refusal>;
@@ -1891,25 +1905,25 @@ pub mod jidoka_api {
                 }
                 401 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon12>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon18>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status401(value)))
                 }
                 403 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon13>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon19>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status403(value)))
                 }
                 404 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon14>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon20>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status404(value)))
                 }
                 409 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon15>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon21>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status409(value)))
                 }
@@ -1950,10 +1964,10 @@ pub mod jidoka_api {
         /// The refusals this operation lists, by status, with the body each carries.
         #[derive(Debug)]
         pub enum Refusal {
-            Status401(crate::types::Anon8),
-            Status403(crate::types::Anon9),
-            Status404(crate::types::Anon10),
-            Status409(crate::types::Anon11),
+            Status401(crate::types::Anon14),
+            Status403(crate::types::Anon15),
+            Status404(crate::types::Anon16),
+            Status409(crate::types::Anon17),
         }
 
         pub type Error = super::super::Error<Refusal>;
@@ -2004,25 +2018,25 @@ pub mod jidoka_api {
                 }
                 401 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon8>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon14>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status401(value)))
                 }
                 403 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon9>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon15>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status403(value)))
                 }
                 404 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon10>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon16>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status404(value)))
                 }
                 409 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon11>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon17>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status409(value)))
                 }
@@ -2059,7 +2073,10 @@ pub mod jidoka_api {
 
         /// The refusals this operation lists, by status, with the body each carries.
         #[derive(Debug)]
-        pub enum Refusal {}
+        pub enum Refusal {
+            Status401(crate::types::Anon1),
+            Status403(crate::types::Anon2),
+        }
 
         pub type Error = super::super::Error<Refusal>;
 
@@ -2101,7 +2118,18 @@ pub mod jidoka_api {
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Ok(value)
                 }
-
+                401 => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    let value = serde_json::from_slice::<crate::types::Anon1>(&bytes)
+                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
+                    Err(Error::Refused(Refusal::Status401(value)))
+                }
+                403 => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    let value = serde_json::from_slice::<crate::types::Anon2>(&bytes)
+                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
+                    Err(Error::Refused(Refusal::Status403(value)))
+                }
                 _ => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
                     Err(Error::Unlisted {
@@ -2138,9 +2166,9 @@ pub mod jidoka_api {
         /// The refusals this operation lists, by status, with the body each carries.
         #[derive(Debug)]
         pub enum Refusal {
-            Status401(crate::types::Anon106),
-            Status403(crate::types::Anon107),
-            Status404(crate::types::Anon108),
+            Status401(crate::types::Anon112),
+            Status403(crate::types::Anon113),
+            Status404(crate::types::Anon114),
         }
 
         pub type Error = super::super::Error<Refusal>;
@@ -2181,19 +2209,19 @@ pub mod jidoka_api {
                 204 => Ok(()),
                 401 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon106>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon112>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status401(value)))
                 }
                 403 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon107>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon113>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status403(value)))
                 }
                 404 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon108>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon114>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status404(value)))
                 }
@@ -2233,8 +2261,8 @@ pub mod jidoka_api {
         /// The refusals this operation lists, by status, with the body each carries.
         #[derive(Debug)]
         pub enum Refusal {
-            Status401(crate::types::Anon104),
-            Status409(crate::types::Anon105),
+            Status401(crate::types::Anon110),
+            Status409(crate::types::Anon111),
         }
 
         pub type Error = super::super::Error<Refusal>;
@@ -2275,13 +2303,13 @@ pub mod jidoka_api {
                 204 => Ok(()),
                 401 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon104>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon110>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status401(value)))
                 }
                 409 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon105>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon111>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status409(value)))
                 }
@@ -2322,7 +2350,9 @@ pub mod jidoka_api {
         /// The refusals this operation lists, by status, with the body each carries.
         #[derive(Debug)]
         pub enum Refusal {
-            Status404(crate::types::Anon1),
+            Status401(crate::types::Anon5),
+            Status403(crate::types::Anon6),
+            Status404(crate::types::Anon7),
         }
 
         pub type Error = super::super::Error<Refusal>;
@@ -2369,9 +2399,21 @@ pub mod jidoka_api {
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Ok(value)
                 }
+                401 => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    let value = serde_json::from_slice::<crate::types::Anon5>(&bytes)
+                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
+                    Err(Error::Refused(Refusal::Status401(value)))
+                }
+                403 => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    let value = serde_json::from_slice::<crate::types::Anon6>(&bytes)
+                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
+                    Err(Error::Refused(Refusal::Status403(value)))
+                }
                 404 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon1>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon7>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status404(value)))
                 }
@@ -2412,8 +2454,8 @@ pub mod jidoka_api {
         /// The refusals this operation lists, by status, with the body each carries.
         #[derive(Debug)]
         pub enum Refusal {
-            Status401(crate::types::Anon4),
-            Status403(crate::types::Anon5),
+            Status401(crate::types::Anon10),
+            Status403(crate::types::Anon11),
         }
 
         pub type Error = super::super::Error<Refusal>;
@@ -2463,13 +2505,13 @@ pub mod jidoka_api {
                 }
                 401 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon4>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon10>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status401(value)))
                 }
                 403 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon5>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon11>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status403(value)))
                 }
@@ -2509,8 +2551,8 @@ pub mod jidoka_api {
         /// The refusals this operation lists, by status, with the body each carries.
         #[derive(Debug)]
         pub enum Refusal {
-            Status401(crate::types::Anon24),
-            Status403(crate::types::Anon25),
+            Status401(crate::types::Anon30),
+            Status403(crate::types::Anon31),
         }
 
         pub type Error = super::super::Error<Refusal>;
@@ -2556,13 +2598,13 @@ pub mod jidoka_api {
                 204 => Ok(()),
                 401 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon24>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon30>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status401(value)))
                 }
                 403 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon25>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon31>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status403(value)))
                 }
@@ -2597,15 +2639,15 @@ pub mod jidoka_api {
 
         #[derive(Debug)]
         pub struct Answer {
-            pub body: crate::types::Anon21,
+            pub body: crate::types::Anon27,
             pub set_cookie: String,
         }
 
         /// The refusals this operation lists, by status, with the body each carries.
         #[derive(Debug)]
         pub enum Refusal {
-            Status401(crate::types::Anon22),
-            Status403(crate::types::Anon23),
+            Status401(crate::types::Anon28),
+            Status403(crate::types::Anon29),
         }
 
         pub type Error = super::super::Error<Refusal>;
@@ -2646,7 +2688,7 @@ pub mod jidoka_api {
             match parts.status.as_u16() {
                 200 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon21>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon27>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Ok(Answer {
                         body: value,
@@ -2656,13 +2698,13 @@ pub mod jidoka_api {
                 }
                 401 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon22>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon28>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status401(value)))
                 }
                 403 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon23>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon29>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status403(value)))
                 }
@@ -2705,7 +2747,7 @@ pub mod jidoka_api {
         /// The refusals this operation lists, by status, with the body each carries.
         #[derive(Debug)]
         pub enum Refusal {
-            Status403(crate::types::Anon28),
+            Status403(crate::types::Anon34),
         }
 
         pub type Error = super::super::Error<Refusal>;
@@ -2757,7 +2799,7 @@ pub mod jidoka_api {
                 }
                 403 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon28>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon34>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status403(value)))
                 }
@@ -2794,14 +2836,14 @@ pub mod jidoka_api {
 
         #[derive(Debug)]
         pub struct Answer {
-            pub body: crate::types::Anon26,
+            pub body: crate::types::Anon32,
             pub set_cookie: String,
         }
 
         /// The refusals this operation lists, by status, with the body each carries.
         #[derive(Debug)]
         pub enum Refusal {
-            Status403(crate::types::Anon27),
+            Status403(crate::types::Anon33),
         }
 
         pub type Error = super::super::Error<Refusal>;
@@ -2846,7 +2888,7 @@ pub mod jidoka_api {
             match parts.status.as_u16() {
                 200 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon26>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon32>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Ok(Answer {
                         body: value,
@@ -2856,7 +2898,7 @@ pub mod jidoka_api {
                 }
                 403 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon27>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon33>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status403(value)))
                 }
@@ -2894,8 +2936,8 @@ pub mod jidoka_api {
         /// The refusals this operation lists, by status, with the body each carries.
         #[derive(Debug)]
         pub enum Refusal {
-            Status401(crate::types::Anon61),
-            Status403(crate::types::Anon62),
+            Status401(crate::types::Anon67),
+            Status403(crate::types::Anon68),
         }
 
         pub type Error = super::super::Error<Refusal>;
@@ -2940,13 +2982,13 @@ pub mod jidoka_api {
                 }
                 401 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon61>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon67>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status401(value)))
                 }
                 403 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon62>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon68>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status403(value)))
                 }
@@ -2986,9 +3028,9 @@ pub mod jidoka_api {
         /// The refusals this operation lists, by status, with the body each carries.
         #[derive(Debug)]
         pub enum Refusal {
-            Status401(crate::types::Anon69),
-            Status403(crate::types::Anon70),
-            Status404(crate::types::Anon71),
+            Status401(crate::types::Anon75),
+            Status403(crate::types::Anon76),
+            Status404(crate::types::Anon77),
         }
 
         pub type Error = super::super::Error<Refusal>;
@@ -3029,19 +3071,19 @@ pub mod jidoka_api {
                 204 => Ok(()),
                 401 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon69>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon75>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status401(value)))
                 }
                 403 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon70>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon76>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status403(value)))
                 }
                 404 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon71>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon77>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status404(value)))
                 }
@@ -3081,9 +3123,9 @@ pub mod jidoka_api {
         /// The refusals this operation lists, by status, with the body each carries.
         #[derive(Debug)]
         pub enum Refusal {
-            Status401(crate::types::Anon63),
-            Status403(crate::types::Anon64),
-            Status404(crate::types::Anon65),
+            Status401(crate::types::Anon69),
+            Status403(crate::types::Anon70),
+            Status404(crate::types::Anon71),
         }
 
         pub type Error = super::super::Error<Refusal>;
@@ -3129,19 +3171,19 @@ pub mod jidoka_api {
                 }
                 401 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon63>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon69>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status401(value)))
                 }
                 403 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon64>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon70>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status403(value)))
                 }
                 404 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon65>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon71>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status404(value)))
                 }
@@ -3182,9 +3224,9 @@ pub mod jidoka_api {
         /// The refusals this operation lists, by status, with the body each carries.
         #[derive(Debug)]
         pub enum Refusal {
-            Status401(crate::types::Anon66),
-            Status403(crate::types::Anon67),
-            Status422(crate::types::Anon68),
+            Status401(crate::types::Anon72),
+            Status403(crate::types::Anon73),
+            Status422(crate::types::Anon74),
         }
 
         pub type Error = super::super::Error<Refusal>;
@@ -3234,19 +3276,19 @@ pub mod jidoka_api {
                 }
                 401 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon66>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon72>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status401(value)))
                 }
                 403 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon67>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon73>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status403(value)))
                 }
                 422 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon68>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon74>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status422(value)))
                 }
@@ -3288,8 +3330,8 @@ pub mod jidoka_api {
         /// The refusals this operation lists, by status, with the body each carries.
         #[derive(Debug)]
         pub enum Refusal {
-            Status401(crate::types::Anon6),
-            Status403(crate::types::Anon7),
+            Status401(crate::types::Anon12),
+            Status403(crate::types::Anon13),
         }
 
         pub type Error = super::super::Error<Refusal>;
@@ -3341,13 +3383,13 @@ pub mod jidoka_api {
                 }
                 401 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon6>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon12>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status401(value)))
                 }
                 403 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon7>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon13>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status403(value)))
                 }
@@ -3390,8 +3432,8 @@ pub mod jidoka_api {
         /// The refusals this operation lists, by status, with the body each carries.
         #[derive(Debug)]
         pub enum Refusal {
-            Status401(crate::types::Anon2),
-            Status403(crate::types::Anon3),
+            Status401(crate::types::Anon8),
+            Status403(crate::types::Anon9),
         }
 
         pub type Error = super::super::Error<Refusal>;
@@ -3445,13 +3487,13 @@ pub mod jidoka_api {
                 }
                 401 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon2>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon8>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status401(value)))
                 }
                 403 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon3>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon9>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status403(value)))
                 }
@@ -3493,9 +3535,9 @@ pub mod jidoka_api {
         /// The refusals this operation lists, by status, with the body each carries.
         #[derive(Debug)]
         pub enum Refusal {
-            Status401(crate::types::Anon88),
-            Status403(crate::types::Anon89),
-            Status404(crate::types::Anon90),
+            Status401(crate::types::Anon94),
+            Status403(crate::types::Anon95),
+            Status404(crate::types::Anon96),
         }
 
         pub type Error = super::super::Error<Refusal>;
@@ -3546,19 +3588,19 @@ pub mod jidoka_api {
                 }
                 401 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon88>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon94>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status401(value)))
                 }
                 403 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon89>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon95>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status403(value)))
                 }
                 404 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon90>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon96>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status404(value)))
                 }
@@ -3598,8 +3640,8 @@ pub mod jidoka_api {
         /// The refusals this operation lists, by status, with the body each carries.
         #[derive(Debug)]
         pub enum Refusal {
-            Status401(crate::types::Anon34),
-            Status403(crate::types::Anon35),
+            Status401(crate::types::Anon40),
+            Status403(crate::types::Anon41),
         }
 
         pub type Error = super::super::Error<Refusal>;
@@ -3646,13 +3688,13 @@ pub mod jidoka_api {
                 }
                 401 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon34>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon40>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status401(value)))
                 }
                 403 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon35>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon41>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status403(value)))
                 }
@@ -3693,9 +3735,9 @@ pub mod jidoka_api {
         /// The refusals this operation lists, by status, with the body each carries.
         #[derive(Debug)]
         pub enum Refusal {
-            Status401(crate::types::Anon42),
-            Status403(crate::types::Anon43),
-            Status404(crate::types::Anon44),
+            Status401(crate::types::Anon48),
+            Status403(crate::types::Anon49),
+            Status404(crate::types::Anon50),
         }
 
         pub type Error = super::super::Error<Refusal>;
@@ -3738,19 +3780,19 @@ pub mod jidoka_api {
                 204 => Ok(()),
                 401 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon42>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon48>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status401(value)))
                 }
                 403 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon43>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon49>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status403(value)))
                 }
                 404 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon44>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon50>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status404(value)))
                 }
@@ -3791,9 +3833,9 @@ pub mod jidoka_api {
         /// The refusals this operation lists, by status, with the body each carries.
         #[derive(Debug)]
         pub enum Refusal {
-            Status401(crate::types::Anon36),
-            Status403(crate::types::Anon37),
-            Status404(crate::types::Anon38),
+            Status401(crate::types::Anon42),
+            Status403(crate::types::Anon43),
+            Status404(crate::types::Anon44),
         }
 
         pub type Error = super::super::Error<Refusal>;
@@ -3841,19 +3883,19 @@ pub mod jidoka_api {
                 }
                 401 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon36>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon42>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status401(value)))
                 }
                 403 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon37>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon43>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status403(value)))
                 }
                 404 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon38>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon44>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status404(value)))
                 }
@@ -3895,9 +3937,9 @@ pub mod jidoka_api {
         /// The refusals this operation lists, by status, with the body each carries.
         #[derive(Debug)]
         pub enum Refusal {
-            Status401(crate::types::Anon39),
-            Status403(crate::types::Anon40),
-            Status422(crate::types::Anon41),
+            Status401(crate::types::Anon45),
+            Status403(crate::types::Anon46),
+            Status422(crate::types::Anon47),
         }
 
         pub type Error = super::super::Error<Refusal>;
@@ -3949,19 +3991,19 @@ pub mod jidoka_api {
                 }
                 401 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon39>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon45>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status401(value)))
                 }
                 403 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon40>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon46>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status403(value)))
                 }
                 422 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon41>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon47>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status422(value)))
                 }
@@ -4002,8 +4044,8 @@ pub mod jidoka_api {
         /// The refusals this operation lists, by status, with the body each carries.
         #[derive(Debug)]
         pub enum Refusal {
-            Status401(crate::types::Anon29),
-            Status403(crate::types::Anon30),
+            Status401(crate::types::Anon35),
+            Status403(crate::types::Anon36),
         }
 
         pub type Error = super::super::Error<Refusal>;
@@ -4051,13 +4093,13 @@ pub mod jidoka_api {
                 }
                 401 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon29>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon35>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status401(value)))
                 }
                 403 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon30>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon36>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status403(value)))
                 }
@@ -4099,9 +4141,9 @@ pub mod jidoka_api {
         /// The refusals this operation lists, by status, with the body each carries.
         #[derive(Debug)]
         pub enum Refusal {
-            Status401(crate::types::Anon31),
-            Status403(crate::types::Anon32),
-            Status422(crate::types::Anon33),
+            Status401(crate::types::Anon37),
+            Status403(crate::types::Anon38),
+            Status422(crate::types::Anon39),
         }
 
         pub type Error = super::super::Error<Refusal>;
@@ -4153,19 +4195,19 @@ pub mod jidoka_api {
                 }
                 401 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon31>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon37>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status401(value)))
                 }
                 403 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon32>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon38>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status403(value)))
                 }
                 422 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon33>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon39>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status422(value)))
                 }
@@ -4203,8 +4245,8 @@ pub mod jidoka_api {
         /// The refusals this operation lists, by status, with the body each carries.
         #[derive(Debug)]
         pub enum Refusal {
-            Status401(crate::types::Anon83),
-            Status403(crate::types::Anon84),
+            Status401(crate::types::Anon89),
+            Status403(crate::types::Anon90),
         }
 
         pub type Error = super::super::Error<Refusal>;
@@ -4249,13 +4291,13 @@ pub mod jidoka_api {
                 }
                 401 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon83>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon89>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status401(value)))
                 }
                 403 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon84>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon90>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status403(value)))
                 }
@@ -4295,9 +4337,9 @@ pub mod jidoka_api {
         /// The refusals this operation lists, by status, with the body each carries.
         #[derive(Debug)]
         pub enum Refusal {
-            Status401(crate::types::Anon85),
-            Status403(crate::types::Anon86),
-            Status422(crate::types::Anon87),
+            Status401(crate::types::Anon91),
+            Status403(crate::types::Anon92),
+            Status422(crate::types::Anon93),
         }
 
         pub type Error = super::super::Error<Refusal>;
@@ -4346,19 +4388,19 @@ pub mod jidoka_api {
                 }
                 401 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon85>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon91>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status401(value)))
                 }
                 403 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon86>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon92>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status403(value)))
                 }
                 422 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon87>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon93>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status422(value)))
                 }
@@ -4396,8 +4438,8 @@ pub mod jidoka_api {
         /// The refusals this operation lists, by status, with the body each carries.
         #[derive(Debug)]
         pub enum Refusal {
-            Status401(crate::types::Anon72),
-            Status403(crate::types::Anon73),
+            Status401(crate::types::Anon78),
+            Status403(crate::types::Anon79),
         }
 
         pub type Error = super::super::Error<Refusal>;
@@ -4442,13 +4484,13 @@ pub mod jidoka_api {
                 }
                 401 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon72>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon78>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status401(value)))
                 }
                 403 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon73>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon79>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status403(value)))
                 }
@@ -4488,9 +4530,9 @@ pub mod jidoka_api {
         /// The refusals this operation lists, by status, with the body each carries.
         #[derive(Debug)]
         pub enum Refusal {
-            Status401(crate::types::Anon80),
-            Status403(crate::types::Anon81),
-            Status404(crate::types::Anon82),
+            Status401(crate::types::Anon86),
+            Status403(crate::types::Anon87),
+            Status404(crate::types::Anon88),
         }
 
         pub type Error = super::super::Error<Refusal>;
@@ -4531,19 +4573,19 @@ pub mod jidoka_api {
                 204 => Ok(()),
                 401 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon80>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon86>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status401(value)))
                 }
                 403 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon81>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon87>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status403(value)))
                 }
                 404 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon82>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon88>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status404(value)))
                 }
@@ -4583,9 +4625,9 @@ pub mod jidoka_api {
         /// The refusals this operation lists, by status, with the body each carries.
         #[derive(Debug)]
         pub enum Refusal {
-            Status401(crate::types::Anon74),
-            Status403(crate::types::Anon75),
-            Status404(crate::types::Anon76),
+            Status401(crate::types::Anon80),
+            Status403(crate::types::Anon81),
+            Status404(crate::types::Anon82),
         }
 
         pub type Error = super::super::Error<Refusal>;
@@ -4631,19 +4673,19 @@ pub mod jidoka_api {
                 }
                 401 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon74>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon80>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status401(value)))
                 }
                 403 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon75>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon81>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status403(value)))
                 }
                 404 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon76>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon82>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status404(value)))
                 }
@@ -4684,9 +4726,9 @@ pub mod jidoka_api {
         /// The refusals this operation lists, by status, with the body each carries.
         #[derive(Debug)]
         pub enum Refusal {
-            Status401(crate::types::Anon77),
-            Status403(crate::types::Anon78),
-            Status422(crate::types::Anon79),
+            Status401(crate::types::Anon83),
+            Status403(crate::types::Anon84),
+            Status422(crate::types::Anon85),
         }
 
         pub type Error = super::super::Error<Refusal>;
@@ -4736,19 +4778,19 @@ pub mod jidoka_api {
                 }
                 401 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon77>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon83>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status401(value)))
                 }
                 403 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon78>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon84>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status403(value)))
                 }
                 422 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon79>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon85>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status422(value)))
                 }
@@ -4795,8 +4837,8 @@ pub mod jidoka_api {
         /// The refusals this operation lists, by status, with the body each carries.
         #[derive(Debug)]
         pub enum Refusal {
-            Status403(crate::types::Anon17),
-            Status404(crate::types::Anon18),
+            Status403(crate::types::Anon23),
+            Status404(crate::types::Anon24),
         }
 
         pub type Error = super::super::Error<Refusal>;
@@ -4854,13 +4896,13 @@ pub mod jidoka_api {
                 }
                 403 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon17>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon23>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status403(value)))
                 }
                 404 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon18>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon24>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status404(value)))
                 }
@@ -4904,7 +4946,7 @@ pub mod jidoka_api {
         /// The refusals this operation lists, by status, with the body each carries.
         #[derive(Debug)]
         pub enum Refusal {
-            Status404(crate::types::Anon16),
+            Status404(crate::types::Anon22),
         }
 
         pub type Error = super::super::Error<Refusal>;
@@ -4954,7 +4996,7 @@ pub mod jidoka_api {
                 }
                 404 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon16>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon22>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status404(value)))
                 }
@@ -4995,7 +5037,7 @@ pub mod jidoka_api {
         /// The refusals this operation lists, by status, with the body each carries.
         #[derive(Debug)]
         pub enum Refusal {
-            Status401(crate::types::Anon19),
+            Status401(crate::types::Anon25),
         }
 
         pub type Error = super::super::Error<Refusal>;
@@ -5041,7 +5083,7 @@ pub mod jidoka_api {
                 }
                 401 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon19>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon25>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status401(value)))
                 }

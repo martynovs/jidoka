@@ -12,7 +12,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use jidoka_factory_cli::ui::Ui;
-use jidoka_factory_store::{Event, Key, Store, WorkerId};
+use jidoka_factory_store::{Event, Key, People as _, Store, WorkerId};
 use jidoka_factory_store_sqlite::Sqlite;
 use serde_json::{Value, json};
 
@@ -22,12 +22,35 @@ struct Served {
     task: tokio::task::JoinHandle<()>,
 }
 
-async fn serve() -> Served {
+fn admins() -> Vec<(String, String)> {
+    vec![("gitlab".to_owned(), "root".to_owned())]
+}
+
+/// The first User, `root`, is a Factory admin when `admin` says so, and the sign-in, when there is one, knows every request as theirs.
+async fn build(signed_in: bool, admin: bool) -> Served {
     let store = Arc::new(Sqlite::memory().unwrap());
-    let ui = Ui::new(
+    let named = if admin { admins() } else { Vec::new() };
+    store
+        .change_directory(&admins(), 1, "set up", &mut |directory| {
+            directory
+                .forge_sign_in(
+                    &jidoka_auth::Account {
+                        forge: "gitlab".to_owned(),
+                        id: "1".to_owned(),
+                        username: "root".to_owned(),
+                    },
+                    1,
+                )
+                .map(drop)
+        })
+        .unwrap();
+    let mut ui = Ui::new(
         Arc::clone(&store),
         BTreeSet::from(["o1".to_owned(), "o2".to_owned()]),
     );
+    if signed_in {
+        ui = ui.signed_in_by(Arc::new(Anyone), named);
+    }
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let router = ui.router();
@@ -35,6 +58,11 @@ async fn serve() -> Served {
         axum::serve(listener, router).await.unwrap();
     });
     Served { base, store, task }
+}
+
+/// A Factory whose admin is the one that every request is from.
+async fn serve() -> Served {
+    build(true, true).await
 }
 
 async fn get(base: &str, path: &str) -> (u16, Value) {
@@ -122,6 +150,20 @@ async fn the_factory_says_it_is_up_and_what_it_holds() {
         "after defaults to the start"
     );
     served.task.abort();
+}
+
+#[tokio::test]
+async fn what_the_factory_holds_inside_is_a_factory_admins_to_see_and_no_one_elses() {
+    // No sign-in at all, and a User who is not an admin: neither sees a Command, an Outpost or an Event.
+    let nobody = build(false, false).await;
+    let member = build(true, false).await;
+    for path in ["/api/commands", "/api/outposts", "/api/outposts/o1/events"] {
+        assert_eq!(get(&nobody.base, path).await.0, 401, "{path}");
+        assert_eq!(get(&member.base, path).await.0, 403, "{path}");
+    }
+    assert_eq!(get(&nobody.base, "/api/health").await.0, 200);
+    nobody.task.abort();
+    member.task.abort();
 }
 
 #[tokio::test]
@@ -629,7 +671,7 @@ impl jidoka_factory_store::People for Unwell {
 
 #[tokio::test]
 async fn without_a_sign_in_nothing_that_needs_access_is_answered() {
-    let served = serve().await;
+    let served = build(false, false).await;
     assert_eq!(
         get(&served.base, "/api/projects/widgets/failures").await.0,
         401

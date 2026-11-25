@@ -58,20 +58,20 @@ model EventView {
 @get
 op health(): Health;
 
-/** The Outposts registered with the Factory. */
+/** The Outposts registered with the Factory, for a Factory admin. */
 @route("/api/outposts")
 @get
-op listOutposts(): Outpost[];
+op listOutposts(): Outpost[] | NotSignedIn | Forbidden;
 
-/** The Commands decided, in order. */
+/** The Commands decided, in order, for a Factory admin. */
 @route("/api/commands")
 @get
-op listCommands(): CommandView[];
+op listCommands(): CommandView[] | NotSignedIn | Forbidden;
 
-/** The Events of an Outpost that the Factory holds, after a cursor. */
+/** The Events of an Outpost that the Factory holds, after a cursor, for a Factory admin. */
 @route("/api/outposts/{id}/events")
 @get
-op listOutpostEvents(@path id: OutpostId, @query after?: Seq = 0): EventView[] | OutpostNotFound;
+op listOutpostEvents(@path id: OutpostId, @query after?: Seq = 0): EventView[] | NotSignedIn | Forbidden | OutpostNotFound;
 
 /** There is no such Outpost. */
 @error
