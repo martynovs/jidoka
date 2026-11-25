@@ -804,6 +804,7 @@ fn brief_of(kind: &str) -> wire::Brief {
         kind: wire::AgentKind(kind.to_owned()),
         text: "Do it.".to_owned(),
         host: None,
+        repository: None,
     }
 }
 
@@ -878,6 +879,62 @@ async fn an_agent_works_in_the_directory_of_the_host_the_factory_bound_it_to_whe
     assert!(!host_dir.join(terminal_name(&worker)).exists());
     outpost(granting(bound(Some("big")))).pass().await.unwrap();
     assert!(host_dir.join(terminal_name(&worker)).exists());
+    drop(std::fs::remove_dir_all(root));
+}
+
+#[tokio::test]
+async fn an_agent_works_in_the_worktree_of_its_issue_and_role_which_is_made_once_and_kept() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use jidoka_outpost_cli::worktree::Worktrees;
+
+    let root = std::env::temp_dir().join(format!("jidoka-trees-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let program = root.join("git");
+    std::fs::write(
+        &program,
+        "#!/bin/sh\necho \"$@\" >> \"$(dirname \"$0\")/log\"\nif [ \"$1\" = clone ]; then for last; do :; done; mkdir -p \"$last/.git\"; fi\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let with_repository = || {
+        Ok(wire::Brief {
+            repository: Some(wire::Repository {
+                url: "https://forge.example/acme/widgets.git".to_owned(),
+                branch: "jidoka/1".to_owned(),
+            }),
+            ..brief_of("claude-code")
+        })
+    };
+    let process =
+        || kinds_outpost(granting(with_repository)).with_worktrees(Worktrees::new(program.clone()));
+    // The Worker of the issue and Role starts, and its Worktree is made; a Worker of the same issue and Role after it, in another process,
+    // finds the Worktree there.
+    process().pass().await.unwrap();
+    process().pass().await.unwrap();
+    let log = std::fs::read_to_string(root.join("log")).unwrap();
+    let clones = log
+        .lines()
+        .filter(|line| line.starts_with("clone "))
+        .count();
+    assert_eq!(clones, 1, "{log}");
+    assert!(log.contains("fetch"), "{log}");
+    let trees = std::fs::read_dir(settings().work_dir.join("worktrees"));
+    // The Worktree is under the work directory of the Outpost, which has no Host here.
+    assert!(trees.is_ok_and(|mut trees| trees.next().is_some()));
+
+    // A Worktree that cannot be made keeps the Agent from starting, and the next pass tries again.
+    std::fs::write(
+        &program,
+        "#!/bin/sh\necho \"no such repository\" >&2\nexit 128\n",
+    )
+    .unwrap();
+    drop(std::fs::remove_dir_all(
+        settings().work_dir.join("worktrees"),
+    ));
+    let error = process().pass().await.unwrap_err();
+    assert!(matches!(error, Error::Driver(_)), "{error}");
+    assert!(error.to_string().contains("no such repository"), "{error}");
     drop(std::fs::remove_dir_all(root));
 }
 

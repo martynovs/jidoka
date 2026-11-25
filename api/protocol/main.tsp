@@ -285,6 +285,12 @@ model Advertised {
 @post
 op advertise(@body advertised: Advertised): Advertised;
 
+/** Where the work of an issue is kept on the Forge: the address to clone the Project's repository from, and the branch of the issue. */
+model Repository {
+  url: string;
+  branch: string;
+}
+
 /** What an Outpost needs to start the Agent of a Worker whose start it was granted: the kind of Agent, its Brief and the tools of its Role. */
 model Brief {
   kind: AgentKind;
@@ -297,6 +303,9 @@ model Brief {
 
   /** The Host of the Outpost that the Factory bound the Worker to, when the Outpost said its Hosts and the Worker was placed on one: its Agent works in the directory of that Host. */
   host?: string;
+
+  /** The repository of the Worker's Project and the branch of its issue, when it works on an issue of a Project the Factory tracks: its Agent works in a checkout of it that outlives the Worker. */
+  repository?: Repository;
 }
 
 /** The Factory has no Worker of that id. */

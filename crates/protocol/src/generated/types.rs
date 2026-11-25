@@ -642,6 +642,13 @@ pub struct Brief {
     /// The Host of the Outpost that the Factory bound the Worker to, when the Outpost said its Hosts and the Worker was placed on one: its Agent works in the directory of that Host.
     #[serde(rename = "host", default, skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
+    /// The repository of the Worker's Project and the branch of its issue, when it works on an issue of a Project the Factory tracks: its Agent works in a checkout of it that outlives the Worker.
+    #[serde(
+        rename = "repository",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub repository: Option<Repository>,
 }
 
 impl Brief {
@@ -650,6 +657,20 @@ impl Brief {
     pub const TEXT_DESCRIPTION: &'static str =
         r#"The Brief as text: the fixed sections the Factory supplies and the configured ones."#;
     pub const HOST_DESCRIPTION: &'static str = r#"The Host of the Outpost that the Factory bound the Worker to, when the Outpost said its Hosts and the Worker was placed on one: its Agent works in the directory of that Host."#;
+    pub const REPOSITORY_DESCRIPTION: &'static str = r#"The repository of the Worker's Project and the branch of its issue, when it works on an issue of a Project the Factory tracks: its Agent works in a checkout of it that outlives the Worker."#;
+}
+
+/// Where the work of an issue is kept on the Forge: the address to clone the Project's repository from, and the branch of the issue.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Repository {
+    #[serde(rename = "url")]
+    pub url: String,
+    #[serde(rename = "branch")]
+    pub branch: String,
+}
+
+impl Repository {
+    pub const DESCRIPTION: &'static str = r#"Where the work of an issue is kept on the Forge: the address to clone the Project's repository from, and the branch of the issue."#;
 }
 
 /// A stretch of an Agent's Inbox.

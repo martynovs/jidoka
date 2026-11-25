@@ -19,6 +19,7 @@ use jidoka_protocol::types as wire;
 use crate::agent::{self, ADVERTISED, Launch};
 use crate::hosts::{Host, Probe};
 use crate::mcp::Tokens;
+use crate::worktree::Worktrees;
 use crate::{clock, events};
 
 /// The Outpost's MCP endpoint as an Agent is told of it: where it is, and the tools every Agent started is granted.
@@ -99,8 +100,8 @@ struct Launched {
     argv: Vec<String>,
     env: BTreeMap<String, String>,
     tools: Option<Vec<String>>,
-    /// The Host of this Outpost that the Factory bound the Worker to: where its directory is made.
-    host: Option<String>,
+    /// Where its Agent works: its Worktree when the Factory named a repository, and a directory of its own otherwise.
+    directory: PathBuf,
 }
 
 /// What lives only as long as the process: claims already refused are not asked for again, and the driver's changes are read once.
@@ -129,6 +130,7 @@ pub struct Outpost<A, S, D> {
     settings: Settings,
     local: Mutex<Local>,
     provided: Option<Provided>,
+    worktrees: Option<Worktrees>,
 }
 
 /// The name of a Worker's terminal: lower case letters, digits, `-` and `_` from the Worker's id, then a hash of the whole id, at most 32
@@ -171,7 +173,15 @@ impl<A: Api, S: OutpostStore + 'static, D: Driver + 'static> Outpost<A, S, D> {
             settings,
             local: Mutex::new(Local::default()),
             provided: None,
+            worktrees: None,
         }
+    }
+
+    /// The Agents of the Workers work in Worktrees, checkouts of the repository the Factory names in the Brief, which `worktrees` makes.
+    #[must_use]
+    pub fn with_worktrees(mut self, worktrees: Worktrees) -> Self {
+        self.worktrees = Some(worktrees);
+        self
     }
 
     /// The Outpost provides these Hosts, and `probe` says which of them have a fault: the Factory is told of the Hosts and, as each pass
@@ -298,13 +308,13 @@ impl<A: Api, S: OutpostStore + 'static, D: Driver + 'static> Outpost<A, S, D> {
             env.insert("JIDOKA_ROLE".to_owned(), known.role.clone());
             labels.insert("command".to_owned(), known.id.0.to_string());
         }
-        let launched = self.launch(worker).await?;
+        let launched = self.launch(worker, known).await?;
         let argv = launched.argv;
         env.extend(launched.env);
         let open = Open {
             name: terminal_name(worker),
             argv,
-            cwd: self.directory(self.known_host(launched.host.as_deref()), worker),
+            cwd: launched.directory,
             env,
             labels,
         };
@@ -333,13 +343,14 @@ impl<A: Api, S: OutpostStore + 'static, D: Driver + 'static> Outpost<A, S, D> {
 
     /// The program of the Agent of a Worker, with its arguments and environment: the program the Outpost was given, or, when it was given
     /// none, the Agent of the kind the Factory says the Worker is, started with its Brief and the Outpost's MCP endpoint.
-    async fn launch(&self, worker: &WorkerId) -> Result<Launched, Error> {
+    async fn launch(&self, worker: &WorkerId, known: Option<&Known>) -> Result<Launched, Error> {
         if !self.settings.agent.is_empty() {
+            let brief = self.program_brief(worker).await?;
             return Ok(Launched {
                 argv: self.settings.agent.clone(),
                 env: BTreeMap::new(),
                 tools: None,
-                host: self.host_of(worker).await?,
+                directory: self.directory(worker, known, brief.as_ref()).await?,
             });
         }
         let Some(mcp) = &self.settings.mcp else {
@@ -356,9 +367,9 @@ impl<A: Api, S: OutpostStore + 'static, D: Driver + 'static> Outpost<A, S, D> {
             .map_err(|error| link(&error))?;
         let kind = AgentKind::from_name(&brief.kind.0)
             .ok_or_else(|| Error::Driver(format!("this Outpost cannot run {}", brief.kind.0)))?;
-        let host = self.known_host(brief.host.as_deref());
+        let directory = self.directory(worker, known, Some(&brief)).await?;
         if kind == AgentKind::Codex
-            && let files = agent::codex_config_files(&self.directory(host, worker))
+            && let files = agent::codex_config_files(&directory)
             && let Some(file) = agent::defines_jidoka(&files)
         {
             return Err(Error::Driver(format!(
@@ -394,7 +405,7 @@ impl<A: Api, S: OutpostStore + 'static, D: Driver + 'static> Outpost<A, S, D> {
             argv,
             env,
             tools: Some(brief.tools),
-            host: host.map(|host| host.name.clone()),
+            directory,
         })
     }
 
@@ -408,16 +419,39 @@ impl<A: Api, S: OutpostStore + 'static, D: Driver + 'static> Outpost<A, S, D> {
             .find(|host| host.name == name)
     }
 
-    /// The directory of a Worker: under the directory of its Host when it has one, and under the Outpost's work directory otherwise.
-    fn directory(&self, host: Option<&Host>, worker: &WorkerId) -> PathBuf {
-        host.map_or(&self.settings.work_dir, |host| &host.dir)
-            .join(terminal_name(worker))
+    /// Where the Agent of a Worker works: in the Worktree of its issue and Role, made when there is none, when the Factory named a repository
+    /// and this Outpost makes Worktrees; in a directory of the Worker's own otherwise. Either is under the directory of the Host the Factory
+    /// bound the Worker to, if this Outpost has it, and under the work directory if not.
+    async fn directory(
+        &self,
+        worker: &WorkerId,
+        known: Option<&Known>,
+        brief: Option<&wire::Brief>,
+    ) -> Result<PathBuf, Error> {
+        let host = self.known_host(brief.and_then(|brief| brief.host.as_deref()));
+        let base = host.map_or(&self.settings.work_dir, |host| &host.dir);
+        if let (Some(worktrees), Some(known), Some(repository)) = (
+            &self.worktrees,
+            known,
+            brief.and_then(|brief| brief.repository.as_ref()),
+        ) {
+            let name = terminal_name(&WorkerId(format!("{}-{}", known.issue, known.role)));
+            let dir = base.join("worktrees").join(name);
+            let (worktrees, ready) = (worktrees.clone(), dir.clone());
+            let (url, branch) = (repository.url.clone(), repository.branch.clone());
+            tokio::task::spawn_blocking(move || worktrees.ready(&ready, &url, &branch))
+                .await
+                .map_err(|error| Error::Driver(error.to_string()))?
+                .map_err(Error::Driver)?;
+            return Ok(dir);
+        }
+        Ok(base.join(terminal_name(worker)))
     }
 
-    /// The Host the Factory bound a Worker to, asked of its Brief when the Outpost has Hosts and was given a program of its own, which does
-    /// not ask for the Brief otherwise. A Worker with no Brief has none.
-    async fn host_of(&self, worker: &WorkerId) -> Result<Option<String>, Error> {
-        if self.provided.is_none() {
+    /// The Brief of a Worker, asked for when the Outpost was given a program of its own and so does not read it to start an Agent, but has Hosts
+    /// or makes Worktrees, which the Brief says where. A Worker with no Brief has none.
+    async fn program_brief(&self, worker: &WorkerId) -> Result<Option<wire::Brief>, Error> {
+        if self.provided.is_none() && self.worktrees.is_none() {
             return Ok(None);
         }
         match self
@@ -427,9 +461,7 @@ impl<A: Api, S: OutpostStore + 'static, D: Driver + 'static> Outpost<A, S, D> {
             })
             .await
         {
-            Ok(brief) => Ok(brief
-                .host
-                .filter(|name| self.known_host(Some(name)).is_some())),
+            Ok(brief) => Ok(Some(brief)),
             Err(LinkError::Refused(_)) => Ok(None),
             Err(error) => Err(link(&error)),
         }

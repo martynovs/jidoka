@@ -4,7 +4,7 @@
 
 use jidoka_domain::agent::AgentKind;
 use jidoka_domain::pipeline::State;
-use jidoka_factory_store::{Error, Store, WorkerId};
+use jidoka_factory_store::{Error, ProjectRow, Registry, Store, WorkerId};
 
 use crate::coordinator;
 use crate::layers::{Files, resolve};
@@ -108,4 +108,59 @@ fn outcomes_of_step<S: Store>(store: &S, issue: &str, role: &str) -> Result<Vec<
         .into_iter()
         .map(str::to_owned)
         .collect())
+}
+
+/// Where the work of an issue is kept on the Forge.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Repository {
+    /// The address to clone the Project's repository from.
+    pub url: String,
+    /// The branch of the issue, which its Workers' commits go on.
+    pub branch: String,
+}
+
+/// The address to clone the repository of a Project from, given its Forge's address as the Factory polls it: the same host, or for GitHub
+/// the site and not its API.
+#[must_use]
+pub fn clone_url(row: &ProjectRow) -> String {
+    let base = row.url.trim_end_matches('/');
+    let base = if row.forge == "github" {
+        if base.contains("://api.github.com") {
+            "https://github.com"
+        } else {
+            base.trim_end_matches("/api/v3")
+        }
+    } else {
+        base
+    };
+    format!("{base}/{}.git", row.repo)
+}
+
+/// Where the work of a Worker's issue is kept: none for a Worker that is not of an issue of a Project the Factory tracks, such as a Project's
+/// Coordinator.
+///
+/// # Errors
+/// [`Error`] when the store fails.
+pub fn repository<S: Store + Registry>(
+    store: &S,
+    worker: &WorkerId,
+) -> Result<Option<Repository>, Error> {
+    let Some((key, _)) = store.worker_standing(worker)? else {
+        return Ok(None);
+    };
+    // A Coordinator works for its Project and not on an issue of it.
+    if coordinator::project_of_key(&key).is_some() {
+        return Ok(None);
+    }
+    let Some((project, number)) = key.issue.rsplit_once('#') else {
+        return Ok(None);
+    };
+    Ok(store
+        .projects()?
+        .into_iter()
+        .find(|row| row.id == project)
+        .map(|row| Repository {
+            url: clone_url(&row),
+            branch: format!("jidoka/{number}"),
+        }))
 }

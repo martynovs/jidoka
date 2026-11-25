@@ -326,3 +326,29 @@ fn a_triage_step_of_a_course_is_done_by_its_outcomes_and_names_no_pipeline() {
     assert!(brief.text.contains("`fine`, `unfit`"), "{}", brief.text);
     assert!(!brief.text.contains("`dev`"), "{}", brief.text);
 }
+
+#[test]
+fn a_repository_is_cloned_from_the_forge_of_its_project_and_github_from_its_site_and_not_its_api() {
+    use jidoka_factory_cli::brief::clone_url;
+    use jidoka_factory_store::ProjectRow;
+    let row = |forge: &str, url: &str| ProjectRow {
+        id: "p".to_owned(),
+        forge: forge.to_owned(),
+        url: url.to_owned(),
+        repo: "acme/widgets".to_owned(),
+        close_on_completion: true,
+        token_last_four: String::new(),
+    };
+    assert_eq!(
+        clone_url(&row("forgejo", "https://forge.example/")),
+        "https://forge.example/acme/widgets.git"
+    );
+    assert_eq!(
+        clone_url(&row("github", "https://api.github.com")),
+        "https://github.com/acme/widgets.git"
+    );
+    assert_eq!(
+        clone_url(&row("github", "https://ghe.example/api/v3")),
+        "https://ghe.example/acme/widgets.git"
+    );
+}

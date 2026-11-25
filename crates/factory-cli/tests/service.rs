@@ -815,6 +815,56 @@ async fn an_outpost_reads_and_claims_only_the_commands_of_the_workers_bound_to_i
 }
 
 #[tokio::test]
+async fn the_brief_names_the_repository_and_the_branch_of_the_issue_of_a_tracked_project() {
+    use jidoka_factory_store::{ProjectRow, Registry as _};
+    let (store, service) = service();
+    let asked = |worker: &str| read_brief::Request {
+        id: worker.to_owned(),
+    };
+    store
+        .set_project(
+            &ProjectRow {
+                id: "widgets".to_owned(),
+                forge: "forgejo".to_owned(),
+                url: "https://forge.example".to_owned(),
+                repo: "acme/widgets".to_owned(),
+                close_on_completion: true,
+                token_last_four: String::new(),
+            },
+            None,
+        )
+        .unwrap();
+    store.place(&key("widgets#7"), worker("w1"), 1).unwrap();
+    store.place(&key("other#1"), worker("w2"), 2).unwrap();
+    store
+        .place(
+            &jidoka_factory_cli::coordinator::key_of("widgets"),
+            worker("c1"),
+            3,
+        )
+        .unwrap();
+    let repository = service
+        .read_brief(asked("w1"))
+        .await
+        .unwrap()
+        .repository
+        .unwrap();
+    assert_eq!(
+        (repository.url.as_str(), repository.branch.as_str()),
+        ("https://forge.example/acme/widgets.git", "jidoka/7")
+    );
+    // A Project the Factory does not track, and a Coordinator, which works on no issue, have none.
+    assert_eq!(
+        service.read_brief(asked("w2")).await.unwrap().repository,
+        None
+    );
+    assert_eq!(
+        service.read_brief(asked("c1")).await.unwrap().repository,
+        None
+    );
+}
+
+#[tokio::test]
 async fn an_outpost_says_its_hosts_and_what_it_does_not_say_stays() {
     let (store, service) = service();
     let said = |hosts: Option<&[(&str, u32)]>| advertise::Request {
@@ -1295,6 +1345,138 @@ impl jidoka_factory_store::Fleet for Huge {
         &self,
         _: jidoka_factory_store::CommandId,
     ) -> Result<Option<String>, jidoka_factory_store::Error> {
+        Err(storage())
+    }
+}
+
+impl jidoka_factory_store::Registry for Broken {
+    fn keep_secret(
+        &self,
+        _: &str,
+        _: &jidoka_factory_store::Sealed,
+    ) -> Result<bool, jidoka_factory_store::Error> {
+        Err(storage())
+    }
+    fn settings(&self) -> Result<jidoka_factory_store::Settings, jidoka_factory_store::Error> {
+        Err(storage())
+    }
+    fn set_settings(
+        &self,
+        _: &jidoka_factory_store::Settings,
+    ) -> Result<(), jidoka_factory_store::Error> {
+        Err(storage())
+    }
+    fn sign_in_forges(
+        &self,
+    ) -> Result<Vec<jidoka_factory_store::ForgeRow>, jidoka_factory_store::Error> {
+        Err(storage())
+    }
+    fn set_sign_in_forge(
+        &self,
+        _: &jidoka_factory_store::ForgeRow,
+        _: Option<&jidoka_factory_store::Sealed>,
+    ) -> Result<(), jidoka_factory_store::Error> {
+        Err(storage())
+    }
+    fn remove_sign_in_forge(&self, _: &str) -> Result<bool, jidoka_factory_store::Error> {
+        Err(storage())
+    }
+    fn projects(
+        &self,
+    ) -> Result<Vec<jidoka_factory_store::ProjectRow>, jidoka_factory_store::Error> {
+        Err(storage())
+    }
+    fn set_project(
+        &self,
+        _: &jidoka_factory_store::ProjectRow,
+        _: Option<&jidoka_factory_store::Sealed>,
+    ) -> Result<(), jidoka_factory_store::Error> {
+        Err(storage())
+    }
+    fn remove_project(&self, _: &str) -> Result<bool, jidoka_factory_store::Error> {
+        Err(storage())
+    }
+    fn secret(
+        &self,
+        _: &str,
+    ) -> Result<Option<jidoka_factory_store::Sealed>, jidoka_factory_store::Error> {
+        Err(storage())
+    }
+    fn rewrap_secrets(
+        &self,
+        _: &str,
+        _: &dyn Fn(
+            &str,
+            &jidoka_factory_store::Sealed,
+        )
+            -> Result<jidoka_factory_store::Sealed, jidoka_factory_store::SecretError>,
+    ) -> Result<usize, jidoka_factory_store::Error> {
+        Err(storage())
+    }
+}
+
+impl jidoka_factory_store::Registry for Huge {
+    fn keep_secret(
+        &self,
+        _: &str,
+        _: &jidoka_factory_store::Sealed,
+    ) -> Result<bool, jidoka_factory_store::Error> {
+        Err(storage())
+    }
+    fn settings(&self) -> Result<jidoka_factory_store::Settings, jidoka_factory_store::Error> {
+        Err(storage())
+    }
+    fn set_settings(
+        &self,
+        _: &jidoka_factory_store::Settings,
+    ) -> Result<(), jidoka_factory_store::Error> {
+        Err(storage())
+    }
+    fn sign_in_forges(
+        &self,
+    ) -> Result<Vec<jidoka_factory_store::ForgeRow>, jidoka_factory_store::Error> {
+        Err(storage())
+    }
+    fn set_sign_in_forge(
+        &self,
+        _: &jidoka_factory_store::ForgeRow,
+        _: Option<&jidoka_factory_store::Sealed>,
+    ) -> Result<(), jidoka_factory_store::Error> {
+        Err(storage())
+    }
+    fn remove_sign_in_forge(&self, _: &str) -> Result<bool, jidoka_factory_store::Error> {
+        Err(storage())
+    }
+    fn projects(
+        &self,
+    ) -> Result<Vec<jidoka_factory_store::ProjectRow>, jidoka_factory_store::Error> {
+        Err(storage())
+    }
+    fn set_project(
+        &self,
+        _: &jidoka_factory_store::ProjectRow,
+        _: Option<&jidoka_factory_store::Sealed>,
+    ) -> Result<(), jidoka_factory_store::Error> {
+        Err(storage())
+    }
+    fn remove_project(&self, _: &str) -> Result<bool, jidoka_factory_store::Error> {
+        Err(storage())
+    }
+    fn secret(
+        &self,
+        _: &str,
+    ) -> Result<Option<jidoka_factory_store::Sealed>, jidoka_factory_store::Error> {
+        Err(storage())
+    }
+    fn rewrap_secrets(
+        &self,
+        _: &str,
+        _: &dyn Fn(
+            &str,
+            &jidoka_factory_store::Sealed,
+        )
+            -> Result<jidoka_factory_store::Sealed, jidoka_factory_store::SecretError>,
+    ) -> Result<usize, jidoka_factory_store::Error> {
         Err(storage())
     }
 }

@@ -70,6 +70,9 @@ pub struct Run {
     /// The fewest megabytes that may be free in the directory of a Host before it has a fault.
     #[arg(long, env = "JIDOKA_OUTPOST_MIN_FREE_MB", default_value_t = 1024)]
     pub min_free_mb: u64,
+    /// The program that makes the checkouts of the repositories the Factory names (`git`, with this Outpost's own credentials).
+    #[arg(long, env = "JIDOKA_OUTPOST_GIT", default_value = "git")]
+    pub git: PathBuf,
     /// Make one pass and exit.
     #[arg(long)]
     pub once: bool,
@@ -201,6 +204,7 @@ async fn run_agents<D: Driver + 'static>(
             mcp,
         },
     );
+    outpost = outpost.with_worktrees(crate::worktree::Worktrees::new(args.git));
     if !args.host.is_empty() {
         let least = args.min_free_mb.saturating_mul(1024 * 1024);
         outpost = outpost.with_hosts(args.host, Arc::new(DiskFree { least }));

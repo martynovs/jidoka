@@ -9,3 +9,4 @@ pub mod hosts;
 pub mod identity;
 pub mod mcp;
 pub mod sync;
+pub mod worktree;

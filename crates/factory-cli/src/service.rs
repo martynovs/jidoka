@@ -6,7 +6,7 @@ use jidoka_domain::agent::AgentKind;
 use jidoka_domain::command::{CommandId, WorkerId};
 use jidoka_domain::message::Inbox;
 use jidoka_factory_store::{
-    Answer, Event, Fleet, MessageId, Messages, Sender, Status, Store, Stored,
+    Answer, Event, Fleet, MessageId, Messages, Registry, Sender, Status, Store, Stored,
 };
 use jidoka_protocol::client::Error;
 use jidoka_protocol::client::jidoka_link::{
@@ -34,7 +34,7 @@ pub struct Service<S> {
     limits_files: Arc<dyn Files>,
 }
 
-impl<S: Store + Messages + Fleet + 'static> Service<S> {
+impl<S: Store + Messages + Fleet + Registry + 'static> Service<S> {
     /// The service for the Outpost with endpoint id `outpost`.
     #[must_use]
     pub fn new(store: Arc<S>, outpost: String) -> Self {
@@ -157,7 +157,7 @@ fn stored_event<R>(event: &wire::Event) -> Result<Event, Error<R>> {
     })
 }
 
-impl<S: Store + Messages + Fleet + 'static> Api for Service<S> {
+impl<S: Store + Messages + Fleet + Registry + 'static> Api for Service<S> {
     async fn read_commands(
         &self,
         request: read_commands::Request,
@@ -277,18 +277,24 @@ impl<S: Store + Messages + Fleet + 'static> Api for Service<S> {
                         .into_iter()
                         .find(|bound| bound.worker == worker && bound.outpost == outpost)
                         .map(|bound| bound.host);
-                    Ok(brief::build(store, &*files, &worker)?.map(|built| (built, host)))
+                    let repository = brief::repository(store, &worker)?;
+                    Ok(brief::build(store, &*files, &worker)?
+                        .map(|built| (built, host, repository)))
                 }
                 _ => Ok(None),
             })
             .await
             .map_err(|message| internal(&message))?;
         built
-            .map(|(built, host)| wire::Brief {
+            .map(|(built, host, repository)| wire::Brief {
                 kind: wire::AgentKind(built.kind.name().to_owned()),
                 tools: built.tools,
                 text: built.text,
                 host,
+                repository: repository.map(|repository| wire::Repository {
+                    url: repository.url,
+                    branch: repository.branch,
+                }),
             })
             .ok_or(Error::Refused(read_brief::Refusal::Status404))
     }
@@ -555,7 +561,7 @@ impl<S: Store + Messages + Fleet + 'static> Api for Service<S> {
 
 /// Serve the link on `endpoint` to the registered Outposts, each with its own service over the one store, and the repositories of the
 /// Projects for the configuration of a Role that a Project keeps in its own.
-pub async fn serve_with<S: Store + Messages + Fleet + 'static>(
+pub async fn serve_with<S: Store + Messages + Fleet + Registry + 'static>(
     endpoint: Endpoint,
     store: Arc<S>,
     registered: Outposts,
