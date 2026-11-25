@@ -6,13 +6,14 @@ use jidoka_domain::agent::AgentKind;
 use jidoka_domain::command::{CommandId, WorkerId};
 use jidoka_domain::message::Inbox;
 use jidoka_factory_store::{
-    Answer, Event, Fleet, MessageId, Messages, Registry, Sender, Status, Store, Stored,
+    Answer, Event, Fleet, Managers, MessageId, Messages, People, Registry, Sender, Status, Store,
+    Stored,
 };
 use jidoka_protocol::client::Error;
 use jidoka_protocol::client::jidoka_link::{
-    Api, advertise, answer_request, claim, decide_step, escalate_request, read_brief,
-    read_commands, read_held, read_replies, read_requests, read_superseded, report_events,
-    send_notice,
+    Api, advertise, answer_request, ask_for_manager, claim, decide_step, escalate_request,
+    manager_reply, read_brief, read_commands, read_held, read_replies, read_requests,
+    read_superseded, report_events, send_notice, take_manager_token,
 };
 use jidoka_protocol::irpc::jidoka_link::{Protocol, handler};
 use jidoka_protocol::types as wire;
@@ -20,7 +21,7 @@ use jidoka_transport::Endpoint;
 
 use crate::layers::{Files, NoFiles};
 use crate::outposts::Outposts;
-use crate::{brief, clock, coordinator};
+use crate::{brief, clock, coordinator, managers};
 
 const DEFAULT_PAGE: u32 = 100;
 const MAX_PAGE: u32 = 1000;
@@ -32,9 +33,11 @@ pub struct Service<S> {
     files: Arc<dyn Files>,
     /// The same files, remembered, for the limits of Workers that Events are heard from.
     limits_files: Arc<dyn Files>,
+    /// The Factory admins the configuration names, by Forge and username: a Manager has the Access of its User, and an admin's is that of one.
+    admins: Arc<Vec<(String, String)>>,
 }
 
-impl<S: Store + Messages + Fleet + Registry + 'static> Service<S> {
+impl<S: Store + Messages + Fleet + Registry + Managers + People + 'static> Service<S> {
     /// The service for the Outpost with endpoint id `outpost`.
     #[must_use]
     pub fn new(store: Arc<S>, outpost: String) -> Self {
@@ -43,7 +46,15 @@ impl<S: Store + Messages + Fleet + Registry + 'static> Service<S> {
             outpost,
             files: Arc::new(NoFiles),
             limits_files: Arc::new(NoFiles),
+            admins: Arc::new(Vec::new()),
         }
+    }
+
+    /// The service, knowing the Factory admins that the configuration names.
+    #[must_use]
+    pub fn with_admins(mut self, admins: Arc<Vec<(String, String)>>) -> Self {
+        self.admins = admins;
+        self
     }
 
     /// The service, with the repositories of the Projects it can read the configuration of a Role from.
@@ -157,7 +168,7 @@ fn stored_event<R>(event: &wire::Event) -> Result<Event, Error<R>> {
     })
 }
 
-impl<S: Store + Messages + Fleet + Registry + 'static> Api for Service<S> {
+impl<S: Store + Messages + Fleet + Registry + Managers + People + 'static> Api for Service<S> {
     async fn read_commands(
         &self,
         request: read_commands::Request,
@@ -487,6 +498,82 @@ impl<S: Store + Messages + Fleet + Registry + 'static> Api for Service<S> {
         })
     }
 
+    async fn ask_for_manager(
+        &self,
+        request: ask_for_manager::Request,
+    ) -> Result<ask_for_manager::Answer, ask_for_manager::Error> {
+        let (outpost, ask) = (self.outpost.clone(), request.body);
+        let projects = ask.projects;
+        let minutes = i64::from(ask.minutes);
+        let made = self
+            .call(move |store| managers::ask(store, &outpost, &projects, minutes, clock::now_ms()))
+            .await
+            .map_err(|message| internal(&message))?;
+        match made {
+            Ok(id) => Ok(wire::ManagerAsked { id }),
+            Err(message) => Err(Error::Refused(ask_for_manager::Refusal::Status409(
+                wire::Anon2 { message },
+            ))),
+        }
+    }
+
+    async fn take_manager_token(
+        &self,
+        request: take_manager_token::Request,
+    ) -> Result<take_manager_token::Answer, take_manager_token::Error> {
+        let (outpost, id) = (self.outpost.clone(), request.id);
+        let found = self
+            .call(move |store| managers::take(store, &outpost, &id, clock::now_ms()))
+            .await
+            .map_err(|message| internal(&message))?;
+        let reason = match found {
+            managers::Taken::Token(given) => return Ok(wire::ManagerToken { token: given }),
+            managers::Taken::Pending => wire::ManagerTokenWait::Pending,
+            managers::Taken::Denied => wire::ManagerTokenWait::Denied,
+            managers::Taken::Gone => wire::ManagerTokenWait::Gone,
+        };
+        Err(Error::Refused(take_manager_token::Refusal::Status409(
+            wire::Anon3 { reason },
+        )))
+    }
+
+    async fn manager_reply(
+        &self,
+        request: manager_reply::Request,
+    ) -> Result<manager_reply::Answer, manager_reply::Error> {
+        let id = MessageId(cursor(Some(&request.message), "message")?);
+        let (outpost, admins) = (self.outpost.clone(), Arc::clone(&self.admins));
+        let says = request.body;
+        let said = self
+            .call(move |store| {
+                managers::reply(
+                    store,
+                    &admins,
+                    &outpost,
+                    &says.token,
+                    id,
+                    &says.body,
+                    clock::now_ms(),
+                )
+            })
+            .await
+            .map_err(|message| internal(&message))?;
+        match said {
+            Ok(replied) => Ok(wire::RequestAnswered {
+                closed: replied
+                    .closed
+                    .iter()
+                    .map(|id| number(id.0))
+                    .collect::<Result<_, _>>()?,
+                delivered: replied.delivered.map(|id| number(id.0)).transpose()?,
+            }),
+            Err(managers::Refusal::Token) => Err(Error::Refused(manager_reply::Refusal::Status403)),
+            Err(managers::Refusal::Message) => {
+                Err(Error::Refused(manager_reply::Refusal::Status409))
+            }
+        }
+    }
+
     async fn report_events(
         &self,
         request: report_events::Request,
@@ -561,16 +648,29 @@ impl<S: Store + Messages + Fleet + Registry + 'static> Api for Service<S> {
 
 /// Serve the link on `endpoint` to the registered Outposts, each with its own service over the one store, and the repositories of the
 /// Projects for the configuration of a Role that a Project keeps in its own.
-pub async fn serve_with<S: Store + Messages + Fleet + Registry + 'static>(
+pub fn serve_with<S: Store + Messages + Fleet + Registry + Managers + People + 'static>(
     endpoint: Endpoint,
     store: Arc<S>,
     registered: Outposts,
     files: Arc<dyn Files>,
+) -> impl std::future::Future<Output = ()> {
+    serve_as(endpoint, store, registered, files, Arc::new(Vec::new()))
+}
+
+/// [`serve_with`], knowing the Factory admins that the configuration names, whose Access a Manager of theirs has.
+pub async fn serve_as<S: Store + Messages + Fleet + Registry + Managers + People + 'static>(
+    endpoint: Endpoint,
+    store: Arc<S>,
+    registered: Outposts,
+    files: Arc<dyn Files>,
+    admins: Arc<Vec<(String, String)>>,
 ) {
     jidoka_transport::serve::<Protocol>(endpoint, move |peer| {
         registered.contains(&peer.to_string()).then(|| {
             handler(Arc::new(
-                Service::new(Arc::clone(&store), peer.to_string()).with_files(Arc::clone(&files)),
+                Service::new(Arc::clone(&store), peer.to_string())
+                    .with_files(Arc::clone(&files))
+                    .with_admins(Arc::clone(&admins)),
             ))
         })
     })

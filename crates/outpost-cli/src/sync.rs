@@ -12,7 +12,8 @@ use jidoka_outpost_driver::{Change, Driver, Exit, Open, Terminal, TerminalId};
 use jidoka_outpost_store::{Known, OutpostStore};
 use jidoka_protocol::client::Error as LinkError;
 use jidoka_protocol::client::jidoka_link::{
-    Api, advertise, claim, read_brief, read_commands, read_held, read_superseded, report_events,
+    Api, advertise, ask_for_manager, claim, manager_reply, read_brief, read_commands, read_held,
+    read_superseded, report_events, take_manager_token,
 };
 use jidoka_protocol::types as wire;
 
@@ -80,6 +81,19 @@ pub struct Report {
     pub stopped: usize,
     /// How far the Factory holds the Outpost's Event stream.
     pub held: u64,
+}
+
+/// What the Outpost finds when it asks for the token of its request for a Manager.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Token {
+    /// The token, which is not given again: the Outpost relays it with every call of the Manager.
+    Given(String),
+    /// The owner has not answered.
+    Pending,
+    /// The owner refused.
+    Denied,
+    /// There is none to take: it was taken, it has run out, or it is not this Outpost's request.
+    Gone,
 }
 
 /// The longest state or message of a status that an Event carries, in bytes: a program says what it likes, and an Event travels in a message
@@ -474,6 +488,87 @@ impl<A: Api, S: OutpostStore + 'static, D: Driver + 'static> Outpost<A, S, D> {
         {
             Ok(brief) => Ok(Some(brief)),
             Err(LinkError::Refused(_)) => Ok(None),
+            Err(error) => Err(link(&error)),
+        }
+    }
+
+    /// Ask the Factory for the authorization of the Manager of this Outpost's owner on `projects` for `minutes` from the owner's approval on
+    /// the Factory's consent page. The request's id is what the token is asked for with.
+    ///
+    /// # Errors
+    /// [`Error::Link`] when the Factory cannot be reached, [`Error::Contract`] when it does not take the request.
+    pub async fn ask_for_manager(
+        &self,
+        projects: Vec<String>,
+        minutes: u32,
+    ) -> Result<String, Error> {
+        let minutes =
+            i32::try_from(minutes).map_err(|error| Error::Contract(format!("minutes: {error}")))?;
+        match self
+            .link
+            .ask_for_manager(ask_for_manager::Request {
+                body: wire::ManagerAsk { projects, minutes },
+            })
+            .await
+        {
+            Ok(asked) => Ok(asked.id),
+            Err(LinkError::Refused(ask_for_manager::Refusal::Status409(refused))) => {
+                Err(Error::Contract(refused.message))
+            }
+            Err(error) => Err(link(&error)),
+        }
+    }
+
+    /// Take the token of an approved request, once.
+    ///
+    /// # Errors
+    /// [`Error::Link`] when the Factory cannot be reached.
+    pub async fn take_manager_token(&self, id: &str) -> Result<Token, Error> {
+        match self
+            .link
+            .take_manager_token(take_manager_token::Request { id: id.to_owned() })
+            .await
+        {
+            Ok(given) => Ok(Token::Given(given.token)),
+            Err(LinkError::Refused(take_manager_token::Refusal::Status409(refused))) => {
+                Ok(match refused.reason {
+                    wire::ManagerTokenWait::Pending => Token::Pending,
+                    wire::ManagerTokenWait::Denied => Token::Denied,
+                    wire::ManagerTokenWait::Gone => Token::Gone,
+                })
+            }
+            Err(error) => Err(link(&error)),
+        }
+    }
+
+    /// The Manager replies to the Message with the number `message`, with the token that authorizes it: the Factory checks it on this call.
+    ///
+    /// # Errors
+    /// [`Error::Link`] when the Factory cannot be reached, [`Error::Contract`] when it refuses the token or the reply.
+    pub async fn manager_reply(
+        &self,
+        token: &str,
+        message: u64,
+        body: &str,
+    ) -> Result<wire::RequestAnswered, Error> {
+        match self
+            .link
+            .manager_reply(manager_reply::Request {
+                message: message.to_string(),
+                body: wire::ManagerSays {
+                    token: token.to_owned(),
+                    body: body.to_owned(),
+                },
+            })
+            .await
+        {
+            Ok(answered) => Ok(answered),
+            Err(LinkError::Refused(manager_reply::Refusal::Status403)) => Err(Error::Contract(
+                "the Factory knows no such token for this Outpost, or it has run out".to_owned(),
+            )),
+            Err(LinkError::Refused(manager_reply::Refusal::Status409)) => Err(Error::Contract(
+                "the Message is not one the Manager may reply to".to_owned(),
+            )),
             Err(error) => Err(link(&error)),
         }
     }

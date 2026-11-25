@@ -18,9 +18,9 @@ use jidoka_outpost_store::{Claim, CommandId, Event, Known, Outcome, OutpostStore
 use jidoka_outpost_store_sqlite::Sqlite;
 use jidoka_protocol::client::Error as LinkError;
 use jidoka_protocol::client::jidoka_link::{
-    Api, advertise, answer_request, claim, decide_step, escalate_request, read_brief,
-    read_commands, read_held, read_replies, read_requests, read_superseded, report_events,
-    send_notice,
+    Api, advertise, answer_request, ask_for_manager, claim, decide_step, escalate_request,
+    manager_reply, read_brief, read_commands, read_held, read_replies, read_requests,
+    read_superseded, report_events, send_notice, take_manager_token,
 };
 use jidoka_protocol::types as wire;
 use jidoka_testkit::FakeDriver;
@@ -179,6 +179,28 @@ impl Api for Link {
         _: send_notice::Request,
     ) -> impl Future<Output = Result<send_notice::Answer, send_notice::Error>> + Send {
         ready(Err(LinkError::Refused(send_notice::Refusal::Status404)))
+    }
+
+    fn ask_for_manager(
+        &self,
+        _: ask_for_manager::Request,
+    ) -> impl Future<Output = Result<ask_for_manager::Answer, ask_for_manager::Error>> + Send {
+        ready(Err(LinkError::Request("not under test".to_owned())))
+    }
+
+    fn take_manager_token(
+        &self,
+        _: take_manager_token::Request,
+    ) -> impl Future<Output = Result<take_manager_token::Answer, take_manager_token::Error>> + Send
+    {
+        ready(Err(LinkError::Request("not under test".to_owned())))
+    }
+
+    fn manager_reply(
+        &self,
+        _: manager_reply::Request,
+    ) -> impl Future<Output = Result<manager_reply::Answer, manager_reply::Error>> + Send {
+        ready(Err(LinkError::Request("not under test".to_owned())))
     }
 
     fn read_replies(

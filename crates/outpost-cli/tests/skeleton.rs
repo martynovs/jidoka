@@ -19,7 +19,7 @@ use jidoka_factory_cli::service::serve_with;
 use jidoka_factory_store::{Fleet as _, Key, Store};
 use jidoka_factory_store_sqlite::Sqlite as FactoryDb;
 use jidoka_outpost_cli::hosts::{Host, Probe};
-use jidoka_outpost_cli::sync::{Error, Outpost, Report, Settings, terminal_name};
+use jidoka_outpost_cli::sync::{Error, Outpost, Report, Settings, Token, terminal_name};
 use jidoka_outpost_driver::{Driver, Exit};
 use jidoka_outpost_store::{OutpostStore, WorkerId};
 use jidoka_outpost_store_sqlite::Sqlite as OutpostDb;
@@ -1202,6 +1202,87 @@ async fn a_done_through_the_outpost_moves_the_course_and_starts_the_next_steps_a
             .terminals()
             .contains(&terminal_name(&jidoka_domain::command::WorkerId(planner.0))),
         "the Agent of the Plan Step runs"
+    );
+}
+
+#[tokio::test]
+async fn an_outpost_asks_for_a_manager_takes_its_token_and_relays_its_reply_over_the_link() {
+    use jidoka_auth::{Account, ProjectId, UserId};
+    use jidoka_factory_store::{Managers as _, Messages as _, People as _};
+
+    let world = world(true).await;
+    let account = |id: &str, name: &str| Account {
+        forge: "gitlab".to_owned(),
+        id: id.to_owned(),
+        username: name.to_owned(),
+    };
+    let widgets = ProjectId("widgets".to_owned());
+    let admins = vec![("gitlab".to_owned(), "root".to_owned())];
+    world
+        .factory
+        .change_directory(&admins, 1, "set up", &mut |directory| {
+            let root = directory.forge_sign_in(&account("1", "root"), 1)?;
+            directory.invite(root, "gitlab", "bob", 1_000)?;
+            let bob = directory.forge_sign_in(&account("2", "bob"), 2)?;
+            directory.adopt(bob, &widgets)
+        })
+        .unwrap();
+    let outpost = world.outpost();
+    let now = jidoka_factory_cli::clock::now_ms();
+
+    // What the Factory does not take is said with why.
+    let refused = outpost.ask_for_manager(vec![], 30).await.unwrap_err();
+    assert!(matches!(refused, Error::Contract(_)), "{refused}");
+
+    // The request waits for the owner, who approves it on the consent page; then the Outpost takes the token, once.
+    let id = outpost
+        .ask_for_manager(vec!["widgets".to_owned()], 30)
+        .await
+        .unwrap();
+    assert_eq!(
+        outpost.take_manager_token(&id).await.unwrap(),
+        Token::Pending
+    );
+    world
+        .factory
+        .answer_request(&id, Some(UserId(2)), now)
+        .unwrap();
+    let given = outpost.take_manager_token(&id).await.unwrap();
+    let token = match &given {
+        Token::Given(token) => token.clone(),
+        _ => String::new(),
+    };
+    assert!(matches!(given, Token::Given(_)), "the request is approved");
+    assert_eq!(outpost.take_manager_token(&id).await.unwrap(), Token::Gone);
+
+    // The Manager replies with it, as the owner could, and nothing else gets through.
+    let handoff = world
+        .factory
+        .send_handoff("widgets", "is the UI ok?", now)
+        .unwrap();
+    let wrong = outpost.manager_reply("not a token", handoff.0, "yes").await;
+    assert!(matches!(wrong, Err(Error::Contract(_))));
+    let elsewhere = world
+        .factory
+        .send_handoff("gadgets", "not named", now)
+        .unwrap();
+    let wrong = outpost.manager_reply(&token, elsewhere.0, "yes").await;
+    assert!(matches!(wrong, Err(Error::Contract(_))));
+    let answered = outpost
+        .manager_reply(&token, handoff.0, "yes")
+        .await
+        .unwrap();
+    assert_eq!(answered.closed.len(), 1);
+
+    // A request that the owner refuses has no token.
+    let refused = outpost
+        .ask_for_manager(vec!["widgets".to_owned()], 30)
+        .await
+        .unwrap();
+    world.factory.answer_request(&refused, None, now).unwrap();
+    assert_eq!(
+        outpost.take_manager_token(&refused).await.unwrap(),
+        Token::Denied
     );
 }
 

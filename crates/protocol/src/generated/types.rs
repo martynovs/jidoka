@@ -802,3 +802,85 @@ impl CoordinatorDecides {
     pub const DESCRIPTION: &'static str =
         r#"Whether the optional Step that a request is about runs."#;
 }
+
+/// The request is kept: its owner is shown it, and the Outpost asks for the token with this id.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ManagerAsked {
+    #[serde(rename = "id")]
+    pub id: String,
+}
+
+impl ManagerAsked {
+    pub const DESCRIPTION: &'static str = r#"The request is kept: its owner is shown it, and the Outpost asks for the token with this id."#;
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Anon2 {
+    #[serde(rename = "message")]
+    pub message: String,
+}
+
+/// What an Outpost asks for the Manager of its owner: the Projects it may act on and for how many minutes from the owner's approval.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ManagerAsk {
+    #[serde(rename = "projects")]
+    pub projects: Vec<String>,
+    #[serde(rename = "minutes")]
+    pub minutes: i32,
+}
+
+impl ManagerAsk {
+    pub const DESCRIPTION: &'static str = r#"What an Outpost asks for the Manager of its owner: the Projects it may act on and for how many minutes from the owner's approval."#;
+}
+
+/// The token of an approved request, given once: the Outpost relays it with every call of the Manager. It is good for the minutes the request asked, counted from the approval.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ManagerToken {
+    #[serde(rename = "token")]
+    pub token: String,
+}
+
+impl ManagerToken {
+    pub const DESCRIPTION: &'static str = r#"The token of an approved request, given once: the Outpost relays it with every call of the Manager. It is good for the minutes the request asked, counted from the approval."#;
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Anon3 {
+    #[serde(rename = "reason")]
+    pub reason: ManagerTokenWait,
+}
+
+/// Why there is no token to take.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ManagerTokenWait {
+    /// The owner has not answered.
+    #[serde(rename = "pending")]
+    Pending,
+    /// The owner refused.
+    #[serde(rename = "denied")]
+    Denied,
+    /// There is none: it was taken, it has run out, or it is not this Outpost's request.
+    #[serde(rename = "gone")]
+    Gone,
+}
+impl ManagerTokenWait {
+    pub const DESCRIPTION: &'static str = r#"Why there is no token to take."#;
+    pub const PENDING_DESCRIPTION: &'static str = r#"The owner has not answered."#;
+    pub const DENIED_DESCRIPTION: &'static str = r#"The owner refused."#;
+    pub const GONE_DESCRIPTION: &'static str =
+        r#"There is none: it was taken, it has run out, or it is not this Outpost's request."#;
+}
+
+/// What the Manager says, with the token that authorizes it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ManagerSays {
+    #[serde(rename = "token")]
+    pub token: String,
+    #[serde(rename = "body")]
+    pub body: String,
+}
+
+impl ManagerSays {
+    pub const DESCRIPTION: &'static str =
+        r#"What the Manager says, with the token that authorizes it."#;
+}

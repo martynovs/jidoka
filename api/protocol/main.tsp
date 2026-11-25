@@ -429,3 +429,72 @@ model CoordinatorDecides {
 @route("/workers/{id}/requests/{message}/decide")
 @post
 op decideStep(@path id: WorkerId, @path message: Cursor, @body decides: CoordinatorDecides): RequestAnswered | NotACoordinator | RequestRefused;
+
+/** What an Outpost asks for the Manager of its owner: the Projects it may act on and for how many minutes from the owner's approval. */
+model ManagerAsk {
+  projects: string[];
+  minutes: int32;
+}
+
+/** The request is kept: its owner is shown it, and the Outpost asks for the token with this id. */
+model ManagerAsked {
+  id: string;
+}
+
+/** The request is not one the Factory takes: it names no Project, too many, or a time that is none or too long. */
+@error
+model ManagerAskRefused {
+  @statusCode _: 409;
+  message: string;
+}
+
+/** The Outpost asks for the authorization of the Manager of its owner, which the owner approves on the Factory's consent page with a passkey. */
+@route("/manager/requests")
+@post
+op askForManager(@body ask: ManagerAsk): ManagerAsked | ManagerAskRefused;
+
+/** The token of an approved request, given once: the Outpost relays it with every call of the Manager. It is good for the minutes the request asked, counted from the approval. */
+model ManagerToken {
+  token: string;
+}
+
+/** Why there is no token to take. */
+enum ManagerTokenWait {
+  /** The owner has not answered. */
+  pending,
+
+  /** The owner refused. */
+  denied,
+
+  /** There is none: it was taken, it has run out, or it is not this Outpost's request. */
+  gone,
+}
+
+/** There is no token to take. */
+@error
+model ManagerTokenRefused {
+  @statusCode _: 409;
+  reason: ManagerTokenWait;
+}
+
+/** The Outpost that asked takes the token of its request, once, when the owner has approved it. */
+@route("/manager/requests/{id}/token")
+@post
+op takeManagerToken(@path id: string): ManagerToken | ManagerTokenRefused;
+
+/** What the Manager says, with the token that authorizes it. */
+model ManagerSays {
+  token: string;
+  body: string;
+}
+
+/** The token is none the Factory knows for this Outpost, or it has run out. */
+@error
+model ManagerRefused {
+  @statusCode _: 403;
+}
+
+/** The Manager replies to a Message of one of the Projects it may act on, with the Access of the owner that approved it: the first reply closes it. */
+@route("/manager/messages/{message}/reply")
+@post
+op managerReply(@path message: Cursor, @body says: ManagerSays): RequestAnswered | ManagerRefused | RequestRefused;

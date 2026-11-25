@@ -128,7 +128,7 @@ async fn serve(
         }
     };
     tokio::select! {
-        () = service::serve_with(endpoint.clone(), Arc::clone(&store), registered.clone(), Arc::clone(&files)) => {}
+        () = service::serve_as(endpoint.clone(), Arc::clone(&store), registered.clone(), Arc::clone(&files), Arc::new(admins.clone())) => {}
         () = http_serving => {}
         () = polling => {}
         () = sweeping(Arc::clone(&store)) => {}

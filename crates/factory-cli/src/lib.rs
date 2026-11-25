@@ -15,6 +15,7 @@ pub mod hosts;
 pub mod identity;
 pub mod layers;
 pub mod login;
+pub mod managers;
 pub mod outposts;
 pub mod passkey;
 pub mod pipelines;

@@ -864,6 +864,264 @@ async fn the_brief_names_the_repository_and_the_branch_of_the_issue_of_a_tracked
     );
 }
 
+/// A Factory with `root`, `bob` (2, who owns the Outpost `o1` and the Project `widgets`) and `eve` (3, who may read it), the services for
+/// the Outposts `o1` and `o2`.
+fn manager_world() -> (Arc<Sqlite>, Service<Sqlite>, Service<Sqlite>) {
+    use jidoka_auth::{Access, Account, ProjectId};
+    use jidoka_factory_store::People as _;
+
+    let store = Arc::new(Sqlite::memory().unwrap());
+    let admins = Arc::new(vec![("gitlab".to_owned(), "root".to_owned())]);
+    let made = |outpost: &str| {
+        Service::new(Arc::clone(&store), outpost.to_owned()).with_admins(Arc::clone(&admins))
+    };
+    let (service, other) = (made("o1"), made("o2"));
+    let account = |id: &str, name: &str| Account {
+        forge: "gitlab".to_owned(),
+        id: id.to_owned(),
+        username: name.to_owned(),
+    };
+    let widgets = ProjectId("widgets".to_owned());
+    store
+        .change_directory(&admins, 1, "set up", &mut |directory| {
+            let root = directory.forge_sign_in(&account("1", "root"), 1)?;
+            directory.invite(root, "gitlab", "bob", 1_000)?;
+            directory.invite(root, "gitlab", "eve", 1_000)?;
+            let bob = directory.forge_sign_in(&account("2", "bob"), 2)?;
+            let eve = directory.forge_sign_in(&account("3", "eve"), 2)?;
+            directory.adopt(bob, &widgets)?;
+            directory.grant(bob, &widgets, eve, Access::Read)?;
+            directory.register_outpost(bob, "o1")
+        })
+        .unwrap();
+    (store, service, other)
+}
+
+fn ask_of(
+    projects: &[&str],
+    minutes: i32,
+) -> jidoka_protocol::client::jidoka_link::ask_for_manager::Request {
+    jidoka_protocol::client::jidoka_link::ask_for_manager::Request {
+        body: wire::ManagerAsk {
+            projects: projects.iter().map(|name| (*name).to_owned()).collect(),
+            minutes,
+        },
+    }
+}
+
+fn take_of(id: &str) -> jidoka_protocol::client::jidoka_link::take_manager_token::Request {
+    jidoka_protocol::client::jidoka_link::take_manager_token::Request { id: id.to_owned() }
+}
+
+fn reply_of(
+    token: &str,
+    message: u64,
+) -> jidoka_protocol::client::jidoka_link::manager_reply::Request {
+    jidoka_protocol::client::jidoka_link::manager_reply::Request {
+        message: message.to_string(),
+        body: wire::ManagerSays {
+            token: token.to_owned(),
+            body: "yes".to_owned(),
+        },
+    }
+}
+
+/// Why the Factory gave no token, as the Outpost is told.
+fn waited(
+    refused: Error<jidoka_protocol::client::jidoka_link::take_manager_token::Refusal>,
+) -> Option<wire::ManagerTokenWait> {
+    match refused {
+        Error::Refused(
+            jidoka_protocol::client::jidoka_link::take_manager_token::Refusal::Status409(body),
+        ) => Some(body.reason),
+        _ => None,
+    }
+}
+
+/// The status the Factory refused a call of the Manager with.
+fn refused_with(
+    refused: &Error<jidoka_protocol::client::jidoka_link::manager_reply::Refusal>,
+) -> Option<u16> {
+    use jidoka_protocol::client::jidoka_link::manager_reply::Refusal;
+    match refused {
+        Error::Refused(Refusal::Status403) => Some(403),
+        Error::Refused(Refusal::Status409) => Some(409),
+        _ => None,
+    }
+}
+
+async fn refusal_of(outpost: &Service<Sqlite>, id: &str) -> Option<wire::ManagerTokenWait> {
+    waited(outpost.take_manager_token(take_of(id)).await.unwrap_err())
+}
+
+async fn status_of(outpost: &Service<Sqlite>, token: &str, message: u64) -> Option<u16> {
+    refused_with(
+        &outpost
+            .manager_reply(reply_of(token, message))
+            .await
+            .unwrap_err(),
+    )
+}
+
+/// The owner `owner` approves a request for the Manager on `widgets`, and the Outpost `o1` takes its token: the request's id and the token.
+async fn approved(store: &Arc<Sqlite>, service: &Service<Sqlite>, owner: u64) -> (String, String) {
+    use jidoka_auth::UserId;
+    use jidoka_factory_store::Managers as _;
+    let id = service
+        .ask_for_manager(ask_of(&["widgets"], 30))
+        .await
+        .unwrap()
+        .id;
+    store
+        .answer_request(&id, Some(UserId(owner)), clock_now())
+        .unwrap();
+    let token = service
+        .take_manager_token(take_of(&id))
+        .await
+        .unwrap()
+        .token;
+    (id, token)
+}
+
+#[tokio::test]
+async fn a_request_for_a_manager_names_projects_and_a_time_that_the_factory_takes() {
+    use jidoka_factory_store::Managers as _;
+    let (store, service, _) = manager_world();
+    let long = "p".repeat(65);
+    for bad in [
+        ask_of(&[], 30),
+        ask_of(&[""], 30),
+        ask_of(&[long.as_str()], 30),
+        ask_of(&["widgets"], 0),
+        ask_of(&["widgets"], 481),
+    ] {
+        let refused = service.ask_for_manager(bad).await.unwrap_err();
+        assert!(matches!(refused, Error::Refused(_)), "{refused:?}");
+    }
+    let names: Vec<String> = (0..33).map(|number| format!("p{number}")).collect();
+    let many = jidoka_protocol::client::jidoka_link::ask_for_manager::Request {
+        body: wire::ManagerAsk {
+            projects: names,
+            minutes: 30,
+        },
+    };
+    let refused = service.ask_for_manager(many).await.unwrap_err();
+    assert!(matches!(refused, Error::Refused(_)), "{refused:?}");
+    assert_eq!(store.pending_requests().unwrap().len(), 0);
+
+    // One that is taken is kept once for each Project it names.
+    let id = service
+        .ask_for_manager(ask_of(&["widgets", "widgets"], 30))
+        .await
+        .unwrap()
+        .id;
+    assert_eq!(
+        store.manager_request(&id).unwrap().unwrap().projects,
+        ["widgets"]
+    );
+}
+
+#[tokio::test]
+async fn only_the_outpost_that_asked_takes_the_token_of_an_approved_request_and_once() {
+    use jidoka_auth::UserId;
+    use jidoka_factory_store::Managers as _;
+    let (store, service, other) = manager_world();
+    let id = service
+        .ask_for_manager(ask_of(&["widgets"], 30))
+        .await
+        .unwrap()
+        .id;
+    assert_eq!(
+        refusal_of(&service, &id).await,
+        Some(wire::ManagerTokenWait::Pending)
+    );
+    store
+        .answer_request(&id, Some(UserId(2)), clock_now())
+        .unwrap();
+    assert_eq!(
+        refusal_of(&other, &id).await,
+        Some(wire::ManagerTokenWait::Gone)
+    );
+    service.take_manager_token(take_of(&id)).await.unwrap();
+    assert_eq!(
+        refusal_of(&service, &id).await,
+        Some(wire::ManagerTokenWait::Gone)
+    );
+    assert_eq!(
+        refusal_of(&service, "nobody").await,
+        Some(wire::ManagerTokenWait::Gone)
+    );
+
+    // A request that the owner refuses has no token.
+    let third = service
+        .ask_for_manager(ask_of(&["widgets"], 30))
+        .await
+        .unwrap()
+        .id;
+    store.answer_request(&third, None, clock_now()).unwrap();
+    assert_eq!(
+        refusal_of(&service, &third).await,
+        Some(wire::ManagerTokenWait::Denied)
+    );
+}
+
+#[tokio::test]
+async fn the_manager_replies_to_a_message_of_a_project_it_names_with_the_access_of_the_owner_who_approved_it()
+ {
+    use jidoka_factory_store::Messages as _;
+    let (store, service, other) = manager_world();
+    let (id, token) = approved(&store, &service, 2).await;
+    let handoff = store
+        .send_handoff("widgets", "is the UI acceptable?", 10)
+        .unwrap();
+    let elsewhere = store
+        .send_handoff("gadgets", "another Project's", 11)
+        .unwrap();
+
+    // Only what the Factory knows for this Outpost, of a Project the request names, gets through.
+    assert_eq!(
+        status_of(&service, "not a token", handoff.0).await,
+        Some(403)
+    );
+    assert_eq!(
+        status_of(&other, &token, handoff.0).await,
+        Some(403),
+        "the token is the Outpost's that took it"
+    );
+    assert_eq!(status_of(&service, &token, elsewhere.0).await, Some(409));
+    assert_eq!(status_of(&service, &token, 999).await, Some(409));
+
+    // The Manager replies as the owner could, and it is recorded who acted.
+    let answered = service
+        .manager_reply(reply_of(&token, handoff.0))
+        .await
+        .unwrap();
+    assert_eq!(answered.closed.len(), 1);
+    assert_eq!(
+        status_of(&service, &token, handoff.0).await,
+        Some(409),
+        "the first reply closed it"
+    );
+    let acted: Vec<_> = store
+        .events(0, 100)
+        .unwrap()
+        .into_iter()
+        .filter(|event| event.kind == "manager_acted")
+        .collect();
+    assert_eq!(acted.len(), 1);
+    let body = &acted.first().unwrap().body;
+    assert!(body.contains(&id) && body.contains("\"user\":2"), "{body}");
+
+    // A Manager has no more Access than the User that approved it: eve reads the Project and does not answer in it.
+    let (_, weak) = approved(&store, &service, 3).await;
+    let open = store.send_handoff("widgets", "one more", 12).unwrap();
+    assert_eq!(status_of(&service, &weak, open.0).await, Some(409));
+}
+
+fn clock_now() -> i64 {
+    jidoka_factory_cli::clock::now_ms()
+}
+
 #[tokio::test]
 async fn an_outpost_says_its_hosts_and_what_it_does_not_say_stays() {
     let (store, service) = service();
@@ -1567,6 +1825,84 @@ impl jidoka_factory_store::Managers for Huge {
         _: &str,
         _: i64,
     ) -> Result<Option<jidoka_factory_store::Manager>, jidoka_factory_store::Error> {
+        Err(storage())
+    }
+}
+
+impl jidoka_factory_store::People for Broken {
+    fn directory(
+        &self,
+        _: &jidoka_factory_store::Admins,
+    ) -> Result<jidoka_factory_store::Directory, jidoka_factory_store::Error> {
+        Err(storage())
+    }
+    fn change_directory(
+        &self,
+        _: &jidoka_factory_store::Admins,
+        _: i64,
+        _: &str,
+        _: &mut dyn FnMut(
+            &mut jidoka_factory_store::Directory,
+        ) -> Result<(), jidoka_factory_store::AccessRefusal>,
+    ) -> Result<(), jidoka_factory_store::Error> {
+        Err(storage())
+    }
+    fn register_passkey(
+        &self,
+        _: &jidoka_factory_store::Admins,
+        _: i64,
+        _: jidoka_auth::UserId,
+        _: &[u8],
+        _: &str,
+    ) -> Result<(), jidoka_factory_store::Error> {
+        Err(storage())
+    }
+    fn passkey_records(
+        &self,
+        _: jidoka_auth::UserId,
+    ) -> Result<Vec<(Vec<u8>, String)>, jidoka_factory_store::Error> {
+        Err(storage())
+    }
+    fn update_passkey_record(&self, _: &[u8], _: &str) -> Result<(), jidoka_factory_store::Error> {
+        Err(storage())
+    }
+}
+
+impl jidoka_factory_store::People for Huge {
+    fn directory(
+        &self,
+        _: &jidoka_factory_store::Admins,
+    ) -> Result<jidoka_factory_store::Directory, jidoka_factory_store::Error> {
+        Err(storage())
+    }
+    fn change_directory(
+        &self,
+        _: &jidoka_factory_store::Admins,
+        _: i64,
+        _: &str,
+        _: &mut dyn FnMut(
+            &mut jidoka_factory_store::Directory,
+        ) -> Result<(), jidoka_factory_store::AccessRefusal>,
+    ) -> Result<(), jidoka_factory_store::Error> {
+        Err(storage())
+    }
+    fn register_passkey(
+        &self,
+        _: &jidoka_factory_store::Admins,
+        _: i64,
+        _: jidoka_auth::UserId,
+        _: &[u8],
+        _: &str,
+    ) -> Result<(), jidoka_factory_store::Error> {
+        Err(storage())
+    }
+    fn passkey_records(
+        &self,
+        _: jidoka_auth::UserId,
+    ) -> Result<Vec<(Vec<u8>, String)>, jidoka_factory_store::Error> {
+        Err(storage())
+    }
+    fn update_passkey_record(&self, _: &[u8], _: &str) -> Result<(), jidoka_factory_store::Error> {
         Err(storage())
     }
 }

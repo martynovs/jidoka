@@ -253,6 +253,9 @@ pub mod jidoka_link {
         #[rpc(tx = oneshot::Sender<Reply<api::answer_request::Answer, api::answer_request::Refusal>>)]
         #[wrap(AnswerRequest)]
         AnswerRequest(Wire<api::answer_request::Request>, String),
+        #[rpc(tx = oneshot::Sender<Reply<api::ask_for_manager::Answer, api::ask_for_manager::Refusal>>)]
+        #[wrap(AskForManager)]
+        AskForManager(Wire<api::ask_for_manager::Request>, String),
         #[rpc(tx = oneshot::Sender<Reply<api::claim::Answer, api::claim::Refusal>>)]
         #[wrap(Claim)]
         Claim(Wire<api::claim::Request>, String),
@@ -262,6 +265,9 @@ pub mod jidoka_link {
         #[rpc(tx = oneshot::Sender<Reply<api::escalate_request::Answer, api::escalate_request::Refusal>>)]
         #[wrap(EscalateRequest)]
         EscalateRequest(Wire<api::escalate_request::Request>, String),
+        #[rpc(tx = oneshot::Sender<Reply<api::manager_reply::Answer, api::manager_reply::Refusal>>)]
+        #[wrap(ManagerReply)]
+        ManagerReply(Wire<api::manager_reply::Request>, String),
         #[rpc(tx = oneshot::Sender<Reply<api::read_brief::Answer, api::read_brief::Refusal>>)]
         #[wrap(ReadBrief)]
         ReadBrief(Wire<api::read_brief::Request>, String),
@@ -286,6 +292,9 @@ pub mod jidoka_link {
         #[rpc(tx = oneshot::Sender<Reply<api::send_notice::Answer, api::send_notice::Refusal>>)]
         #[wrap(SendNotice)]
         SendNotice(Wire<api::send_notice::Request>, String),
+        #[rpc(tx = oneshot::Sender<Reply<api::take_manager_token::Answer, api::take_manager_token::Refusal>>)]
+        #[wrap(TakeManagerToken)]
+        TakeManagerToken(Wire<api::take_manager_token::Request>, String),
     }
 
     /// A service of this contract on the other side of an irpc client (in process or remote), called as any `Api`.
@@ -317,6 +326,21 @@ pub mod jidoka_link {
             async move {
                 let reply: Reply<_, _> = client
                     .rpc(AnswerRequest(Wire(request), "answer_request".to_owned()))
+                    .await
+                    .map_err(|error| Error::Transport(TransportError::new(error)))?;
+                reply.into()
+            }
+        }
+
+        fn ask_for_manager(
+            &self,
+            request: api::ask_for_manager::Request,
+        ) -> impl Future<Output = Result<api::ask_for_manager::Answer, api::ask_for_manager::Error>> + Send
+        {
+            let client = self.0.clone();
+            async move {
+                let reply: Reply<_, _> = client
+                    .rpc(AskForManager(Wire(request), "ask_for_manager".to_owned()))
                     .await
                     .map_err(|error| Error::Transport(TransportError::new(error)))?;
                 reply.into()
@@ -365,6 +389,21 @@ pub mod jidoka_link {
                         Wire(request),
                         "escalate_request".to_owned(),
                     ))
+                    .await
+                    .map_err(|error| Error::Transport(TransportError::new(error)))?;
+                reply.into()
+            }
+        }
+
+        fn manager_reply(
+            &self,
+            request: api::manager_reply::Request,
+        ) -> impl Future<Output = Result<api::manager_reply::Answer, api::manager_reply::Error>> + Send
+        {
+            let client = self.0.clone();
+            async move {
+                let reply: Reply<_, _> = client
+                    .rpc(ManagerReply(Wire(request), "manager_reply".to_owned()))
                     .await
                     .map_err(|error| Error::Transport(TransportError::new(error)))?;
                 reply.into()
@@ -490,6 +529,25 @@ pub mod jidoka_link {
                 reply.into()
             }
         }
+
+        fn take_manager_token(
+            &self,
+            request: api::take_manager_token::Request,
+        ) -> impl Future<
+            Output = Result<api::take_manager_token::Answer, api::take_manager_token::Error>,
+        > + Send {
+            let client = self.0.clone();
+            async move {
+                let reply: Reply<_, _> = client
+                    .rpc(TakeManagerToken(
+                        Wire(request),
+                        "take_manager_token".to_owned(),
+                    ))
+                    .await
+                    .map_err(|error| Error::Transport(TransportError::new(error)))?;
+                reply.into()
+            }
+        }
     }
 
     /// Answers the calls of `messages` with `api`, each on a task of its own, until the sender is dropped. For a remote caller, hand
@@ -531,6 +589,23 @@ pub mod jidoka_link {
                             return;
                         }
                         tx.send(Reply::from(api.answer_request(request).await))
+                            .await
+                            .ok();
+                    });
+                }
+                Message::AskForManager(WithChannels { inner, tx, .. }) => {
+                    let AskForManager(Wire(request), operation) = inner;
+                    tokio::spawn(async move {
+                        if operation != "ask_for_manager" {
+                            tx.send(Reply::Failed(Failure::Request(wrong_contract(
+                                &operation,
+                                "ask_for_manager",
+                            ))))
+                            .await
+                            .ok();
+                            return;
+                        }
+                        tx.send(Reply::from(api.ask_for_manager(request).await))
                             .await
                             .ok();
                     });
@@ -579,6 +654,23 @@ pub mod jidoka_link {
                             return;
                         }
                         tx.send(Reply::from(api.escalate_request(request).await))
+                            .await
+                            .ok();
+                    });
+                }
+                Message::ManagerReply(WithChannels { inner, tx, .. }) => {
+                    let ManagerReply(Wire(request), operation) = inner;
+                    tokio::spawn(async move {
+                        if operation != "manager_reply" {
+                            tx.send(Reply::Failed(Failure::Request(wrong_contract(
+                                &operation,
+                                "manager_reply",
+                            ))))
+                            .await
+                            .ok();
+                            return;
+                        }
+                        tx.send(Reply::from(api.manager_reply(request).await))
                             .await
                             .ok();
                     });
@@ -715,6 +807,23 @@ pub mod jidoka_link {
                             return;
                         }
                         tx.send(Reply::from(api.send_notice(request).await))
+                            .await
+                            .ok();
+                    });
+                }
+                Message::TakeManagerToken(WithChannels { inner, tx, .. }) => {
+                    let TakeManagerToken(Wire(request), operation) = inner;
+                    tokio::spawn(async move {
+                        if operation != "take_manager_token" {
+                            tx.send(Reply::Failed(Failure::Request(wrong_contract(
+                                &operation,
+                                "take_manager_token",
+                            ))))
+                            .await
+                            .ok();
+                            return;
+                        }
+                        tx.send(Reply::from(api.take_manager_token(request).await))
                             .await
                             .ok();
                     });
