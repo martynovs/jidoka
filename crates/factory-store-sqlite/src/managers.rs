@@ -21,6 +21,7 @@ fn request_of(row: &Row<'_>) -> rusqlite::Result<ManagerRequest> {
             at,
         },
         ("denied", _, _) => Consent::Denied,
+        ("ended", _, _) => Consent::Ended,
         _ => Consent::Pending,
     };
     Ok(ManagerRequest {
@@ -120,6 +121,36 @@ impl Managers for Sqlite {
                  WHERE id = ?1 AND outpost = ?2 AND state = 'approved' AND token_hash IS NULL
                    AND decided_at + minutes * ?5 > ?4",
                 params![id, outpost, hash, at, MINUTE],
+            )
+            .map_err(storage)?;
+        Ok(changed > 0)
+    }
+
+    fn live_requests(&self, at: i64) -> Result<Vec<ManagerRequest>, Error> {
+        let connection = self.lock()?;
+        let mut statement = connection
+            .prepare(&format!(
+                "SELECT {COLUMNS} FROM manager_requests
+                 WHERE state = 'approved' AND decided_at + minutes * ?2 > ?1 ORDER BY created, id"
+            ))
+            .map_err(storage)?;
+        let mut requests: Vec<ManagerRequest> = statement
+            .query_map(params![at, MINUTE], request_of)
+            .map_err(storage)?
+            .collect::<Result<_, _>>()
+            .map_err(storage)?;
+        for request in &mut requests {
+            request.projects = projects_of(&connection, &request.id)?;
+        }
+        Ok(requests)
+    }
+
+    fn end_request(&self, id: &str) -> Result<bool, Error> {
+        let changed = self
+            .lock()?
+            .execute(
+                "UPDATE manager_requests SET state = 'ended' WHERE id = ?1 AND state = 'approved'",
+                params![id],
             )
             .map_err(storage)?;
         Ok(changed > 0)

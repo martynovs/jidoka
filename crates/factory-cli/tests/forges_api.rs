@@ -504,6 +504,15 @@ impl jidoka_factory_store::Fleet for Gone {
 }
 
 impl jidoka_factory_store::Managers for Gone {
+    fn live_requests(
+        &self,
+        _: i64,
+    ) -> Result<Vec<jidoka_factory_store::ManagerRequest>, jidoka_factory_store::Error> {
+        Err(gone())
+    }
+    fn end_request(&self, _: &str) -> Result<bool, jidoka_factory_store::Error> {
+        Err(gone())
+    }
     fn open_request(
         &self,
         _: &jidoka_factory_store::ManagerRequest,

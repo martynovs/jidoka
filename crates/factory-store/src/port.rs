@@ -866,6 +866,14 @@ impl Managers for Dynamic {
         self.0.issue_token(id, outpost, hash, at)
     }
 
+    fn live_requests(&self, at: i64) -> Result<Vec<ManagerRequest>, Error> {
+        self.0.live_requests(at)
+    }
+
+    fn end_request(&self, id: &str) -> Result<bool, Error> {
+        self.0.end_request(id)
+    }
+
     fn manager_of(&self, hash: &str, outpost: &str, at: i64) -> Result<Option<Manager>, Error> {
         self.0.manager_of(hash, outpost, at)
     }

@@ -2274,4 +2274,29 @@ fn a_manager_is_authorized_by_an_owner_who_approves_and_the_token_is_taken_once_
     );
     assert!(!store.issue_token("r3", "o1", "h4", 6).unwrap());
     assert_eq!(store.pending_requests().unwrap(), []);
+
+    // The authorizations that are live are those approved and not over; the owner ends one before its time, and its token is no more.
+    let live = |at: i64| -> Vec<String> {
+        store
+            .live_requests(at)
+            .unwrap()
+            .into_iter()
+            .map(|live| live.id)
+            .collect()
+    };
+    assert_eq!(live(101), ["r1", "r2"]);
+    assert_eq!(live(100 + 30 * MINUTE), Vec::<String>::new());
+    assert!(store.end_request("r1").unwrap());
+    assert!(!store.end_request("r1").unwrap());
+    assert!(
+        !store.end_request("r3").unwrap(),
+        "a refused one is not ended"
+    );
+    assert_eq!(store.manager_of("h1", "o1", 101).unwrap(), None);
+    assert_eq!(
+        store.manager_request("r1").unwrap().unwrap().consent,
+        Consent::Ended
+    );
+    assert_eq!(live(101), ["r2"]);
+    assert!(!store.issue_token("r1", "o1", "h9", 101).unwrap());
 }

@@ -1818,3 +1818,43 @@ pub struct Anon100 {
     #[serde(rename = "message")]
     pub message: String,
 }
+
+/// An authorization of a Manager that the owner approved and that has neither run out nor been ended.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct ManagerAuthorizationView {
+    #[serde(rename = "id")]
+    pub id: String,
+    #[serde(rename = "outpost")]
+    pub outpost: OutpostId,
+    /// The Projects the Manager may act on.
+    #[serde(rename = "projects")]
+    pub projects: Vec<String>,
+    /// When it runs out, in milliseconds since the epoch.
+    #[serde(rename = "until")]
+    pub until: Seq,
+}
+
+impl ManagerAuthorizationView {
+    pub const DESCRIPTION: &'static str = r#"An authorization of a Manager that the owner approved and that has neither run out nor been ended."#;
+    pub const PROJECTS_DESCRIPTION: &'static str = r#"The Projects the Manager may act on."#;
+    pub const UNTIL_DESCRIPTION: &'static str =
+        r#"When it runs out, in milliseconds since the epoch."#;
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Anon101 {
+    #[serde(rename = "message")]
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Anon102 {
+    #[serde(rename = "message")]
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Anon103 {
+    #[serde(rename = "message")]
+    pub message: String,
+}

@@ -21,6 +21,8 @@ pub enum Consent {
     },
     /// The owner refused it.
     Denied,
+    /// The owner approved it, and ended it before its time: its token, taken or not, is no more.
+    Ended,
 }
 
 /// A request for the authorization of a Manager.
@@ -40,6 +42,17 @@ pub struct ManagerRequest {
     pub consent: Consent,
     /// Whether the Outpost has taken its token.
     pub taken: bool,
+}
+
+impl ManagerRequest {
+    /// When the owner approved it, none if they have not or it has been ended or refused since.
+    #[must_use]
+    pub fn approved_at(&self) -> Option<i64> {
+        match self.consent {
+            Consent::Approved { at, .. } => Some(at),
+            _ => None,
+        }
+    }
 }
 
 /// The Manager that a token stands for.
@@ -87,6 +100,19 @@ pub trait Managers: Send + Sync {
     /// # Errors
     /// [`Error::Storage`] when the database fails.
     fn issue_token(&self, id: &str, outpost: &str, hash: &str, at: i64) -> Result<bool, Error>;
+
+    /// The authorizations that are approved and have not run out or ended at `at`, oldest first.
+    ///
+    /// # Errors
+    /// [`Error::Storage`] when the database fails.
+    fn live_requests(&self, at: i64) -> Result<Vec<ManagerRequest>, Error>;
+
+    /// The owner ends an authorization that is approved and has not ended: its token stands for no Manager from then on. Whether it was ended
+    /// now.
+    ///
+    /// # Errors
+    /// [`Error::Storage`] when the database fails.
+    fn end_request(&self, id: &str) -> Result<bool, Error>;
 
     /// The Manager that a token stands for at `at`: none when the hash is no token's, the token is another Outpost's, or its time has passed.
     ///

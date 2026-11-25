@@ -190,3 +190,94 @@ impl<S: Backing + 'static> jidoka_api::DenyManagerRequest for Ui<S> {
         ))
     }
 }
+
+const MINUTE: i64 = 60_000;
+
+impl<S: Backing + 'static> jidoka_api::ListManagerAuthorizations for Ui<S> {
+    fn list_manager_authorizations_handler(
+        &self,
+    ) -> Option<jidoka_api::list_manager_authorizations::Call> {
+        let (store, callers, admins) = (
+            Arc::clone(&self.store),
+            Arc::clone(&self.callers),
+            Arc::clone(&self.admins),
+        );
+        Some(jidoka_api::list_manager_authorizations::call(
+            move |request, _| {
+                let (store, callers, admins) = (
+                    Arc::clone(&store),
+                    Arc::clone(&callers),
+                    Arc::clone(&admins),
+                );
+                async move {
+                    let (user, directory) = caller(&store, &callers, &admins, &request).await?;
+                    let live =
+                        blocking(&store, |store| store.live_requests(clock::now_ms())).await?;
+                    live.into_iter()
+                        .filter(|live| directory.outposts().get(&live.outpost) == Some(&user))
+                        .map(|live| {
+                            Ok(wire::ManagerAuthorizationView {
+                                until: number(
+                                    u64::try_from(
+                                        live.approved_at()
+                                            .map_or(0, |at| at + i64::from(live.minutes) * MINUTE),
+                                    )
+                                    .unwrap_or_default(),
+                                )?,
+                                id: live.id,
+                                outpost: wire::OutpostId(live.outpost),
+                                projects: live.projects,
+                            })
+                        })
+                        .collect()
+                }
+            },
+        ))
+    }
+}
+
+impl<S: Backing + 'static> jidoka_api::EndManagerAuthorization for Ui<S> {
+    fn end_manager_authorization_handler(
+        &self,
+    ) -> Option<jidoka_api::end_manager_authorization::Call> {
+        let (store, callers, admins) = (
+            Arc::clone(&self.store),
+            Arc::clone(&self.callers),
+            Arc::clone(&self.admins),
+        );
+        Some(jidoka_api::end_manager_authorization::call(
+            move |request, input| {
+                let (store, callers, admins) = (
+                    Arc::clone(&store),
+                    Arc::clone(&callers),
+                    Arc::clone(&admins),
+                );
+                async move {
+                    let (user, directory) = caller(&store, &callers, &admins, &request).await?;
+                    let id = input.id;
+                    let ended = blocking(&store, move |store| {
+                        let Some(live) = store.manager_request(&id)?.filter(|found| {
+                            directory.outposts().get(&found.outpost) == Some(&user)
+                        }) else {
+                            return Ok(false);
+                        };
+                        let done = store.end_request(&live.id)?;
+                        if done {
+                            let body = serde_json::json!({
+                                "request": live.id, "outpost": live.outpost, "by": user.0,
+                            });
+                            store.record_change(
+                                "manager_ended",
+                                &body.to_string(),
+                                clock::now_ms(),
+                            )?;
+                        }
+                        Ok(done)
+                    })
+                    .await?;
+                    if ended { Ok(()) } else { Err(not_found()) }
+                }
+            },
+        ))
+    }
+}

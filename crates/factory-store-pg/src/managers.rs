@@ -22,6 +22,7 @@ fn request_of(row: &Row) -> Result<ManagerRequest, Error> {
             at,
         },
         ("denied", _, _) => Consent::Denied,
+        ("ended", _, _) => Consent::Ended,
         _ => Consent::Pending,
     };
     Ok(ManagerRequest {
@@ -123,6 +124,35 @@ impl Managers for Postgres {
                  WHERE id = $1 AND outpost = $2 AND state = 'approved' AND token_hash IS NULL
                    AND decided_at + minutes::BIGINT * $5::BIGINT > $4",
                 &[&id, &outpost, &hash, &at, &MINUTE],
+            )
+            .map_err(storage)?;
+        Ok(changed > 0)
+    }
+
+    fn live_requests(&self, at: i64) -> Result<Vec<ManagerRequest>, Error> {
+        let mut client = self.lock()?;
+        let rows = client
+            .query(
+                &format!(
+                    "SELECT {COLUMNS} FROM manager_requests
+                     WHERE state = 'approved' AND decided_at + minutes::BIGINT * $2::BIGINT > $1 ORDER BY created, id"
+                ),
+                &[&at, &MINUTE],
+            )
+            .map_err(storage)?;
+        let mut requests = rows.iter().map(request_of).collect::<Result<Vec<_>, _>>()?;
+        for request in &mut requests {
+            request.projects = projects_of(&mut *client, &request.id)?;
+        }
+        Ok(requests)
+    }
+
+    fn end_request(&self, id: &str) -> Result<bool, Error> {
+        let changed = self
+            .lock()?
+            .execute(
+                "UPDATE manager_requests SET state = 'ended' WHERE id = $1 AND state = 'approved'",
+                &[&id],
             )
             .map_err(storage)?;
         Ok(changed > 0)

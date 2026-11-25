@@ -1740,6 +1740,15 @@ impl jidoka_factory_store::Registry for Huge {
 }
 
 impl jidoka_factory_store::Managers for Broken {
+    fn live_requests(
+        &self,
+        _: i64,
+    ) -> Result<Vec<jidoka_factory_store::ManagerRequest>, jidoka_factory_store::Error> {
+        Err(storage())
+    }
+    fn end_request(&self, _: &str) -> Result<bool, jidoka_factory_store::Error> {
+        Err(storage())
+    }
     fn open_request(
         &self,
         _: &jidoka_factory_store::ManagerRequest,
@@ -1785,6 +1794,15 @@ impl jidoka_factory_store::Managers for Broken {
 }
 
 impl jidoka_factory_store::Managers for Huge {
+    fn live_requests(
+        &self,
+        _: i64,
+    ) -> Result<Vec<jidoka_factory_store::ManagerRequest>, jidoka_factory_store::Error> {
+        Err(storage())
+    }
+    fn end_request(&self, _: &str) -> Result<bool, jidoka_factory_store::Error> {
+        Err(storage())
+    }
     fn open_request(
         &self,
         _: &jidoka_factory_store::ManagerRequest,

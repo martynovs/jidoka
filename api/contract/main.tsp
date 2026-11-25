@@ -920,3 +920,30 @@ model ManagerDenied {
 @route("/api/manager-requests/{id}/deny")
 @post
 op denyManagerRequest(@path id: string): ManagerDenied | NotSignedIn | ManagerRequestNotFound;
+
+/** An authorization of a Manager that the owner approved and that has neither run out nor been ended. */
+model ManagerAuthorizationView {
+  id: string;
+  outpost: OutpostId;
+
+  /** The Projects the Manager may act on. */
+  projects: string[];
+
+  /** When it runs out, in milliseconds since the epoch. */
+  until: Seq;
+}
+
+/** The authorizations of Managers that the signed-in User approved for their own Outposts and that are still good. */
+@route("/api/manager-authorizations")
+@get
+op listManagerAuthorizations(): ManagerAuthorizationView[] | NotSignedIn;
+
+/** The authorization is ended: its token stands for no Manager from now on. */
+model ManagerEnded {
+  @statusCode _: 204;
+}
+
+/** The owner ends an authorization before its time. */
+@route("/api/manager-authorizations/{id}/end")
+@post
+op endManagerAuthorization(@path id: string): ManagerEnded | NotSignedIn | ManagerRequestNotFound;

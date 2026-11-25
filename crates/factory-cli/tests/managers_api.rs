@@ -236,6 +236,15 @@ async fn the_owner_sees_their_requests_only_and_approves_one_with_a_tap_asked_fo
     register(&served, &bob, &mut authenticator).await;
     served.store.open_request(&asked("r1", "o1", 10)).unwrap();
     served.store.open_request(&asked("r2", "o2", 11)).unwrap();
+    assert_eq!(
+        served
+            .store
+            .manager_request("r1")
+            .unwrap()
+            .unwrap()
+            .approved_at(),
+        None
+    );
 
     // Each owner is shown what their own Outposts asked, a Factory admin included, who is shown none of another's.
     let listed = |session: &str| {
@@ -280,6 +289,7 @@ async fn the_owner_sees_their_requests_only_and_approves_one_with_a_tap_asked_fo
     assert_eq!(done.status, 204, "{}", done.body);
     let approved = served.store.manager_request("r1").unwrap().unwrap();
     assert!(matches!(approved.consent, Consent::Approved { by, .. } if by == UserId(2)));
+    assert!(approved.approved_at().is_some());
     assert!(kinds(&served).contains(&"manager_approved".to_owned()));
     assert_eq!(listed(&bob).await.len(), 0);
 
@@ -366,6 +376,82 @@ async fn the_owner_refuses_a_request_once_and_the_outpost_that_asked_has_no_toke
         call(&served, "POST", "/api/manager-requests/r1/deny", None, None)
             .await
             .status,
+        401
+    );
+}
+
+#[tokio::test]
+async fn the_owner_sees_the_authorizations_that_are_good_and_ends_one_before_its_time() {
+    let served = serve().await;
+    let bob = signed_in(&served, 2);
+    let carol = signed_in(&served, 3);
+    let now = jidoka_factory_cli::clock::now_ms();
+    served.store.open_request(&asked("r1", "o1", 10)).unwrap();
+    served
+        .store
+        .answer_request("r1", Some(UserId(2)), now)
+        .unwrap();
+    assert!(served.store.issue_token("r1", "o1", "h", now).unwrap());
+    let listed = |session: Option<&str>| {
+        let session = session.map(str::to_owned);
+        let served = &served;
+        async move {
+            call(
+                served,
+                "GET",
+                "/api/manager-authorizations",
+                session.as_deref(),
+                None,
+            )
+            .await
+        }
+    };
+
+    // The owner is shown what is good for their Outposts, until when, and no one else is.
+    let mine = listed(Some(&bob)).await;
+    assert_eq!(mine.status, 200);
+    let one = mine.body.as_array().unwrap().first().unwrap();
+    assert_eq!(
+        (one["id"].as_str(), one["outpost"].as_str()),
+        (Some("r1"), Some("o1"))
+    );
+    assert_eq!(one["until"].as_i64(), Some(now + 30 * 60_000));
+    assert_eq!(listed(Some(&carol)).await.body.as_array().unwrap().len(), 0);
+    assert_eq!(listed(None).await.status, 401);
+
+    // Another's authorization is not theirs to end; the owner's is ended once, and its token is no more.
+    let end = |session: &str| {
+        let session = session.to_owned();
+        let served = &served;
+        async move {
+            call(
+                served,
+                "POST",
+                "/api/manager-authorizations/r1/end",
+                Some(&session),
+                None,
+            )
+            .await
+            .status
+        }
+    };
+    assert_eq!(end(&carol).await, 404);
+    assert!(served.store.manager_of("h", "o1", now).unwrap().is_some());
+    assert_eq!(end(&bob).await, 204);
+    assert_eq!(end(&bob).await, 404);
+    assert!(served.store.manager_of("h", "o1", now).unwrap().is_none());
+    assert_eq!(listed(Some(&bob)).await.body.as_array().unwrap().len(), 0);
+    assert!(kinds(&served).contains(&"manager_ended".to_owned()));
+    assert_eq!(
+        call(
+            &served,
+            "POST",
+            "/api/manager-authorizations/r1/end",
+            None,
+            None
+        )
+        .await
+        .status,
         401
     );
 }

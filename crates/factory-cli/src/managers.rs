@@ -92,6 +92,7 @@ pub fn take<S: Managers>(store: &S, outpost: &str, id: &str, now: i64) -> Result
     match asked.consent {
         Consent::Pending => Ok(Taken::Pending),
         Consent::Denied => Ok(Taken::Denied),
+        Consent::Ended => Ok(Taken::Gone),
         Consent::Approved { .. } => {
             let token = cookie::new_value().map_err(Error::Storage)?;
             if store.issue_token(id, outpost, &cookie::id_of(&token).0, now)? {

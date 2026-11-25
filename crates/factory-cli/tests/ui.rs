@@ -894,6 +894,15 @@ impl jidoka_factory_store::Fleet for Unwell {
 }
 
 impl jidoka_factory_store::Managers for Unwell {
+    fn live_requests(
+        &self,
+        _: i64,
+    ) -> Result<Vec<jidoka_factory_store::ManagerRequest>, jidoka_factory_store::Error> {
+        Err(sick())
+    }
+    fn end_request(&self, _: &str) -> Result<bool, jidoka_factory_store::Error> {
+        Err(sick())
+    }
     fn open_request(
         &self,
         _: &jidoka_factory_store::ManagerRequest,

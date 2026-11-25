@@ -1561,6 +1561,15 @@ fn a_worker_on_a_host_with_a_fault_is_not_silent_for_it_and_is_when_the_fault_is
 }
 
 impl jidoka_factory_store::Managers for Panicking {
+    fn live_requests(
+        &self,
+        _: i64,
+    ) -> Result<Vec<jidoka_factory_store::ManagerRequest>, jidoka_factory_store::Error> {
+        panic!("managers")
+    }
+    fn end_request(&self, _: &str) -> Result<bool, jidoka_factory_store::Error> {
+        panic!("managers")
+    }
     fn open_request(
         &self,
         _: &jidoka_factory_store::ManagerRequest,
