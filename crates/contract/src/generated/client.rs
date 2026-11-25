@@ -2124,6 +2124,189 @@ pub mod jidoka_api {
         }
     }
 
+    pub mod remove_outpost {
+        use super::*;
+
+        /// What the operation is called with: its parameters, as text, and its body.
+        #[derive(Debug)]
+        pub struct Request {
+            pub id: String,
+        }
+
+        pub type Answer = ();
+
+        /// The refusals this operation lists, by status, with the body each carries.
+        #[derive(Debug)]
+        pub enum Refusal {
+            Status401(crate::types::Anon106),
+            Status403(crate::types::Anon107),
+            Status404(crate::types::Anon108),
+        }
+
+        pub type Error = super::super::Error<Refusal>;
+
+        /// The HTTP request for this operation, to send as it is or to change first (sign it, say).
+        pub fn request(base: &str, input: &Request) -> Result<http::Request<Bytes>, Error> {
+            if base.contains(['?', '#']) {
+                return Err(Error::Request(
+                    "the base address has a query or a fragment: give it as scheme://host[/prefix]"
+                        .to_owned(),
+                ));
+            }
+            let mut uri = String::from(base.trim_end_matches('/'));
+            uri.push_str("/api");
+            uri.push_str("/outposts");
+            push_segment(&mut uri, &input.id).map_err(Error::Request)?;
+            let mut query = String::new();
+
+            if !query.is_empty() {
+                uri.push('?');
+                uri.push_str(&query);
+            }
+            let mut builder = http::Request::builder()
+                .method(http::Method::DELETE)
+                .uri(uri)
+                .header(http::header::ACCEPT, "application/json");
+
+            let payload = Bytes::new();
+            builder
+                .body(payload)
+                .map_err(|error| Error::Request(error.to_string()))
+        }
+
+        /// Reads the response to this operation into its answer, or the way it failed.
+        pub async fn response(response: http::Response<ByteStream>) -> Result<Answer, Error> {
+            let (parts, body) = response.into_parts();
+            match parts.status.as_u16() {
+                204 => Ok(()),
+                401 => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    let value = serde_json::from_slice::<crate::types::Anon106>(&bytes)
+                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
+                    Err(Error::Refused(Refusal::Status401(value)))
+                }
+                403 => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    let value = serde_json::from_slice::<crate::types::Anon107>(&bytes)
+                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
+                    Err(Error::Refused(Refusal::Status403(value)))
+                }
+                404 => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    let value = serde_json::from_slice::<crate::types::Anon108>(&bytes)
+                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
+                    Err(Error::Refused(Refusal::Status404(value)))
+                }
+                _ => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    Err(Error::Unlisted {
+                        status: parts.status,
+                        body: bytes,
+                    })
+                }
+            }
+        }
+
+        /// Sends the request through the transport and reads the response.
+        pub async fn send<T: Transport>(
+            transport: &T,
+            base: &str,
+            input: &Request,
+        ) -> Result<Answer, Error> {
+            let request = request(base, input)?;
+            let response = transport.send(request).await.map_err(Error::Transport)?;
+            self::response(response).await
+        }
+    }
+
+    pub mod register_outpost {
+        use super::*;
+
+        /// What the operation is called with: its parameters, as text, and its body.
+        #[derive(Debug)]
+        pub struct Request {
+            pub id: String,
+        }
+
+        pub type Answer = ();
+
+        /// The refusals this operation lists, by status, with the body each carries.
+        #[derive(Debug)]
+        pub enum Refusal {
+            Status401(crate::types::Anon104),
+            Status409(crate::types::Anon105),
+        }
+
+        pub type Error = super::super::Error<Refusal>;
+
+        /// The HTTP request for this operation, to send as it is or to change first (sign it, say).
+        pub fn request(base: &str, input: &Request) -> Result<http::Request<Bytes>, Error> {
+            if base.contains(['?', '#']) {
+                return Err(Error::Request(
+                    "the base address has a query or a fragment: give it as scheme://host[/prefix]"
+                        .to_owned(),
+                ));
+            }
+            let mut uri = String::from(base.trim_end_matches('/'));
+            uri.push_str("/api");
+            uri.push_str("/outposts");
+            push_segment(&mut uri, &input.id).map_err(Error::Request)?;
+            let mut query = String::new();
+
+            if !query.is_empty() {
+                uri.push('?');
+                uri.push_str(&query);
+            }
+            let mut builder = http::Request::builder()
+                .method(http::Method::PUT)
+                .uri(uri)
+                .header(http::header::ACCEPT, "application/json");
+
+            let payload = Bytes::new();
+            builder
+                .body(payload)
+                .map_err(|error| Error::Request(error.to_string()))
+        }
+
+        /// Reads the response to this operation into its answer, or the way it failed.
+        pub async fn response(response: http::Response<ByteStream>) -> Result<Answer, Error> {
+            let (parts, body) = response.into_parts();
+            match parts.status.as_u16() {
+                204 => Ok(()),
+                401 => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    let value = serde_json::from_slice::<crate::types::Anon104>(&bytes)
+                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
+                    Err(Error::Refused(Refusal::Status401(value)))
+                }
+                409 => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    let value = serde_json::from_slice::<crate::types::Anon105>(&bytes)
+                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
+                    Err(Error::Refused(Refusal::Status409(value)))
+                }
+                _ => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    Err(Error::Unlisted {
+                        status: parts.status,
+                        body: bytes,
+                    })
+                }
+            }
+        }
+
+        /// Sends the request through the transport and reads the response.
+        pub async fn send<T: Transport>(
+            transport: &T,
+            base: &str,
+            input: &Request,
+        ) -> Result<Answer, Error> {
+            let request = request(base, input)?;
+            let response = transport.send(request).await.map_err(Error::Transport)?;
+            self::response(response).await
+        }
+    }
+
     pub mod list_outpost_events {
         use super::*;
 
@@ -4979,6 +5162,14 @@ pub mod jidoka_api {
             &self,
             request: list_outposts::Request,
         ) -> impl Future<Output = Result<list_outposts::Answer, list_outposts::Error>> + Send;
+        fn remove_outpost(
+            &self,
+            request: remove_outpost::Request,
+        ) -> impl Future<Output = Result<remove_outpost::Answer, remove_outpost::Error>> + Send;
+        fn register_outpost(
+            &self,
+            request: register_outpost::Request,
+        ) -> impl Future<Output = Result<register_outpost::Answer, register_outpost::Error>> + Send;
         fn list_outpost_events(
             &self,
             request: list_outpost_events::Request,
@@ -5243,6 +5434,20 @@ pub mod jidoka_api {
         ) -> impl Future<Output = Result<list_outposts::Answer, list_outposts::Error>> + Send
         {
             async move { list_outposts::send(&self.transport, &self.base, &request).await }
+        }
+        fn remove_outpost(
+            &self,
+            request: remove_outpost::Request,
+        ) -> impl Future<Output = Result<remove_outpost::Answer, remove_outpost::Error>> + Send
+        {
+            async move { remove_outpost::send(&self.transport, &self.base, &request).await }
+        }
+        fn register_outpost(
+            &self,
+            request: register_outpost::Request,
+        ) -> impl Future<Output = Result<register_outpost::Answer, register_outpost::Error>> + Send
+        {
+            async move { register_outpost::send(&self.transport, &self.base, &request).await }
         }
         fn list_outpost_events(
             &self,
@@ -5599,6 +5804,20 @@ pub mod jidoka_api {
             request: list_outposts::Request,
         ) -> Result<list_outposts::Answer, list_outposts::Error> {
             list_outposts::send(&self.transport, &self.base, &request).await
+        }
+
+        pub async fn remove_outpost(
+            &self,
+            request: remove_outpost::Request,
+        ) -> Result<remove_outpost::Answer, remove_outpost::Error> {
+            remove_outpost::send(&self.transport, &self.base, &request).await
+        }
+
+        pub async fn register_outpost(
+            &self,
+            request: register_outpost::Request,
+        ) -> Result<register_outpost::Answer, register_outpost::Error> {
+            register_outpost::send(&self.transport, &self.base, &request).await
         }
 
         pub async fn list_outpost_events(

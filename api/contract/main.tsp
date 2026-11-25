@@ -947,3 +947,30 @@ model ManagerEnded {
 @route("/api/manager-authorizations/{id}/end")
 @post
 op endManagerAuthorization(@path id: string): ManagerEnded | NotSignedIn | ManagerRequestNotFound;
+
+/** The Outpost is registered for the signed-in User, its owner: the Factory serves its endpoint id from then on. */
+model OutpostRegistered {
+  @statusCode _: 204;
+}
+
+/** The endpoint id is no endpoint id, or the Outpost is registered already: an endpoint id has one owner. */
+@error
+model OutpostRefused {
+  @statusCode _: 409;
+  message: string;
+}
+
+/** A person registers the Outpost they run by its endpoint id, which `jidoka-outpost run` says when it starts. */
+@route("/api/outposts/{id}")
+@put
+op registerOutpost(@path id: OutpostId): OutpostRegistered | NotSignedIn | OutpostRefused;
+
+/** The Outpost is no longer registered: the Factory serves it no more. */
+model OutpostRemoved {
+  @statusCode _: 204;
+}
+
+/** The owner of an Outpost, or a Factory admin, removes its registration. */
+@route("/api/outposts/{id}")
+@delete
+op removeOutpost(@path id: OutpostId): OutpostRemoved | NotSignedIn | Forbidden | OutpostNotFound;

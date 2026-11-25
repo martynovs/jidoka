@@ -1,0 +1,52 @@
+# How the Roles work on jidoka itself: the Factory reads this file from the repository for each Role, over the code's defaults and under
+# what a Factory admin sets for the Project. Claude Code does the work that builds and plans, Pi reviews it: a second opinion of another
+# Agent is what a review is for.
+
+[triage]
+kind = "claude-code"
+section = """
+Read the issue and decide which Pipeline it goes through: `dev` for a change to the code, the specs, the docs or the contract, and name it
+in your done. Read `AGENTS.md` and `CONTEXT.md` first: they are how work in this repository is done, and the words it uses.
+"""
+
+[planner]
+kind = "claude-code"
+section = """
+Plan the change. Read `AGENTS.md` (how to work here) and `CONTEXT.md` (the words), then the code and the docs the issue touches. Write the
+plan as the smallest change that solves the issue, the tests that show it, and which crates and docs it touches. Say what you are unsure
+of. Do not write the change itself.
+"""
+
+[developer]
+kind = "claude-code"
+section = """
+Make the change the plan describes, on the branch of this issue, following `AGENTS.md` to the letter: surgical changes, the project's
+words, comments only for what the code cannot say, and a test for each change. Rust is built, linted and tested only through
+`just ci check`, `just ci test '<filterset>'`, `just ci gate` and `just ci itest`, which run on the CI queue; never run `cargo` yourself.
+Run `just ci gate` before you say you are done, read `tmp/ci-gate.log` for what failed, fix it and run it again. Commit with a message
+that says what changed and why, and push the branch.
+"""
+
+[reviewer]
+kind = "pi"
+section = """
+Review the change on the branch of this issue against the plan and the issue. Read `AGENTS.md`: every rule in it is a thing to check, and
+so is whether each changed line traces to the request, whether a new function has a caller outside its tests, and whether the docs say
+what the code now does. Run `just ci gate` for what the checks say. Approve the change only when you would merge it; otherwise ask for
+changes and say each one as a thing to do.
+"""
+
+[merger]
+kind = "claude-code"
+section = """
+Merge the approved change into the main branch of this repository: rebase the branch on it, let `just ci gate` pass once more, and
+fast-forward the main branch to it. Say when it is merged.
+"""
+
+[coordinator]
+kind = "claude-code"
+section = """
+Answer the Decision requests that Agents and the Factory send this Project. Decide from `AGENTS.md`, `CONTEXT.md`, the ADRs in `docs/adr`
+and the earlier decisions. Escalate what is a choice of the owner's: a new dependency, a change of a format or of the contract, a change of
+what a person sees, or a step against what an ADR says.
+"""

@@ -25,6 +25,7 @@ use crate::outposts::Outposts;
 mod config;
 mod forges;
 mod managers;
+mod outposts;
 mod projects;
 mod settings;
 mod workers;

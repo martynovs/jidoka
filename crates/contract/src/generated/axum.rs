@@ -310,6 +310,8 @@ pub mod jidoka_api {
         DecideStep(super::Route),
         ReplyToMessage(super::Route),
         ListOutposts(super::Route),
+        RemoveOutpost(super::Route),
+        RegisterOutpost(super::Route),
         ListOutpostEvents(super::Route),
         ListOutpostInbox(super::Route),
         FinishPasskeyRegistration(super::Route),
@@ -438,6 +440,16 @@ pub mod jidoka_api {
         pub const LIST_OUTPOSTS: Operation = Operation::ListOutposts(super::Route {
             method: AxMethod::GET,
             path: "/api/outposts",
+            extensions: &[],
+        });
+        pub const REMOVE_OUTPOST: Operation = Operation::RemoveOutpost(super::Route {
+            method: AxMethod::DELETE,
+            path: "/api/outposts/{id}",
+            extensions: &[],
+        });
+        pub const REGISTER_OUTPOST: Operation = Operation::RegisterOutpost(super::Route {
+            method: AxMethod::PUT,
+            path: "/api/outposts/{id}",
             extensions: &[],
         });
         pub const LIST_OUTPOST_EVENTS: Operation = Operation::ListOutpostEvents(super::Route {
@@ -584,7 +596,7 @@ pub mod jidoka_api {
             extensions: &[],
         });
 
-        pub const ALL: [Operation; 47] = [
+        pub const ALL: [Operation; 49] = [
             Self::LIST_COMMANDS,
             Self::LIST_FORGES,
             Self::LIST_GLOBAL_PIPELINES,
@@ -604,6 +616,8 @@ pub mod jidoka_api {
             Self::DECIDE_STEP,
             Self::REPLY_TO_MESSAGE,
             Self::LIST_OUTPOSTS,
+            Self::REMOVE_OUTPOST,
+            Self::REGISTER_OUTPOST,
             Self::LIST_OUTPOST_EVENTS,
             Self::LIST_OUTPOST_INBOX,
             Self::FINISH_PASSKEY_REGISTRATION,
@@ -657,6 +671,8 @@ pub mod jidoka_api {
                 | Self::DecideStep(route)
                 | Self::ReplyToMessage(route)
                 | Self::ListOutposts(route)
+                | Self::RemoveOutpost(route)
+                | Self::RegisterOutpost(route)
                 | Self::ListOutpostEvents(route)
                 | Self::ListOutpostInbox(route)
                 | Self::FinishPasskeyRegistration(route)
@@ -2976,6 +2992,249 @@ pub mod jidoka_api {
             let unknown =
                 form_urlencoded::parse(parts.uri.query().unwrap_or("").as_bytes()).count();
             let input = Input { unknown };
+            match call(parts, input).await {
+                Ok(answer) => respond(answer),
+                Err(refused) => refused.into_response(),
+            }
+        }
+    }
+
+    pub trait RemoveOutpost: Send + Sync {
+        /// The handler of this operation, or `None` when this node cannot serve it, so the router does not mount the route. The handler
+        /// takes only what it needs from the node (`remove_outpost::call` boxes a function of the request).
+        fn remove_outpost_handler(&self) -> Option<remove_outpost::Call>;
+    }
+
+    pub mod remove_outpost {
+        use super::*;
+        use axum::extract::FromRequest as _;
+        use axum::response::IntoResponse as _;
+
+        /// Where `id` sits in `/api/outposts/{id}`: its index among the path's `/`-separated texts, the empty text before the first `/` being 0.
+        const ID_SEGMENT: usize = 3;
+        pub const DESCRIPTION: &'static str =
+            r#"The owner of an Outpost, or a Factory admin, removes its registration."#;
+
+        #[derive(Debug)]
+        pub struct Input {
+            /// How many query pairs name a parameter this operation does not list.
+            pub unknown: usize,
+            pub id: String,
+        }
+
+        pub type Answer = ();
+
+        fn respond(answer: Answer) -> AxResponse {
+            let mut response = ().into_response();
+            *response.status_mut() = AxStatusCode::from_u16(204).expect("contract status");
+            response
+        }
+
+        pub type Call = std::sync::Arc<
+            dyn std::ops::Fn(
+                    AxParts,
+                    Input,
+                ) -> std::pin::Pin<
+                    std::boxed::Box<
+                        dyn std::future::Future<Output = Result<Answer, super::super::Refused>>
+                            + Send,
+                    >,
+                > + Send
+                + Sync,
+        >;
+
+        /// A handler made of a function of the request: boxes the function's future.
+        pub fn call<F, Fut>(handler: F) -> Call
+        where
+            F: Fn(AxParts, Input) -> Fut + Send + Sync + 'static,
+            Fut: std::future::Future<Output = Result<Answer, super::super::Refused>>
+                + Send
+                + 'static,
+        {
+            std::sync::Arc::new(move |parts, input| std::boxed::Box::pin(handler(parts, input)))
+        }
+
+        /// A handler made of a function of a state and the request, such as `State::remove_outpost` for an `async fn remove_outpost(self: Arc<Self>, ..)`:
+        /// each request gets a clone of the `Arc`.
+        pub fn call_with_state<T, F, Fut>(state: std::sync::Arc<T>, handler: F) -> Call
+        where
+            T: Send + Sync + 'static,
+            F: Fn(std::sync::Arc<T>, AxParts, Input) -> Fut + Send + Sync + 'static,
+            Fut: std::future::Future<Output = Result<Answer, super::super::Refused>>
+                + Send
+                + 'static,
+        {
+            std::sync::Arc::new(move |parts, input| {
+                std::boxed::Box::pin(handler(state.clone(), parts, input))
+            })
+        }
+
+        /// Mounts this operation's route on `router` when the node has a handler for it, and leaves `router` as it is when not.
+        pub fn mount<S: RemoveOutpost>(router: AxRouter, api: &S) -> AxRouter {
+            match api.remove_outpost_handler() {
+                Some(call) => router.route(
+                    Operation::REMOVE_OUTPOST.as_ref().path,
+                    axum::routing::delete(run).with_state(call),
+                ),
+                None => router,
+            }
+        }
+
+        #[utoipa::path(
+            delete,
+            path = "/api/outposts/{id}",
+            operation_id = "removeOutpost",
+            description = "The owner of an Outpost, or a Factory admin, removes its registration.",
+            params(("id" = crate::types::OutpostId, Path)),
+            responses((status = 204, description = "The Outpost is no longer registered: the Factory serves it no more."), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon106, content_type = "application/json"), (status = 403, description = "The signed-in User has not the Access that this needs.", body = crate::types::Anon107, content_type = "application/json"), (status = 404, description = "There is no such Outpost.", body = crate::types::Anon108, content_type = "application/json")),
+        )]
+        pub(crate) async fn run(AxState(call): AxState<Call>, request: AxRequest) -> AxResponse {
+            let (mut parts, body) = request.into_parts();
+            if let Err(message) = query_within_bounds(&parts.uri) {
+                return reject(AxStatusCode::UNAUTHORIZED, message);
+            }
+            let mut path_param0: Option<String> = None;
+            for (index, segment) in parts.uri.path().split('/').enumerate() {
+                match index {
+                    ID_SEGMENT => {
+                        path_param0 = Some(match decode_segment(segment) {
+                            Ok(text) => text,
+                            Err(message) => return reject(AxStatusCode::UNAUTHORIZED, message),
+                        })
+                    }
+                    _ => {}
+                }
+            }
+            let Some(path_param0) = path_param0 else {
+                return missing_segment();
+            };
+            let unknown =
+                form_urlencoded::parse(parts.uri.query().unwrap_or("").as_bytes()).count();
+            let input = Input {
+                unknown,
+                id: path_param0,
+            };
+            match call(parts, input).await {
+                Ok(answer) => respond(answer),
+                Err(refused) => refused.into_response(),
+            }
+        }
+    }
+
+    pub trait RegisterOutpost: Send + Sync {
+        /// The handler of this operation, or `None` when this node cannot serve it, so the router does not mount the route. The handler
+        /// takes only what it needs from the node (`register_outpost::call` boxes a function of the request).
+        fn register_outpost_handler(&self) -> Option<register_outpost::Call>;
+    }
+
+    pub mod register_outpost {
+        use super::*;
+        use axum::extract::FromRequest as _;
+        use axum::response::IntoResponse as _;
+
+        /// Where `id` sits in `/api/outposts/{id}`: its index among the path's `/`-separated texts, the empty text before the first `/` being 0.
+        const ID_SEGMENT: usize = 3;
+        pub const DESCRIPTION: &'static str = r#"A person registers the Outpost they run by its endpoint id, which `jidoka-outpost run` says when it starts."#;
+
+        #[derive(Debug)]
+        pub struct Input {
+            /// How many query pairs name a parameter this operation does not list.
+            pub unknown: usize,
+            pub id: String,
+        }
+
+        pub type Answer = ();
+
+        fn respond(answer: Answer) -> AxResponse {
+            let mut response = ().into_response();
+            *response.status_mut() = AxStatusCode::from_u16(204).expect("contract status");
+            response
+        }
+
+        pub type Call = std::sync::Arc<
+            dyn std::ops::Fn(
+                    AxParts,
+                    Input,
+                ) -> std::pin::Pin<
+                    std::boxed::Box<
+                        dyn std::future::Future<Output = Result<Answer, super::super::Refused>>
+                            + Send,
+                    >,
+                > + Send
+                + Sync,
+        >;
+
+        /// A handler made of a function of the request: boxes the function's future.
+        pub fn call<F, Fut>(handler: F) -> Call
+        where
+            F: Fn(AxParts, Input) -> Fut + Send + Sync + 'static,
+            Fut: std::future::Future<Output = Result<Answer, super::super::Refused>>
+                + Send
+                + 'static,
+        {
+            std::sync::Arc::new(move |parts, input| std::boxed::Box::pin(handler(parts, input)))
+        }
+
+        /// A handler made of a function of a state and the request, such as `State::register_outpost` for an `async fn register_outpost(self: Arc<Self>, ..)`:
+        /// each request gets a clone of the `Arc`.
+        pub fn call_with_state<T, F, Fut>(state: std::sync::Arc<T>, handler: F) -> Call
+        where
+            T: Send + Sync + 'static,
+            F: Fn(std::sync::Arc<T>, AxParts, Input) -> Fut + Send + Sync + 'static,
+            Fut: std::future::Future<Output = Result<Answer, super::super::Refused>>
+                + Send
+                + 'static,
+        {
+            std::sync::Arc::new(move |parts, input| {
+                std::boxed::Box::pin(handler(state.clone(), parts, input))
+            })
+        }
+
+        /// Mounts this operation's route on `router` when the node has a handler for it, and leaves `router` as it is when not.
+        pub fn mount<S: RegisterOutpost>(router: AxRouter, api: &S) -> AxRouter {
+            match api.register_outpost_handler() {
+                Some(call) => router.route(
+                    Operation::REGISTER_OUTPOST.as_ref().path,
+                    axum::routing::put(run).with_state(call),
+                ),
+                None => router,
+            }
+        }
+
+        #[utoipa::path(
+            put,
+            path = "/api/outposts/{id}",
+            operation_id = "registerOutpost",
+            description = "A person registers the Outpost they run by its endpoint id, which `jidoka-outpost run` says when it starts.",
+            params(("id" = crate::types::OutpostId, Path)),
+            responses((status = 204, description = "The Outpost is registered for the signed-in User, its owner: the Factory serves its endpoint id from then on."), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon104, content_type = "application/json"), (status = 409, description = "The endpoint id is no endpoint id, or the Outpost is registered already: an endpoint id has one owner.", body = crate::types::Anon105, content_type = "application/json")),
+        )]
+        pub(crate) async fn run(AxState(call): AxState<Call>, request: AxRequest) -> AxResponse {
+            let (mut parts, body) = request.into_parts();
+            if let Err(message) = query_within_bounds(&parts.uri) {
+                return reject(AxStatusCode::UNAUTHORIZED, message);
+            }
+            let mut path_param0: Option<String> = None;
+            for (index, segment) in parts.uri.path().split('/').enumerate() {
+                match index {
+                    ID_SEGMENT => {
+                        path_param0 = Some(match decode_segment(segment) {
+                            Ok(text) => text,
+                            Err(message) => return reject(AxStatusCode::UNAUTHORIZED, message),
+                        })
+                    }
+                    _ => {}
+                }
+            }
+            let Some(path_param0) = path_param0 else {
+                return missing_segment();
+            };
+            let unknown =
+                form_urlencoded::parse(parts.uri.query().unwrap_or("").as_bytes()).count();
+            let input = Input {
+                unknown,
+                id: path_param0,
+            };
             match call(parts, input).await {
                 Ok(answer) => respond(answer),
                 Err(refused) => refused.into_response(),
@@ -6714,6 +6973,8 @@ pub mod jidoka_api {
             + DecideStep
             + ReplyToMessage
             + ListOutposts
+            + RemoveOutpost
+            + RegisterOutpost
             + ListOutpostEvents
             + ListOutpostInbox
             + FinishPasskeyRegistration
@@ -6762,6 +7023,8 @@ pub mod jidoka_api {
         let router = decide_step::mount(router, api);
         let router = reply_to_message::mount(router, api);
         let router = list_outposts::mount(router, api);
+        let router = remove_outpost::mount(router, api);
+        let router = register_outpost::mount(router, api);
         let router = list_outpost_events::mount(router, api);
         let router = list_outpost_inbox::mount(router, api);
         let router = finish_passkey_registration::mount(router, api);
@@ -6820,6 +7083,8 @@ pub mod jidoka_api {
             decide_step::run,
             reply_to_message::run,
             list_outposts::run,
+            remove_outpost::run,
+            register_outpost::run,
             list_outpost_events::run,
             list_outpost_inbox::run,
             finish_passkey_registration::run,
@@ -6934,6 +7199,11 @@ pub mod jidoka_api {
             crate::types::Anon9,
             crate::types::Anon10,
             crate::types::Anon11,
+            crate::types::Anon106,
+            crate::types::Anon107,
+            crate::types::Anon108,
+            crate::types::Anon104,
+            crate::types::Anon105,
             crate::types::Anon1,
             crate::types::Anon4,
             crate::types::Anon5,
@@ -7030,6 +7300,8 @@ pub mod jidoka_api {
                 ("decideStep", &[], false, Some(true)),
                 ("replyToMessage", &[], false, Some(true)),
                 ("listOutposts", &[], false, None),
+                ("removeOutpost", &[], false, None),
+                ("registerOutpost", &[], false, None),
                 ("listOutpostEvents", &[], false, None),
                 ("listOutpostInbox", &[], false, None),
                 ("finishPasskeyRegistration", &[], false, Some(true)),
