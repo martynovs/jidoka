@@ -10,6 +10,7 @@ fn launch() -> Launch<'static> {
         mcp_url: "http://127.0.0.1:18111/mcp",
         bearer_helper: "/bin/jidoka-outpost header --file /run/w1.bearer",
         brief: Path::new("/run/w1.brief.md"),
+        resume: false,
     }
 }
 
@@ -98,4 +99,33 @@ fn a_configuration_that_defines_the_jidoka_server_is_found_and_others_are_not() 
     );
     assert!(layers.contains(&std::path::PathBuf::from("/etc/codex/config.toml")));
     drop(std::fs::remove_dir_all(dir));
+}
+
+#[test]
+fn an_agent_that_resumes_goes_on_with_the_conversation_of_its_directory() {
+    let resumed = Launch {
+        resume: true,
+        ..launch()
+    };
+    let (argv, _) = command(AgentKind::ClaudeCode, &resumed).unwrap();
+    assert_eq!(&argv[..2], ["claude", "--continue"]);
+    assert!(argv.last().unwrap().contains("Go on"), "{argv:?}");
+    assert!(argv.contains(&"--append-system-prompt-file".to_owned()));
+
+    let (argv, _) = command(AgentKind::Codex, &resumed).unwrap();
+    let at = argv.iter().position(|a| a == "resume").unwrap();
+    assert_eq!(argv[at + 1], "--last");
+    assert!(argv.last().unwrap().contains("/run/w1.brief.md"));
+    assert!(argv.last().unwrap().contains("go on"), "{argv:?}");
+    // Before the prompt, after the settings.
+    assert_eq!(at + 3, argv.len());
+    assert!(argv[..at].contains(&"check_for_update_on_startup=false".to_owned()));
+
+    // A first run is not one that resumes, and a kind with no command line has none either way.
+    let (argv, _) = command(AgentKind::ClaudeCode, &launch()).unwrap();
+    assert!(!argv.contains(&"--continue".to_owned()));
+    assert_eq!(
+        command(AgentKind::Pi, &resumed),
+        Err(Unsupported(AgentKind::Pi))
+    );
 }

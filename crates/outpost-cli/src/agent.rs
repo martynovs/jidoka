@@ -20,17 +20,47 @@ pub struct Launch<'a> {
     pub bearer_helper: &'a str,
     /// The file that holds the Brief.
     pub brief: &'a Path,
+    /// Whether the Worktree already holds a conversation of an Agent of this kind: it goes on from where it stands.
+    pub resume: bool,
 }
 
 /// The kind has no command line here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Unsupported(pub AgentKind);
 
-/// The program, its arguments and its environment for the Agent of a kind.
+/// The program, its arguments and its environment for the Agent of a kind. A Session is the conversation of the directory the Agent is run
+/// in, which is the Worktree of an issue and a Role: a run that resumes goes on with the latest of it, and so a Worker that replaces another
+/// one continues what the other had begun.
 ///
 /// # Errors
 /// [`Unsupported`] for a kind this Outpost does not advertise.
 pub fn command(
+    kind: AgentKind,
+    launch: &Launch<'_>,
+) -> Result<(Vec<String>, BTreeMap<String, String>), Unsupported> {
+    let (mut argv, env) = started(kind, launch)?;
+    // The last argument is the first prompt: a run that resumes says another.
+    if launch.resume {
+        drop(argv.pop());
+        if kind == AgentKind::ClaudeCode {
+            argv.insert(1, "--continue".to_owned());
+            argv.push(
+                "Go on with the work described in your Brief, from where the conversation stands."
+                    .to_owned(),
+            );
+        } else {
+            argv.push("resume".to_owned());
+            argv.push("--last".to_owned());
+            argv.push(format!(
+                "Your Brief is in {}: it may have changed since you last read it, so read it again, and go on from where you stood.",
+                launch.brief.display()
+            ));
+        }
+    }
+    Ok((argv, env))
+}
+
+fn started(
     kind: AgentKind,
     launch: &Launch<'_>,
 ) -> Result<(Vec<String>, BTreeMap<String, String>), Unsupported> {

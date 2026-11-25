@@ -102,6 +102,8 @@ struct Launched {
     tools: Option<Vec<String>>,
     /// Where its Agent works: its Worktree when the Factory named a repository, and a directory of its own otherwise.
     directory: PathBuf,
+    /// Whether that directory is a Worktree, which an Agent that has run in leaves a conversation in.
+    worktree: bool,
 }
 
 /// What lives only as long as the process: claims already refused are not asked for again, and the driver's changes are read once.
@@ -311,6 +313,7 @@ impl<A: Api, S: OutpostStore + 'static, D: Driver + 'static> Outpost<A, S, D> {
         let launched = self.launch(worker, known).await?;
         let argv = launched.argv;
         env.extend(launched.env);
+        let worktree = launched.worktree.then(|| launched.directory.clone());
         let open = Open {
             name: terminal_name(worker),
             argv,
@@ -338,6 +341,10 @@ impl<A: Api, S: OutpostStore + 'static, D: Driver + 'static> Outpost<A, S, D> {
         if opened.is_err() {
             self.revoke(worker);
         }
+        // From now on the Worktree holds the conversation of an Agent, which the next one goes on with.
+        if let (Ok(_), Some(dir)) = (&opened, &worktree) {
+            drop(Worktrees::started(dir));
+        }
         opened
     }
 
@@ -346,11 +353,13 @@ impl<A: Api, S: OutpostStore + 'static, D: Driver + 'static> Outpost<A, S, D> {
     async fn launch(&self, worker: &WorkerId, known: Option<&Known>) -> Result<Launched, Error> {
         if !self.settings.agent.is_empty() {
             let brief = self.program_brief(worker).await?;
+            let (directory, worktree) = self.directory(worker, known, brief.as_ref()).await?;
             return Ok(Launched {
                 argv: self.settings.agent.clone(),
                 env: BTreeMap::new(),
                 tools: None,
-                directory: self.directory(worker, known, brief.as_ref()).await?,
+                directory,
+                worktree,
             });
         }
         let Some(mcp) = &self.settings.mcp else {
@@ -367,7 +376,7 @@ impl<A: Api, S: OutpostStore + 'static, D: Driver + 'static> Outpost<A, S, D> {
             .map_err(|error| link(&error))?;
         let kind = AgentKind::from_name(&brief.kind.0)
             .ok_or_else(|| Error::Driver(format!("this Outpost cannot run {}", brief.kind.0)))?;
-        let directory = self.directory(worker, known, Some(&brief)).await?;
+        let (directory, worktree) = self.directory(worker, known, Some(&brief)).await?;
         if kind == AgentKind::Codex
             && let files = agent::codex_config_files(&directory)
             && let Some(file) = agent::defines_jidoka(&files)
@@ -396,6 +405,7 @@ impl<A: Api, S: OutpostStore + 'static, D: Driver + 'static> Outpost<A, S, D> {
                 mcp_url: &mcp.url,
                 bearer_helper: &helper,
                 brief: &file,
+                resume: worktree && Worktrees::resumable(&directory),
             },
         )
         .map_err(|unsupported| {
@@ -406,6 +416,7 @@ impl<A: Api, S: OutpostStore + 'static, D: Driver + 'static> Outpost<A, S, D> {
             env,
             tools: Some(brief.tools),
             directory,
+            worktree,
         })
     }
 
@@ -427,7 +438,7 @@ impl<A: Api, S: OutpostStore + 'static, D: Driver + 'static> Outpost<A, S, D> {
         worker: &WorkerId,
         known: Option<&Known>,
         brief: Option<&wire::Brief>,
-    ) -> Result<PathBuf, Error> {
+    ) -> Result<(PathBuf, bool), Error> {
         let host = self.known_host(brief.and_then(|brief| brief.host.as_deref()));
         let base = host.map_or(&self.settings.work_dir, |host| &host.dir);
         if let (Some(worktrees), Some(known), Some(repository)) = (
@@ -443,9 +454,9 @@ impl<A: Api, S: OutpostStore + 'static, D: Driver + 'static> Outpost<A, S, D> {
                 .await
                 .map_err(|error| Error::Driver(error.to_string()))?
                 .map_err(Error::Driver)?;
-            return Ok(dir);
+            return Ok((dir, true));
         }
-        Ok(base.join(terminal_name(worker)))
+        Ok((base.join(terminal_name(worker)), false))
     }
 
     /// The Brief of a Worker, asked for when the Outpost was given a program of its own and so does not read it to start an Agent, but has Hosts

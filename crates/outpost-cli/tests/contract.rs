@@ -906,12 +906,38 @@ async fn an_agent_works_in_the_worktree_of_its_issue_and_role_which_is_made_once
             ..brief_of("claude-code")
         })
     };
-    let process =
-        || kinds_outpost(granting(with_repository)).with_worktrees(Worktrees::new(program.clone()));
+    let process = |driver: &Arc<FakeDriver>| {
+        use jidoka_outpost_cli::sync::Mcp;
+        Outpost::new(
+            granting(with_repository),
+            Arc::new(Sqlite::memory().unwrap()),
+            Arc::clone(driver),
+            Settings {
+                agent: vec![],
+                mcp: Some(Mcp {
+                    tokens: Arc::new(jidoka_outpost_cli::mcp::Tokens::default()),
+                    url: "http://127.0.0.1:1/mcp".to_owned(),
+                    tools: vec!["done".to_owned()],
+                }),
+                ..settings()
+            },
+        )
+        .with_worktrees(Worktrees::new(program.clone()))
+    };
+    let argv_of = |driver: &Arc<FakeDriver>| {
+        let terminal = driver.list().unwrap().remove(0).id;
+        driver.argv(&terminal).unwrap()
+    };
     // The Worker of the issue and Role starts, and its Worktree is made; a Worker of the same issue and Role after it, in another process,
-    // finds the Worktree there.
-    process().pass().await.unwrap();
-    process().pass().await.unwrap();
+    // finds the Worktree there and goes on with the conversation the first left in it.
+    let (first, second) = (
+        Arc::new(FakeDriver::default()),
+        Arc::new(FakeDriver::default()),
+    );
+    process(&first).pass().await.unwrap();
+    assert!(!argv_of(&first).contains(&"--continue".to_owned()));
+    process(&second).pass().await.unwrap();
+    assert!(argv_of(&second).contains(&"--continue".to_owned()));
     let log = std::fs::read_to_string(root.join("log")).unwrap();
     let clones = log
         .lines()
@@ -932,7 +958,10 @@ async fn an_agent_works_in_the_worktree_of_its_issue_and_role_which_is_made_once
     drop(std::fs::remove_dir_all(
         settings().work_dir.join("worktrees"),
     ));
-    let error = process().pass().await.unwrap_err();
+    let error = process(&Arc::new(FakeDriver::default()))
+        .pass()
+        .await
+        .unwrap_err();
     assert!(matches!(error, Error::Driver(_)), "{error}");
     assert!(error.to_string().contains("no such repository"), "{error}");
     drop(std::fs::remove_dir_all(root));

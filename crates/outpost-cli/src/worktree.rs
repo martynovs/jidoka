@@ -110,4 +110,22 @@ impl Worktrees {
             .chain([OsStr::new(branch)]),
         )
     }
+
+    /// Whether an Agent has run in the Worktree at `dir`, so that its conversation is there to go on with.
+    #[must_use]
+    pub fn resumable(dir: &Path) -> bool {
+        dir.join(MARK).exists()
+    }
+
+    /// Note that an Agent has been started in the Worktree at `dir`: its conversation is there from now on. The note is kept inside the
+    /// checkout's own directory, which the repository does not track.
+    ///
+    /// # Errors
+    /// When the note cannot be written.
+    pub fn started(dir: &Path) -> std::io::Result<()> {
+        std::fs::write(dir.join(MARK), "")
+    }
 }
+
+/// The note that an Agent has run in a Worktree, and where it is kept.
+const MARK: &str = ".git/jidoka-session";

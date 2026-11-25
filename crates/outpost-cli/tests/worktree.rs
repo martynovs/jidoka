@@ -158,3 +158,14 @@ fn what_cannot_be_cloned_listed_or_checked_out_is_said_with_why() {
         .unwrap_err();
     assert!(error.contains("/nonexistent/git"), "{error}");
 }
+
+#[test]
+fn a_worktree_holds_a_conversation_once_an_agent_has_been_started_in_it() {
+    let stand = Stand::new("mark");
+    ready(&stand).unwrap();
+    assert!(!Worktrees::resumable(&stand.dir()));
+    Worktrees::started(&stand.dir()).unwrap();
+    assert!(Worktrees::resumable(&stand.dir()));
+    // A directory with no checkout cannot hold the note.
+    assert!(Worktrees::started(&stand.root.join("nowhere")).is_err());
+}
