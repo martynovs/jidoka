@@ -15,8 +15,8 @@ use jidoka_auth::{ProjectId, UserId};
 use jidoka_contract::api::{Refused, jidoka_api};
 use jidoka_contract::types as wire;
 use jidoka_factory_store::{
-    Failure, FailureId, FailureRow, Failures, Inbox, Message, MessageId, Messages, Pendings,
-    People, Registry, Replier, SignIns, Store,
+    Failure, FailureId, FailureRow, Failures, Inbox, Managers, Message, MessageId, Messages,
+    Pendings, People, Registry, Replier, SignIns, Store,
 };
 
 use crate::clock;
@@ -24,6 +24,7 @@ use crate::outposts::Outposts;
 
 mod config;
 mod forges;
+mod managers;
 mod projects;
 mod settings;
 mod workers;
@@ -51,9 +52,15 @@ impl Callers for Nobody {
 }
 
 /// What the UI API asks of a store: the whole of the Factory's, which every engine is.
-pub trait Backing: Store + Messages + Failures + People + SignIns + Pendings + Registry {}
+pub trait Backing:
+    Store + Messages + Failures + People + SignIns + Pendings + Registry + Managers
+{
+}
 
-impl<T: Store + Messages + Failures + People + SignIns + Pendings + Registry> Backing for T {}
+impl<T> Backing for T where
+    T: Store + Messages + Failures + People + SignIns + Pendings + Registry + Managers
+{
+}
 
 /// The UI API over a store and the Outposts registered with the Factory.
 pub struct Ui<S> {

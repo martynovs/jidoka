@@ -868,3 +868,55 @@ model WorkerNotFound {
 @route("/api/projects/{project}/issues/{number}/roles/{role}/replace")
 @post
 op replaceWorker(@path project: string, @path number: Seq, @path role: string): WorkerReplaced | NotSignedIn | Forbidden | WorkerNotFound;
+
+/** An authorization of a Manager that an Outpost asked for, which its owner has not answered. */
+model ManagerRequestView {
+  id: string;
+  outpost: OutpostId;
+
+  /** The Projects the Manager may act on. */
+  projects: string[];
+
+  /** How many minutes the authorization lasts from the approval. */
+  minutes: int32;
+
+  /** When it was asked, in milliseconds since the epoch. */
+  created: Seq;
+}
+
+/** There is no such request awaiting an answer from this User: only the owner of the Outpost that asked answers it. */
+@error
+model ManagerRequestNotFound {
+  @statusCode _: 404;
+  message: string;
+}
+
+/** The authorization requests of Managers that await the answer of the signed-in User, for the Outposts that are theirs. */
+@route("/api/manager-requests")
+@get
+op listManagerRequests(): ManagerRequestView[] | NotSignedIn;
+
+/** The owner begins to approve a request: the browser is asked to touch one of the passkeys of the owner, for this request. */
+@route("/api/manager-requests/{id}/approve/start")
+@post
+op startManagerApproval(@path id: string): PasskeyRequest | NotSignedIn | ManagerRequestNotFound | PasskeyRefused;
+
+/** The authorization is approved: the Outpost that asked can take its token. */
+model ManagerApproved {
+  @statusCode _: 204;
+}
+
+/** The tap of the passkey: if it is the owner's, was asked for this request in this browser, and verifies, the request is approved. */
+@route("/api/manager-requests/{id}/approve/finish")
+@post
+op finishManagerApproval(@path id: string, @body credential: PasskeySignIn): ManagerApproved | NotSignedIn | ManagerRequestNotFound | PasskeyRefused;
+
+/** The request is refused: the Outpost that asked has no token. */
+model ManagerDenied {
+  @statusCode _: 204;
+}
+
+/** The owner refuses a request. */
+@route("/api/manager-requests/{id}/deny")
+@post
+op denyManagerRequest(@path id: string): ManagerDenied | NotSignedIn | ManagerRequestNotFound;

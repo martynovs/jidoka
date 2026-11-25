@@ -13,6 +13,7 @@ use crate::cookie::{self, CEREMONY_LIFE};
 
 const REGISTRATION: &str = "passkey-registration";
 const SIGN_IN: &str = "passkey-sign-in";
+const CONSENT: &str = "passkey-consent";
 
 /// The browser is asked to touch an authenticator, and holds the ceremony.
 #[derive(Debug, PartialEq, Eq)]
@@ -51,6 +52,13 @@ fn answered(failure: &PasskeyFailure) -> Refusal {
     }
 }
 
+/// What the first request of a ceremony kept.
+struct Kept {
+    user: UserId,
+    state: String,
+    request: Option<String>,
+}
+
 /// Passkeys, over the store and the port to the authenticators' protocol.
 pub struct Passkey<S> {
     store: Arc<S>,
@@ -78,6 +86,7 @@ impl<S: People + Pendings + SignIns> Passkey<S> {
         &self,
         kind: &str,
         user: UserId,
+        request: Option<&str>,
         ceremony: jidoka_auth::Ceremony,
     ) -> Result<Started, Refusal> {
         let value = cookie::new_value().map_err(Refusal::Failed)?;
@@ -85,7 +94,8 @@ impl<S: People + Pendings + SignIns> Passkey<S> {
             &cookie::pending_id_of(&value),
             &Pending {
                 kind: kind.to_owned(),
-                payload: json!({"user": user.0, "state": ceremony.state}).to_string(),
+                payload: json!({"user": user.0, "state": ceremony.state, "request": request})
+                    .to_string(),
                 expires: clock::now_ms() + CEREMONY_LIFE,
             },
         )?;
@@ -96,7 +106,7 @@ impl<S: People + Pendings + SignIns> Passkey<S> {
     }
 
     /// What the first request kept, taken: the User it was for and the state of the port. What the browser holds is used up whatever comes of it.
-    fn take(&self, kind: &str, ceremony: Option<&str>) -> Result<(UserId, String), Refusal> {
+    fn take(&self, kind: &str, ceremony: Option<&str>) -> Result<Kept, Refusal> {
         let taken = match ceremony {
             Some(value) => {
                 self.store
@@ -110,7 +120,14 @@ impl<S: People + Pendings + SignIns> Passkey<S> {
         let user = kept.get("user").and_then(Value::as_u64);
         let state = kept.get("state").and_then(Value::as_str);
         match (user, state) {
-            (Some(user), Some(state)) => Ok((UserId(user), state.to_owned())),
+            (Some(user), Some(state)) => Ok(Kept {
+                user: UserId(user),
+                state: state.to_owned(),
+                request: kept
+                    .get("request")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+            }),
             _ => Err(refused("the ceremony was not one")),
         }
     }
@@ -131,7 +148,7 @@ impl<S: People + Pendings + SignIns> Passkey<S> {
             .relying
             .start_registration(user.0, &listed.account.username, &existing)
             .map_err(|failure| Refusal::Failed(format!("{failure:?}")))?;
-        self.keep(REGISTRATION, user, ceremony)
+        self.keep(REGISTRATION, user, None, ceremony)
     }
 
     /// The authenticator answers: the passkey is the User's, with the record that verifies it, in one transaction.
@@ -145,7 +162,9 @@ impl<S: People + Pendings + SignIns> Passkey<S> {
         ceremony: Option<&str>,
         answer: &str,
     ) -> Result<(), Refusal> {
-        let (began, state) = self.take(REGISTRATION, ceremony)?;
+        let Kept {
+            user: began, state, ..
+        } = self.take(REGISTRATION, ceremony)?;
         if began != user {
             return Err(refused("this ceremony was begun by another User"));
         }
@@ -195,7 +214,7 @@ impl<S: People + Pendings + SignIns> Passkey<S> {
             .relying
             .start_sign_in(&records)
             .map_err(|failure| Refusal::Failed(format!("{failure:?}")))?;
-        self.keep(SIGN_IN, user, ceremony)
+        self.keep(SIGN_IN, user, None, ceremony)
     }
 
     /// The authenticator answers: if the passkey is one of the User the ceremony was begun for and it verifies, the browser is signed in, and
@@ -204,12 +223,25 @@ impl<S: People + Pendings + SignIns> Passkey<S> {
     /// # Errors
     /// [`Refusal::Refused`] when the ceremony is not this browser's or the answer is not accepted, [`Refusal::Failed`] when the store fails.
     pub fn finish_sign_in(&self, ceremony: Option<&str>, answer: &str) -> Result<String, Refusal> {
-        let (user, state) = self.take(SIGN_IN, ceremony)?;
+        let Kept { user, state, .. } = self.take(SIGN_IN, ceremony)?;
+        self.verify(user, &state, answer)?;
+        let value = cookie::new_value().map_err(Refusal::Failed)?;
+        self.store.sign_in(
+            &cookie::id_of(&value),
+            user,
+            Method::Passkey,
+            clock::now_ms(),
+        )?;
+        Ok(cookie::set(&value))
+    }
+
+    /// The answer of an authenticator is one of the User's passkeys and verifies, and the record that it changed is kept.
+    fn verify(&self, user: UserId, state: &str, answer: &str) -> Result<(), Refusal> {
         let records = self.store.passkey_records(user)?;
         let texts: Vec<String> = records.iter().map(|(_, text)| text.clone()).collect();
         let asserted = self
             .relying
-            .finish_sign_in(answer, &state, &texts)
+            .finish_sign_in(answer, state, &texts)
             .map_err(|failure| answered(&failure))?;
         // The credential that answered is one of the User's, whatever the port says it verified.
         if !records
@@ -226,13 +258,48 @@ impl<S: People + Pendings + SignIns> Passkey<S> {
             self.store
                 .update_passkey_record(&asserted.credential, &record)?;
         }
-        let value = cookie::new_value().map_err(Refusal::Failed)?;
-        self.store.sign_in(
-            &cookie::id_of(&value),
-            user,
-            Method::Passkey,
-            clock::now_ms(),
-        )?;
-        Ok(cookie::set(&value))
+        Ok(())
+    }
+
+    /// The owner of an Outpost begins to approve the authorization of a Manager that it asked for: a tap of a passkey of theirs, kept for
+    /// that request and for their browser.
+    ///
+    /// # Errors
+    /// [`Refusal::Refused`] when the User has no passkey, [`Refusal::Failed`] when the store or the port fails.
+    pub fn start_consent(&self, user: UserId, request: &str) -> Result<Started, Refusal> {
+        let records: Vec<String> = self
+            .store
+            .passkey_records(user)?
+            .into_iter()
+            .map(|(_, record)| record)
+            .collect();
+        if records.is_empty() {
+            return Err(refused("approving needs a passkey, and this User has none"));
+        }
+        let ceremony = self
+            .relying
+            .start_sign_in(&records)
+            .map_err(|failure| Refusal::Failed(format!("{failure:?}")))?;
+        self.keep(CONSENT, user, Some(request), ceremony)
+    }
+
+    /// The authenticator answers: the tap is the User's passkey, and it was begun by this User, in this browser, for this request. It
+    /// approves nothing else.
+    ///
+    /// # Errors
+    /// [`Refusal::Refused`] when the ceremony is not this browser's, this User's or this request's, or the answer is not accepted;
+    /// [`Refusal::Failed`] when the store fails.
+    pub fn finish_consent(
+        &self,
+        user: UserId,
+        request: &str,
+        ceremony: Option<&str>,
+        answer: &str,
+    ) -> Result<(), Refusal> {
+        let kept = self.take(CONSENT, ceremony)?;
+        if kept.user != user || kept.request.as_deref() != Some(request) {
+            return Err(refused("this tap was not asked for this request"));
+        }
+        self.verify(user, &kept.state, answer)
     }
 }

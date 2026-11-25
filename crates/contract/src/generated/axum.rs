@@ -300,6 +300,10 @@ pub mod jidoka_api {
         ReadGlobalRole(super::Route),
         SetGlobalRole(super::Route),
         Health(super::Route),
+        ListManagerRequests(super::Route),
+        FinishManagerApproval(super::Route),
+        StartManagerApproval(super::Route),
+        DenyManagerRequest(super::Route),
         WhoAmI(super::Route),
         DecideStep(super::Route),
         ReplyToMessage(super::Route),
@@ -378,6 +382,28 @@ pub mod jidoka_api {
         pub const HEALTH: Operation = Operation::Health(super::Route {
             method: AxMethod::GET,
             path: "/api/health",
+            extensions: &[],
+        });
+        pub const LIST_MANAGER_REQUESTS: Operation = Operation::ListManagerRequests(super::Route {
+            method: AxMethod::GET,
+            path: "/api/manager-requests",
+            extensions: &[],
+        });
+        pub const FINISH_MANAGER_APPROVAL: Operation =
+            Operation::FinishManagerApproval(super::Route {
+                method: AxMethod::POST,
+                path: "/api/manager-requests/{id}/approve/finish",
+                extensions: &[],
+            });
+        pub const START_MANAGER_APPROVAL: Operation =
+            Operation::StartManagerApproval(super::Route {
+                method: AxMethod::POST,
+                path: "/api/manager-requests/{id}/approve/start",
+                extensions: &[],
+            });
+        pub const DENY_MANAGER_REQUEST: Operation = Operation::DenyManagerRequest(super::Route {
+            method: AxMethod::POST,
+            path: "/api/manager-requests/{id}/deny",
             extensions: &[],
         });
         pub const WHO_AM_I: Operation = Operation::WhoAmI(super::Route {
@@ -544,7 +570,7 @@ pub mod jidoka_api {
             extensions: &[],
         });
 
-        pub const ALL: [Operation; 41] = [
+        pub const ALL: [Operation; 45] = [
             Self::LIST_COMMANDS,
             Self::LIST_FORGES,
             Self::LIST_GLOBAL_PIPELINES,
@@ -554,6 +580,10 @@ pub mod jidoka_api {
             Self::READ_GLOBAL_ROLE,
             Self::SET_GLOBAL_ROLE,
             Self::HEALTH,
+            Self::LIST_MANAGER_REQUESTS,
+            Self::FINISH_MANAGER_APPROVAL,
+            Self::START_MANAGER_APPROVAL,
+            Self::DENY_MANAGER_REQUEST,
             Self::WHO_AM_I,
             Self::DECIDE_STEP,
             Self::REPLY_TO_MESSAGE,
@@ -601,6 +631,10 @@ pub mod jidoka_api {
                 | Self::ReadGlobalRole(route)
                 | Self::SetGlobalRole(route)
                 | Self::Health(route)
+                | Self::ListManagerRequests(route)
+                | Self::FinishManagerApproval(route)
+                | Self::StartManagerApproval(route)
+                | Self::DenyManagerRequest(route)
                 | Self::WhoAmI(route)
                 | Self::DecideStep(route)
                 | Self::ReplyToMessage(route)
@@ -1700,6 +1734,508 @@ pub mod jidoka_api {
             let unknown =
                 form_urlencoded::parse(parts.uri.query().unwrap_or("").as_bytes()).count();
             let input = Input { unknown };
+            match call(parts, input).await {
+                Ok(answer) => respond(answer),
+                Err(refused) => refused.into_response(),
+            }
+        }
+    }
+
+    pub trait ListManagerRequests: Send + Sync {
+        /// The handler of this operation, or `None` when this node cannot serve it, so the router does not mount the route. The handler
+        /// takes only what it needs from the node (`list_manager_requests::call` boxes a function of the request).
+        fn list_manager_requests_handler(&self) -> Option<list_manager_requests::Call>;
+    }
+
+    pub mod list_manager_requests {
+        use super::*;
+        use axum::extract::FromRequest as _;
+        use axum::response::IntoResponse as _;
+
+        pub const DESCRIPTION: &'static str = r#"The authorization requests of Managers that await the answer of the signed-in User, for the Outposts that are theirs."#;
+
+        #[derive(Debug)]
+        pub struct Input {
+            /// How many query pairs name a parameter this operation does not list.
+            pub unknown: usize,
+        }
+
+        pub type Answer = Vec<crate::types::ManagerRequestView>;
+
+        fn respond(answer: Answer) -> AxResponse {
+            let mut response = AxJson(answer).into_response();
+            *response.status_mut() = AxStatusCode::from_u16(200).expect("contract status");
+            response
+        }
+
+        pub type Call = std::sync::Arc<
+            dyn std::ops::Fn(
+                    AxParts,
+                    Input,
+                ) -> std::pin::Pin<
+                    std::boxed::Box<
+                        dyn std::future::Future<Output = Result<Answer, super::super::Refused>>
+                            + Send,
+                    >,
+                > + Send
+                + Sync,
+        >;
+
+        /// A handler made of a function of the request: boxes the function's future.
+        pub fn call<F, Fut>(handler: F) -> Call
+        where
+            F: Fn(AxParts, Input) -> Fut + Send + Sync + 'static,
+            Fut: std::future::Future<Output = Result<Answer, super::super::Refused>>
+                + Send
+                + 'static,
+        {
+            std::sync::Arc::new(move |parts, input| std::boxed::Box::pin(handler(parts, input)))
+        }
+
+        /// A handler made of a function of a state and the request, such as `State::list_manager_requests` for an `async fn list_manager_requests(self: Arc<Self>, ..)`:
+        /// each request gets a clone of the `Arc`.
+        pub fn call_with_state<T, F, Fut>(state: std::sync::Arc<T>, handler: F) -> Call
+        where
+            T: Send + Sync + 'static,
+            F: Fn(std::sync::Arc<T>, AxParts, Input) -> Fut + Send + Sync + 'static,
+            Fut: std::future::Future<Output = Result<Answer, super::super::Refused>>
+                + Send
+                + 'static,
+        {
+            std::sync::Arc::new(move |parts, input| {
+                std::boxed::Box::pin(handler(state.clone(), parts, input))
+            })
+        }
+
+        /// Mounts this operation's route on `router` when the node has a handler for it, and leaves `router` as it is when not.
+        pub fn mount<S: ListManagerRequests>(router: AxRouter, api: &S) -> AxRouter {
+            match api.list_manager_requests_handler() {
+                Some(call) => router.route(
+                    Operation::LIST_MANAGER_REQUESTS.as_ref().path,
+                    axum::routing::get(run).with_state(call),
+                ),
+                None => router,
+            }
+        }
+
+        #[utoipa::path(
+            get,
+            path = "/api/manager-requests",
+            operation_id = "listManagerRequests",
+            description = "The authorization requests of Managers that await the answer of the signed-in User, for the Outposts that are theirs.",
+            responses((status = 200, description = "The request has succeeded.", body = inline(Vec<crate::types::ManagerRequestView>), content_type = "application/json"), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon91, content_type = "application/json")),
+        )]
+        pub(crate) async fn run(AxState(call): AxState<Call>, request: AxRequest) -> AxResponse {
+            let (mut parts, body) = request.into_parts();
+            if let Err(message) = query_within_bounds(&parts.uri) {
+                return reject(AxStatusCode::UNAUTHORIZED, message);
+            }
+            let unknown =
+                form_urlencoded::parse(parts.uri.query().unwrap_or("").as_bytes()).count();
+            let input = Input { unknown };
+            match call(parts, input).await {
+                Ok(answer) => respond(answer),
+                Err(refused) => refused.into_response(),
+            }
+        }
+    }
+
+    pub trait FinishManagerApproval: Send + Sync {
+        /// The handler of this operation, or `None` when this node cannot serve it, so the router does not mount the route. The handler
+        /// takes only what it needs from the node (`finish_manager_approval::call` boxes a function of the request).
+        fn finish_manager_approval_handler(&self) -> Option<finish_manager_approval::Call>;
+    }
+
+    pub mod finish_manager_approval {
+        use super::*;
+        use axum::extract::FromRequest as _;
+        use axum::response::IntoResponse as _;
+
+        /// Where `id` sits in `/api/manager-requests/{id}/approve/finish`: its index among the path's `/`-separated texts, the empty text before the first `/` being 0.
+        const ID_SEGMENT: usize = 3;
+        pub const DESCRIPTION: &'static str = r#"The tap of the passkey: if it is the owner's, was asked for this request in this browser, and verifies, the request is approved."#;
+
+        #[derive(Debug)]
+        pub struct Input {
+            /// How many query pairs name a parameter this operation does not list.
+            pub unknown: usize,
+            pub id: String,
+            pub body: crate::types::PasskeySignIn,
+        }
+
+        pub type Answer = ();
+
+        fn respond(answer: Answer) -> AxResponse {
+            let mut response = ().into_response();
+            *response.status_mut() = AxStatusCode::from_u16(204).expect("contract status");
+            response
+        }
+
+        pub type Call = std::sync::Arc<
+            dyn std::ops::Fn(
+                    AxParts,
+                    Input,
+                ) -> std::pin::Pin<
+                    std::boxed::Box<
+                        dyn std::future::Future<Output = Result<Answer, super::super::Refused>>
+                            + Send,
+                    >,
+                > + Send
+                + Sync,
+        >;
+
+        /// A handler made of a function of the request: boxes the function's future.
+        pub fn call<F, Fut>(handler: F) -> Call
+        where
+            F: Fn(AxParts, Input) -> Fut + Send + Sync + 'static,
+            Fut: std::future::Future<Output = Result<Answer, super::super::Refused>>
+                + Send
+                + 'static,
+        {
+            std::sync::Arc::new(move |parts, input| std::boxed::Box::pin(handler(parts, input)))
+        }
+
+        /// A handler made of a function of a state and the request, such as `State::finish_manager_approval` for an `async fn finish_manager_approval(self: Arc<Self>, ..)`:
+        /// each request gets a clone of the `Arc`.
+        pub fn call_with_state<T, F, Fut>(state: std::sync::Arc<T>, handler: F) -> Call
+        where
+            T: Send + Sync + 'static,
+            F: Fn(std::sync::Arc<T>, AxParts, Input) -> Fut + Send + Sync + 'static,
+            Fut: std::future::Future<Output = Result<Answer, super::super::Refused>>
+                + Send
+                + 'static,
+        {
+            std::sync::Arc::new(move |parts, input| {
+                std::boxed::Box::pin(handler(state.clone(), parts, input))
+            })
+        }
+
+        /// Mounts this operation's route on `router` when the node has a handler for it, and leaves `router` as it is when not.
+        pub fn mount<S: FinishManagerApproval>(router: AxRouter, api: &S) -> AxRouter {
+            match api.finish_manager_approval_handler() {
+                Some(call) => router.route(
+                    Operation::FINISH_MANAGER_APPROVAL.as_ref().path,
+                    axum::routing::post(run).with_state(call),
+                ),
+                None => router,
+            }
+        }
+
+        #[utoipa::path(
+            post,
+            path = "/api/manager-requests/{id}/approve/finish",
+            operation_id = "finishManagerApproval",
+            description = "The tap of the passkey: if it is the owner's, was asked for this request in this browser, and verifies, the request is approved.",
+            params(("id" = String, Path)),
+            request_body(content = crate::types::PasskeySignIn, content_type = "application/json"),
+            responses((status = 204, description = "The authorization is approved: the Outpost that asked can take its token."), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon96, content_type = "application/json"), (status = 404, description = "There is no such request awaiting an answer from this User: only the owner of the Outpost that asked answers it.", body = crate::types::Anon97, content_type = "application/json"), (status = 403, description = "The ceremony is not completed: the account has no passkey, this browser did not begin it, it took too long, or the answer was not accepted.", body = crate::types::Anon98, content_type = "application/json")),
+        )]
+        pub(crate) async fn run(AxState(call): AxState<Call>, request: AxRequest) -> AxResponse {
+            let (mut parts, body) = request.into_parts();
+            if let Err(message) = query_within_bounds(&parts.uri) {
+                return reject(AxStatusCode::UNAUTHORIZED, message);
+            }
+            let mut path_param0: Option<String> = None;
+            for (index, segment) in parts.uri.path().split('/').enumerate() {
+                match index {
+                    ID_SEGMENT => {
+                        path_param0 = Some(match decode_segment(segment) {
+                            Ok(text) => text,
+                            Err(message) => return reject(AxStatusCode::UNAUTHORIZED, message),
+                        })
+                    }
+                    _ => {}
+                }
+            }
+            let Some(path_param0) = path_param0 else {
+                return missing_segment();
+            };
+            let unknown =
+                form_urlencoded::parse(parts.uri.query().unwrap_or("").as_bytes()).count();
+            let mut body_request = AxRequest::new(body);
+            *body_request.extensions_mut() = parts.extensions.clone();
+            let bytes = match AxBytes::from_request(body_request, &()).await {
+                Ok(bytes) => bytes,
+                // A body that cannot be read (too large, say) is axum's own answer, whatever the application refuses with.
+                Err(error) => return error.into_response(),
+            };
+            if !json_depth_within(&bytes, MAX_JSON_DEPTH) {
+                return reject(
+                    AxStatusCode::UNAUTHORIZED,
+                    "the request body nests deeper than this API accepts",
+                );
+            }
+            if !json_content_type(&parts.headers) {
+                return reject(
+                    AxStatusCode::UNSUPPORTED_MEDIA_TYPE,
+                    "the request body must be JSON",
+                );
+            }
+            let AxJson(body) = match AxJson::<crate::types::PasskeySignIn>::from_bytes(&bytes) {
+                Ok(body) => body,
+                Err(error) => {
+                    return reject(
+                        AxStatusCode::UNAUTHORIZED,
+                        "the request body does not match the API contract",
+                    );
+                }
+            };
+            let input = Input {
+                unknown,
+                id: path_param0,
+                body,
+            };
+            match call(parts, input).await {
+                Ok(answer) => respond(answer),
+                Err(refused) => refused.into_response(),
+            }
+        }
+    }
+
+    pub trait StartManagerApproval: Send + Sync {
+        /// The handler of this operation, or `None` when this node cannot serve it, so the router does not mount the route. The handler
+        /// takes only what it needs from the node (`start_manager_approval::call` boxes a function of the request).
+        fn start_manager_approval_handler(&self) -> Option<start_manager_approval::Call>;
+    }
+
+    pub mod start_manager_approval {
+        use super::*;
+        use axum::extract::FromRequest as _;
+        use axum::response::IntoResponse as _;
+
+        /// Where `id` sits in `/api/manager-requests/{id}/approve/start`: its index among the path's `/`-separated texts, the empty text before the first `/` being 0.
+        const ID_SEGMENT: usize = 3;
+        pub const DESCRIPTION: &'static str = r#"The owner begins to approve a request: the browser is asked to touch one of the passkeys of the owner, for this request."#;
+
+        #[derive(Debug)]
+        pub struct Input {
+            /// How many query pairs name a parameter this operation does not list.
+            pub unknown: usize,
+            pub id: String,
+        }
+
+        pub struct Answer {
+            pub body: crate::types::Anon92,
+            pub set_cookie: String,
+        }
+
+        fn respond(answer: Answer) -> AxResponse {
+            let mut response = AxJson(answer.body).into_response();
+            *response.status_mut() = AxStatusCode::from_u16(200).expect("contract status");
+            match header_value(&answer.set_cookie) {
+                Ok(value) => {
+                    response.headers_mut().insert("set-cookie", value);
+                }
+                Err(refused) => return refused,
+            }
+            response
+        }
+
+        pub type Call = std::sync::Arc<
+            dyn std::ops::Fn(
+                    AxParts,
+                    Input,
+                ) -> std::pin::Pin<
+                    std::boxed::Box<
+                        dyn std::future::Future<Output = Result<Answer, super::super::Refused>>
+                            + Send,
+                    >,
+                > + Send
+                + Sync,
+        >;
+
+        /// A handler made of a function of the request: boxes the function's future.
+        pub fn call<F, Fut>(handler: F) -> Call
+        where
+            F: Fn(AxParts, Input) -> Fut + Send + Sync + 'static,
+            Fut: std::future::Future<Output = Result<Answer, super::super::Refused>>
+                + Send
+                + 'static,
+        {
+            std::sync::Arc::new(move |parts, input| std::boxed::Box::pin(handler(parts, input)))
+        }
+
+        /// A handler made of a function of a state and the request, such as `State::start_manager_approval` for an `async fn start_manager_approval(self: Arc<Self>, ..)`:
+        /// each request gets a clone of the `Arc`.
+        pub fn call_with_state<T, F, Fut>(state: std::sync::Arc<T>, handler: F) -> Call
+        where
+            T: Send + Sync + 'static,
+            F: Fn(std::sync::Arc<T>, AxParts, Input) -> Fut + Send + Sync + 'static,
+            Fut: std::future::Future<Output = Result<Answer, super::super::Refused>>
+                + Send
+                + 'static,
+        {
+            std::sync::Arc::new(move |parts, input| {
+                std::boxed::Box::pin(handler(state.clone(), parts, input))
+            })
+        }
+
+        /// Mounts this operation's route on `router` when the node has a handler for it, and leaves `router` as it is when not.
+        pub fn mount<S: StartManagerApproval>(router: AxRouter, api: &S) -> AxRouter {
+            match api.start_manager_approval_handler() {
+                Some(call) => router.route(
+                    Operation::START_MANAGER_APPROVAL.as_ref().path,
+                    axum::routing::post(run).with_state(call),
+                ),
+                None => router,
+            }
+        }
+
+        #[utoipa::path(
+            post,
+            path = "/api/manager-requests/{id}/approve/start",
+            operation_id = "startManagerApproval",
+            description = "The owner begins to approve a request: the browser is asked to touch one of the passkeys of the owner, for this request.",
+            params(("id" = String, Path)),
+            responses((status = 200, description = "The request has succeeded.", body = crate::types::Anon92, content_type = "application/json", headers(("set-cookie" = String))), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon93, content_type = "application/json"), (status = 404, description = "There is no such request awaiting an answer from this User: only the owner of the Outpost that asked answers it.", body = crate::types::Anon94, content_type = "application/json"), (status = 403, description = "The ceremony is not completed: the account has no passkey, this browser did not begin it, it took too long, or the answer was not accepted.", body = crate::types::Anon95, content_type = "application/json")),
+        )]
+        pub(crate) async fn run(AxState(call): AxState<Call>, request: AxRequest) -> AxResponse {
+            let (mut parts, body) = request.into_parts();
+            if let Err(message) = query_within_bounds(&parts.uri) {
+                return reject(AxStatusCode::UNAUTHORIZED, message);
+            }
+            let mut path_param0: Option<String> = None;
+            for (index, segment) in parts.uri.path().split('/').enumerate() {
+                match index {
+                    ID_SEGMENT => {
+                        path_param0 = Some(match decode_segment(segment) {
+                            Ok(text) => text,
+                            Err(message) => return reject(AxStatusCode::UNAUTHORIZED, message),
+                        })
+                    }
+                    _ => {}
+                }
+            }
+            let Some(path_param0) = path_param0 else {
+                return missing_segment();
+            };
+            let unknown =
+                form_urlencoded::parse(parts.uri.query().unwrap_or("").as_bytes()).count();
+            let input = Input {
+                unknown,
+                id: path_param0,
+            };
+            match call(parts, input).await {
+                Ok(answer) => respond(answer),
+                Err(refused) => refused.into_response(),
+            }
+        }
+    }
+
+    pub trait DenyManagerRequest: Send + Sync {
+        /// The handler of this operation, or `None` when this node cannot serve it, so the router does not mount the route. The handler
+        /// takes only what it needs from the node (`deny_manager_request::call` boxes a function of the request).
+        fn deny_manager_request_handler(&self) -> Option<deny_manager_request::Call>;
+    }
+
+    pub mod deny_manager_request {
+        use super::*;
+        use axum::extract::FromRequest as _;
+        use axum::response::IntoResponse as _;
+
+        /// Where `id` sits in `/api/manager-requests/{id}/deny`: its index among the path's `/`-separated texts, the empty text before the first `/` being 0.
+        const ID_SEGMENT: usize = 3;
+        pub const DESCRIPTION: &'static str = r#"The owner refuses a request."#;
+
+        #[derive(Debug)]
+        pub struct Input {
+            /// How many query pairs name a parameter this operation does not list.
+            pub unknown: usize,
+            pub id: String,
+        }
+
+        pub type Answer = ();
+
+        fn respond(answer: Answer) -> AxResponse {
+            let mut response = ().into_response();
+            *response.status_mut() = AxStatusCode::from_u16(204).expect("contract status");
+            response
+        }
+
+        pub type Call = std::sync::Arc<
+            dyn std::ops::Fn(
+                    AxParts,
+                    Input,
+                ) -> std::pin::Pin<
+                    std::boxed::Box<
+                        dyn std::future::Future<Output = Result<Answer, super::super::Refused>>
+                            + Send,
+                    >,
+                > + Send
+                + Sync,
+        >;
+
+        /// A handler made of a function of the request: boxes the function's future.
+        pub fn call<F, Fut>(handler: F) -> Call
+        where
+            F: Fn(AxParts, Input) -> Fut + Send + Sync + 'static,
+            Fut: std::future::Future<Output = Result<Answer, super::super::Refused>>
+                + Send
+                + 'static,
+        {
+            std::sync::Arc::new(move |parts, input| std::boxed::Box::pin(handler(parts, input)))
+        }
+
+        /// A handler made of a function of a state and the request, such as `State::deny_manager_request` for an `async fn deny_manager_request(self: Arc<Self>, ..)`:
+        /// each request gets a clone of the `Arc`.
+        pub fn call_with_state<T, F, Fut>(state: std::sync::Arc<T>, handler: F) -> Call
+        where
+            T: Send + Sync + 'static,
+            F: Fn(std::sync::Arc<T>, AxParts, Input) -> Fut + Send + Sync + 'static,
+            Fut: std::future::Future<Output = Result<Answer, super::super::Refused>>
+                + Send
+                + 'static,
+        {
+            std::sync::Arc::new(move |parts, input| {
+                std::boxed::Box::pin(handler(state.clone(), parts, input))
+            })
+        }
+
+        /// Mounts this operation's route on `router` when the node has a handler for it, and leaves `router` as it is when not.
+        pub fn mount<S: DenyManagerRequest>(router: AxRouter, api: &S) -> AxRouter {
+            match api.deny_manager_request_handler() {
+                Some(call) => router.route(
+                    Operation::DENY_MANAGER_REQUEST.as_ref().path,
+                    axum::routing::post(run).with_state(call),
+                ),
+                None => router,
+            }
+        }
+
+        #[utoipa::path(
+            post,
+            path = "/api/manager-requests/{id}/deny",
+            operation_id = "denyManagerRequest",
+            description = "The owner refuses a request.",
+            params(("id" = String, Path)),
+            responses((status = 204, description = "The request is refused: the Outpost that asked has no token."), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon99, content_type = "application/json"), (status = 404, description = "There is no such request awaiting an answer from this User: only the owner of the Outpost that asked answers it.", body = crate::types::Anon100, content_type = "application/json")),
+        )]
+        pub(crate) async fn run(AxState(call): AxState<Call>, request: AxRequest) -> AxResponse {
+            let (mut parts, body) = request.into_parts();
+            if let Err(message) = query_within_bounds(&parts.uri) {
+                return reject(AxStatusCode::UNAUTHORIZED, message);
+            }
+            let mut path_param0: Option<String> = None;
+            for (index, segment) in parts.uri.path().split('/').enumerate() {
+                match index {
+                    ID_SEGMENT => {
+                        path_param0 = Some(match decode_segment(segment) {
+                            Ok(text) => text,
+                            Err(message) => return reject(AxStatusCode::UNAUTHORIZED, message),
+                        })
+                    }
+                    _ => {}
+                }
+            }
+            let Some(path_param0) = path_param0 else {
+                return missing_segment();
+            };
+            let unknown =
+                form_urlencoded::parse(parts.uri.query().unwrap_or("").as_bytes()).count();
+            let input = Input {
+                unknown,
+                id: path_param0,
+            };
             match call(parts, input).await {
                 Ok(answer) => respond(answer),
                 Err(refused) => refused.into_response(),
@@ -5930,6 +6466,10 @@ pub mod jidoka_api {
             + ReadGlobalRole
             + SetGlobalRole
             + Health
+            + ListManagerRequests
+            + FinishManagerApproval
+            + StartManagerApproval
+            + DenyManagerRequest
             + WhoAmI
             + DecideStep
             + ReplyToMessage
@@ -5972,6 +6512,10 @@ pub mod jidoka_api {
         let router = read_global_role::mount(router, api);
         let router = set_global_role::mount(router, api);
         let router = health::mount(router, api);
+        let router = list_manager_requests::mount(router, api);
+        let router = finish_manager_approval::mount(router, api);
+        let router = start_manager_approval::mount(router, api);
+        let router = deny_manager_request::mount(router, api);
         let router = who_am_i::mount(router, api);
         let router = decide_step::mount(router, api);
         let router = reply_to_message::mount(router, api);
@@ -6024,6 +6568,10 @@ pub mod jidoka_api {
             read_global_role::run,
             set_global_role::run,
             health::run,
+            list_manager_requests::run,
+            finish_manager_approval::run,
+            start_manager_approval::run,
+            deny_manager_request::run,
             who_am_i::run,
             decide_step::run,
             reply_to_message::run,
@@ -6100,6 +6648,7 @@ pub mod jidoka_api {
             crate::types::SignInForgeList,
             crate::types::FactorySettings,
             crate::types::WorkerReplaced,
+            crate::types::ManagerRequestView,
             crate::types::OutpostId,
             crate::types::Seq,
             crate::types::Anon50,
@@ -6118,6 +6667,16 @@ pub mod jidoka_api {
             crate::types::Anon47,
             crate::types::Anon48,
             crate::types::Anon49,
+            crate::types::Anon91,
+            crate::types::Anon96,
+            crate::types::Anon97,
+            crate::types::Anon98,
+            crate::types::Anon92,
+            crate::types::Anon93,
+            crate::types::Anon94,
+            crate::types::Anon95,
+            crate::types::Anon99,
+            crate::types::Anon100,
             crate::types::Anon20,
             crate::types::Anon12,
             crate::types::Anon13,
@@ -6213,6 +6772,10 @@ pub mod jidoka_api {
                 ("readGlobalRole", &[], false, None),
                 ("setGlobalRole", &[], false, Some(true)),
                 ("health", &[], false, None),
+                ("listManagerRequests", &[], false, None),
+                ("finishManagerApproval", &[], false, Some(true)),
+                ("startManagerApproval", &[], false, None),
+                ("denyManagerRequest", &[], false, None),
                 ("whoAmI", &[], false, None),
                 ("decideStep", &[], false, Some(true)),
                 ("replyToMessage", &[], false, Some(true)),
