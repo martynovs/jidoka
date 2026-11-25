@@ -169,7 +169,7 @@ impl<S: Store + Messages + Fleet + 'static> Api for Service<S> {
         let stored = self
             .call(move |store| {
                 store.touch_outpost(&outpost, clock::now_ms(), crate::silence::LINK)?;
-                store.commands_after(after, limit)
+                store.commands_for(&outpost, after, limit)
             })
             .await
             .map_err(|message| internal(&message))?;
@@ -183,8 +183,15 @@ impl<S: Store + Messages + Fleet + 'static> Api for Service<S> {
     async fn claim(&self, request: claim::Request) -> Result<claim::Answer, claim::Error> {
         let id = CommandId(cursor(Some(&request.id), "id")?);
         let at = clock::now_ms();
+        let outpost = self.outpost.clone();
         let answer = self
-            .call(move |store| store.claim(id, at))
+            .call(move |store| {
+                // The Command of a Worker bound to a Host of another Outpost is not this Outpost's to claim: it is none that it can see.
+                if store.routed_to(id)?.is_some_and(|routed| routed != outpost) {
+                    return Ok(None);
+                }
+                store.claim(id, at)
+            })
             .await
             .map_err(|message| internal(&message))?;
         match answer {

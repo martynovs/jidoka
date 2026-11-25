@@ -1,9 +1,9 @@
 //! The Hosts of the Outposts and the Workers on them, in SQLite.
 
-use jidoka_factory_store::{Bound, Error, Fleet, HostRow, WorkerId};
-use rusqlite::params;
+use jidoka_factory_store::{Bound, CommandId, Error, Fleet, HostRow, Key, Stored, WorkerId};
+use rusqlite::{OptionalExtension, params};
 
-use crate::engine::{Sqlite, storage};
+use crate::engine::{Sqlite, signed, storage, unsigned};
 
 impl Fleet for Sqlite {
     fn set_hosts(&self, outpost: &str, hosts: &[(String, u32)]) -> Result<(), Error> {
@@ -115,6 +115,48 @@ impl Fleet for Sqlite {
             })
             .map_err(storage)?
             .collect::<Result<_, _>>()
+            .map_err(storage)
+    }
+
+    fn commands_for(&self, outpost: &str, after: u64, limit: u32) -> Result<Vec<Stored>, Error> {
+        let after = signed(after)?;
+        let connection = self.lock()?;
+        let mut statement = connection
+            .prepare(
+                "SELECT commands.id, commands.issue, commands.role, commands.worker
+                 FROM commands LEFT JOIN worker_hosts ON worker_hosts.worker = commands.worker
+                 WHERE commands.id > ?1 AND (worker_hosts.outpost IS NULL OR worker_hosts.outpost = ?2)
+                 ORDER BY commands.id LIMIT ?3",
+            )
+            .map_err(storage)?;
+        statement
+            .query_map(params![after, outpost, limit], |row| {
+                let id: i64 = row.get(0)?;
+                Ok((id, row.get(1)?, row.get(2)?, row.get(3)?))
+            })
+            .map_err(storage)?
+            .map(|row| {
+                let (id, issue, role, worker): (i64, String, String, String) =
+                    row.map_err(storage)?;
+                Ok(Stored {
+                    id: CommandId(unsigned(id)?),
+                    key: Key { issue, role },
+                    worker: WorkerId(worker),
+                })
+            })
+            .collect()
+    }
+
+    fn routed_to(&self, command: CommandId) -> Result<Option<String>, Error> {
+        let id = signed(command.0)?;
+        self.lock()?
+            .query_row(
+                "SELECT worker_hosts.outpost FROM commands JOIN worker_hosts ON worker_hosts.worker = commands.worker
+                 WHERE commands.id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .optional()
             .map_err(storage)
     }
 }

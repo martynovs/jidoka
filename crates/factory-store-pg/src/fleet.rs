@@ -1,8 +1,8 @@
 //! The Hosts of the Outposts and the Workers on them, in Postgres.
 
-use jidoka_factory_store::{Bound, Error, Fleet, HostRow, WorkerId};
+use jidoka_factory_store::{Bound, CommandId, Error, Fleet, HostRow, Key, Stored, WorkerId};
 
-use crate::engine::{Postgres, storage};
+use crate::engine::{Postgres, signed, storage, unsigned};
 
 fn slots_of(slots: u32) -> Result<i32, Error> {
     i32::try_from(slots).map_err(|error| Error::Storage(error.to_string()))
@@ -120,5 +120,46 @@ impl Fleet for Postgres {
                 host: row.get(2),
             })
             .collect())
+    }
+
+    fn commands_for(&self, outpost: &str, after: u64, limit: u32) -> Result<Vec<Stored>, Error> {
+        let after = signed(after)?;
+        let limit = i64::from(limit);
+        let mut client = self.lock()?;
+        client
+            .query(
+                "SELECT commands.id, commands.issue, commands.role, commands.worker
+                 FROM commands LEFT JOIN worker_hosts ON worker_hosts.worker = commands.worker
+                 WHERE commands.id > $1 AND (worker_hosts.outpost IS NULL OR worker_hosts.outpost = $2)
+                 ORDER BY commands.id LIMIT $3",
+                &[&after, &outpost, &limit],
+            )
+            .map_err(storage)?
+            .iter()
+            .map(|row| {
+                let id: i64 = row.get(0);
+                Ok(Stored {
+                    id: CommandId(unsigned(id)?),
+                    key: Key {
+                        issue: row.get(1),
+                        role: row.get(2),
+                    },
+                    worker: WorkerId(row.get(3)),
+                })
+            })
+            .collect()
+    }
+
+    fn routed_to(&self, command: CommandId) -> Result<Option<String>, Error> {
+        let id = signed(command.0)?;
+        let mut client = self.lock()?;
+        Ok(client
+            .query_opt(
+                "SELECT worker_hosts.outpost FROM commands JOIN worker_hosts ON worker_hosts.worker = commands.worker
+                 WHERE commands.id = $1",
+                &[&id],
+            )
+            .map_err(storage)?
+            .map(|row| row.get(0)))
     }
 }

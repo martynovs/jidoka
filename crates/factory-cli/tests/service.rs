@@ -781,6 +781,40 @@ async fn a_page_is_never_longer_than_the_most_and_never_empty_for_a_limit_of_zer
 }
 
 #[tokio::test]
+async fn an_outpost_reads_and_claims_only_the_commands_of_the_workers_bound_to_it_or_to_none() {
+    let (store, service) = service();
+    store.set_hosts("o2", &[("a".to_owned(), 1)]).unwrap();
+    store
+        .bind(&jidoka_factory_store::WorkerId("w1".to_owned()), "o2", "a")
+        .unwrap();
+    store.place(&key("i1"), worker("w1"), 1).unwrap();
+    store.place(&key("i2"), worker("w2"), 2).unwrap();
+
+    // The Command of the Worker bound to o2 is not read by o1, and a page is not filled with it.
+    let page = service
+        .read_commands(commands("0", Some("1")))
+        .await
+        .unwrap();
+    assert_eq!(
+        page.commands
+            .iter()
+            .map(|command| command.id.0.as_str())
+            .collect::<Vec<_>>(),
+        ["2"]
+    );
+    // And it is not o1's to claim, though o1 knows its number; the one that is bound to none is.
+    let refused = service
+        .claim(claim::Request { id: "1".to_owned() })
+        .await
+        .unwrap_err();
+    assert!(matches!(refused, Error::Refused(_)), "{refused:?}");
+    service
+        .claim(claim::Request { id: "2".to_owned() })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn an_outpost_says_its_hosts_and_what_it_does_not_say_stays() {
     let (store, service) = service();
     let said = |hosts: Option<&[(&str, u32)]>| advertise::Request {
@@ -1208,6 +1242,20 @@ impl jidoka_factory_store::Fleet for Broken {
     fn bound(&self) -> Result<Vec<jidoka_factory_store::Bound>, jidoka_factory_store::Error> {
         Err(storage())
     }
+    fn commands_for(
+        &self,
+        _: &str,
+        _: u64,
+        _: u32,
+    ) -> Result<Vec<jidoka_factory_store::Stored>, jidoka_factory_store::Error> {
+        Err(storage())
+    }
+    fn routed_to(
+        &self,
+        _: jidoka_factory_store::CommandId,
+    ) -> Result<Option<String>, jidoka_factory_store::Error> {
+        Err(storage())
+    }
 }
 
 impl jidoka_factory_store::Fleet for Huge {
@@ -1229,6 +1277,24 @@ impl jidoka_factory_store::Fleet for Huge {
         Err(storage())
     }
     fn bound(&self) -> Result<Vec<jidoka_factory_store::Bound>, jidoka_factory_store::Error> {
+        Err(storage())
+    }
+    fn commands_for(
+        &self,
+        _: &str,
+        _: u64,
+        _: u32,
+    ) -> Result<Vec<jidoka_factory_store::Stored>, jidoka_factory_store::Error> {
+        Ok(vec![Stored {
+            id: CommandId(u64::MAX),
+            key: key("i1"),
+            worker: worker("w1"),
+        }])
+    }
+    fn routed_to(
+        &self,
+        _: jidoka_factory_store::CommandId,
+    ) -> Result<Option<String>, jidoka_factory_store::Error> {
         Err(storage())
     }
 }

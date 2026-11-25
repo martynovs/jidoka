@@ -877,4 +877,18 @@ impl jidoka_factory_store::Fleet for Unwell {
     fn bound(&self) -> Result<Vec<jidoka_factory_store::Bound>, jidoka_factory_store::Error> {
         Err(sick())
     }
+    fn commands_for(
+        &self,
+        _: &str,
+        _: u64,
+        _: u32,
+    ) -> Result<Vec<jidoka_factory_store::Stored>, jidoka_factory_store::Error> {
+        Err(sick())
+    }
+    fn routed_to(
+        &self,
+        _: jidoka_factory_store::CommandId,
+    ) -> Result<Option<String>, jidoka_factory_store::Error> {
+        Err(sick())
+    }
 }

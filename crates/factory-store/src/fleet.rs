@@ -1,9 +1,9 @@
 //! The Hosts of the Outposts, with their slots and their faults, and the Host that each current Worker is on
 //! ([events](../../../docs/events.md#a-host-or-an-outpost-that-fails)).
 
-use jidoka_domain::command::WorkerId;
+use jidoka_domain::command::{CommandId, WorkerId};
 
-use crate::Error;
+use crate::{Error, Stored};
 
 /// A Host an Outpost says it has, as it is kept.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,4 +62,17 @@ pub trait Fleet: Send + Sync {
     /// # Errors
     /// [`Error::Storage`] when the database fails.
     fn bound(&self) -> Result<Vec<Bound>, Error>;
+
+    /// The Commands after a cursor that an Outpost may read, in order, up to `limit`: those of Workers bound to a Host of that Outpost and
+    /// those of Workers bound to none, which any Outpost may read.
+    ///
+    /// # Errors
+    /// [`Error::Storage`] when the database fails.
+    fn commands_for(&self, outpost: &str, after: u64, limit: u32) -> Result<Vec<Stored>, Error>;
+
+    /// The Outpost whose Host the Worker of a Command is bound to; none when it is bound to none, or there is no such Command.
+    ///
+    /// # Errors
+    /// [`Error::Storage`] when the database fails.
+    fn routed_to(&self, command: CommandId) -> Result<Option<String>, Error>;
 }

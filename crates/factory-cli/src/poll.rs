@@ -5,7 +5,9 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use jidoka_factory_store::{Failures, Issue, ProjectRow, Registry, Store, WorkerId, project_token};
+use jidoka_factory_store::{
+    Failures, Fleet, Issue, ProjectRow, Registry, Store, WorkerId, project_token,
+};
 use jidoka_forge::{Forge, Repo};
 use jidoka_forge_forgejo::Forgejo;
 use jidoka_forge_github::Github;
@@ -224,7 +226,7 @@ pub struct Poller<S> {
     waiting: Mutex<BTreeMap<String, String>>,
 }
 
-impl<S: Store + Failures> Poller<S> {
+impl<S: Store + Failures + Fleet> Poller<S> {
     /// A poller of `projects`, registering what it finds in `store`.
     #[must_use]
     pub fn new(store: Arc<S>, projects: Vec<Project>) -> Self {
@@ -300,6 +302,38 @@ impl<S: Store + Failures> Poller<S> {
         ))
     }
 
+    /// Bind the Triage Worker of the issue `id` to the Host that takes new work of its Role: the first Host, by Outpost and name, of the
+    /// Outposts that say Hosts. With no Outpost that says Hosts the Worker is bound to none, and any Outpost may read its Command; when some do
+    /// and none has room, why not.
+    fn route(&self, worker: &WorkerId, id: &str) -> Result<(), String> {
+        // What the Outposts say is the store's; the Role's threshold is the layers', which may ask the Forge, so only when there are Hosts.
+        let mut hosted = Vec::new();
+        for outpost in self.outposts.ids() {
+            if let Some(hosts) = crate::hosts::restore(&*self.store, &*self.projects, &outpost)
+                .map_err(|e| e.to_string())?
+            {
+                hosted.push((outpost, hosts));
+            }
+        }
+        if hosted.is_empty() {
+            return Ok(());
+        }
+        let fast = resolve(&*self.store, &*self.projects, id, TRIAGE)
+            .map_err(|e| e.to_string())?
+            .fast_after;
+        for (outpost, hosts) in &hosted {
+            if let Some(host) = hosts.place(fast, clock::now_ms()) {
+                return self
+                    .store
+                    .bind(worker, outpost, &host)
+                    .map_err(|e| e.to_string());
+            }
+        }
+        Err(format!(
+            "no Host of the Outposts takes new work of the {TRIAGE} Role: the issue is registered when one does"
+        ))
+    }
+
     /// Read each Project's open issues and register those the Factory has no record of. Blocking: the ports are.
     pub fn poll(&self) -> (Vec<Registered>, Vec<Trouble>) {
         let (tracked, mut troubles) = self.projects.0.projects();
@@ -341,6 +375,10 @@ impl<S: Store + Failures> Poller<S> {
                     title: issue.title,
                 };
                 let worker = WorkerId(format!("{TRIAGE}-{}-{}", project.id, issue.number));
+                if let Err(why) = self.route(&worker, &id) {
+                    waiting.entry(why).or_default().push(issue.number);
+                    continue;
+                }
                 match self
                     .store
                     .adopt_issue(&first, TRIAGE, worker, clock::now_ms())

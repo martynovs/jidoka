@@ -706,6 +706,59 @@ fn an_issue_is_registered_once_an_outpost_says_it_can_run_the_kind_of_triage() {
 }
 
 #[test]
+fn the_triage_worker_goes_on_a_host_that_takes_it_and_its_issue_waits_when_none_does() {
+    use jidoka_factory_store::Fleet;
+    let dir = Dir::new("triage-host");
+    let stub = Stub::start(|model, request| {
+        match request
+            .path
+            .strip_prefix("/api/v1/repos/acme/widgets/contents/")
+        {
+            Some(path) => jidoka_forge_conformance::file_reply(model, path),
+            None => forgejo(model, request),
+        }
+    });
+    stub.model().add(issue("first", true));
+    let store = Arc::new(Sqlite::memory().unwrap());
+    let list = json!([config(
+        &dir,
+        "forgejo",
+        stub.url(),
+        "acme/widgets",
+        "widgets"
+    )])
+    .to_string();
+    store.set_kinds("o1", &["claude-code".to_owned()]).unwrap();
+    // The Outpost o0 says no Hosts and is passed over; o1 has one Host with one slot.
+    store.set_hosts("o1", &[("a".to_owned(), 1)]).unwrap();
+    let poller = Poller::new(Arc::clone(&store), projects(&list).unwrap())
+        .with_outposts(vec!["o0".to_owned(), "o1".to_owned()]);
+    let (registered, troubles) = poller.poll();
+    assert_eq!((registered.len(), troubles.len()), (1, 0));
+    let bound = store.bound().unwrap();
+    assert_eq!(
+        bound
+            .iter()
+            .map(|bound| (bound.outpost.as_str(), bound.host.as_str()))
+            .collect::<Vec<_>>(),
+        [("o1", "a")]
+    );
+    assert_eq!(
+        store
+            .routed_to(jidoka_factory_store::CommandId(1))
+            .unwrap()
+            .as_deref(),
+        Some("o1")
+    );
+
+    // The Host holds the first Worker, so the next issue waits for room, and is not registered.
+    stub.model().add(issue("second", true));
+    let (registered, troubles) = poller.poll();
+    assert_eq!(registered.len(), 0);
+    assert!(troubles[0].what.contains("takes new work"), "{troubles:?}");
+}
+
+#[test]
 fn an_issue_waits_when_what_the_layers_say_of_triage_cannot_be_read() {
     let dir = Dir::new("unreadable");
     let stub = Stub::start(|model, request| {
@@ -1353,6 +1406,20 @@ impl jidoka_factory_store::Fleet for Gone {
         Err(gone())
     }
     fn bound(&self) -> Result<Vec<jidoka_factory_store::Bound>, jidoka_factory_store::Error> {
+        Err(gone())
+    }
+    fn commands_for(
+        &self,
+        _: &str,
+        _: u64,
+        _: u32,
+    ) -> Result<Vec<jidoka_factory_store::Stored>, jidoka_factory_store::Error> {
+        Err(gone())
+    }
+    fn routed_to(
+        &self,
+        _: jidoka_factory_store::CommandId,
+    ) -> Result<Option<String>, jidoka_factory_store::Error> {
         Err(gone())
     }
 }

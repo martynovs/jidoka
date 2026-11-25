@@ -828,4 +828,12 @@ impl Fleet for Dynamic {
     fn bound(&self) -> Result<Vec<Bound>, Error> {
         self.0.bound()
     }
+
+    fn commands_for(&self, outpost: &str, after: u64, limit: u32) -> Result<Vec<Stored>, Error> {
+        self.0.commands_for(outpost, after, limit)
+    }
+
+    fn routed_to(&self, command: CommandId) -> Result<Option<String>, Error> {
+        self.0.routed_to(command)
+    }
 }

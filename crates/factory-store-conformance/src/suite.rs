@@ -70,6 +70,9 @@ pub fn conformance<
     the_limits_of_a_role_are_told_with_it_or_alone(&make());
     a_secret_is_kept_once_and_the_first_stays(&make());
     the_hosts_of_an_outpost_are_what_it_last_said_and_the_workers_are_bound_to_them(&make());
+    a_command_is_read_by_the_outpost_of_its_worker_and_by_any_when_the_worker_is_bound_to_none(
+        &make(),
+    );
     an_issue_is_found_by_the_id_the_factory_gave_it(&make());
     a_course_is_advanced_with_its_next_worker_and_the_place_looked_at(&make());
     the_end_of_a_course_closes_the_workers_of_its_issue(&make());
@@ -2146,4 +2149,36 @@ fn the_hosts_of_an_outpost_are_what_it_last_said_and_the_workers_are_bound_to_th
     assert_eq!(store.hosts().unwrap(), [host("o2", "beta", 1, None)]);
     assert_eq!(store.bound().unwrap(), [bound("w2", "o2", "beta")]);
     assert!(store.set_fault("o2", "beta", None).unwrap());
+}
+
+fn a_command_is_read_by_the_outpost_of_its_worker_and_by_any_when_the_worker_is_bound_to_none(
+    store: &(impl Store + Fleet),
+) {
+    store.set_hosts("o1", &[("a".to_owned(), 2)]).unwrap();
+    store.set_hosts("o2", &[("a".to_owned(), 2)]).unwrap();
+    store.bind(&worker("w1"), "o1", "a").unwrap();
+    store.bind(&worker("w2"), "o2", "a").unwrap();
+    let first = store.place(&key("i1"), worker("w1"), 1).unwrap();
+    let second = store.place(&key("i2"), worker("w2"), 2).unwrap();
+    let third = store.place(&key("i3"), worker("w3"), 3).unwrap();
+    let ids = |outpost: &str, after: u64, limit: u32| -> Vec<CommandId> {
+        store
+            .commands_for(outpost, after, limit)
+            .unwrap()
+            .into_iter()
+            .map(|stored| stored.id)
+            .collect()
+    };
+    // Each Outpost reads the Commands of the Workers bound to it and of those bound to none, in order.
+    assert_eq!(ids("o1", 0, 10), [first, third]);
+    assert_eq!(ids("o2", 0, 10), [second, third]);
+    assert_eq!(ids("o3", 0, 10), [third]);
+    // A page is made of what the Outpost may read: the Commands it may not do not fill it.
+    assert_eq!(ids("o2", 0, 1), [second]);
+    assert_eq!(ids("o2", second.0, 1), [third]);
+    assert_eq!(ids("o2", third.0, 1), []);
+    assert_eq!(store.routed_to(first).unwrap().as_deref(), Some("o1"));
+    assert_eq!(store.routed_to(second).unwrap().as_deref(), Some("o2"));
+    assert_eq!(store.routed_to(third).unwrap(), None);
+    assert_eq!(store.routed_to(CommandId(99)).unwrap(), None);
 }
