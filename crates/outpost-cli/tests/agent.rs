@@ -13,6 +13,7 @@ fn launch() -> Launch<'static> {
         resume: false,
         session: "i1-developer-1a2b",
         extension: Path::new("/run/w1.pi.mjs"),
+        directory: Path::new("/work/w1"),
     }
 }
 
@@ -45,6 +46,10 @@ fn claude_code_gets_the_endpoint_added_the_brief_in_a_file_and_no_bearer() {
         !argv.join(" ").to_lowercase().contains("bearer ") && !argv.join(" ").contains("Bearer")
     );
     assert_eq!(env.get("DISABLE_UPDATES").map(String::as_str), Some("1"));
+    assert!(
+        argv.contains(&"--dangerously-skip-permissions".to_owned()),
+        "no prompt waits for a person"
+    );
 }
 
 #[test]
@@ -54,6 +59,11 @@ fn codex_takes_its_configuration_as_overrides_and_the_brief_as_its_first_prompt(
     assert!(argv.contains(&r#"mcp_servers.jidoka.url="http://127.0.0.1:18111/mcp""#.to_owned()));
     assert!(argv.last().unwrap().contains("/run/w1.brief.md"));
     assert!(env.is_empty());
+    assert!(argv.contains(&"--dangerously-bypass-approvals-and-sandbox".to_owned()));
+    assert!(
+        argv.contains(&r#"projects={"/work/w1"={trust_level="trusted"}}"#.to_owned()),
+        "{argv:?}"
+    );
 }
 
 #[test]
@@ -63,7 +73,7 @@ fn pi_is_given_the_endpoint_by_a_file_it_loads_and_its_session_by_id() {
     let at = |flag: &str| argv.iter().position(|a| a == flag).unwrap();
     assert_eq!(argv[at("--session-id") + 1], "i1-developer-1a2b");
     assert_eq!(argv[at("-e") + 1], "/run/w1.pi.mjs");
-    assert!(argv.contains(&"--no-approve".to_owned()));
+    assert!(argv.contains(&"--approve".to_owned()));
     assert!(argv[at("--append-system-prompt") + 1].ends_with("w1.brief.md"));
     assert_eq!(env.get("PI_PROGRAM_STATUS").map(String::as_str), Some("1"));
     assert!(!argv.join(" ").contains("Bearer"));

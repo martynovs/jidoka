@@ -1286,6 +1286,42 @@ async fn an_outpost_asks_for_a_manager_takes_its_token_and_relays_its_reply_over
     );
 }
 
+#[tokio::test]
+async fn the_agent_of_a_worker_that_said_its_step_is_done_is_closed_after_a_while_and_no_other() {
+    let world = world(true).await;
+    let outpost = world.outpost().closing_after(0);
+    world.factory.place(&key(), worker("w1"), 1).unwrap();
+    world.factory.place(&key_of("i2"), worker("w2"), 2).unwrap();
+    pass(&outpost).await.unwrap();
+    assert_eq!(world.terminals().len(), 2);
+
+    // Only the Worker that said it is done has its Agent closed.
+    world
+        .outpost_store
+        .record_event("agent_done", r#"{"worker":"w1","outcome":"done"}"#, 5)
+        .unwrap();
+    pass(&outpost).await.unwrap();
+    assert_eq!(
+        world.terminals(),
+        [terminal_name(&jidoka_domain::command::WorkerId(
+            "w2".into()
+        ))]
+    );
+
+    // Once only: the next pass has nothing more to close.
+    pass(&outpost).await.unwrap();
+    assert_eq!(world.terminals().len(), 1);
+
+    // Before its while has passed, the Agent is left to finish.
+    let patient = world.outpost();
+    world
+        .outpost_store
+        .record_event("agent_done", r#"{"worker":"w2","outcome":"done"}"#, 6)
+        .unwrap();
+    pass(&patient).await.unwrap();
+    assert_eq!(world.terminals().len(), 1);
+}
+
 /// A probe that says what it is told to.
 struct Said(std::sync::Mutex<Option<String>>);
 

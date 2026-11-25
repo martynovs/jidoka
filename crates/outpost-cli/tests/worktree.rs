@@ -25,6 +25,7 @@ case "$1" in
     shift; shift
     case "$1" in
       fetch) if [ "$mode" = fetch-fails ]; then exit 1; fi ;;
+      merge) if [ "$mode" = merge-fails ]; then exit 1; fi ;;
       ls-remote)
         case "$mode" in
           no-branch) exit 2 ;;
@@ -128,10 +129,18 @@ fn a_worktree_that_is_there_is_brought_up_to_date_and_kept_even_when_the_forge_c
     ready(&stand).unwrap();
     assert_eq!(
         tail(&stand.log(), &stand.dir()),
-        ["-C DIR fetch --quiet"],
-        "no second clone"
+        [
+            "-C DIR fetch --quiet",
+            "-C DIR merge --ff-only --quiet origin/jidoka/1"
+        ],
+        "no second clone, and the branch is brought forward"
     );
+    // What cannot be fetched or brought forward leaves the Worktree as it is.
+    stand.forget();
     stand.mode("fetch-fails");
+    ready(&stand).unwrap();
+    assert_eq!(tail(&stand.log(), &stand.dir()), ["-C DIR fetch --quiet"]);
+    stand.mode("merge-fails");
     ready(&stand).unwrap();
 }
 

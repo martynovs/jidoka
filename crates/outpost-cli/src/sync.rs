@@ -96,6 +96,18 @@ pub enum Token {
     Gone,
 }
 
+/// How long after it said its Step is done the Agent of a Worker is closed, in milliseconds: it may be finishing what it says of its work.
+const CLOSE_AFTER: i64 = 15_000;
+
+/// The Worker that an Event names, when its details say one.
+fn worker_named(body: &str) -> Option<WorkerId> {
+    serde_json::from_str::<serde_json::Value>(body)
+        .ok()?
+        .get("worker")?
+        .as_str()
+        .map(|worker| WorkerId(worker.to_owned()))
+}
+
 /// The longest state or message of a status that an Event carries, in bytes: a program says what it likes, and an Event travels in a message
 /// of bounded size.
 const MAX_STATUS: usize = 256;
@@ -127,6 +139,9 @@ struct Local {
     observed: u64,
     /// Why the start of each Worker's Agent last failed, as the Factory was told: the same reason is not told again.
     start_failed: BTreeMap<WorkerId, String>,
+    /// The Workers whose Agent said its Step is done, and when the Outpost saw it said: the Agent is closed a little after, so that it may
+    /// finish what it was saying.
+    finished: BTreeMap<WorkerId, i64>,
     /// Whether each Host had a fault when it was last looked at, as the Factory was told: a Host is told of when it is first looked at and
     /// when that changes.
     faulty: BTreeMap<String, bool>,
@@ -147,6 +162,7 @@ pub struct Outpost<A, S, D> {
     local: Mutex<Local>,
     provided: Option<Provided>,
     worktrees: Option<Worktrees>,
+    close_after: i64,
 }
 
 /// The name of a Worker's terminal: lower case letters, digits, `-` and `_` from the Worker's id, then a hash of the whole id, at most 32
@@ -190,7 +206,16 @@ impl<A: Api, S: OutpostStore + 'static, D: Driver + 'static> Outpost<A, S, D> {
             local: Mutex::new(Local::default()),
             provided: None,
             worktrees: None,
+            close_after: CLOSE_AFTER,
         }
+    }
+
+    /// The Agent of a Worker that said its Step is done is closed `milliseconds` after the Outpost saw it say so, and not after the usual
+    /// while.
+    #[must_use]
+    pub fn closing_after(mut self, milliseconds: i64) -> Self {
+        self.close_after = milliseconds;
+        self
     }
 
     /// The Agents of the Workers work in Worktrees, checkouts of the repository the Factory names in the Brief, which `worktrees` makes.
@@ -264,6 +289,52 @@ impl<A: Api, S: OutpostStore + 'static, D: Driver + 'static> Outpost<A, S, D> {
         report.started = started;
         report.refused = refused;
         report.held = self.report().await?;
+        keep(late, self.close_finished().await)?;
+        Ok(())
+    }
+
+    /// Close the Agent of each Worker that said its Step is done, a while after it did: its slot is free, and nothing more is expected of it.
+    async fn close_finished(&self) -> Result<(), Error> {
+        let due: BTreeSet<WorkerId> = {
+            let now = clock::now_ms();
+            self.local()
+                .finished
+                .iter()
+                .filter(|(_, saw)| now - **saw >= self.close_after)
+                .map(|(worker, _)| worker.clone())
+                .collect()
+        };
+        if due.is_empty() {
+            return Ok(());
+        }
+        let closing = due.clone();
+        let closed = self
+            .driver(move |driver| {
+                let mut closed = Vec::new();
+                for terminal in driver.list()? {
+                    if let Some(worker) =
+                        worker_of(&terminal).filter(|worker| closing.contains(worker))
+                    {
+                        driver.close(&terminal.id)?;
+                        closed.push((terminal.id.0.clone(), worker));
+                    }
+                }
+                Ok(closed)
+            })
+            .await?;
+        // Its Agent has ended, which the Outpost records as it records any end: or it would open the terminal of a Worker whose start it holds
+        // and whose terminal is not there.
+        for (terminal, worker) in closed {
+            let body = serde_json::json!({"worker": worker.0, "status": 0}).to_string();
+            let at = clock::now_ms();
+            self.revoke(&worker);
+            self.store(move |store| store.record_exit(&terminal, &worker, &body, at))
+                .await?;
+        }
+        let mut local = self.local();
+        for worker in &due {
+            local.finished.remove(worker);
+        }
         Ok(())
     }
 
@@ -438,6 +509,7 @@ impl<A: Api, S: OutpostStore + 'static, D: Driver + 'static> Outpost<A, S, D> {
                 resume: worktree && Worktrees::resumable(&directory),
                 session: &session,
                 extension: &extension,
+                directory: &directory,
             },
         );
         Ok(Launched {
@@ -890,6 +962,16 @@ impl<A: Api, S: OutpostStore + 'static, D: Driver + 'static> Outpost<A, S, D> {
                 .await?;
             if recorded.is_empty() {
                 return Ok(after);
+            }
+            {
+                let (now, mut local) = (clock::now_ms(), self.local());
+                for worker in recorded
+                    .iter()
+                    .filter(|event| event.kind == "agent_done")
+                    .filter_map(|event| worker_named(&event.body))
+                {
+                    local.finished.entry(worker).or_insert(now);
+                }
             }
             let batch = recorded
                 .iter()

@@ -26,6 +26,8 @@ pub struct Launch<'a> {
     pub session: &'a str,
     /// The file that registers the MCP endpoint with Pi for this run (`pi_extension`).
     pub extension: &'a Path,
+    /// The directory the Agent runs in: Codex is told it is trusted.
+    pub directory: &'a Path,
 }
 
 /// The extension that gives a Pi run the Outpost's MCP endpoint, as research found Pi takes one for a single run and with nothing in the
@@ -90,7 +92,8 @@ fn started(kind: AgentKind, launch: &Launch<'_>) -> (Vec<String>, BTreeMap<Strin
                     "alwaysLoad": true,
                 }}})
                 .to_string(),
-                // Without this the Agent stops at a permission prompt the first time it calls a tool of the endpoint.
+                // No permission prompt waits for a person: the Agent works unrestricted, on a machine and in a Worktree that are its own.
+                "--dangerously-skip-permissions".to_owned(),
                 "--allowedTools".to_owned(),
                 "mcp__jidoka__*".to_owned(),
                 "--append-system-prompt-file".to_owned(),
@@ -106,6 +109,14 @@ fn started(kind: AgentKind, launch: &Launch<'_>) -> (Vec<String>, BTreeMap<Strin
             (
                 vec![
                     "codex".to_owned(),
+                    // No approval and no sandbox: the Agent works unrestricted, and its Worktree is trusted without a dialog.
+                    "--dangerously-bypass-approvals-and-sandbox".to_owned(),
+                    "-c".to_owned(),
+                    format!(
+                        "projects={{{}={{trust_level=\"trusted\"}}}}",
+                        serde_json::to_string(&launch.directory.display().to_string())
+                            .unwrap_or_default()
+                    ),
                     "-c".to_owned(),
                     setting("mcp_servers.jidoka.url", launch.mcp_url),
                     "-c".to_owned(),
@@ -126,8 +137,8 @@ fn started(kind: AgentKind, launch: &Launch<'_>) -> (Vec<String>, BTreeMap<Strin
         AgentKind::Pi => (
             vec![
                 "pi".to_owned(),
-                // No dialog may wait for a person, and a repository's own extensions do not run inside the Agent.
-                "--no-approve".to_owned(),
+                // No dialog may wait for a person: the Worktree's own files are trusted, and the Agent works unrestricted.
+                "--approve".to_owned(),
                 "--session-id".to_owned(),
                 launch.session.to_owned(),
                 "-e".to_owned(),

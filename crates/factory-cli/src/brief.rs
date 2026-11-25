@@ -47,7 +47,7 @@ fn outcomes_section(outcomes: &[String]) -> String {
 ///
 /// # Errors
 /// [`Error`] when the store fails.
-pub fn build<S: Store>(
+pub fn build<S: Store + Registry>(
     store: &S,
     files: &dyn Files,
     worker: &WorkerId,
@@ -75,6 +75,14 @@ pub fn build<S: Store>(
             what = resolved.section,
         )
     }];
+    // Where the issue is: a Worker has access to the Forge, and reads it there.
+    if coordinator::project_of_key(&key).is_none()
+        && let Some(url) = issue_url(store, &key.issue)?
+    {
+        sections.push(format!(
+            "## The issue\n\nThe issue is at {url}. Read it there, with your own access to the Forge: it says what is asked.\n"
+        ));
+    }
     // Triage's done begins the Course, by naming a Pipeline; a Step of this Role in a Course is done by its outcomes like any other.
     let outcomes = if key.role == TRIAGE && store.course(&key.issue)?.is_none() {
         pipelines::names(store, files, &key.issue)?
@@ -119,12 +127,10 @@ pub struct Repository {
     pub branch: String,
 }
 
-/// The address to clone the repository of a Project from, given its Forge's address as the Factory polls it: the same host, or for GitHub
-/// the site and not its API.
-#[must_use]
-pub fn clone_url(row: &ProjectRow) -> String {
+/// The address of the site of a Project's Forge, as a person sees it: its Forge's address, and for GitHub the site and not its API.
+fn site(row: &ProjectRow) -> &str {
     let base = row.url.trim_end_matches('/');
-    let base = if row.forge == "github" {
+    if row.forge == "github" {
         if base.contains("://api.github.com") {
             "https://github.com"
         } else {
@@ -132,8 +138,37 @@ pub fn clone_url(row: &ProjectRow) -> String {
         }
     } else {
         base
+    }
+}
+
+/// The address to clone the repository of a Project from, given its Forge's address as the Factory polls it: the same host, or for GitHub
+/// the site and not its API.
+#[must_use]
+pub fn clone_url(row: &ProjectRow) -> String {
+    format!("{}/{}.git", site(row), row.repo)
+}
+
+/// The address of an issue of a Project on its Forge, where a person or an Agent reads it.
+#[must_use]
+pub fn issue_link(row: &ProjectRow, number: &str) -> String {
+    let path = if row.forge == "gitlab" {
+        "-/issues"
+    } else {
+        "issues"
     };
-    format!("{base}/{}.git", row.repo)
+    format!("{}/{}/{path}/{number}", site(row), row.repo)
+}
+
+/// The address of the issue that the Factory knows by its id, `project#number`, when its Project is one the Factory tracks.
+fn issue_url<S: Registry>(store: &S, issue: &str) -> Result<Option<String>, Error> {
+    let Some((project, number)) = issue.rsplit_once('#') else {
+        return Ok(None);
+    };
+    Ok(store
+        .projects()?
+        .into_iter()
+        .find(|row| row.id == project)
+        .map(|row| issue_link(&row, number)))
 }
 
 /// Where the work of a Worker's issue is kept: none for a Worker that is not of an issue of a Project the Factory tracks, such as a Project's

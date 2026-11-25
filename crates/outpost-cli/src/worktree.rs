@@ -59,12 +59,24 @@ impl Worktrees {
     pub fn ready(&self, dir: &Path, url: &str, branch: &str) -> Result<(), String> {
         let directory = dir.as_os_str();
         if dir.join(".git").exists() {
-            drop(self.run([
+            // What the Workers before this one pushed is what this one starts from: the branch is brought forward when it can be, and left as
+            // it is when it cannot (a change that was not pushed, or a Forge that cannot be reached).
+            let fetched = self.succeeds([
                 OsStr::new("-C"),
                 directory,
                 OsStr::new("fetch"),
                 OsStr::new("--quiet"),
-            ]));
+            ]);
+            if fetched.is_ok() {
+                drop(self.succeeds([
+                    OsStr::new("-C"),
+                    directory,
+                    OsStr::new("merge"),
+                    OsStr::new("--ff-only"),
+                    OsStr::new("--quiet"),
+                    OsStr::new(&format!("origin/{branch}")),
+                ]));
+            }
             return Ok(());
         }
         if let Some(parent) = dir.parent() {

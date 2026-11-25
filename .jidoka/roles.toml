@@ -14,13 +14,15 @@ kind = "claude-code"
 section = """
 Plan the change. Read `AGENTS.md` (how to work here) and `CONTEXT.md` (the words), then the code and the docs the issue touches. Write the
 plan as the smallest change that solves the issue, the tests that show it, and which crates and docs it touches. Say what you are unsure
-of. Do not write the change itself.
+of. Do not write the change itself. Write the plan as the file `.jidoka/plan.md` in your Worktree, commit it, and push the branch of this
+issue: each Role has a Worktree of its own, and the developer starts from the branch as it is pushed, so nothing else carries the plan to them.
 """
 
 [developer]
 kind = "claude-code"
 section = """
-Make the change the plan describes, on the branch of this issue, following `AGENTS.md` to the letter: surgical changes, the project's
+Make the change the plan describes (the file `.jidoka/plan.md` of the branch of this issue: fetch and check out the branch first), on that
+branch, and take the plan out in your last commit. Follow `AGENTS.md` to the letter: surgical changes, the project's
 words, comments only for what the code cannot say, and a test for each change. Rust is built, linted and tested only through
 `just ci check`, `just ci test '<filterset>'`, `just ci gate` and `just ci itest`, which run on the CI queue; never run `cargo` yourself.
 Run `just ci gate` before you say you are done, read `tmp/ci-gate.log` for what failed, fix it and run it again. Commit with a message

@@ -352,3 +352,54 @@ fn a_repository_is_cloned_from_the_forge_of_its_project_and_github_from_its_site
         "https://ghe.example/acme/widgets.git"
     );
 }
+
+#[test]
+fn the_brief_of_a_worker_says_where_its_issue_is_on_the_forge_that_the_agent_reads_with_its_own_access()
+ {
+    use jidoka_factory_cli::brief::issue_link;
+    use jidoka_factory_store::{ProjectRow, Registry as _};
+    let row = |forge: &str, url: &str| ProjectRow {
+        id: "widgets".to_owned(),
+        forge: forge.to_owned(),
+        url: url.to_owned(),
+        repo: "acme/widgets".to_owned(),
+        close_on_completion: true,
+        token_last_four: String::new(),
+    };
+    assert_eq!(
+        issue_link(&row("forgejo", "https://forge.example/"), "12"),
+        "https://forge.example/acme/widgets/issues/12"
+    );
+    assert_eq!(
+        issue_link(&row("gitlab", "https://gitlab.example"), "12"),
+        "https://gitlab.example/acme/widgets/-/issues/12"
+    );
+    assert_eq!(
+        issue_link(&row("github", "https://api.github.com"), "12"),
+        "https://github.com/acme/widgets/issues/12"
+    );
+
+    // A Project the Factory tracks has its issue linked in the Brief of each Worker of it; one it does not, and a Coordinator, have none.
+    let store = store();
+    let triage = WorkerId("triage-widgets-12".into());
+    let text = |store: &Sqlite| build(store, &NoFiles, &triage).unwrap().unwrap().text;
+    assert!(!text(&store).contains("## The issue"));
+    store
+        .set_project(&row("forgejo", "https://forge.example"), None)
+        .unwrap();
+    let brief = text(&store);
+    assert!(
+        brief.contains(
+            "## The issue\n\nThe issue is at https://forge.example/acme/widgets/issues/12."
+        ),
+        "{brief}"
+    );
+    let coordinator = jidoka_factory_cli::coordinator::key_of("widgets");
+    store
+        .place(&coordinator, WorkerId("coordinator-widgets-1".into()), 3)
+        .unwrap();
+    let brief = build(&*store, &NoFiles, &WorkerId("coordinator-widgets-1".into()))
+        .unwrap()
+        .unwrap();
+    assert!(!brief.text.contains("## The issue"));
+}

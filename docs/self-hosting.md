@@ -64,7 +64,25 @@ of `hc`, which names a Pipeline; the Course goes on through the Steps of `dev` (
 the issue and Role, the reviewer a Pi. What stops for a person is a Message in an Inbox, read with `GET /api/projects/jidoka/inboxes/human/messages` and answered
 with `POST /api/messages/{id}/reply`; a Failure of a Worker or a Host is under `GET /api/projects/jidoka/failures`.
 
+## What the first run found
+
+A smoke run on a throwaway Factory, a fake Forge with two issues and the release binaries (2026-11-26) started real Agents, and it worked as
+designed: a Claude Code and a Pi were each started in a terminal of `hc` by the Outpost, in a Worktree on the branch of the issue, read their
+Brief, called `done` through the Outpost's MCP endpoint, and the Course went on to the next Step (Claude Code triaged issue 1 and planned it;
+Pi, as the Triage Role of issue 2, named the Pipeline). What it found that the stand-ins had hidden:
+
+- **The Brief did not say where the issue is**, only its title, so an Agent went looking for its text in the surrounding checkout. An Agent has
+  access to the Forge (its own git credentials, and the address), so the Brief now gives the link to the issue and the Agent reads it there.
+- **Claude Code asked, in each new folder, whether it is trusted, and waited**, blocking the Worker until a person answered. With
+  `--dangerously-skip-permissions`, which the Agents are now started with, it asks nothing (checked in a fresh folder). Pi is started with `--approve`
+  and asks nothing; Codex is started with its Worktree trusted.
+- **Each Role has a Worktree of its own**, so a plan that the planner leaves in its own is not seen by the developer: the Role sections now say to
+  commit it, `.jidoka/plan.md`, and push the branch.
+- **An Agent that had said `done` stayed in its terminal**: the Outpost now closes it a little after.
+- **The Agents ask for permission**: they now run unrestricted (Claude Code `--dangerously-skip-permissions`, Codex
+  `--dangerously-bypass-approvals-and-sandbox`, Pi `--approve`).
+
 ## What has not been run
 
-All of it was tested with stand-ins: no real Forge, Claude Code, Codex or Pi has run under the Outpost. Expect the first run to find
-what the stand-ins did not: the flags of each Agent, how `hc` shows its state, and the first sign-in.
+What ran for real is above, against a fake Forge. Not yet run: a real Forgejo (its sign-in, its listing of issues, the push and the merge), the
+developer and reviewer Steps, and Codex.
