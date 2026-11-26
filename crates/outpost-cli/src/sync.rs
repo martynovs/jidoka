@@ -496,16 +496,9 @@ impl<A: Api, S: OutpostStore + 'static, D: Driver + 'static> Outpost<A, S, D> {
             )
             .map_err(|error| Error::Driver(format!("{}: {error}", extension.display())))?;
         }
-        // Pi keys a Session by the directory and its id: a Worktree made anew where another was set aside needs an id the other's is not.
         let session = known.map_or_else(
             || terminal_name(worker),
-            |known| {
-                let made_for = Worktrees::made_for(&directory).filter(|_| worktree);
-                terminal_name(&WorkerId(made_for.map_or_else(
-                    || format!("{}-{}", known.issue, known.role),
-                    |made_for| format!("{}-{}-{made_for}", known.issue, known.role),
-                )))
-            },
+            |known| terminal_name(&WorkerId(format!("{}-{}", known.issue, known.role))),
         );
         let (argv, env) = agent::command(
             kind,
@@ -562,16 +555,16 @@ impl<A: Api, S: OutpostStore + 'static, D: Driver + 'static> Outpost<A, S, D> {
                 .join("repos")
                 .join(terminal_name(&WorkerId(repository.url.clone())));
             let local = format!("{}-{}", repository.branch, known.role);
-            let (worktrees, ready) = (worktrees.clone(), dir.clone());
+            let worktrees = worktrees.clone();
             let (url, branch) = (repository.url.clone(), repository.branch.clone());
             let fresh = (repository.fresh == Some(true)).then(|| terminal_name(worker));
-            tokio::task::spawn_blocking(move || {
-                worktrees.ready(&clone, &ready, &url, &branch, &local, fresh.as_deref())
+            let tree = tokio::task::spawn_blocking(move || {
+                worktrees.ready(&clone, &dir, &url, &branch, &local, fresh.as_deref())
             })
             .await
             .map_err(|error| Error::Driver(error.to_string()))?
             .map_err(Error::Driver)?;
-            return Ok((dir, true));
+            return Ok((tree, true));
         }
         Ok((base.join(terminal_name(worker)), false))
     }

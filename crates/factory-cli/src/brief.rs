@@ -4,7 +4,7 @@
 
 use jidoka_domain::agent::AgentKind;
 use jidoka_domain::pipeline::State;
-use jidoka_factory_store::{Error, Fleet, ProjectRow, Registry, Store, WorkerId};
+use jidoka_factory_store::{Error, Fleet, Key, ProjectRow, Registry, Store, WorkerId};
 
 use crate::coordinator;
 use crate::drive;
@@ -48,7 +48,7 @@ fn outcomes_section(outcomes: &[String]) -> String {
 ///
 /// # Errors
 /// [`Error`] when the store fails.
-pub fn build<S: Store + Registry>(
+pub fn build<S: Store + Registry + Fleet>(
     store: &S,
     files: &dyn Files,
     worker: &WorkerId,
@@ -84,8 +84,13 @@ pub fn build<S: Store + Registry>(
             "## The issue\n\nThe issue is at {url}. Read it there, with your own access to the Forge: it says what is asked.\n\n## Where the work is kept\n\nYour Worktree is on a branch of its own. The branch of this issue on the Forge is `{branch}`: what an earlier Worker pushed is there (`git fetch`), and what the next Worker is to start from you push with `git push origin HEAD:{branch}`.\n"
         ));
         if drive::replaces(&key.issue, &key.role, worker) {
+            let worktree = if fresh(store, &key, worker)? {
+                "Its Host had a fault, and you were placed on another: your Worktree is made anew from that branch, with a conversation of its own, so its Leftovers (what it did not commit and push) are not in it."
+            } else {
+                "It was replaced by hand: you may work in the Worktree it used, with its conversation and its Leftovers (what it did not commit and push), or, on another Host, in one without them."
+            };
             sections.push(format!(
-                "## You replace an earlier Worker\n\nYou take the place of an earlier {role} Worker on this issue. Only what it pushed to `{branch}` is sure to reach you: on another Host or Outpost than the one it worked on, your Worktree is made anew from that branch, with a conversation of its own, so its Leftovers (what it did not commit and push) are not in it. Start from the branch as pushed (`git fetch`, `git log origin/{branch}`) and from the issue.\n",
+                "## You replace an earlier Worker\n\nYou take the place of an earlier {role} Worker on this issue. Only what it pushed to `{branch}` is sure to reach you. {worktree} Start from the branch as pushed (`git fetch`, `git log origin/{branch}`) and from the issue.\n",
                 role = key.role,
             ));
         }
@@ -209,12 +214,16 @@ pub fn repository<S: Store + Registry + Fleet>(
     let Some(row) = store.projects()?.into_iter().find(|row| row.id == project) else {
         return Ok(None);
     };
-    // Only a Host's sweep binds a replacement, and always to another Host than the one of the Worker it replaces.
-    let fresh = drive::replaces(&key.issue, &key.role, worker)
-        && store.bound()?.iter().any(|bound| bound.worker == *worker);
     Ok(Some(Repository {
         url: clone_url(&row),
         branch: branch_of(number),
-        fresh,
+        fresh: fresh(store, &key, worker)?,
     }))
+}
+
+/// Whether a Worker replaces one on another Host, and so starts in a Worktree made anew from the branch. Only a Host's sweep binds a
+/// replacement, and always to another Host than the one of the Worker it replaces; a person's is bound to none.
+fn fresh<S: Fleet>(store: &S, key: &Key, worker: &WorkerId) -> Result<bool, Error> {
+    Ok(drive::replaces(&key.issue, &key.role, worker)
+        && store.bound()?.iter().any(|bound| bound.worker == *worker))
 }

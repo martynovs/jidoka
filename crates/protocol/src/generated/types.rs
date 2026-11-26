@@ -667,14 +667,14 @@ pub struct Repository {
     pub url: String,
     #[serde(rename = "branch")]
     pub branch: String,
-    /// Whether the Worker replaces one on another Host, and so starts from the branch as pushed, with a conversation of its own: a Worktree of the issue and Role that an earlier Worker left on this Host is set aside as it is, not used.
+    /// Whether the Worker replaces one on another Host, and so starts from the branch as pushed, with a conversation of its own: its Worktree is made for it, beside any of the issue and Role that an earlier Worker left on this Host, which stays as it is.
     #[serde(rename = "fresh", default, skip_serializing_if = "Option::is_none")]
     pub fresh: Option<bool>,
 }
 
 impl Repository {
     pub const DESCRIPTION: &'static str = r#"Where the work of an issue is kept on the Forge: the address to clone the Project's repository from, and the branch of the issue."#;
-    pub const FRESH_DESCRIPTION: &'static str = r#"Whether the Worker replaces one on another Host, and so starts from the branch as pushed, with a conversation of its own: a Worktree of the issue and Role that an earlier Worker left on this Host is set aside as it is, not used."#;
+    pub const FRESH_DESCRIPTION: &'static str = r#"Whether the Worker replaces one on another Host, and so starts from the branch as pushed, with a conversation of its own: its Worktree is made for it, beside any of the issue and Role that an earlier Worker left on this Host, which stays as it is."#;
 }
 
 /// A stretch of an Agent's Inbox.

@@ -1528,7 +1528,8 @@ fn a_host_that_stays_faulty_past_the_slow_threshold_has_its_workers_replaced_on_
     );
 }
 
-/// Bob adopts the Project `p` and owns the Outposts `o0` to `o3`, but for `o2` when `o2_is_eve`: Eve owns it, and has no Access to `p`.
+/// Bob adopts the Project `p` and owns the Outposts `o0` to `o3`, but for `o2` when `o2_is_eve`: Eve owns it, and has no Access to `p`; she
+/// adopts `q`.
 fn owned(store: &Sqlite, o2_is_eve: bool) {
     use jidoka_auth::{Account, ProjectId};
     use jidoka_factory_store::People;
@@ -1546,6 +1547,7 @@ fn owned(store: &Sqlite, o2_is_eve: bool) {
             let bob = directory.forge_sign_in(&account("2", "bob"), 2)?;
             let eve = directory.forge_sign_in(&account("3", "eve"), 2)?;
             directory.adopt(bob, &ProjectId("p".to_owned()))?;
+            directory.adopt(eve, &ProjectId("q".to_owned()))?;
             for outpost in ["o0", "o1", "o3"] {
                 directory.register_outpost(bob, outpost)?;
             }
@@ -1652,6 +1654,62 @@ fn a_worker_with_no_room_on_its_own_outpost_is_replaced_on_a_host_of_another_tha
     // With only such an Outpost left to take it, the Worker stays.
     let world = faulted(&[("o1", "a"), ("o1", "b"), ("o3", "d")], "quiet");
     assert!(world.store.worker_standing(&worker).unwrap().unwrap().1);
+}
+
+#[test]
+fn a_worker_that_may_not_go_to_another_outpost_does_not_hold_its_slot_from_one_that_may() {
+    use jidoka_factory_cli::silence::LINK;
+    use jidoka_factory_store::Fleet;
+    let now = jidoka_factory_cli::clock::now_ms();
+    let mut world = world();
+    world.driver = Driver::new(
+        Arc::clone(&world.store),
+        vec!["o1".to_owned(), "o2".to_owned()],
+    );
+    world
+        .store
+        .adopt_issue(
+            &Issue {
+                project: "q".into(),
+                number: 1,
+                title: "t".into(),
+            },
+            "triage",
+            WorkerId("triage-q-1".into()),
+            1,
+        )
+        .unwrap();
+    // Both Workers are on o1's only Host, which is faulty; o2 has one slot, and Eve, who owns it, takes q's work and not p's.
+    owned(&world.store, true);
+    world.store.touch_outpost("o2", now, LINK).unwrap();
+    world
+        .store
+        .set_kinds("o2", &["claude-code".to_owned()])
+        .unwrap();
+    world.store.set_hosts("o1", &[("a".to_owned(), 2)]).unwrap();
+    world.store.set_hosts("o2", &[("c".to_owned(), 1)]).unwrap();
+    let (p, q) = (WorkerId("triage-p-1".into()), WorkerId("triage-q-1".into()));
+    world.store.bind(&p, "o1", "a").unwrap();
+    world.store.bind(&q, "o1", "a").unwrap();
+    world
+        .store
+        .set_fault("o1", "a", Some(now - 20 * 60_000))
+        .unwrap();
+    let (_, failure) = world.driver.pass();
+    assert!(failure.is_none(), "{failure:?}");
+
+    // p's Worker, first by id, could not go to o2 and stays; q's takes the slot all the same.
+    assert!(world.store.worker_standing(&p).unwrap().unwrap().1);
+    assert!(!world.store.worker_standing(&q).unwrap().unwrap().1);
+    let replacement = world
+        .store
+        .current_workers()
+        .unwrap()
+        .into_iter()
+        .find(|one| one.key.issue == "q#1")
+        .unwrap()
+        .worker;
+    assert_eq!(host_of(&world, &replacement.0).as_deref(), Some("c"));
 }
 
 #[test]

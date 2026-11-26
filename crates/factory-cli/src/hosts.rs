@@ -12,7 +12,7 @@ pub const SLOW: i64 = 15 * 60 * 1000;
 use std::collections::BTreeMap;
 
 use jidoka_auth::ProjectId;
-use jidoka_domain::hosts::{Hosts, Placed};
+use jidoka_domain::hosts::{Hosts, Move, Placed};
 use jidoka_factory_store::{Directory, Error, Fleet, Key, People, Store, WorkerId};
 
 use crate::drive::replacement_for;
@@ -199,11 +199,20 @@ fn replace_among<S: Store + Fleet>(
     let Some((hosts, names)) = gather(store, files, outposts, name)? else {
         return Ok(0);
     };
+    // A Worker looked at alone takes a slot only for itself: the others that are due keep theirs, and reserve none.
+    let moves = match worker {
+        Some(worker) => hosts
+            .room_for(worker, now)
+            .map(|to| Move {
+                worker: worker.to_owned(),
+                to,
+            })
+            .into_iter()
+            .collect(),
+        None => hosts.sweep(now),
+    };
     let mut replaced = 0;
-    for step in hosts.sweep(now) {
-        if worker.is_some_and(|worker| worker != step.worker) {
-            continue;
-        }
+    for step in moves {
         let (Some((key, true)), Some((outpost, host))) = (
             store.worker_standing(&WorkerId(step.worker))?,
             names.get(&step.to),

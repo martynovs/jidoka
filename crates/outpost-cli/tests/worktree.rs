@@ -89,7 +89,7 @@ impl Drop for Stand {
     }
 }
 
-fn ready(stand: &Stand) -> Result<(), String> {
+fn ready(stand: &Stand) -> Result<PathBuf, String> {
     stand.git().ready(
         &stand.repo(),
         &stand.dir(),
@@ -209,4 +209,50 @@ fn a_worktree_holds_a_conversation_once_an_agent_has_been_started_in_it() {
     assert!(Path::new(&stand.root.join("trees").join("i1-developer.session")).exists());
     // A directory with nothing around it cannot hold the note.
     assert!(Worktrees::started(&stand.root.join("nowhere").join("tree")).is_err());
+}
+
+#[test]
+fn a_worker_that_starts_fresh_has_a_worktree_of_its_own_which_the_workers_after_it_go_on_in() {
+    let stand = Stand::new("fresh");
+    ready(&stand).unwrap();
+    stand.forget();
+    let fresh = |worker: &str| {
+        stand.git().ready(
+            &stand.repo(),
+            &stand.dir(),
+            "https://forge.example/acme/widgets.git",
+            "jidoka/1",
+            "jidoka/1-developer",
+            Some(worker),
+        )
+    };
+
+    // The Worktree that is there is left as it is: the fresh one is beside it, on a branch of its own, and needs the Forge.
+    let mine = stand.root.join("trees").join("i1-developer.w-r");
+    assert_eq!(fresh("w-r").unwrap(), mine);
+    assert_eq!(
+        said(&stand),
+        [
+            "-C REPO fetch --quiet",
+            "-C REPO ls-remote --exit-code --heads origin jidoka/1",
+            "-C REPO worktree add --quiet -B jidoka/1-developer-w-r DIR.w-r origin/jidoka/1",
+        ]
+    );
+    stand.mode("fetch-fails");
+    assert!(fresh("w-r").is_err());
+
+    // The same Worker again, and a Worker after it that does not start fresh, go on in it.
+    stand.mode("");
+    stand.forget();
+    assert_eq!(fresh("w-r").unwrap(), mine);
+    assert_eq!(ready(&stand).unwrap(), mine);
+    assert_eq!(
+        said(&stand),
+        [
+            "-C REPO fetch --quiet",
+            "-C DIR.w-r merge --ff-only --quiet origin/jidoka/1",
+            "-C REPO fetch --quiet",
+            "-C DIR.w-r merge --ff-only --quiet origin/jidoka/1",
+        ]
+    );
 }

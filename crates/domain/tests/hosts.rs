@@ -101,6 +101,12 @@ fn the_slots_a_replacement_takes_are_not_there_for_the_next_and_a_worker_with_no
     // Both are due all the same, though only one has somewhere to go.
     assert_eq!(world.overdue(3), ["w1", "w2"]);
     assert_eq!(world.overdue(2), Vec::<String>::new());
+    // Looked at alone, each due Worker finds the slot the sweep gives the first, which the other still holds; one not due finds none.
+    assert_eq!(world.room_for("w2", 3).as_deref(), Some("h2"));
+    assert_eq!(world.room_for("w1", 3).as_deref(), Some("h2"));
+    assert_eq!(world.room_for("w1", 2), None);
+    assert_eq!(world.room_for("w3", 3), None);
+    assert_eq!(world.room_for("nobody", 3), None);
     // Where every other Host is affected, no Worker goes.
     let all = hosts(&slots, &[("h1", 0), ("h2", 0)], &[("w1", "h1", 1, 2)]);
     assert_eq!(all.sweep(3), []);

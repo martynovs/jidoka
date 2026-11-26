@@ -448,11 +448,18 @@ fn a_replacement_is_told_it_replaces_an_earlier_worker_and_that_only_what_it_pus
     // Only a replacement that a Host's sweep bound to another Host starts in a Worktree made anew.
     let fresh = |worker: &WorkerId| repository(&*store, worker).unwrap().unwrap().fresh;
     assert!(!fresh(&replacement));
+    assert!(brief.contains("It was replaced by hand"), "{brief}");
+    assert!(!brief.contains("made anew"), "{brief}");
     store
         .set_hosts("o1", &[("a".to_owned(), 1), ("b".to_owned(), 1)])
         .unwrap();
     store.bind(&replacement, "o1", "b").unwrap();
     assert!(fresh(&replacement));
+    let brief = text(&replacement);
+    assert!(
+        brief.contains("your Worktree is made anew from that branch"),
+        "{brief}"
+    );
 
     // The first Worker of the issue and a Step's Worker take nobody's place.
     assert!(!text(&triage).contains(LEFT));

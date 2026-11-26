@@ -116,22 +116,41 @@ impl Hosts {
             if !self.due(placed, now) {
                 continue;
             }
-            let to = self.slots.iter().find(|(host, slots)| {
-                **host != placed.host
-                    && !self.affected(host)
-                    && Self::held(&occupied, host) < **slots
-            });
-            if let Some((host, _)) = to {
+            if let Some(host) = self.destination(placed, &occupied).cloned() {
                 *occupied.entry(host.clone()).or_insert(0) += 1;
                 if let Some(held) = occupied.get_mut(&placed.host) {
                     *held = held.saturating_sub(1);
                 }
                 moves.push(Move {
                     worker: worker.clone(),
-                    to: host.clone(),
+                    to: host,
                 });
             }
         }
         moves
+    }
+
+    /// The Host of the replacement of one Worker at `now`, as if it were the only one to move: the one with the lowest name that is not
+    /// affected and has a slot free while every current Worker holds its own. None when the Worker is not due, or no Host has room.
+    #[must_use]
+    pub fn room_for(&self, worker: &str, now: i64) -> Option<String> {
+        let placed = self
+            .workers
+            .get(worker)
+            .filter(|placed| self.due(placed, now))?;
+        self.destination(placed, &self.occupancy()).cloned()
+    }
+
+    /// Where a Worker's replacement goes, given where the Workers are: the Host with the lowest name, not the Worker's, that is not affected
+    /// and has a slot free.
+    fn destination(&self, placed: &Placed, occupied: &BTreeMap<String, usize>) -> Option<&String> {
+        self.slots
+            .iter()
+            .find(|(host, slots)| {
+                **host != placed.host
+                    && !self.affected(host)
+                    && Self::held(occupied, host) < **slots
+            })
+            .map(|(host, _)| host)
     }
 }

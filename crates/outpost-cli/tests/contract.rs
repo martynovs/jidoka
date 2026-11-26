@@ -1087,6 +1087,28 @@ fn forge_with_branch(root: &std::path::Path) -> String {
     root.join("forge.git").display().to_string()
 }
 
+/// An initialized submodule in the Worktree at `dir`, of a repository made under `root`: git moves no Worktree that has one.
+fn with_submodule(root: &std::path::Path, dir: &std::path::Path) {
+    git(root, &["init", "--quiet", "-b", "main", "sub"]);
+    git(
+        &root.join("sub"),
+        &["commit", "--quiet", "--allow-empty", "-m", "sub"],
+    );
+    let sub = root.join("sub").display().to_string();
+    git(
+        dir,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "--quiet",
+            "add",
+            sub.as_str(),
+            "sub",
+        ],
+    );
+}
+
 /// The Worker on another Host, in a Worktree of its own under `root`, pushes a commit to `jidoka/1` and leaves what it did not commit: the
 /// commit it pushed.
 fn pushed_elsewhere(root: &std::path::Path, url: &str) -> String {
@@ -1143,7 +1165,7 @@ async fn a_replacement_on_another_host_starts_from_the_pushed_branch_whatever_wo
         driver.argv(&terminal).unwrap()
     };
 
-    // An earlier Worker of the issue and Role ran on this Host, and left what it did not commit.
+    // An earlier Worker of the issue and Role ran on this Host, and left what it did not commit, a submodule among it.
     process(
         || Ok(brief("claude-code", None)),
         &Arc::new(FakeDriver::default()),
@@ -1155,6 +1177,7 @@ async fn a_replacement_on_another_host_starts_from_the_pushed_branch_whatever_wo
         .join("worktrees")
         .join(terminal_name(&WorkerId("i1-developer".to_owned())));
     std::fs::write(dir.join("left-here.txt"), "").unwrap();
+    with_submodule(&root, &dir);
 
     let pushed = pushed_elsewhere(&root, &url);
 
@@ -1165,43 +1188,30 @@ async fn a_replacement_on_another_host_starts_from_the_pushed_branch_whatever_wo
         .await
         .unwrap();
     assert!(!argv_of(&replacement).contains(&"--continue".to_owned()));
-    assert_eq!(git(&dir, &["rev-parse", "HEAD"]), pushed);
-    assert_eq!(git(&dir, &["status", "--porcelain"]), "");
-    assert!(dir.join("pushed.txt").exists());
-
-    // What the earlier Worker here left is set aside as it was, with the note of its conversation.
     let name = dir.file_name().unwrap().to_string_lossy().into_owned();
-    let aside = dir.with_file_name(format!("{name}.left-1"));
-    assert!(aside.join("left-here.txt").exists());
-    assert!(
-        aside
-            .with_file_name(format!("{name}.left-1.session"))
-            .exists()
-    );
+    let w1 = terminal_name(&WorkerId("w1".to_owned()));
+    let mine = dir.with_file_name(format!("{name}.{w1}"));
+    assert_eq!(git(&mine, &["rev-parse", "HEAD"]), pushed);
+    assert_eq!(git(&mine, &["status", "--porcelain"]), "");
+    assert!(mine.join("pushed.txt").exists());
+
+    // What the earlier Worker here left stays where it was, on its branch, with the note of its conversation.
+    assert!(dir.join("left-here.txt").exists() && dir.join("sub").join(".git").exists());
+    assert!(dir.with_file_name(format!("{name}.session")).exists());
     assert_eq!(
-        git(&aside, &["rev-parse", "--abbrev-ref", "HEAD"]),
-        "jidoka/1-developer-left-1"
+        git(&dir, &["rev-parse", "--abbrev-ref", "HEAD"]),
+        "jidoka/1-developer"
     );
 
-    // The replacement started again keeps its Worktree and goes on with its own conversation, which Pi knows by an id of its own.
+    // The replacement started again keeps its Worktree, with what it did there, and goes on with its own conversation.
+    std::fs::write(mine.join("kept.txt"), "").unwrap();
     let again = Arc::new(FakeDriver::default());
-    process(|| Ok(brief("pi", Some(true))), &again)
+    process(|| Ok(brief("claude-code", Some(true))), &again)
         .pass()
         .await
         .unwrap();
-    assert!(!dir.with_file_name(format!("{name}.left-2")).exists());
-    let argv = argv_of(&again);
-    let session = argv
-        .iter()
-        .position(|argument| argument == "--session-id")
-        .and_then(|at| argv.get(at + 1))
-        .cloned()
-        .unwrap();
-    let w1 = terminal_name(&WorkerId("w1".to_owned()));
-    assert_eq!(
-        session,
-        terminal_name(&WorkerId(format!("i1-developer-{w1}")))
-    );
+    assert!(argv_of(&again).contains(&"--continue".to_owned()));
+    assert!(mine.join("kept.txt").exists());
     drop(std::fs::remove_dir_all(root));
 }
 

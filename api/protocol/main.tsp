@@ -290,7 +290,7 @@ model Repository {
   url: string;
   branch: string;
 
-  /** Whether the Worker replaces one on another Host, and so starts from the branch as pushed, with a conversation of its own: a Worktree of the issue and Role that an earlier Worker left on this Host is set aside as it is, not used. */
+  /** Whether the Worker replaces one on another Host, and so starts from the branch as pushed, with a conversation of its own: its Worktree is made for it, beside any of the issue and Role that an earlier Worker left on this Host, which stays as it is. */
   fresh?: boolean;
 }
 

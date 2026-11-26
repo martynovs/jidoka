@@ -58,16 +58,17 @@ impl Worktrees {
         ))
     }
 
-    /// Make the Worktree at `dir` ready for a Worker. The clone of `url` at `repo` is made if it is not there, or brought up to date; the
-    /// Worktree is made off it on the branch `local`, from the branch of the Forge if it has one and from the Forge's default branch if it has
-    /// not; and a Worktree that is there has its branch brought forward when it can be, and is left as it is when it cannot, since a Forge
-    /// that cannot be reached does not take away what the Worktree holds.
+    /// Make the Worktree of an issue and a Role ready for a Worker, and say where it is. The clone of `url` at `repo` is made if it is not
+    /// there, or brought up to date. The Worktree is at `dir`, or, when `<name>.current` beside it names the Worker whose Worktree is the
+    /// current one, at `<name>.<worker>` on the branch `<local>-<worker>`. It is made off the clone, from the branch of the Forge if it has
+    /// one and from the Forge's default branch if it has not; and one that is there has its branch brought forward when it can be, and is
+    /// left as it is when it cannot, since a Forge that cannot be reached does not take away what the Worktree holds.
     ///
-    /// A Worker that is to start `fresh`, named by it, starts from the branch as the Forge has it: the clone must be brought up to date, and a
-    /// Worktree that is there and was not made for that Worker is set aside, as it is, for one made anew.
+    /// A Worker that is to start `fresh`, named by it, starts from the branch as the Forge has it: the clone must be brought up to date, and
+    /// the Worker has a Worktree of its own, made beside any that is there and leaving it as it is, which is the current one from then on.
     ///
     /// # Errors
-    /// What the program said when the clone or the Worktree could not be made, or set aside.
+    /// What the program said when the clone or the Worktree could not be made.
     pub fn ready(
         &self,
         repo: &Path,
@@ -76,8 +77,8 @@ impl Worktrees {
         branch: &str,
         local: &str,
         fresh: Option<&str>,
-    ) -> Result<(), String> {
-        let (clone, tree) = (repo.as_os_str(), dir.as_os_str());
+    ) -> Result<PathBuf, String> {
+        let clone = repo.as_os_str();
         if repo.join(".git").exists() {
             let fetched = self.succeeds(in_clone(
                 clone,
@@ -99,29 +100,34 @@ impl Worktrees {
                 clone,
             ])?;
         }
-        if dir.join(".git").exists()
-            && let Some(worker) = fresh
-            && Self::made_for(dir).as_deref() != Some(worker)
-        {
-            self.set_aside(clone, dir, local)?;
-        }
-        if dir.join(".git").exists() {
+        let current = fresh.map(str::to_owned).or_else(|| Self::current(dir));
+        let (tree, local) = match &current {
+            Some(worker) => (Self::beside(dir, worker), format!("{local}-{worker}")),
+            None => (dir.to_path_buf(), local.to_owned()),
+        };
+        if tree.join(".git").exists() {
             // What the Workers before this one pushed is what this one starts from: the branch is brought forward when it can be.
             drop(self.succeeds([
                 OsStr::new("-C"),
-                tree,
+                tree.as_os_str(),
                 OsStr::new("merge"),
                 OsStr::new("--ff-only"),
                 OsStr::new("--quiet"),
                 OsStr::new(&format!("origin/{branch}")),
             ]));
-            return Ok(());
+        } else {
+            self.make(clone, &tree, url, branch, &local)?;
         }
-        self.make(clone, dir, url, branch, local, fresh)
+        if let Some(worker) = fresh {
+            let note = Self::beside(dir, "current");
+            std::fs::write(&note, worker)
+                .map_err(|error| format!("{}: {error}", note.display()))?;
+        }
+        Ok(tree)
     }
 
     /// Make the Worktree at `dir` off the clone at `clone`, on the branch `local`, from the branch of the Forge if it has one and from its
-    /// default branch if not; noted as made for the Worker that is to start `fresh`, if one is.
+    /// default branch if not.
     fn make(
         &self,
         clone: &OsStr,
@@ -129,7 +135,6 @@ impl Worktrees {
         url: &str,
         branch: &str,
         local: &str,
-        fresh: Option<&str>,
     ) -> Result<(), String> {
         let tree = dir.as_os_str();
         if let Some(parent) = dir.parent() {
@@ -168,62 +173,18 @@ impl Worktrees {
         if let Some(from) = from.as_ref() {
             add.push(OsStr::new(from));
         }
-        self.succeeds(in_clone(clone, &add))?;
-        if let Some(worker) = fresh {
-            let note = Self::beside(dir, "fresh");
-            std::fs::write(&note, worker)
-                .map_err(|error| format!("{}: {error}", note.display()))?;
-        }
-        Ok(())
+        self.succeeds(in_clone(clone, &add))
     }
 
-    /// Move the Worktree at `dir`, with what it holds and its notes, to the first free `<name>.left-<n>` beside it, on its branch renamed
-    /// alike: git does not let two Worktrees hold one branch, and the one made anew takes `local`.
-    fn set_aside(&self, clone: &OsStr, dir: &Path, local: &str) -> Result<(), String> {
-        let name = dir.file_name().unwrap_or_default().to_string_lossy();
-        let mut n = 1;
-        while dir.with_file_name(format!("{name}.left-{n}")).exists() {
-            n += 1;
-        }
-        let aside = dir.with_file_name(format!("{name}.left-{n}"));
-        self.succeeds([
-            OsStr::new("-C"),
-            dir.as_os_str(),
-            OsStr::new("branch"),
-            OsStr::new("-m"),
-            OsStr::new(local),
-            OsStr::new(&format!("{local}-left-{n}")),
-        ])?;
-        self.succeeds(in_clone(
-            clone,
-            &[
-                OsStr::new("worktree"),
-                OsStr::new("move"),
-                dir.as_os_str(),
-                aside.as_os_str(),
-            ],
-        ))?;
-        for note in ["session", "fresh"] {
-            let from = Self::beside(dir, note);
-            if from.exists() {
-                let to = Self::beside(&aside, note);
-                std::fs::rename(&from, &to)
-                    .map_err(|error| format!("{}: {error}", from.display()))?;
-            }
-        }
-        Ok(())
-    }
-
-    /// A file beside the Worktree at `dir`, which the repository does not see.
+    /// A file or a Worktree beside the Worktree at `dir`, which the repository does not see.
     fn beside(dir: &Path, note: &str) -> PathBuf {
         let name = dir.file_name().unwrap_or_default().to_string_lossy();
         dir.with_file_name(format!("{name}.{note}"))
     }
 
-    /// The Worker that the Worktree at `dir` was made anew for, as `ready` was told it; none for one made for whichever Worker came first.
-    #[must_use]
-    pub fn made_for(dir: &Path) -> Option<String> {
-        std::fs::read_to_string(Self::beside(dir, "fresh")).ok()
+    /// The Worker whose Worktree, beside the one at `dir`, is the current one of the issue and Role; none while the one at `dir` is.
+    fn current(dir: &Path) -> Option<String> {
+        std::fs::read_to_string(Self::beside(dir, "current")).ok()
     }
 
     /// The note that an Agent has run in the Worktree at `dir`.
