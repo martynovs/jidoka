@@ -96,6 +96,7 @@ fn ready(stand: &Stand) -> Result<(), String> {
         "https://forge.example/acme/widgets.git",
         "jidoka/1",
         "jidoka/1-developer",
+        None,
     )
 }
 
@@ -169,6 +170,7 @@ fn another_worktree_is_made_off_the_clone_that_is_there_and_one_that_is_there_is
             "https://forge.example/acme/widgets.git",
             "jidoka/1",
             "jidoka/1-reviewer",
+            None,
         )
         .unwrap();
     assert!(other.join(".git").exists());
@@ -191,7 +193,7 @@ fn what_cannot_be_cloned_listed_or_added_is_said_with_why() {
     let missing = Worktrees::new("/nonexistent/git");
     let root = std::env::temp_dir().join(format!("jidoka-worktree-none-{}", std::process::id()));
     let error = missing
-        .ready(&root.join("repo"), &root.join("tree"), "u", "b", "l")
+        .ready(&root.join("repo"), &root.join("tree"), "u", "b", "l", None)
         .unwrap_err();
     assert!(error.contains("/nonexistent/git"), "{error}");
 }

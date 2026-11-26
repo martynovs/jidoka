@@ -11,12 +11,13 @@ pub const SLOW: i64 = 15 * 60 * 1000;
 
 use std::collections::BTreeMap;
 
+use jidoka_auth::ProjectId;
 use jidoka_domain::hosts::{Hosts, Placed};
-use jidoka_factory_store::{Error, Fleet, Store, WorkerId};
+use jidoka_factory_store::{Directory, Error, Fleet, Key, People, Store, WorkerId};
 
 use crate::drive::replacement_for;
-use crate::layers::Files;
-use crate::silence::{FOREVER as DONE, resolved};
+use crate::layers::{Files, project_of};
+use crate::silence::{FOREVER as DONE, LINK, resolved};
 
 /// The Hosts of an Outpost as the store has them, with its current Workers on them and the thresholds of their Roles; none when the Outpost
 /// says no Hosts, which is an Outpost whose Workers the Factory does not place on a Host.
@@ -105,12 +106,12 @@ fn gather<S: Store + Fleet>(
 }
 
 /// Replace, at `now`, the Workers of each Outpost whose Host has had its fault for longer than their Role's slow threshold and that another
-/// Host of the Outpost, or else of another Outpost, can take: the replacement is bound to that Host and supersedes the Worker. How many were
-/// replaced.
+/// Host of the Outpost can take, or else a Host of another Outpost that may take the work: the replacement is bound to that Host and
+/// supersedes the Worker. How many were replaced.
 ///
 /// # Errors
 /// [`Error`] when the store fails.
-pub fn replace<S: Store + Fleet>(
+pub fn replace<S: Store + Fleet + People>(
     store: &S,
     files: &dyn Files,
     outposts: &[String],
@@ -118,25 +119,91 @@ pub fn replace<S: Store + Fleet>(
 ) -> Result<usize, Error> {
     let mut replaced = 0;
     for outpost in outposts {
-        replaced += replace_among(store, files, std::slice::from_ref(outpost), own, now)?;
+        replaced += replace_among(store, files, std::slice::from_ref(outpost), own, now, None)?;
     }
-    // A Worker still due had no room on its own Outpost: the Hosts of all the Outposts together put it on another.
-    Ok(replaced + replace_among(store, files, outposts, across, now)?)
+    Ok(replaced + elsewhere(store, files, outposts, now)?)
 }
 
-/// Replace, at `now`, each Worker due on a Host of `outposts` with one on another Host of them, named by `name`. How many were replaced.
+/// Replace, at `now`, each Worker still due on a Host of `outposts`, which had no room on its own Outpost, on a Host of another of them that
+/// may take its work. How many were replaced.
+fn elsewhere<S: Store + Fleet + People>(
+    store: &S,
+    files: &dyn Files,
+    outposts: &[String],
+    now: i64,
+) -> Result<usize, Error> {
+    let Some((hosts, _)) = gather(store, files, outposts, across)? else {
+        return Ok(0);
+    };
+    let overdue = hosts.overdue(now);
+    if overdue.is_empty() {
+        return Ok(0);
+    }
+    // Routing needs write Access, which a Factory admin does not have by being one: the Directory is read without naming them.
+    let directory = store.directory(&[])?;
+    let bound = store.bound()?;
+    let mut replaced = 0;
+    for worker in overdue {
+        let from = bound
+            .iter()
+            .find(|bound| bound.worker.0 == worker)
+            .map(|bound| bound.outpost.clone());
+        let (Some((key, true)), Some(from)) =
+            (store.worker_standing(&WorkerId(worker.clone()))?, from)
+        else {
+            continue;
+        };
+        let mut to = vec![from.clone()];
+        for outpost in outposts {
+            if *outpost != from && takes(store, files, &directory, outpost, &key, now)? {
+                to.push(outpost.clone());
+            }
+        }
+        replaced += replace_among(store, files, &to, across, now, Some(&worker))?;
+    }
+    Ok(replaced)
+}
+
+/// Whether an Outpost may take the work of a Role on an issue at `now`: its link is not quiet, it advertises the kind of Agent of the Role,
+/// and its owner is one the Project's work is routed to.
+fn takes<S: Store>(
+    store: &S,
+    files: &dyn Files,
+    directory: &Directory,
+    outpost: &str,
+    key: &Key,
+    now: i64,
+) -> Result<bool, Error> {
+    let heard = store
+        .outpost_contact(outpost)?
+        .is_some_and(|contact| now - contact.at <= LINK);
+    let routed = project_of(&key.issue)
+        .is_some_and(|project| directory.routes(outpost, &ProjectId(project.to_owned())));
+    if !heard || !routed {
+        return Ok(false);
+    }
+    let kind = resolved(store, files, key)?.kind;
+    Ok(store.kinds(outpost)?.iter().any(|said| said == kind.name()))
+}
+
+/// Replace, at `now`, each Worker due on a Host of `outposts` with one on another Host of them, named by `name`; only `worker`, when one is
+/// named. How many were replaced.
 fn replace_among<S: Store + Fleet>(
     store: &S,
     files: &dyn Files,
     outposts: &[String],
     name: fn(&str, &str) -> String,
     now: i64,
+    worker: Option<&str>,
 ) -> Result<usize, Error> {
     let Some((hosts, names)) = gather(store, files, outposts, name)? else {
         return Ok(0);
     };
     let mut replaced = 0;
     for step in hosts.sweep(now) {
+        if worker.is_some_and(|worker| worker != step.worker) {
+            continue;
+        }
         let (Some((key, true)), Some((outpost, host))) = (
             store.worker_standing(&WorkerId(step.worker))?,
             names.get(&step.to),

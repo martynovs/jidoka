@@ -4,7 +4,7 @@
 
 use jidoka_domain::agent::AgentKind;
 use jidoka_domain::pipeline::State;
-use jidoka_factory_store::{Error, ProjectRow, Registry, Store, WorkerId};
+use jidoka_factory_store::{Error, Fleet, ProjectRow, Registry, Store, WorkerId};
 
 use crate::coordinator;
 use crate::drive;
@@ -85,7 +85,7 @@ pub fn build<S: Store + Registry>(
         ));
         if drive::replaces(&key.issue, &key.role, worker) {
             sections.push(format!(
-                "## An earlier Worker left\n\nYou take the place of an earlier {role} Worker on this issue, which left before its Step was done. Only what it pushed to `{branch}` is sure to reach you: on another Host or Outpost than the one it worked on, your Worktree was made from that branch and its conversation is not here, so its Leftovers (what it did not commit and push) are lost. Start from the branch as pushed (`git fetch`, `git log origin/{branch}`) and from the issue.\n",
+                "## You replace an earlier Worker\n\nYou take the place of an earlier {role} Worker on this issue. Only what it pushed to `{branch}` is sure to reach you: on another Host or Outpost than the one it worked on, your Worktree is made anew from that branch, with a conversation of its own, so its Leftovers (what it did not commit and push) are not in it. Start from the branch as pushed (`git fetch`, `git log origin/{branch}`) and from the issue.\n",
                 role = key.role,
             ));
         }
@@ -132,6 +132,8 @@ pub struct Repository {
     pub url: String,
     /// The branch of the issue, which its Workers' commits go on.
     pub branch: String,
+    /// Whether the Worker replaces one on another Host, and so starts in a Worktree made anew from the branch.
+    pub fresh: bool,
 }
 
 /// The branch of an issue on the Forge, which the Workers of its Roles push to and start from.
@@ -190,7 +192,7 @@ fn issue_place<S: Registry>(store: &S, issue: &str) -> Result<Option<(String, St
 ///
 /// # Errors
 /// [`Error`] when the store fails.
-pub fn repository<S: Store + Registry>(
+pub fn repository<S: Store + Registry + Fleet>(
     store: &S,
     worker: &WorkerId,
 ) -> Result<Option<Repository>, Error> {
@@ -204,12 +206,15 @@ pub fn repository<S: Store + Registry>(
     let Some((project, number)) = key.issue.rsplit_once('#') else {
         return Ok(None);
     };
-    Ok(store
-        .projects()?
-        .into_iter()
-        .find(|row| row.id == project)
-        .map(|row| Repository {
-            url: clone_url(&row),
-            branch: branch_of(number),
-        }))
+    let Some(row) = store.projects()?.into_iter().find(|row| row.id == project) else {
+        return Ok(None);
+    };
+    // Only a Host's sweep binds a replacement, and always to another Host than the one of the Worker it replaces.
+    let fresh = drive::replaces(&key.issue, &key.role, worker)
+        && store.bound()?.iter().any(|bound| bound.worker == *worker);
+    Ok(Some(Repository {
+        url: clone_url(&row),
+        branch: branch_of(number),
+        fresh,
+    }))
 }

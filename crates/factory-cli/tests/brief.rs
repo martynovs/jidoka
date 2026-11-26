@@ -405,12 +405,12 @@ fn the_brief_of_a_worker_says_where_its_issue_is_on_the_forge_that_the_agent_rea
 }
 
 #[test]
-fn a_replacement_is_told_the_earlier_worker_left_and_that_only_what_it_pushed_is_sure_to_be_there()
-{
-    use jidoka_factory_cli::brief::branch_of;
+fn a_replacement_is_told_it_replaces_an_earlier_worker_and_that_only_what_it_pushed_is_sure_to_be_there()
+ {
+    use jidoka_factory_cli::brief::{branch_of, repository};
     use jidoka_factory_cli::drive::{replacement_for, replaces};
-    use jidoka_factory_store::{Key, ProjectRow, Registry as _};
-    const LEFT: &str = "## An earlier Worker left";
+    use jidoka_factory_store::{Fleet as _, Key, ProjectRow, Registry as _};
+    const LEFT: &str = "## You replace an earlier Worker";
     let store = store();
     let triage = WorkerId("triage-widgets-12".into());
     let (key, _) = store.worker_standing(&triage).unwrap().unwrap();
@@ -442,9 +442,22 @@ fn a_replacement_is_told_the_earlier_worker_left_and_that_only_what_it_pushed_is
         )),
         "{brief}"
     );
+    // A person may replace a Worker that was done, or working: the Brief does not say why the earlier one went.
+    assert!(!brief.contains("before its Step was done"), "{brief}");
+
+    // Only a replacement that a Host's sweep bound to another Host starts in a Worktree made anew.
+    let fresh = |worker: &WorkerId| repository(&*store, worker).unwrap().unwrap().fresh;
+    assert!(!fresh(&replacement));
+    store
+        .set_hosts("o1", &[("a".to_owned(), 1), ("b".to_owned(), 1)])
+        .unwrap();
+    store.bind(&replacement, "o1", "b").unwrap();
+    assert!(fresh(&replacement));
 
     // The first Worker of the issue and a Step's Worker take nobody's place.
     assert!(!text(&triage).contains(LEFT));
+    store.bind(&triage, "o1", "a").unwrap();
+    assert!(!fresh(&triage));
     let planner = worker_for("widgets#12", "planner", 1);
     store
         .place(

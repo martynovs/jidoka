@@ -92,6 +92,20 @@ impl Hosts {
             .cloned()
     }
 
+    fn due(&self, placed: &Placed, now: i64) -> bool {
+        self.affected(&placed.host) && self.age(&placed.host, now) > placed.slow
+    }
+
+    /// The Workers due to be replaced at `now`, in the order of their ids, whether or not a Host can take them.
+    #[must_use]
+    pub fn overdue(&self, now: i64) -> Vec<String> {
+        self.workers
+            .iter()
+            .filter(|(_, placed)| self.due(placed, now))
+            .map(|(worker, _)| worker.clone())
+            .collect()
+    }
+
     /// The Workers to replace at `now`, in the order of their ids, each with the Host of its replacement: the one with the lowest name that is
     /// not affected and has a slot free after the replacements before it. A Worker with no such Host is not in the list.
     #[must_use]
@@ -99,8 +113,7 @@ impl Hosts {
         let mut occupied = self.occupancy();
         let mut moves = Vec::new();
         for (worker, placed) in &self.workers {
-            let due = self.affected(&placed.host) && self.age(&placed.host, now) > placed.slow;
-            if !due {
+            if !self.due(placed, now) {
                 continue;
             }
             let to = self.slots.iter().find(|(host, slots)| {

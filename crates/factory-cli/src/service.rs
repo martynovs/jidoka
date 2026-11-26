@@ -305,6 +305,7 @@ impl<S: Store + Messages + Fleet + Registry + Managers + People + 'static> Api f
                 repository: repository.map(|repository| wire::Repository {
                     url: repository.url,
                     branch: repository.branch,
+                    fresh: repository.fresh.then_some(true),
                 }),
             })
             .ok_or(Error::Refused(read_brief::Refusal::Status404))

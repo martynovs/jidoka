@@ -961,6 +961,7 @@ async fn an_agent_works_in_the_worktree_of_its_issue_and_role_which_is_made_once
             repository: Some(wire::Repository {
                 url: "https://forge.example/acme/widgets.git".to_owned(),
                 branch: "jidoka/1".to_owned(),
+                fresh: None,
             }),
             ..brief_of("claude-code")
         })
@@ -1023,6 +1024,176 @@ async fn an_agent_works_in_the_worktree_of_its_issue_and_role_which_is_made_once
         .unwrap_err();
     assert!(matches!(error, Error::Driver(_)), "{error}");
     assert!(error.to_string().contains("no such repository"), "{error}");
+    drop(std::fs::remove_dir_all(root));
+}
+
+/// Where the Forge of the fresh-start test is: a bare repository, found by a Brief that is a function and holds nothing of the test.
+fn fresh_root() -> PathBuf {
+    std::env::temp_dir().join(format!("jidoka-fresh-{}", std::process::id()))
+}
+
+/// The Brief of a Worker of the fresh-start test, of a kind and starting fresh or not.
+fn brief(kind: &str, fresh: Option<bool>) -> wire::Brief {
+    wire::Brief {
+        repository: Some(wire::Repository {
+            url: fresh_root().join("forge.git").display().to_string(),
+            branch: "jidoka/1".to_owned(),
+            fresh,
+        }),
+        ..brief_of(kind)
+    }
+}
+
+/// Run git in `dir`, which must succeed, and what it printed.
+fn git(dir: &std::path::Path, args: &[&str]) -> String {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args([
+            "-c",
+            "user.name=jidoka",
+            "-c",
+            "user.email=jidoka@example.invalid",
+        ])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).trim().to_owned()
+}
+
+#[tokio::test]
+async fn a_replacement_on_another_host_starts_from_the_pushed_branch_whatever_worktree_an_earlier_worker_left_there()
+ {
+    use jidoka_outpost_cli::sync::{Mcp, terminal_name};
+    use jidoka_outpost_cli::worktree::Worktrees;
+
+    let root = fresh_root();
+    drop(std::fs::remove_dir_all(&root));
+    std::fs::create_dir_all(&root).unwrap();
+    let forge = root.join("forge.git");
+    git(
+        &root,
+        &["init", "--quiet", "--bare", "-b", "main", "forge.git"],
+    );
+    git(&root, &["clone", "--quiet", "forge.git", "seed"]);
+    let seed = root.join("seed");
+    git(
+        &seed,
+        &["commit", "--quiet", "--allow-empty", "-m", "first"],
+    );
+    git(
+        &seed,
+        &["push", "--quiet", "origin", "HEAD:main", "HEAD:jidoka/1"],
+    );
+    let url = forge.display().to_string();
+
+    let work_dir = root.join("here");
+    let process = |read_brief: fn() -> Result<read_brief::Answer, read_brief::Error>,
+                   driver: &Arc<FakeDriver>| {
+        Outpost::new(
+            granting(read_brief),
+            Arc::new(Sqlite::memory().unwrap()),
+            Arc::clone(driver),
+            Settings {
+                agent: vec![],
+                work_dir: work_dir.clone(),
+                mcp: Some(Mcp {
+                    tokens: Arc::new(jidoka_outpost_cli::mcp::Tokens::default()),
+                    url: "http://127.0.0.1:1/mcp".to_owned(),
+                    tools: vec!["done".to_owned()],
+                }),
+                ..settings()
+            },
+        )
+        .with_worktrees(Worktrees::new("git"))
+    };
+    let argv_of = |driver: &Arc<FakeDriver>| {
+        let terminal = driver.list().unwrap().remove(0).id;
+        driver.argv(&terminal).unwrap()
+    };
+
+    // An earlier Worker of the issue and Role ran on this Host, and left what it did not commit.
+    process(
+        || Ok(brief("claude-code", None)),
+        &Arc::new(FakeDriver::default()),
+    )
+    .pass()
+    .await
+    .unwrap();
+    let dir = work_dir
+        .join("worktrees")
+        .join(terminal_name(&WorkerId("i1-developer".to_owned())));
+    std::fs::write(dir.join("left-here.txt"), "").unwrap();
+
+    // The Worker it went on to, on another Host, pushed a commit and left what it did not commit.
+    let elsewhere = root.join("elsewhere");
+    Worktrees::new("git")
+        .ready(
+            &elsewhere.join("repo"),
+            &elsewhere.join("tree"),
+            &url,
+            "jidoka/1",
+            "jidoka/1-developer",
+            None,
+        )
+        .unwrap();
+    let tree = elsewhere.join("tree");
+    std::fs::write(tree.join("pushed.txt"), "").unwrap();
+    git(&tree, &["add", "pushed.txt"]);
+    git(&tree, &["commit", "--quiet", "-m", "pushed"]);
+    git(&tree, &["push", "--quiet", "origin", "HEAD:jidoka/1"]);
+    std::fs::write(tree.join("left-elsewhere.txt"), "").unwrap();
+    let pushed = git(&tree, &["rev-parse", "HEAD"]);
+
+    // Its replacement comes back here: it starts from what was pushed, with nothing of either, and with a conversation of its own.
+    let replacement = Arc::new(FakeDriver::default());
+    process(|| Ok(brief("claude-code", Some(true))), &replacement)
+        .pass()
+        .await
+        .unwrap();
+    assert!(!argv_of(&replacement).contains(&"--continue".to_owned()));
+    assert_eq!(git(&dir, &["rev-parse", "HEAD"]), pushed);
+    assert_eq!(git(&dir, &["status", "--porcelain"]), "");
+    assert!(dir.join("pushed.txt").exists());
+
+    // What the earlier Worker here left is set aside as it was, with the note of its conversation.
+    let name = dir.file_name().unwrap().to_string_lossy().into_owned();
+    let aside = dir.with_file_name(format!("{name}.left-1"));
+    assert!(aside.join("left-here.txt").exists());
+    assert!(
+        aside
+            .with_file_name(format!("{name}.left-1.session"))
+            .exists()
+    );
+    assert_eq!(
+        git(&aside, &["rev-parse", "--abbrev-ref", "HEAD"]),
+        "jidoka/1-developer-left-1"
+    );
+
+    // The replacement started again keeps its Worktree and goes on with its own conversation, which Pi knows by an id of its own.
+    let again = Arc::new(FakeDriver::default());
+    process(|| Ok(brief("pi", Some(true))), &again)
+        .pass()
+        .await
+        .unwrap();
+    assert!(!dir.with_file_name(format!("{name}.left-2")).exists());
+    let argv = argv_of(&again);
+    let session = argv
+        .iter()
+        .position(|argument| argument == "--session-id")
+        .and_then(|at| argv.get(at + 1))
+        .cloned()
+        .unwrap();
+    let w1 = terminal_name(&WorkerId("w1".to_owned()));
+    assert_eq!(
+        session,
+        terminal_name(&WorkerId(format!("i1-developer-{w1}")))
+    );
     drop(std::fs::remove_dir_all(root));
 }
 

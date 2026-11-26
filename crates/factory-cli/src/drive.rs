@@ -13,7 +13,7 @@ use crate::outposts::Outposts;
 use crate::pipelines;
 use jidoka_domain::pipeline::{Course, Outcome, Pipeline, State, StepName};
 use jidoka_factory_store::{
-    Advance, CourseRow, Decision, Event, Failures, Fleet, Messages, Store, WorkerId,
+    Advance, CourseRow, Decision, Event, Failures, Fleet, Messages, People, Store, WorkerId,
 };
 use serde_json::Value;
 
@@ -47,7 +47,7 @@ pub struct Driver<S> {
     waiting: Mutex<BTreeMap<String, (u64, String)>>,
 }
 
-impl<S: Store + Failures + Messages + Fleet> Driver<S> {
+impl<S: Store + Failures + Messages + Fleet + People> Driver<S> {
     /// A driver of the Courses that the Agents of `outposts` move.
     #[must_use]
     pub fn new(store: Arc<S>, outposts: Vec<String>) -> Self {
@@ -294,7 +294,7 @@ impl<S: Store + Failures + Messages + Fleet> Driver<S> {
     }
 }
 
-impl<S: Store + Failures + Messages + Fleet> Driver<S> {
+impl<S: Store + Failures + Messages + Fleet + People> Driver<S> {
     /// Triage said which Pipeline an issue goes through, by a name: the Pipeline of that name that the layers give the issue's Project, and
     /// the Course begins at its first Step.
     fn begin(&self, issue: &str, outcome: &str) -> Result<Option<Advance>, Reaction> {

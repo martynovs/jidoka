@@ -1529,29 +1529,62 @@ fn a_host_that_stays_faulty_past_the_slow_threshold_has_its_workers_replaced_on_
 }
 
 #[test]
-fn a_worker_with_no_room_on_its_own_outpost_is_replaced_on_a_host_of_another() {
+fn a_worker_with_no_room_on_its_own_outpost_is_replaced_on_a_host_of_another_that_may_take_its_work()
+ {
+    use jidoka_auth::{Account, ProjectId};
     use jidoka_factory_cli::silence::LINK;
-    use jidoka_factory_store::Fleet;
+    use jidoka_factory_store::{Fleet, People};
     let now = jidoka_factory_cli::clock::now_ms();
     let worker = WorkerId("triage-p-1".to_owned());
-    // The Worker is on o1's a, o1 has b too and o2 has c; o0 has room, but it is not an Outpost the Driver drives.
-    let faulted = |faulty: &[&str]| {
+    // The Worker is on o1's a, and o1 has b too; o2 has c and o3 has d, and o0 has room but is not an Outpost the Driver drives. Bob adopted
+    // the Project and owns the Outposts; `o2` says what keeps o2 from taking the work, if anything does.
+    let faulted = |faulty: &[(&str, &str)], o2: &str| {
         let mut world = world();
         world.driver = Driver::new(
             Arc::clone(&world.store),
-            vec!["o1".to_owned(), "o2".to_owned()],
+            vec!["o1".to_owned(), "o2".to_owned(), "o3".to_owned()],
         );
-        for outpost in ["o0", "o2"] {
-            world.store.touch_outpost(outpost, now, LINK).unwrap();
+        let account = |id: &str, name: &str| Account {
+            forge: "gitlab".to_owned(),
+            id: id.to_owned(),
+            username: name.to_owned(),
+        };
+        let admins = [("gitlab".to_owned(), "root".to_owned())];
+        world
+            .store
+            .change_directory(&admins, 1, "set up", &mut |directory| {
+                let root = directory.forge_sign_in(&account("1", "root"), 1)?;
+                directory.invite(root, "gitlab", "bob", 1_000)?;
+                directory.invite(root, "gitlab", "eve", 1_000)?;
+                let bob = directory.forge_sign_in(&account("2", "bob"), 2)?;
+                let eve = directory.forge_sign_in(&account("3", "eve"), 2)?;
+                directory.adopt(bob, &ProjectId("p".to_owned()))?;
+                for outpost in ["o0", "o1", "o3"] {
+                    directory.register_outpost(bob, outpost)?;
+                }
+                directory.register_outpost(if o2 == "no access" { eve } else { bob }, "o2")
+            })
+            .unwrap();
+        for outpost in ["o0", "o2", "o3"] {
+            if !(outpost == "o2" && o2 == "quiet") {
+                world.store.touch_outpost(outpost, now, LINK).unwrap();
+            }
+            let kind = if outpost == "o2" && o2 == "other kind" {
+                "codex"
+            } else {
+                "claude-code"
+            };
+            world.store.set_kinds(outpost, &[kind.to_owned()]).unwrap();
         }
         world.store.set_hosts("o0", &[("z".to_owned(), 1)]).unwrap();
         two_hosts(&world);
         world.store.set_hosts("o2", &[("c".to_owned(), 1)]).unwrap();
+        world.store.set_hosts("o3", &[("d".to_owned(), 1)]).unwrap();
         world.store.bind(&worker, "o1", "a").unwrap();
-        for host in faulty {
+        for (outpost, host) in faulty {
             world
                 .store
-                .set_fault("o1", host, Some(now - 20 * 60_000))
+                .set_fault(outpost, host, Some(now - 20 * 60_000))
                 .unwrap();
         }
         let (_, failure) = world.driver.pass();
@@ -1578,27 +1611,42 @@ fn a_worker_with_no_room_on_its_own_outpost_is_replaced_on_a_host_of_another() {
             .map(|bound| (bound.outpost, bound.host));
         (replacement, bound)
     };
-
-    // A Host of its own Outpost comes first.
-    let world = faulted(&["a"]);
-    let (_, bound) = replaced_by(&world);
-    assert_eq!(bound, Some(("o1".to_owned(), "b".to_owned())));
-
-    // With no Host of its own Outpost to take it, the replacement goes to the other Outpost, and its Command with it.
-    let world = faulted(&["a", "b"]);
-    let (replacement, bound) = replaced_by(&world);
-    assert_eq!(bound, Some(("o2".to_owned(), "c".to_owned())));
-    assert_eq!(host_of(&world, &replacement.0).as_deref(), Some("c"));
-    let commanded = |outpost: &str| {
+    let commanded = |world: &World, outpost: &str, replacement: &WorkerId| {
         world
             .store
             .commands_for(outpost, 0, 100)
             .unwrap()
             .into_iter()
-            .any(|command| command.worker == replacement)
+            .any(|command| command.worker == *replacement)
     };
-    assert!(commanded("o2"));
-    assert!(!commanded("o1"));
+    let own = [("o1", "a"), ("o1", "b")];
+
+    // A Host of its own Outpost comes first.
+    let world = faulted(&[("o1", "a")], "");
+    let (_, bound) = replaced_by(&world);
+    assert_eq!(bound, Some(("o1".to_owned(), "b".to_owned())));
+
+    // With no Host of its own Outpost to take it, the replacement goes to the other Outpost, and its Command with it.
+    let world = faulted(&own, "");
+    let (replacement, bound) = replaced_by(&world);
+    assert_eq!(bound, Some(("o2".to_owned(), "c".to_owned())));
+    assert_eq!(host_of(&world, &replacement.0).as_deref(), Some("c"));
+    assert!(commanded(&world, "o2", &replacement));
+    assert!(!commanded(&world, "o1", &replacement));
+
+    // An Outpost whose link is quiet, that does not run the Role's kind of Agent, or whose owner may not be sent the Project's work is gone
+    // past, for the next that may take it.
+    for why in ["quiet", "other kind", "no access"] {
+        let world = faulted(&own, why);
+        let (replacement, bound) = replaced_by(&world);
+        assert_eq!(bound, Some(("o3".to_owned(), "d".to_owned())), "{why}");
+        assert!(!commanded(&world, "o2", &replacement), "{why}");
+        assert!(commanded(&world, "o3", &replacement), "{why}");
+    }
+
+    // With only such an Outpost left to take it, the Worker stays.
+    let world = faulted(&[("o1", "a"), ("o1", "b"), ("o3", "d")], "quiet");
+    assert!(world.store.worker_standing(&worker).unwrap().unwrap().1);
 }
 
 #[test]
