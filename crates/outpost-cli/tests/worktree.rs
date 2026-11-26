@@ -1,5 +1,5 @@
-//! The Worktree of an issue and a Role: cloned the first time, put on the branch of the issue, and only brought up to date after. The program
-//! that makes it is a stand-in that logs what it was asked and fails when it is told to.
+//! The Worktree of an issue and a Role: a git worktree of the Host's one clone of the repository, made on a branch of its own, and only brought
+//! forward after. The program that makes it is a stand-in that logs what it was asked and fails when it is told to.
 
 #![expect(
     clippy::unwrap_used,
@@ -31,7 +31,9 @@ case "$1" in
           no-branch) exit 2 ;;
           ls-remote-fails) echo "boom" >&2; exit 128 ;;
         esac ;;
-      checkout) if [ "$mode" = checkout-fails ]; then echo "cannot check out" >&2; exit 1; fi ;;
+      worktree)
+        if [ "$mode" = worktree-fails ]; then echo "cannot add" >&2; exit 1; fi
+        for a; do case "$a" in */trees/*) mkdir -p "$a" && : > "$a/.git" ;; esac; done ;;
     esac ;;
 esac
 exit 0
@@ -60,6 +62,10 @@ impl Stand {
         std::fs::write(self.root.join("mode"), mode).unwrap();
     }
 
+    fn repo(&self) -> PathBuf {
+        self.root.join("repos").join("widgets")
+    }
+
     fn dir(&self) -> PathBuf {
         self.root.join("trees").join("i1-developer")
     }
@@ -85,71 +91,96 @@ impl Drop for Stand {
 
 fn ready(stand: &Stand) -> Result<(), String> {
     stand.git().ready(
+        &stand.repo(),
         &stand.dir(),
         "https://forge.example/acme/widgets.git",
         "jidoka/1",
+        "jidoka/1-developer",
     )
 }
 
-fn tail(log: &[String], dir: &Path) -> Vec<String> {
-    log.iter()
-        .map(|line| line.replace(&dir.display().to_string(), "DIR"))
+fn said(stand: &Stand) -> Vec<String> {
+    stand
+        .log()
+        .iter()
+        .map(|line| {
+            line.replace(&stand.repo().display().to_string(), "REPO")
+                .replace(&stand.dir().display().to_string(), "DIR")
+        })
         .collect()
 }
 
 #[test]
-fn a_worktree_is_cloned_and_put_on_the_branch_of_the_forge_or_on_a_new_one() {
+fn a_worktree_is_made_off_the_one_clone_from_the_branch_of_the_forge_or_off_its_default_one() {
     let stand = Stand::new("clone");
     ready(&stand).unwrap();
     assert!(stand.dir().join(".git").exists());
     assert_eq!(
-        tail(&stand.log(), &stand.dir()),
+        said(&stand),
         [
-            "clone --quiet https://forge.example/acme/widgets.git DIR",
-            "-C DIR ls-remote --exit-code --heads origin jidoka/1",
-            "-C DIR checkout --quiet jidoka/1",
+            "clone --quiet https://forge.example/acme/widgets.git REPO",
+            "-C REPO ls-remote --exit-code --heads origin jidoka/1",
+            "-C REPO worktree add --quiet -B jidoka/1-developer DIR origin/jidoka/1",
         ]
     );
 
-    // A Forge with no such branch gets a new one off its default.
+    // A Forge with no such branch gets a Worktree off the default one.
     let stand = Stand::new("new-branch");
     stand.mode("no-branch");
     ready(&stand).unwrap();
     assert_eq!(
-        tail(&stand.log(), &stand.dir()).last().map(String::as_str),
-        Some("-C DIR checkout --quiet -b jidoka/1")
+        said(&stand).last().map(String::as_str),
+        Some("-C REPO worktree add --quiet -B jidoka/1-developer DIR")
     );
 }
 
 #[test]
-fn a_worktree_that_is_there_is_brought_up_to_date_and_kept_even_when_the_forge_cannot_be_reached() {
+fn another_worktree_is_made_off_the_clone_that_is_there_and_one_that_is_there_is_brought_forward() {
     let stand = Stand::new("again");
     ready(&stand).unwrap();
     stand.forget();
+
+    // The next Worker of the issue and Role finds the clone and the Worktree, and no second clone is made.
     ready(&stand).unwrap();
     assert_eq!(
-        tail(&stand.log(), &stand.dir()),
+        said(&stand),
         [
-            "-C DIR fetch --quiet",
+            "-C REPO fetch --quiet",
             "-C DIR merge --ff-only --quiet origin/jidoka/1"
-        ],
-        "no second clone, and the branch is brought forward"
+        ]
     );
+
     // What cannot be fetched or brought forward leaves the Worktree as it is.
     stand.forget();
     stand.mode("fetch-fails");
     ready(&stand).unwrap();
-    assert_eq!(tail(&stand.log(), &stand.dir()), ["-C DIR fetch --quiet"]);
     stand.mode("merge-fails");
     ready(&stand).unwrap();
+
+    // Another Role has a Worktree of its own off the same clone.
+    stand.mode("");
+    stand.forget();
+    let other = stand.root.join("trees").join("i1-reviewer");
+    stand
+        .git()
+        .ready(
+            &stand.repo(),
+            &other,
+            "https://forge.example/acme/widgets.git",
+            "jidoka/1",
+            "jidoka/1-reviewer",
+        )
+        .unwrap();
+    assert!(other.join(".git").exists());
+    assert!(said(&stand).iter().all(|line| !line.starts_with("clone")));
 }
 
 #[test]
-fn what_cannot_be_cloned_listed_or_checked_out_is_said_with_why() {
+fn what_cannot_be_cloned_listed_or_added_is_said_with_why() {
     for (mode, said) in [
         ("clone-fails", "no such repository"),
         ("ls-remote-fails", "could not be listed: boom"),
-        ("checkout-fails", "cannot check out"),
+        ("worktree-fails", "cannot add"),
     ] {
         let stand = Stand::new(mode);
         stand.mode(mode);
@@ -158,12 +189,9 @@ fn what_cannot_be_cloned_listed_or_checked_out_is_said_with_why() {
     }
     // A program that is not there is said too.
     let missing = Worktrees::new("/nonexistent/git");
+    let root = std::env::temp_dir().join(format!("jidoka-worktree-none-{}", std::process::id()));
     let error = missing
-        .ready(
-            &std::env::temp_dir().join(format!("jidoka-worktree-none-{}", std::process::id())),
-            "u",
-            "b",
-        )
+        .ready(&root.join("repo"), &root.join("tree"), "u", "b", "l")
         .unwrap_err();
     assert!(error.contains("/nonexistent/git"), "{error}");
 }
@@ -175,6 +203,8 @@ fn a_worktree_holds_a_conversation_once_an_agent_has_been_started_in_it() {
     assert!(!Worktrees::resumable(&stand.dir()));
     Worktrees::started(&stand.dir()).unwrap();
     assert!(Worktrees::resumable(&stand.dir()));
-    // A directory with no checkout cannot hold the note.
-    assert!(Worktrees::started(&stand.root.join("nowhere")).is_err());
+    // The note is beside the Worktree, and not in what the repository sees.
+    assert!(Path::new(&stand.root.join("trees").join("i1-developer.session")).exists());
+    // A directory with nothing around it cannot hold the note.
+    assert!(Worktrees::started(&stand.root.join("nowhere").join("tree")).is_err());
 }

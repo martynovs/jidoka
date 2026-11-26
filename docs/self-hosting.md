@@ -73,9 +73,11 @@ Pi, as the Triage Role of issue 2, named the Pipeline). What it found that the s
 
 - **The Brief did not say where the issue is**, only its title, so an Agent went looking for its text in the surrounding checkout. An Agent has
   access to the Forge (its own git credentials, and the address), so the Brief now gives the link to the issue and the Agent reads it there.
-- **Claude Code asked, in each new folder, whether it is trusted, and waited**, blocking the Worker until a person answered. With
-  `--dangerously-skip-permissions`, which the Agents are now started with, it asks nothing (checked in a fresh folder). Pi is started with `--approve`
-  and asks nothing; Codex is started with its Worktree trusted.
+- **Claude Code asked, in each new folder, whether it is trusted, and waited**, blocking the Worker until a person answered. It keys the trust on
+  the root of the git repository, and no flag skips it (`--dangerously-skip-permissions` does not, in a repository), so a Worktree that was a
+  clone of its own asked every time. The Worktrees are now git worktrees off one clone per Host, which Claude Code counts as the clone: the
+  first Worker of a Project on a Host stops at the dialog once, for `<host directory>/repos/<name>`, and you answer it (`hc attach`) or run
+  `claude` once in that directory and trust it. Pi is started with `--approve` and asks nothing; Codex with its Worktree trusted.
 - **Each Role has a Worktree of its own**, so a plan that the planner leaves in its own is not seen by the developer: the Role sections now say to
   commit it, `.jidoka/plan.md`, and push the branch.
 - **An Agent that had said `done` stayed in its terminal**: the Outpost now closes it a little after.

@@ -77,10 +77,10 @@ pub fn build<S: Store + Registry>(
     }];
     // Where the issue is: a Worker has access to the Forge, and reads it there.
     if coordinator::project_of_key(&key).is_none()
-        && let Some(url) = issue_url(store, &key.issue)?
+        && let Some((url, branch)) = issue_place(store, &key.issue)?
     {
         sections.push(format!(
-            "## The issue\n\nThe issue is at {url}. Read it there, with your own access to the Forge: it says what is asked.\n"
+            "## The issue\n\nThe issue is at {url}. Read it there, with your own access to the Forge: it says what is asked.\n\n## Where the work is kept\n\nYour Worktree is on a branch of its own. The branch of this issue on the Forge is `{branch}`: what an earlier Worker pushed is there (`git fetch`), and what the next Worker is to start from you push with `git push origin HEAD:{branch}`.\n"
         ));
     }
     // Triage's done begins the Course, by naming a Pipeline; a Step of this Role in a Course is done by its outcomes like any other.
@@ -127,6 +127,12 @@ pub struct Repository {
     pub branch: String,
 }
 
+/// The branch of an issue on the Forge, which the Workers of its Roles push to and start from.
+#[must_use]
+pub fn branch_of(number: &str) -> String {
+    format!("jidoka/{number}")
+}
+
 /// The address of the site of a Project's Forge, as a person sees it: its Forge's address, and for GitHub the site and not its API.
 fn site(row: &ProjectRow) -> &str {
     let base = row.url.trim_end_matches('/');
@@ -159,8 +165,9 @@ pub fn issue_link(row: &ProjectRow, number: &str) -> String {
     format!("{}/{}/{path}/{number}", site(row), row.repo)
 }
 
-/// The address of the issue that the Factory knows by its id, `project#number`, when its Project is one the Factory tracks.
-fn issue_url<S: Registry>(store: &S, issue: &str) -> Result<Option<String>, Error> {
+/// The address of the issue that the Factory knows by its id, `project#number`, and the branch of the issue on the Forge, when its Project is
+/// one the Factory tracks.
+fn issue_place<S: Registry>(store: &S, issue: &str) -> Result<Option<(String, String)>, Error> {
     let Some((project, number)) = issue.rsplit_once('#') else {
         return Ok(None);
     };
@@ -168,7 +175,7 @@ fn issue_url<S: Registry>(store: &S, issue: &str) -> Result<Option<String>, Erro
         .projects()?
         .into_iter()
         .find(|row| row.id == project)
-        .map(|row| issue_link(&row, number)))
+        .map(|row| (issue_link(&row, number), branch_of(number))))
 }
 
 /// Where the work of a Worker's issue is kept: none for a Worker that is not of an issue of a Project the Factory tracks, such as a Project's
@@ -196,6 +203,6 @@ pub fn repository<S: Store + Registry>(
         .find(|row| row.id == project)
         .map(|row| Repository {
             url: clone_url(&row),
-            branch: format!("jidoka/{number}"),
+            branch: branch_of(number),
         }))
 }

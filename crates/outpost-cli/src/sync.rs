@@ -549,12 +549,20 @@ impl<A: Api, S: OutpostStore + 'static, D: Driver + 'static> Outpost<A, S, D> {
         ) {
             let name = terminal_name(&WorkerId(format!("{}-{}", known.issue, known.role)));
             let dir = base.join("worktrees").join(name);
+            // One clone of the repository for the Host, whatever issue and Role; each Worktree is off it, on a branch of its own: git does
+            // not let two Worktrees hold one branch.
+            let clone = base
+                .join("repos")
+                .join(terminal_name(&WorkerId(repository.url.clone())));
+            let local = format!("{}-{}", repository.branch, known.role);
             let (worktrees, ready) = (worktrees.clone(), dir.clone());
             let (url, branch) = (repository.url.clone(), repository.branch.clone());
-            tokio::task::spawn_blocking(move || worktrees.ready(&ready, &url, &branch))
-                .await
-                .map_err(|error| Error::Driver(error.to_string()))?
-                .map_err(Error::Driver)?;
+            tokio::task::spawn_blocking(move || {
+                worktrees.ready(&clone, &ready, &url, &branch, &local)
+            })
+            .await
+            .map_err(|error| Error::Driver(error.to_string()))?
+            .map_err(Error::Driver)?;
             return Ok((dir, true));
         }
         Ok((base.join(terminal_name(worker)), false))
