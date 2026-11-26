@@ -169,9 +169,12 @@ fn a_previous_seed_opens_the_key_and_it_is_sealed_under_the_current_one_at_start
             .env("JIDOKA_OUTPOST_FACTORY", "not an endpoint id")
             .env("JIDOKA_OUTPOST_WORK_DIR", dir.join("work"))
             .env("JIDOKA_OUTPOST_MCP_BIND", "127.0.0.1:0");
-        if let Some(previous) = previous {
-            command.env("JIDOKA_OUTPOST_SECRET_SEED_PREVIOUS", previous);
-        }
+        // Only what the test gives, never what a Host that runs an Outpost has set.
+        command.env_remove("JIDOKA_OUTPOST_POSTGRES");
+        match previous {
+            Some(previous) => command.env("JIDOKA_OUTPOST_SECRET_SEED_PREVIOUS", previous),
+            None => command.env_remove("JIDOKA_OUTPOST_SECRET_SEED_PREVIOUS"),
+        };
         let output = command.output().unwrap();
         assert!(!output.status.success());
         String::from_utf8(output.stderr).unwrap()
