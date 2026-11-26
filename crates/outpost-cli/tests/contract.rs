@@ -1066,21 +1066,15 @@ fn git(dir: &std::path::Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&output.stdout).trim().to_owned()
 }
 
-#[tokio::test]
-async fn a_replacement_on_another_host_starts_from_the_pushed_branch_whatever_worktree_an_earlier_worker_left_there()
- {
-    use jidoka_outpost_cli::sync::{Mcp, terminal_name};
-    use jidoka_outpost_cli::worktree::Worktrees;
-
-    let root = fresh_root();
-    drop(std::fs::remove_dir_all(&root));
-    std::fs::create_dir_all(&root).unwrap();
-    let forge = root.join("forge.git");
+/// A Forge under `root`, made anew, whose branch `jidoka/1` holds one commit: the address to clone it from.
+fn forge_with_branch(root: &std::path::Path) -> String {
+    drop(std::fs::remove_dir_all(root));
+    std::fs::create_dir_all(root).unwrap();
     git(
-        &root,
+        root,
         &["init", "--quiet", "--bare", "-b", "main", "forge.git"],
     );
-    git(&root, &["clone", "--quiet", "forge.git", "seed"]);
+    git(root, &["clone", "--quiet", "forge.git", "seed"]);
     let seed = root.join("seed");
     git(
         &seed,
@@ -1090,8 +1084,40 @@ async fn a_replacement_on_another_host_starts_from_the_pushed_branch_whatever_wo
         &seed,
         &["push", "--quiet", "origin", "HEAD:main", "HEAD:jidoka/1"],
     );
-    let url = forge.display().to_string();
+    root.join("forge.git").display().to_string()
+}
 
+/// The Worker on another Host, in a Worktree of its own under `root`, pushes a commit to `jidoka/1` and leaves what it did not commit: the
+/// commit it pushed.
+fn pushed_elsewhere(root: &std::path::Path, url: &str) -> String {
+    let elsewhere = root.join("elsewhere");
+    jidoka_outpost_cli::worktree::Worktrees::new("git")
+        .ready(
+            &elsewhere.join("repo"),
+            &elsewhere.join("tree"),
+            url,
+            "jidoka/1",
+            "jidoka/1-developer",
+            None,
+        )
+        .unwrap();
+    let tree = elsewhere.join("tree");
+    std::fs::write(tree.join("pushed.txt"), "").unwrap();
+    git(&tree, &["add", "pushed.txt"]);
+    git(&tree, &["commit", "--quiet", "-m", "pushed"]);
+    git(&tree, &["push", "--quiet", "origin", "HEAD:jidoka/1"]);
+    std::fs::write(tree.join("left-elsewhere.txt"), "").unwrap();
+    git(&tree, &["rev-parse", "HEAD"])
+}
+
+#[tokio::test]
+async fn a_replacement_on_another_host_starts_from_the_pushed_branch_whatever_worktree_an_earlier_worker_left_there()
+ {
+    use jidoka_outpost_cli::sync::{Mcp, terminal_name};
+    use jidoka_outpost_cli::worktree::Worktrees;
+
+    let root = fresh_root();
+    let url = forge_with_branch(&root);
     let work_dir = root.join("here");
     let process = |read_brief: fn() -> Result<read_brief::Answer, read_brief::Error>,
                    driver: &Arc<FakeDriver>| {
@@ -1130,25 +1156,7 @@ async fn a_replacement_on_another_host_starts_from_the_pushed_branch_whatever_wo
         .join(terminal_name(&WorkerId("i1-developer".to_owned())));
     std::fs::write(dir.join("left-here.txt"), "").unwrap();
 
-    // The Worker it went on to, on another Host, pushed a commit and left what it did not commit.
-    let elsewhere = root.join("elsewhere");
-    Worktrees::new("git")
-        .ready(
-            &elsewhere.join("repo"),
-            &elsewhere.join("tree"),
-            &url,
-            "jidoka/1",
-            "jidoka/1-developer",
-            None,
-        )
-        .unwrap();
-    let tree = elsewhere.join("tree");
-    std::fs::write(tree.join("pushed.txt"), "").unwrap();
-    git(&tree, &["add", "pushed.txt"]);
-    git(&tree, &["commit", "--quiet", "-m", "pushed"]);
-    git(&tree, &["push", "--quiet", "origin", "HEAD:jidoka/1"]);
-    std::fs::write(tree.join("left-elsewhere.txt"), "").unwrap();
-    let pushed = git(&tree, &["rev-parse", "HEAD"]);
+    let pushed = pushed_elsewhere(&root, &url);
 
     // Its replacement comes back here: it starts from what was pushed, with nothing of either, and with a conversation of its own.
     let replacement = Arc::new(FakeDriver::default());
