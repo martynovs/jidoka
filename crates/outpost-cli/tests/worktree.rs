@@ -239,7 +239,7 @@ fn a_worker_that_starts_fresh_has_a_worktree_of_its_own_which_the_workers_after_
         ]
     );
     stand.mode("fetch-fails");
-    assert!(fresh("w-r").is_err());
+    assert!(fresh("w-r").unwrap_err().contains("ended with"));
 
     // The same Worker again, and a Worker after it that does not start fresh, go on in it.
     stand.mode("");
