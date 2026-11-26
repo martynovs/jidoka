@@ -1528,12 +1528,37 @@ fn a_host_that_stays_faulty_past_the_slow_threshold_has_its_workers_replaced_on_
     );
 }
 
+/// Bob adopts the Project `p` and owns the Outposts `o0` to `o3`, but for `o2` when `o2_is_eve`: Eve owns it, and has no Access to `p`.
+fn owned(store: &Sqlite, o2_is_eve: bool) {
+    use jidoka_auth::{Account, ProjectId};
+    use jidoka_factory_store::People;
+    let account = |id: &str, name: &str| Account {
+        forge: "gitlab".to_owned(),
+        id: id.to_owned(),
+        username: name.to_owned(),
+    };
+    let admins = [("gitlab".to_owned(), "root".to_owned())];
+    store
+        .change_directory(&admins, 1, "set up", &mut |directory| {
+            let root = directory.forge_sign_in(&account("1", "root"), 1)?;
+            directory.invite(root, "gitlab", "bob", 1_000)?;
+            directory.invite(root, "gitlab", "eve", 1_000)?;
+            let bob = directory.forge_sign_in(&account("2", "bob"), 2)?;
+            let eve = directory.forge_sign_in(&account("3", "eve"), 2)?;
+            directory.adopt(bob, &ProjectId("p".to_owned()))?;
+            for outpost in ["o0", "o1", "o3"] {
+                directory.register_outpost(bob, outpost)?;
+            }
+            directory.register_outpost(if o2_is_eve { eve } else { bob }, "o2")
+        })
+        .unwrap();
+}
+
 #[test]
 fn a_worker_with_no_room_on_its_own_outpost_is_replaced_on_a_host_of_another_that_may_take_its_work()
  {
-    use jidoka_auth::{Account, ProjectId};
     use jidoka_factory_cli::silence::LINK;
-    use jidoka_factory_store::{Fleet, People};
+    use jidoka_factory_store::Fleet;
     let now = jidoka_factory_cli::clock::now_ms();
     let worker = WorkerId("triage-p-1".to_owned());
     // The Worker is on o1's a, and o1 has b too; o2 has c and o3 has d, and o0 has room but is not an Outpost the Driver drives. Bob adopted
@@ -1544,27 +1569,7 @@ fn a_worker_with_no_room_on_its_own_outpost_is_replaced_on_a_host_of_another_tha
             Arc::clone(&world.store),
             vec!["o1".to_owned(), "o2".to_owned(), "o3".to_owned()],
         );
-        let account = |id: &str, name: &str| Account {
-            forge: "gitlab".to_owned(),
-            id: id.to_owned(),
-            username: name.to_owned(),
-        };
-        let admins = [("gitlab".to_owned(), "root".to_owned())];
-        world
-            .store
-            .change_directory(&admins, 1, "set up", &mut |directory| {
-                let root = directory.forge_sign_in(&account("1", "root"), 1)?;
-                directory.invite(root, "gitlab", "bob", 1_000)?;
-                directory.invite(root, "gitlab", "eve", 1_000)?;
-                let bob = directory.forge_sign_in(&account("2", "bob"), 2)?;
-                let eve = directory.forge_sign_in(&account("3", "eve"), 2)?;
-                directory.adopt(bob, &ProjectId("p".to_owned()))?;
-                for outpost in ["o0", "o1", "o3"] {
-                    directory.register_outpost(bob, outpost)?;
-                }
-                directory.register_outpost(if o2 == "no access" { eve } else { bob }, "o2")
-            })
-            .unwrap();
+        owned(&world.store, o2 == "no access");
         for outpost in ["o0", "o2", "o3"] {
             if !(outpost == "o2" && o2 == "quiet") {
                 world.store.touch_outpost(outpost, now, LINK).unwrap();
