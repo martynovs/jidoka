@@ -10,6 +10,9 @@ use std::sync::Arc;
 
 use clap::Parser as _;
 use jidoka_outpost_cli::app::{Cli, run_to};
+use jidoka_outpost_store::Secrets as _;
+use jidoka_outpost_store_sqlite::Sqlite;
+use jidoka_secrets::{Secret, Seed, Vault};
 use jidoka_testkit::FakeDriver;
 
 /// A command, in process: what it said, and how it ended (a refused command line is an error too).
@@ -141,5 +144,56 @@ fn what_the_flags_of_run_say_the_environment_can_say_too() {
     let said = run(true);
     assert!(!said.contains("required arguments"), "{said}");
     assert!(said.contains("not an endpoint id"), "{said}");
+    drop(std::fs::remove_dir_all(dir));
+}
+
+#[test]
+fn a_previous_seed_opens_the_key_and_it_is_sealed_under_the_current_one_at_start() {
+    const OLD: &str = "Xk3vR8mQ2wLp7HdNz5BcYt9GfJa4Ue6s";
+    let vault_of = |seeds: &[&str]| {
+        let seeds: Vec<Secret> = seeds.iter().map(|seed| Secret::new(seed)).collect();
+        Vault::new(Arc::new(Seed::new(&seeds).unwrap()))
+    };
+    let dir = dir("rotate");
+    let db = dir.join("outpost.db");
+    let made =
+        jidoka_outpost_cli::identity::node_key(&Sqlite::open(&db).unwrap(), &vault_of(&[OLD]))
+            .unwrap();
+    let run = |previous: Option<&str>| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_jidoka-outpost"));
+        command
+            .arg("run")
+            .arg("--once")
+            .env("JIDOKA_OUTPOST_DB", &db)
+            .env("JIDOKA_OUTPOST_SECRET_SEED", SEED)
+            .env("JIDOKA_OUTPOST_FACTORY", "not an endpoint id")
+            .env("JIDOKA_OUTPOST_WORK_DIR", dir.join("work"))
+            .env("JIDOKA_OUTPOST_MCP_BIND", "127.0.0.1:0");
+        if let Some(previous) = previous {
+            command.env("JIDOKA_OUTPOST_SECRET_SEED_PREVIOUS", previous);
+        }
+        let output = command.output().unwrap();
+        assert!(!output.status.success());
+        String::from_utf8(output.stderr).unwrap()
+    };
+    // Under a seed that is not given, the key does not open and the start ends there.
+    let said = run(None);
+    assert!(said.contains("outpost/node_key"), "{said}");
+    assert!(!said.contains("not an endpoint id"), "{said}");
+    // Given as a previous seed, it opens the key, and the run goes as far as the id of the Factory.
+    let said = run(Some(OLD));
+    assert!(said.contains("not an endpoint id"), "{said}");
+    let store = Sqlite::open(&db).unwrap();
+    let current = vault_of(&[SEED]);
+    assert_eq!(
+        store
+            .secret(jidoka_outpost_cli::identity::NAME)
+            .unwrap()
+            .unwrap()
+            .key,
+        current.current()
+    );
+    let kept = jidoka_outpost_cli::identity::node_key(&store, &current).unwrap();
+    assert_eq!(kept.public(), made.public(), "the endpoint id is the same");
     drop(std::fs::remove_dir_all(dir));
 }

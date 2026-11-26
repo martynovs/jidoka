@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 
 use jidoka_outpost_store::{
-    Claim, CommandId, Known, Outcome, OutpostStore, Sealed, Secrets, WorkerId,
+    Claim, CommandId, Known, Outcome, OutpostStore, Sealed, SecretError, Secrets, WorkerId,
 };
 
 fn worker(name: &str) -> WorkerId {
@@ -48,6 +48,7 @@ pub fn conformance<S: OutpostStore + Secrets>(make: impl Fn() -> S) {
     an_ending_is_recorded_once(&make());
     what_runs_and_what_ended_is_remembered(&make());
     a_secret_is_kept_once_and_the_first_stays(&make());
+    a_secret_is_sealed_again_under_the_current_key_all_together(&make());
 }
 
 fn commands_are_read_by_cursor_and_start_unapplied(store: &impl OutpostStore) {
@@ -232,4 +233,53 @@ fn a_secret_is_kept_once_and_the_first_stays(store: &impl Secrets) {
         "the first stays"
     );
     assert_eq!(store.secret("another").unwrap(), None);
+}
+
+fn a_secret_is_sealed_again_under_the_current_key_all_together(store: &impl Secrets) {
+    let sealed = |key: &str| Sealed {
+        key: key.to_owned(),
+        wrapped: vec![1, 2, 3],
+        nonce: vec![4; 12],
+        ciphertext: vec![5, 6],
+        last_four: "WXYZ".to_owned(),
+    };
+    store
+        .keep_secret("outpost/node_key", &sealed("k1"))
+        .unwrap();
+    store.keep_secret("another", &sealed("k2")).unwrap();
+    let wrap_again = |name: &str, old: &Sealed| {
+        Ok(Sealed {
+            key: "k2".to_owned(),
+            wrapped: name.as_bytes().to_vec(),
+            ..old.clone()
+        })
+    };
+    assert_eq!(store.rewrap_secrets("k2", &wrap_again).unwrap(), 1);
+    let rotated = store.secret("outpost/node_key").unwrap().unwrap();
+    assert_eq!(rotated.key, "k2");
+    assert_eq!(rotated.wrapped, b"outpost/node_key");
+    assert_eq!(rotated.ciphertext, vec![5, 6]);
+    assert_eq!(
+        store.secret("another").unwrap(),
+        Some(sealed("k2")),
+        "what is under the current key is left"
+    );
+    assert_eq!(store.rewrap_secrets("k2", &wrap_again).unwrap(), 0);
+
+    // A secret that cannot be sealed again stops the rotation and changes none.
+    store.keep_secret("first", &sealed("k1")).unwrap();
+    store.keep_secret("second", &sealed("k1")).unwrap();
+    let failing = |name: &str, old: &Sealed| {
+        if name == "second" {
+            Err(SecretError::Unsealed)
+        } else {
+            wrap_again(name, old)
+        }
+    };
+    store.rewrap_secrets("k2", &failing).unwrap_err();
+    assert_eq!(
+        store.secret("first").unwrap(),
+        Some(sealed("k1")),
+        "first was sealed again before second failed, and is as it was"
+    );
 }

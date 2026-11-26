@@ -10,7 +10,7 @@ use anyhow::{Context as _, Result};
 use clap::{Args, Parser, Subcommand};
 use jidoka_outpost_driver::Driver;
 use jidoka_outpost_driver::hc::Hc;
-use jidoka_outpost_store::{Dynamic, OutpostStore};
+use jidoka_outpost_store::{Dynamic, OutpostStore, Secrets};
 use jidoka_protocol::client::jidoka_link::Api;
 use jidoka_protocol::irpc::jidoka_link::{Protocol, Remote};
 use jidoka_transport::{ALPN, Config, address, bind, client};
@@ -38,10 +38,18 @@ pub struct Run {
     /// A Postgres database to use instead, by URL.
     #[arg(long, env = "JIDOKA_OUTPOST_POSTGRES")]
     pub postgres: Option<String>,
-    /// The seed that the key of this Outpost is kept sealed under in its database, which makes the key at the first start: the same seed
-    /// opens it at every other, and the endpoint id that a User registers is its public half.
+    /// The seed that the key of this Outpost is kept sealed under in its database, which makes the key at the first start: it or a previous
+    /// seed opens it at every other, and the endpoint id that a User registers is its public half.
     #[arg(long, env = "JIDOKA_OUTPOST_SECRET_SEED", hide_env_values = true)]
     pub secret_seed: jidoka_secrets::Secret,
+    /// The seeds that the key was sealed under before (comma separated): kept until it is sealed under the current one, which it is at start.
+    #[arg(
+        long,
+        env = "JIDOKA_OUTPOST_SECRET_SEED_PREVIOUS",
+        hide_env_values = true,
+        value_delimiter = ','
+    )]
+    pub secret_seed_previous: Vec<jidoka_secrets::Secret>,
     /// The Factory's endpoint id.
     #[arg(long, env = "JIDOKA_OUTPOST_FACTORY")]
     pub factory: String,
@@ -162,11 +170,20 @@ async fn run_agents<D: Driver + 'static>(
             .await??,
     );
     let key = {
-        let vault = jidoka_secrets::Vault::new(Arc::new(jidoka_secrets::Seed::new(
-            std::slice::from_ref(&args.secret_seed),
-        )?));
+        let seeds: Vec<jidoka_secrets::Secret> = std::iter::once(args.secret_seed)
+            .chain(args.secret_seed_previous)
+            .collect();
+        let vault = jidoka_secrets::Vault::new(Arc::new(jidoka_secrets::Seed::new(&seeds)?));
         let store = Arc::clone(&store);
-        tokio::task::spawn_blocking(move || crate::identity::node_key(&*store, &vault)).await??
+        tokio::task::spawn_blocking(move || {
+            let count = store
+                .rewrap_secrets(vault.current(), &|name, sealed| vault.rewrap(name, sealed))?;
+            if count > 0 {
+                tracing::info!(count, "secrets were sealed under the current key");
+            }
+            crate::identity::node_key(&*store, &vault)
+        })
+        .await??
     };
     let endpoint = bind(Config {
         alpn: ALPN.to_vec(),

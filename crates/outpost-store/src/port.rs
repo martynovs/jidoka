@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 
-use crate::{Sealed, Secrets};
+use crate::{Sealed, SecretError, Secrets};
 
 pub use jidoka_domain::command::{Claim, CommandId, Outcome, WorkerId};
 
@@ -154,6 +154,14 @@ impl Secrets for Dynamic {
 
     fn keep_secret(&self, name: &str, sealed: &Sealed) -> Result<bool, Error> {
         self.0.keep_secret(name, sealed)
+    }
+
+    fn rewrap_secrets(
+        &self,
+        current: &str,
+        rewrap: &dyn Fn(&str, &Sealed) -> Result<Sealed, SecretError>,
+    ) -> Result<usize, Error> {
+        self.0.rewrap_secrets(current, rewrap)
     }
 }
 

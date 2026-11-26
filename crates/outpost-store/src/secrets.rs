@@ -1,7 +1,7 @@
 //! What the Outpost keeps sealed: the key it is known by on the link. The store keeps a secret sealed and never reads it; what seals and
 //! opens it is `jidoka_secrets::Vault`.
 
-use jidoka_secrets::Sealed;
+use jidoka_secrets::{Error as SecretError, Sealed};
 
 use crate::Error;
 
@@ -18,4 +18,14 @@ pub trait Secrets: Send + Sync {
     /// # Errors
     /// [`Error::Storage`] when the database fails.
     fn keep_secret(&self, name: &str, sealed: &Sealed) -> Result<bool, Error>;
+
+    /// Seal again every secret that is not sealed under the key-encryption key `current`, as `rewrap` says, all together. How many.
+    ///
+    /// # Errors
+    /// [`Error::Storage`] when the database fails or `rewrap` does: nothing is changed then.
+    fn rewrap_secrets(
+        &self,
+        current: &str,
+        rewrap: &dyn Fn(&str, &Sealed) -> Result<Sealed, SecretError>,
+    ) -> Result<usize, Error>;
 }

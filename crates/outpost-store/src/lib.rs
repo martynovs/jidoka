@@ -5,6 +5,6 @@
 mod port;
 mod secrets;
 
-pub use jidoka_secrets::Sealed;
+pub use jidoka_secrets::{Error as SecretError, Sealed};
 pub use port::*;
 pub use secrets::*;

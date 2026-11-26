@@ -81,7 +81,7 @@ impl Sqlite {
     }
 
     /// Run `body` in one transaction: it commits when `body` succeeds and is undone when it fails.
-    fn transact<T>(
+    pub(crate) fn transact<T>(
         &self,
         body: impl FnOnce(&Transaction<'_>) -> Result<T, Error>,
     ) -> Result<T, Error> {

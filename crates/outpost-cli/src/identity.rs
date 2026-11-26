@@ -12,7 +12,7 @@ pub const NAME: &str = "outpost/node_key";
 /// The key of the link, made and kept at the first call and read at every other.
 ///
 /// # Errors
-/// When the store fails, or what it holds is not a key or does not open (the seed it was sealed under is not the one given).
+/// When the store fails, or what it holds is not a key or does not open (the seed it was sealed under is not one of those given).
 pub fn node_key<S: Secrets>(store: &S, vault: &Vault) -> Result<SecretKey> {
     if store.secret(NAME)?.is_none() {
         let made = vault.seal(NAME, &Secret::new(&key_to_hex(&SecretKey::generate())))?;
