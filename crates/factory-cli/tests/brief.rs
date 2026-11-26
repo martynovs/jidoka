@@ -462,7 +462,11 @@ fn a_replacement_is_told_the_earlier_worker_left_and_that_only_what_it_pushed_is
     assert!(replaces("widgets#12", "triage", &replacement));
     assert!(!replaces("widgets#13", "triage", &replacement));
     assert!(!replaces("widgets#12", "planner", &replacement));
-    assert!(!replaces("widgets#3", "triage", &WorkerId("triage-r1-3".into())));
+    assert!(!replaces(
+        "widgets#3",
+        "triage",
+        &WorkerId("triage-r1-3".into())
+    ));
     assert!(!replaces(
         "widgets#5",
         "coordinator",
