@@ -33,6 +33,14 @@ Sign in by opening `http://localhost:8088/api/sign-in/git.pve.local/start`. The 
 it. The UI API has no screen yet, so this is `curl` with that cookie (`-H 'cookie: __Host-signin=…'`, and `-H 'content-type:
 application/json'` for a body).
 
+The token is made on the Forge, signed in as the user whose repository it is: **Settings > Applications**, **New access token**, a
+**Token name** (`jidoka`, say), **Repository and organization access** left at **All** (the repository is private, so not **Public
+only**), **repository** and **issue** set to **Read and write** and the rest left at **No access**, then **Generate token**. It is shown
+once: copy it then, into the `"token"` below. A token without the issue permission (repository alone, say) is made all the same, and
+then refused on every call: the Forge answers `403` with `token does not have at least one of required scope(s): [read:issue]`, and the
+Factory, which keeps only the status, says `not allowed: GET /repos/sergey/jidoka/issues?…` at each poll, in its log and as a Failure of
+the Forge under `GET /api/projects/jidoka/failures`. Make another token with both; the same `PUT` gives it to the Project.
+
 Track the repository, with the token, which is sealed at once:
 
 ```sh
