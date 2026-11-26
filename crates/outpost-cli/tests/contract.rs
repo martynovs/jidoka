@@ -1215,6 +1215,55 @@ async fn a_replacement_on_another_host_starts_from_the_pushed_branch_whatever_wo
     drop(std::fs::remove_dir_all(root));
 }
 
+#[test]
+fn a_fresh_start_with_no_issue_branch_starts_from_the_default_branch_the_forge_has_now() {
+    use jidoka_outpost_cli::worktree::Worktrees;
+
+    let root = std::env::temp_dir().join(format!("jidoka-default-{}", std::process::id()));
+    let url = forge_with_branch(&root);
+    let (repo, old) = (root.join("repo"), root.join("trees").join("old"));
+    let ready = |fresh: Option<&str>| {
+        Worktrees::new("git")
+            .ready(&repo, &old, &url, "jidoka/1", "jidoka/1-developer", fresh)
+            .unwrap()
+    };
+    // This Host's clone and a Worktree of it are from when the Forge's branches were at the first commit.
+    ready(None);
+    let first = git(&old, &["rev-parse", "HEAD"]);
+
+    // The issue branch is gone from the Forge, and its default branch has moved on: a fresh start begins from it, not from the clone's.
+    let seed = root.join("seed");
+    git(
+        &seed,
+        &["push", "--quiet", "origin", "--delete", "jidoka/1"],
+    );
+    git(
+        &seed,
+        &["commit", "--quiet", "--allow-empty", "-m", "second"],
+    );
+    git(&seed, &["push", "--quiet", "origin", "HEAD:main"]);
+    let second = git(&seed, &["rev-parse", "HEAD"]);
+    let mine = ready(Some("w-r1"));
+    assert_eq!(git(&mine, &["rev-parse", "HEAD"]), second);
+    assert_eq!(git(&old, &["rev-parse", "HEAD"]), first);
+
+    // A Forge whose default branch is another now has its Worktrees begin from that one.
+    git(
+        &seed,
+        &["commit", "--quiet", "--allow-empty", "-m", "third"],
+    );
+    git(&seed, &["push", "--quiet", "origin", "HEAD:trunk"]);
+    let third = git(&seed, &["rev-parse", "HEAD"]);
+    git(
+        &root.join("forge.git"),
+        &["symbolic-ref", "HEAD", "refs/heads/trunk"],
+    );
+    let next = ready(Some("w-r2"));
+    assert_eq!(git(&next, &["rev-parse", "HEAD"]), third);
+    assert!(old.join(".git").exists() && mine.join(".git").exists());
+    drop(std::fs::remove_dir_all(root));
+}
+
 #[tokio::test]
 async fn an_outpost_with_hosts_and_a_program_asks_for_the_host_and_starts_where_it_is_not_named() {
     use jidoka_outpost_cli::hosts::Host;

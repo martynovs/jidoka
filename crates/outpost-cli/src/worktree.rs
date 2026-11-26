@@ -152,9 +152,21 @@ impl Worktrees {
             ],
         ))?;
         let from = match listed.status.code() {
-            Some(0) => Some(format!("origin/{branch}")),
-            // The Forge has no such branch: the Worktree starts off the default one.
-            Some(2) => None,
+            Some(0) => format!("origin/{branch}"),
+            // The Forge has no such branch: the Worktree starts off its default one, which the Forge is asked for, as the clone may know
+            // another, and from its fetched tip, not from what the clone has checked out.
+            Some(2) => {
+                self.succeeds(in_clone(
+                    clone,
+                    &[
+                        OsStr::new("remote"),
+                        OsStr::new("set-head"),
+                        OsStr::new("origin"),
+                        OsStr::new("--auto"),
+                    ],
+                ))?;
+                "origin/HEAD".to_owned()
+            }
             _ => {
                 return Err(format!(
                     "the branches of {url} could not be listed: {}",
@@ -162,18 +174,18 @@ impl Worktrees {
                 ));
             }
         };
-        let mut add = vec![
-            OsStr::new("worktree"),
-            OsStr::new("add"),
-            OsStr::new("--quiet"),
-            OsStr::new("-B"),
-            OsStr::new(local),
-            tree,
-        ];
-        if let Some(from) = from.as_ref() {
-            add.push(OsStr::new(from));
-        }
-        self.succeeds(in_clone(clone, &add))
+        self.succeeds(in_clone(
+            clone,
+            &[
+                OsStr::new("worktree"),
+                OsStr::new("add"),
+                OsStr::new("--quiet"),
+                OsStr::new("-B"),
+                OsStr::new(local),
+                tree,
+                OsStr::new(&from),
+            ],
+        ))
     }
 
     /// A file or a Worktree beside the Worktree at `dir`, which the repository does not see.

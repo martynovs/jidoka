@@ -125,13 +125,18 @@ fn a_worktree_is_made_off_the_one_clone_from_the_branch_of_the_forge_or_off_its_
         ]
     );
 
-    // A Forge with no such branch gets a Worktree off the default one.
+    // A Forge with no such branch gets a Worktree off its default one, as the Forge says it now.
     let stand = Stand::new("new-branch");
     stand.mode("no-branch");
     ready(&stand).unwrap();
     assert_eq!(
-        said(&stand).last().map(String::as_str),
-        Some("-C REPO worktree add --quiet -B jidoka/1-developer DIR")
+        said(&stand).get(2..),
+        Some(
+            &[
+                "-C REPO remote set-head origin --auto".to_owned(),
+                "-C REPO worktree add --quiet -B jidoka/1-developer DIR origin/HEAD".to_owned(),
+            ][..]
+        )
     );
 }
 
