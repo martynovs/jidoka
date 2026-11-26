@@ -28,21 +28,52 @@ pub fn restore<S: Store + Fleet>(
     files: &dyn Files,
     outpost: &str,
 ) -> Result<Option<Hosts>, Error> {
+    Ok(gather(store, files, &[outpost.to_owned()], own)?.map(|(hosts, _)| hosts))
+}
+
+/// A Host among those of one Outpost: its own name.
+fn own(_outpost: &str, host: &str) -> String {
+    host.to_owned()
+}
+
+/// A Host among those of several Outposts: its Outpost and its own name, as JSON, since a name may hold any character.
+fn across(outpost: &str, host: &str) -> String {
+    serde_json::to_string(&(outpost, host)).unwrap_or_default()
+}
+
+/// For each name a Host is gathered under, its Outpost and its own name.
+type Names = BTreeMap<String, (String, String)>;
+
+/// The Hosts of `outposts` as the store has them, each under the name that `name` gives it, with their current Workers on them and the
+/// thresholds of their Roles, and what each name stands for. None when none of them says Hosts.
+fn gather<S: Store + Fleet>(
+    store: &S,
+    files: &dyn Files,
+    outposts: &[String],
+    name: fn(&str, &str) -> String,
+) -> Result<Option<(Hosts, Names)>, Error> {
     let mine: Vec<_> = store
         .hosts()?
         .into_iter()
-        .filter(|host| host.outpost == outpost)
+        .filter(|host| outposts.contains(&host.outpost))
         .collect();
     if mine.is_empty() {
         return Ok(None);
     }
     let slots = mine
         .iter()
-        .map(|host| (host.name.clone(), host.slots as usize))
+        .map(|host| (name(&host.outpost, &host.name), host.slots as usize))
         .collect();
     let faulty = mine
         .iter()
-        .filter_map(|host| host.faulty_since.map(|since| (host.name.clone(), since)))
+        .filter_map(|host| {
+            host.faulty_since
+                .map(|since| (name(&host.outpost, &host.name), since))
+        })
+        .collect();
+    let names = mine
+        .into_iter()
+        .map(|host| (name(&host.outpost, &host.name), (host.outpost, host.name)))
         .collect();
     // A Worker that said its Step is done has its Agent closed and its slot released: it holds none, and there is nothing to replace.
     let current: BTreeMap<String, _> = store
@@ -55,7 +86,7 @@ pub fn restore<S: Store + Fleet>(
     for bound in store
         .bound()?
         .into_iter()
-        .filter(|bound| bound.outpost == outpost)
+        .filter(|bound| outposts.contains(&bound.outpost))
     {
         let Some(key) = current.get(&bound.worker.0) else {
             continue;
@@ -64,17 +95,18 @@ pub fn restore<S: Store + Fleet>(
         workers.insert(
             bound.worker.0,
             Placed {
-                host: bound.host,
+                host: name(&bound.outpost, &bound.host),
                 fast: limits.fast_after,
                 slow: limits.slow_after,
             },
         );
     }
-    Ok(Some(Hosts::restore(slots, faulty, workers)))
+    Ok(Some((Hosts::restore(slots, faulty, workers), names)))
 }
 
 /// Replace, at `now`, the Workers of each Outpost whose Host has had its fault for longer than their Role's slow threshold and that another
-/// Host of the Outpost can take: the replacement is bound to that Host and supersedes the Worker. How many were replaced.
+/// Host of the Outpost, or else of another Outpost, can take: the replacement is bound to that Host and supersedes the Worker. How many were
+/// replaced.
 ///
 /// # Errors
 /// [`Error`] when the store fails.
@@ -86,18 +118,35 @@ pub fn replace<S: Store + Fleet>(
 ) -> Result<usize, Error> {
     let mut replaced = 0;
     for outpost in outposts {
-        let Some(hosts) = restore(store, files, outpost)? else {
+        replaced += replace_among(store, files, std::slice::from_ref(outpost), own, now)?;
+    }
+    // A Worker still due had no room on its own Outpost: the Hosts of all the Outposts together put it on another.
+    Ok(replaced + replace_among(store, files, outposts, across, now)?)
+}
+
+/// Replace, at `now`, each Worker due on a Host of `outposts` with one on another Host of them, named by `name`. How many were replaced.
+fn replace_among<S: Store + Fleet>(
+    store: &S,
+    files: &dyn Files,
+    outposts: &[String],
+    name: fn(&str, &str) -> String,
+    now: i64,
+) -> Result<usize, Error> {
+    let Some((hosts, names)) = gather(store, files, outposts, name)? else {
+        return Ok(0);
+    };
+    let mut replaced = 0;
+    for step in hosts.sweep(now) {
+        let (Some((key, true)), Some((outpost, host))) = (
+            store.worker_standing(&WorkerId(step.worker))?,
+            names.get(&step.to),
+        ) else {
             continue;
         };
-        for step in hosts.sweep(now) {
-            let Some((key, true)) = store.worker_standing(&WorkerId(step.worker))? else {
-                continue;
-            };
-            let worker = replacement_for(&key.issue, &key.role, now);
-            store.bind(&worker, outpost, &step.to)?;
-            store.supersede(&key, worker, now)?;
-            replaced += 1;
-        }
+        let worker = replacement_for(&key.issue, &key.role, now);
+        store.bind(&worker, outpost, host)?;
+        store.supersede(&key, worker, now)?;
+        replaced += 1;
     }
     Ok(replaced)
 }

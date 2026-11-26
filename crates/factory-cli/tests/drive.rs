@@ -1529,6 +1529,79 @@ fn a_host_that_stays_faulty_past_the_slow_threshold_has_its_workers_replaced_on_
 }
 
 #[test]
+fn a_worker_with_no_room_on_its_own_outpost_is_replaced_on_a_host_of_another() {
+    use jidoka_factory_cli::silence::LINK;
+    use jidoka_factory_store::Fleet;
+    let now = jidoka_factory_cli::clock::now_ms();
+    let worker = WorkerId("triage-p-1".to_owned());
+    // The Worker is on o1's a, o1 has b too and o2 has c; o0 has room, but it is not an Outpost the Driver drives.
+    let faulted = |faulty: &[&str]| {
+        let mut world = world();
+        world.driver = Driver::new(
+            Arc::clone(&world.store),
+            vec!["o1".to_owned(), "o2".to_owned()],
+        );
+        for outpost in ["o0", "o2"] {
+            world.store.touch_outpost(outpost, now, LINK).unwrap();
+        }
+        world.store.set_hosts("o0", &[("z".to_owned(), 1)]).unwrap();
+        two_hosts(&world);
+        world.store.set_hosts("o2", &[("c".to_owned(), 1)]).unwrap();
+        world.store.bind(&worker, "o1", "a").unwrap();
+        for host in faulty {
+            world
+                .store
+                .set_fault("o1", host, Some(now - 20 * 60_000))
+                .unwrap();
+        }
+        let (_, failure) = world.driver.pass();
+        assert!(failure.is_none(), "{failure:?}");
+        world
+    };
+    let replaced_by = |world: &World| {
+        let (key, current) = world.store.worker_standing(&worker).unwrap().unwrap();
+        assert!(!current);
+        let replacement = world
+            .store
+            .current_workers()
+            .unwrap()
+            .into_iter()
+            .find(|one| one.key == key)
+            .unwrap()
+            .worker;
+        let bound = world
+            .store
+            .bound()
+            .unwrap()
+            .into_iter()
+            .find(|bound| bound.worker == replacement)
+            .map(|bound| (bound.outpost, bound.host));
+        (replacement, bound)
+    };
+
+    // A Host of its own Outpost comes first.
+    let world = faulted(&["a"]);
+    let (_, bound) = replaced_by(&world);
+    assert_eq!(bound, Some(("o1".to_owned(), "b".to_owned())));
+
+    // With no Host of its own Outpost to take it, the replacement goes to the other Outpost, and its Command with it.
+    let world = faulted(&["a", "b"]);
+    let (replacement, bound) = replaced_by(&world);
+    assert_eq!(bound, Some(("o2".to_owned(), "c".to_owned())));
+    assert_eq!(host_of(&world, &replacement.0).as_deref(), Some("c"));
+    let commanded = |outpost: &str| {
+        world
+            .store
+            .commands_for(outpost, 0, 100)
+            .unwrap()
+            .into_iter()
+            .any(|command| command.worker == replacement)
+    };
+    assert!(commanded("o2"));
+    assert!(!commanded("o1"));
+}
+
+#[test]
 fn a_worker_on_a_host_with_a_fault_is_not_silent_for_it_and_is_when_the_fault_is_over() {
     use jidoka_factory_cli::layers::NoFiles;
     use jidoka_factory_cli::silence::{LINK, sweep};

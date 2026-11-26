@@ -434,3 +434,13 @@ fn working<S: Failures>(store: &S, body: &str) -> Result<(), jidoka_factory_stor
 pub fn replacement_for(issue: &str, role: &str, at: i64) -> WorkerId {
     WorkerId(format!("{role}-r{at}-{:016x}", fnv(issue)))
 }
+
+/// Whether a Worker is one that [`replacement_for`] made for this issue and Role.
+#[must_use]
+pub fn replaces(issue: &str, role: &str, worker: &WorkerId) -> bool {
+    worker
+        .0
+        .strip_prefix(&format!("{role}-r"))
+        .and_then(|rest| rest.strip_suffix(&format!("-{:016x}", fnv(issue))))
+        .is_some_and(|at| at.parse::<i64>().is_ok())
+}

@@ -403,3 +403,69 @@ fn the_brief_of_a_worker_says_where_its_issue_is_on_the_forge_that_the_agent_rea
         .unwrap();
     assert!(!brief.text.contains("## The issue"));
 }
+
+#[test]
+fn a_replacement_is_told_the_earlier_worker_left_and_that_only_what_it_pushed_is_sure_to_be_there()
+{
+    use jidoka_factory_cli::brief::branch_of;
+    use jidoka_factory_cli::drive::{replacement_for, replaces};
+    use jidoka_factory_store::{Key, ProjectRow, Registry as _};
+    const LEFT: &str = "## An earlier Worker left";
+    let store = store();
+    let triage = WorkerId("triage-widgets-12".into());
+    let (key, _) = store.worker_standing(&triage).unwrap().unwrap();
+    let replacement = replacement_for("widgets#12", "triage", 5);
+    store.supersede(&key, replacement.clone(), 5).unwrap();
+    let text = |worker: &WorkerId| build(&*store, &NoFiles, worker).unwrap().unwrap().text;
+
+    // Of a Project the Factory does not track there is no branch to start from, and no such section.
+    assert!(!text(&replacement).contains(LEFT));
+    store
+        .set_project(
+            &ProjectRow {
+                id: "widgets".to_owned(),
+                forge: "forgejo".to_owned(),
+                url: "https://forge.example".to_owned(),
+                repo: "acme/widgets".to_owned(),
+                close_on_completion: true,
+                token_last_four: String::new(),
+            },
+            None,
+        )
+        .unwrap();
+    let brief = text(&replacement);
+    assert!(brief.contains(LEFT), "{brief}");
+    assert!(
+        brief.contains(&format!(
+            "Only what it pushed to `{}` is sure to reach you",
+            branch_of("12")
+        )),
+        "{brief}"
+    );
+
+    // The first Worker of the issue and a Step's Worker take nobody's place.
+    assert!(!text(&triage).contains(LEFT));
+    let planner = worker_for("widgets#12", "planner", 1);
+    store
+        .place(
+            &Key {
+                issue: "widgets#12".into(),
+                role: "planner".into(),
+            },
+            planner.clone(),
+            6,
+        )
+        .unwrap();
+    assert!(!text(&planner).contains(LEFT));
+
+    // An id only like a replacement's is not one.
+    assert!(replaces("widgets#12", "triage", &replacement));
+    assert!(!replaces("widgets#13", "triage", &replacement));
+    assert!(!replaces("widgets#12", "planner", &replacement));
+    assert!(!replaces("widgets#3", "triage", &WorkerId("triage-r1-3".into())));
+    assert!(!replaces(
+        "widgets#5",
+        "coordinator",
+        &WorkerId("coordinator-r1-5".into())
+    ));
+}

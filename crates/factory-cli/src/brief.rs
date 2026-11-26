@@ -7,6 +7,7 @@ use jidoka_domain::pipeline::State;
 use jidoka_factory_store::{Error, ProjectRow, Registry, Store, WorkerId};
 
 use crate::coordinator;
+use crate::drive;
 use crate::layers::{Files, resolve};
 use crate::pipelines;
 use crate::poll::TRIAGE;
@@ -82,6 +83,12 @@ pub fn build<S: Store + Registry>(
         sections.push(format!(
             "## The issue\n\nThe issue is at {url}. Read it there, with your own access to the Forge: it says what is asked.\n\n## Where the work is kept\n\nYour Worktree is on a branch of its own. The branch of this issue on the Forge is `{branch}`: what an earlier Worker pushed is there (`git fetch`), and what the next Worker is to start from you push with `git push origin HEAD:{branch}`.\n"
         ));
+        if drive::replaces(&key.issue, &key.role, worker) {
+            sections.push(format!(
+                "## An earlier Worker left\n\nYou take the place of an earlier {role} Worker on this issue, which left before its Step was done. Only what it pushed to `{branch}` is sure to reach you: on another Host or Outpost than the one it worked on, your Worktree was made from that branch and its conversation is not here, so its Leftovers (what it did not commit and push) are lost. Start from the branch as pushed (`git fetch`, `git log origin/{branch}`) and from the issue.\n",
+                role = key.role,
+            ));
+        }
     }
     // Triage's done begins the Course, by naming a Pipeline; a Step of this Role in a Course is done by its outcomes like any other.
     let outcomes = if key.role == TRIAGE && store.course(&key.issue)?.is_none() {
