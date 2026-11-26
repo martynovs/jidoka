@@ -117,6 +117,21 @@ impl Worktrees {
             ]));
             return Ok(());
         }
+        self.make(clone, dir, url, branch, local, fresh)
+    }
+
+    /// Make the Worktree at `dir` off the clone at `clone`, on the branch `local`, from the branch of the Forge if it has one and from its
+    /// default branch if not; noted as made for the Worker that is to start `fresh`, if one is.
+    fn make(
+        &self,
+        clone: &OsStr,
+        dir: &Path,
+        url: &str,
+        branch: &str,
+        local: &str,
+        fresh: Option<&str>,
+    ) -> Result<(), String> {
+        let tree = dir.as_os_str();
         if let Some(parent) = dir.parent() {
             std::fs::create_dir_all(parent)
                 .map_err(|error| format!("{}: {error}", parent.display()))?;
