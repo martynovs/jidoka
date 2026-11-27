@@ -36,10 +36,11 @@ application/json'` for a body).
 The token is made on the Forge, signed in as the user whose repository it is: **Settings > Applications**, **New access token**, a
 **Token name** (`jidoka`, say), **Repository and organization access** left at **All** (the repository is private, so not **Public
 only**), **repository** and **issue** set to **Read and write** and the rest left at **No access**, then **Generate token**. It is shown
-once: copy it then, into the `"token"` below. A token without those two permissions is made all the same, and then refused on every
-call: the Forge answers `403` with `token does not have at least one of required scope(s): [read:issue]` (or `[read:repository]`), and
-the Factory, which keeps only the status, says `not allowed: GET /repos/sergey/jidoka/…` at each poll, in its log and as a Failure of
-the Forge under `GET /api/projects/jidoka/failures`. Make another token with both; the same `PUT` gives it to the Project.
+once: copy it then, into the `"token"` below. With no permission set, the Forge makes no token: "You must select at least one
+permission to create a token". With **repository** alone it makes one, and the Factory's poll of the issues is refused: the Forge
+answers `403` with `token does not have at least one of required scope(s): [read:issue]`, and the Factory, which keeps only the status,
+says `not allowed: GET /repos/sergey/jidoka/issues?…` at each poll, in its log and as a Failure of the Forge under
+`GET /api/projects/jidoka/failures`. Make another token with both; the same `PUT` gives it to the Project.
 
 Track the repository, with the token, which is sealed at once:
 
