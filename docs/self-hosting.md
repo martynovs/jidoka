@@ -8,7 +8,15 @@ runbook of the first run; what it needs is what no test could give: a Forge, and
 - The two programs, `jidoka-factory` and `jidoka-outpost`, built for this machine: `cargo build --release -p jidoka-factory-cli -p
   jidoka-outpost-cli` is the one build that Rust's rule of "wrq only" allows here, and `target/release/` then holds them.
 - `claude` and `pi` installed and logged in, `hc` on the `PATH` (the Outpost's terminal driver), and `git` with the credentials that clone and
-  push `sergey/jidoka` from this machine: the Outpost makes the Worktrees with them.
+  push `sergey/jidoka` from this machine: the Outpost makes the Worktrees with them, and the Agents push with the remote of the clone. The
+  Factory names the Forge by its `https` address, so a machine whose credentials are for ssh sets, in the clone the Outpost makes
+  (`<host directory>/repos/<name>`), `git config url.<ssh address>.insteadOf https://git.pve.local/`, or points `JIDOKA_OUTPOST_GIT` at a
+  program that does it.
+- A work directory (`JIDOKA_OUTPOST_WORK_DIR`) and Host directories outside the repository: an Agent that has no Worktree, the Coordinator, works
+  under the directory of its Host, or in the work directory when the Factory names no Host this Outpost has, unrestricted, so a directory inside a
+  checkout is a checkout it can change.
+- A certificate for the Forge that this machine trusts. The Factory's clients use the machine's certificate store, so a Forge behind a private
+  authority works once the machine trusts the authority, and a host with no certificate store reaches no Forge at an `https` address.
 - On the Forge (`https://git.pve.local`, Forgejo): an OAuth2 application for the Factory, whose redirect address is
   `http://localhost:8088/api/sign-in/git.pve.local/callback`, and an API token of `sergey/jidoka` that reads and writes its issues and
   repository.
@@ -93,7 +101,19 @@ Pi, as the Triage Role of issue 2, named the Pipeline). What it found that the s
 - **The Agents ask for permission**: they now run unrestricted (Claude Code `--dangerously-skip-permissions`, Codex
   `--dangerously-bypass-approvals-and-sandbox`, Pi `--approve`).
 
+A second run (2026-11-26, the same stand-ins, with git worktrees and `.jidoka/roles.toml` served by the fake Forge) took one issue through every Step with
+real Agents: Claude Code triaged, planned, developed and merged, Pi reviewed and approved, and the change was on the main branch of the repository
+the Forge holds. The first Worker of a Host stopped at the trust dialog once and no Worker after it did. What it found:
+
+- **A relative Host directory put the Worktree inside the clone**, since git resolves the path against the clone it is run in; the Outpost now
+  makes the directory absolute.
+- **A Worker that asked the Coordinator and ended its turn never read the answer.** The merger asked, ended its turn, and sat at its prompt until a
+  person told it to read its inbox. The Brief now tells a Worker to stay in its turn and read `inbox` until the answer is there.
+- **The merge Role said `just ci gate` for a Project that has no justfile**: the smoke served this repository's `.jidoka/roles.toml` for the
+  seed repository, and `just` walked up to the justfile of the repository that holds the Worktrees. The Coordinator caught it. For this repository
+  the Role is right, and a Project with another gate says so in its own `.jidoka/roles.toml`.
+
 ## What has not been run
 
-What ran for real is above, against a fake Forge. Not yet run: a real Forgejo (its sign-in, its listing of issues, the push and the merge), the
-developer and reviewer Steps, and Codex.
+What ran for real is above, against a fake Forge. Not yet run: a real Forgejo (its sign-in, its listing of issues, the push and the merge), a
+change to this repository itself, and Codex.

@@ -834,6 +834,18 @@ async fn the_brief_names_the_repository_and_the_branch_of_the_issue_of_a_tracked
             None,
         )
         .unwrap();
+    store
+        .adopt_issue(
+            &jidoka_factory_store::Issue {
+                project: "widgets".to_owned(),
+                number: 7,
+                title: "Fix: crash on start".to_owned(),
+            },
+            "triage",
+            worker("t7"),
+            1,
+        )
+        .unwrap();
     store.place(&key("widgets#7"), worker("w1"), 1).unwrap();
     store.place(&key("other#1"), worker("w2"), 2).unwrap();
     store
@@ -851,7 +863,10 @@ async fn the_brief_names_the_repository_and_the_branch_of_the_issue_of_a_tracked
         .unwrap();
     assert_eq!(
         (repository.url.as_str(), repository.branch.as_str()),
-        ("https://forge.example/acme/widgets.git", "jidoka/7")
+        (
+            "https://forge.example/acme/widgets.git",
+            "ji/fix/7-crash-on-start"
+        )
     );
     // A Project the Factory does not track, and a Coordinator, which works on no issue, have none.
     assert_eq!(

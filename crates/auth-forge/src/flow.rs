@@ -30,6 +30,12 @@ impl Forges {
             // What a Forge is sent, the client secret among it, goes to the Forge and by no proxy that the environment names.
             .proxy(None)
             .timeout_global(Some(Duration::from_secs(30)))
+            // The certificates the machine trusts, so a Forge behind a private authority that the machine knows is reached.
+            .tls_config(
+                ureq::tls::TlsConfig::builder()
+                    .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+                    .build(),
+            )
             .build()
             .into();
         Self { configs, agent }

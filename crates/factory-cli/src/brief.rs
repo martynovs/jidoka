@@ -95,6 +95,13 @@ pub fn build<S: Store + Registry + Fleet>(
             ));
         }
     }
+    // The answer to an `ask` is not in its result, and nothing wakes an Agent that ended its turn: it is told to read for it.
+    if coordinator::project_of_key(&key).is_none() && tools.iter().any(|tool| tool == "inbox") {
+        sections.push(
+            "## Asking\n\nWhen you cannot go on without a decision or data, call `ask`, then stay in your turn and read `inbox` again until the answer is there. Nothing wakes you once your turn has ended, so an answer you did not wait for is never read.\n"
+                .to_owned(),
+        );
+    }
     // Triage's done begins the Course, by naming a Pipeline; a Step of this Role in a Course is done by its outcomes like any other.
     let outcomes = if key.role == TRIAGE && store.course(&key.issue)?.is_none() {
         pipelines::names(store, files, &key.issue)?
@@ -141,10 +148,70 @@ pub struct Repository {
     pub fresh: bool,
 }
 
-/// The branch of an issue on the Forge, which the Workers of its Roles push to and start from.
+/// The kinds of work that a branch is named for, by what an issue title begins with: `fix: …`, `feat(scope): …`, `docs …`.
+const KINDS: [(&str, &str); 11] = [
+    ("fix", "fix"),
+    ("bug", "fix"),
+    ("feature", "feature"),
+    ("feat", "feature"),
+    ("docs", "docs"),
+    ("doc", "docs"),
+    ("chore", "chore"),
+    ("refactor", "refactor"),
+    ("test", "test"),
+    ("perf", "perf"),
+    ("ci", "ci"),
+];
+
+/// The most bytes of the short title in a branch.
+const MAX_SLUG: usize = 40;
+
+/// The branch of an issue on the Forge, which the Workers of its Roles push to and start from: `ji/<kind>/<number>-<short title>`, the kind
+/// (`fix`, `feature`, `docs`, …) from how the title begins and `feature` when it says none, the short title the rest of the title in lower
+/// case words joined by hyphens, as in `ji/fix/123-crash-on-start`.
 #[must_use]
-pub fn branch_of(number: &str) -> String {
-    format!("jidoka/{number}")
+pub fn branch_of(number: &str, title: &str) -> String {
+    let lower = title.trim().to_lowercase();
+    let first: String = lower
+        .chars()
+        .take_while(char::is_ascii_alphabetic)
+        .collect();
+    let after = lower.get(first.len()..).unwrap_or_default();
+    // A kind is the first word, followed by a scope, a colon, a space or nothing: `fix: x`, `feat(ui): x`, `docs x`.
+    let named = KINDS
+        .iter()
+        .find(|(word, _)| *word == first)
+        .filter(|_| after.is_empty() || after.starts_with([':', '(', ' ', '!']));
+    let (kind, rest) = named.map_or(("feature", lower.as_str()), |(_, kind)| {
+        let rest = after
+            .strip_prefix('(')
+            .and_then(|scoped| scoped.split_once(')'))
+            .map_or(after, |(_, tail)| tail);
+        (*kind, rest)
+    });
+    let mut slug = String::new();
+    for word in rest
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|word| !word.is_empty())
+    {
+        let joined = if slug.is_empty() {
+            word.len()
+        } else {
+            slug.len() + 1 + word.len()
+        };
+        if joined > MAX_SLUG {
+            break;
+        }
+        if !slug.is_empty() {
+            slug.push('-');
+        }
+        slug.push_str(word);
+    }
+    if slug.is_empty() {
+        format!("ji/{kind}/{number}")
+    } else {
+        format!("ji/{kind}/{number}-{slug}")
+    }
 }
 
 /// The address of the site of a Project's Forge, as a person sees it: its Forge's address, and for GitHub the site and not its API.
@@ -181,15 +248,20 @@ pub fn issue_link(row: &ProjectRow, number: &str) -> String {
 
 /// The address of the issue that the Factory knows by its id, `project#number`, and the branch of the issue on the Forge, when its Project is
 /// one the Factory tracks.
-fn issue_place<S: Registry>(store: &S, issue: &str) -> Result<Option<(String, String)>, Error> {
+fn issue_place<S: Store + Registry>(
+    store: &S,
+    issue: &str,
+) -> Result<Option<(String, String)>, Error> {
     let Some((project, number)) = issue.rsplit_once('#') else {
         return Ok(None);
     };
-    Ok(store
-        .projects()?
-        .into_iter()
-        .find(|row| row.id == project)
-        .map(|row| (issue_link(&row, number), branch_of(number))))
+    let Some(row) = store.projects()?.into_iter().find(|row| row.id == project) else {
+        return Ok(None);
+    };
+    let title = store
+        .issue(issue)?
+        .map_or_else(String::new, |found| found.title);
+    Ok(Some((issue_link(&row, number), branch_of(number, &title))))
 }
 
 /// Where the work of a Worker's issue is kept: none for a Worker that is not of an issue of a Project the Factory tracks, such as a Project's
@@ -214,9 +286,12 @@ pub fn repository<S: Store + Registry + Fleet>(
     let Some(row) = store.projects()?.into_iter().find(|row| row.id == project) else {
         return Ok(None);
     };
+    let title = store
+        .issue(&key.issue)?
+        .map_or_else(String::new, |found| found.title);
     Ok(Some(Repository {
         url: clone_url(&row),
-        branch: branch_of(number),
+        branch: branch_of(number, &title),
         fresh: fresh(store, &key, worker)?,
     }))
 }

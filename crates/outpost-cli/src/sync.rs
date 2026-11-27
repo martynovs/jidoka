@@ -547,6 +547,9 @@ impl<A: Api, S: OutpostStore + 'static, D: Driver + 'static> Outpost<A, S, D> {
             known,
             brief.and_then(|brief| brief.repository.as_ref()),
         ) {
+            // Absolute: git resolves the Worktree's path against the clone it is run in.
+            let base =
+                std::path::absolute(base).map_err(|error| Error::Driver(error.to_string()))?;
             let name = terminal_name(&WorkerId(format!("{}-{}", known.issue, known.role)));
             let dir = base.join("worktrees").join(name);
             // One clone of the repository for the Host, whatever issue and Role; each Worktree is off it, on a branch of its own: git does

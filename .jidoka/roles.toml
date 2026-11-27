@@ -21,7 +21,8 @@ issue: each Role has a Worktree of its own, and the developer starts from the br
 [developer]
 kind = "claude-code"
 section = """
-Make the change the plan describes (the file `.jidoka/plan.md` of the branch of this issue: fetch and check out the branch first), on that
+Read the comments of the issue first: when a reviewer asked for changes, the comment says each one, and this round is to make them. Make
+the change the plan describes (the file `.jidoka/plan.md` of the branch of this issue: fetch and check out the branch first), on that
 branch, and take the plan out in your last commit. Follow `AGENTS.md` to the letter: surgical changes, the project's
 words, comments only for what the code cannot say, and a test for each change. Rust is built, linted and tested only through
 `just ci check`, `just ci test '<filterset>'`, `just ci gate` and `just ci itest`, which run on the CI queue; never run `cargo` yourself.
@@ -35,7 +36,7 @@ section = """
 Review the change on the branch of this issue against the plan and the issue. Read `AGENTS.md`: every rule in it is a thing to check, and
 so is whether each changed line traces to the request, whether a new function has a caller outside its tests, and whether the docs say
 what the code now does. Run `just ci gate` for what the checks say. Approve the change only when you would merge it; otherwise ask for
-changes and say each one as a thing to do.
+changes, say each one as a thing to do, and post them as a comment on the issue on the Forge, which is where the developer reads them.
 """
 
 [merger]

@@ -6,7 +6,7 @@
 )]
 
 use jidoka_domain::agent::AgentKind;
-use jidoka_factory_cli::brief::build;
+use jidoka_factory_cli::brief::{branch_of, build};
 use jidoka_factory_cli::drive::{Driver, worker_for};
 use jidoka_factory_cli::layers::NoFiles;
 use jidoka_factory_store::{Event, Issue, Store, WorkerId};
@@ -60,6 +60,11 @@ fn triage_is_told_the_issue_and_to_name_the_pipeline() {
         brief
             .text
             .contains("`done` tool of the `jidoka` MCP server")
+    );
+    assert!(
+        brief.text.contains("read `inbox` again until the answer"),
+        "a Worker waits for the answer to what it asked: {}",
+        brief.text
     );
 }
 
@@ -438,7 +443,7 @@ fn a_replacement_is_told_it_replaces_an_earlier_worker_and_that_only_what_it_pus
     assert!(
         brief.contains(&format!(
             "Only what it pushed to `{}` is sure to reach you",
-            branch_of("12")
+            branch_of("12", "Make the widget faster")
         )),
         "{brief}"
     );
@@ -492,4 +497,36 @@ fn a_replacement_is_told_it_replaces_an_earlier_worker_and_that_only_what_it_pus
         "coordinator",
         &WorkerId("coordinator-r1-5".into())
     ));
+}
+
+#[test]
+fn the_branch_of_an_issue_has_the_kind_its_title_begins_with_and_its_short_title() {
+    for (title, branch) in [
+        ("Fix: crash on start", "ji/fix/123-crash-on-start"),
+        ("bug crash", "ji/fix/123-crash"),
+        ("feat(ui)!: Show the Inbox", "ji/feature/123-show-the-inbox"),
+        ("docs", "ji/docs/123"),
+        (
+            "Make the widget faster",
+            "ji/feature/123-make-the-widget-faster",
+        ),
+        ("Fixture of the day", "ji/feature/123-fixture-of-the-day"),
+        ("", "ji/feature/123"),
+        ("  ", "ji/feature/123"),
+        ("Дело", "ji/feature/123"),
+    ] {
+        assert_eq!(branch_of("123", title), branch, "{title}");
+    }
+}
+
+#[test]
+fn the_short_title_of_a_branch_ends_at_a_whole_word_within_forty_bytes() {
+    assert_eq!(
+        branch_of(
+            "9",
+            "chore: rename the long running background worker pool everywhere"
+        ),
+        "ji/chore/9-rename-the-long-running-background"
+    );
+    assert_eq!(branch_of("9", &"x".repeat(60)), "ji/feature/9");
 }
