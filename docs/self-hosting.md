@@ -34,8 +34,8 @@ it. The UI API has no screen yet, so this is `curl` with that cookie (`-H 'cooki
 application/json'` for a body).
 
 The token is made on the Forge, signed in as the user whose repository it is: **Settings > Applications**, **New access token**, a
-**Token name** (`jidoka`, say), **Repository and organization access** left at **All** (the repository is private, so not **Public
-only**), **repository** and **issue** set to **Read and write** and the rest left at **No access**, then **Generate token**. It is shown
+**Token name** (`jidoka`, say), **Repository and organization access** set to **All (public, private, and limited)** (the repository
+is private, so not **Public only**), **repository** and **issue** set to **Read and write** and the rest left at **No access**, then **Generate token**. It is shown
 once: copy it then, into the `"token"` below. With no permission set, the Forge makes no token: "You must select at least one
 permission to create a token". With **repository** alone it makes one, and the Factory's poll of the issues is refused: the Forge
 answers `403` with `token does not have at least one of required scope(s): [read:issue]`, and the Factory, which keeps only the status,
