@@ -8,7 +8,7 @@ Native irpc calls need no log, but they leave a window in which a decision is co
 
 ## Consequences
 
-An extra round trip per Worker start. Starting an Agent cannot join the Outpost's database transaction: the Outpost records its intent with the Command id before it opens the terminal, and a retry opens the terminal under the same name, which starts no second Agent ([the driver port](../architecture.md)); the Quint model treats the start and its record as one step. The claim cannot stop an Agent that is already running on a Host, nor a late `git push`: the first is stopped when the Outpost reconciles, and the second is bounded by git refusing a push that is not a fast-forward and by branches that forbid force pushes, not eliminated; a stale push that lands first is possible.
+An extra round trip per Worker start. Starting an Agent cannot join the Outpost's database transaction: the Outpost records its intent with the Command id before it opens the terminal, and a retry opens the terminal under the same name, which starts no second Agent ([the driver port](../architecture.md)); the Quint model treats the start and its record as one step. The claim cannot stop an Agent that is already running on a Host, which is stopped when the Outpost reconciles; the Outpost pushes only for the Worker it knows to be current ([ADR 0017](./0017-the-outpost-holds-the-forge-keys-and-pushes-for-its-agents.md)), so a push for a superseded Worker is refused once the Outpost has reconciled, and one made before that lands, on an issue's own branch, which is not eliminated; a push over the branch is a lease on the head the Outpost last saw, so it cannot overwrite a commit that Outpost has not seen.
 
 ## Revisit when
 
