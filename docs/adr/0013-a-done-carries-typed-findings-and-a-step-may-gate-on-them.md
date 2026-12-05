@@ -1,6 +1,6 @@
 # A done carries typed Findings, and a Step may gate its outcome on them
 
-This augments [ADR 0004](./0004-only-an-explicit-done-advances-a-pipeline.md): a Pipeline still moves only on an explicit done event, and that event may now carry the Findings of the Agent that sends it, each a typed record (a severity, a place in the code, what is wrong and the fix the Agent proposes) rather than prose. The Factory keeps every Finding as data. A Step may declare a gate on the severity of its Findings, such as "any major Finding means changes requested", and the Factory then computes that Step's outcome from the Findings its done carries; a Step without a gate keeps the outcome the Agent chose, as before.
+This augments [ADR 0004](./0004-only-an-explicit-done-advances-a-pipeline.md): a Pipeline still moves only on an explicit done event, and that event may now carry the Findings of the Agent that sends it, each a typed record (one or more categories, the kinds of problem it is, such as security or a formal model; a severity; a place in the code; what is wrong and the fix the Agent proposes) rather than prose. The Factory keeps every Finding as data. A Step may declare a gate on its Findings, the lowest severity that blocks for each category with a default for the rest, the strictest threshold among a Finding's categories applying, and the Factory then computes that Step's outcome from the Findings its done carries; a Step without a gate keeps the outcome the Agent chose, as before.
 
 ## Considered Options
 

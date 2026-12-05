@@ -35,7 +35,7 @@ One Forge repository that a User has adopted into the Factory.
 _Avoid_: repo (for the adopted whole), workspace
 
 **Job**:
-A stretch of work on an issue (or a merge request that has none) by one Role, done by an Agent run by an Outpost, mechanically, or by a person or their Manager, until the work stops for any reason: it finished, hit a Decision request, made a Handoff, crashed or went silent.
+A stretch of work on an issue (or a merge request that has none) by one Role, done by an Agent run by an Outpost, mechanically, or by a person or their Manager, until the work stops, which always has a Cause: it finished, hit a Decision request, made a Handoff, crashed or went silent, or one of the other endings of a Job.
 _Avoid_: round, run, task, work item, assignment
 
 **Pipeline**:
@@ -45,6 +45,50 @@ _Avoid_: workflow, flow, process
 **Step**:
 A position in a Pipeline, for one Role. Each time the Pipeline reaches a Step, that visit is marked done with an outcome, and several Jobs may work on one visit.
 _Avoid_: stage, phase
+
+**Finding**:
+One problem an Agent reports about the work when it marks its Step done: its categories (the kinds of problem, such as security or a formal model), a severity, a place in the code, what is wrong and the fix it proposes. The Factory keeps it as data, and a Step that gates on Findings takes its outcome from them.
+_Avoid_: issue (that is the Forge's), comment, remark
+
+**wrq**:
+The queue a Project's checks run on: one queue for container, TLA+ and Quint jobs, built for AI coding agents. It is an essential part of the Factory's integration, not an optional adapter: the Evidence, the metrics of wrq jobs and the retrospectives built on them depend on it. The Factory reaches it through its API, which records the commit, the content hash and the issue of each job.
+_Avoid_: CI (that is the Forge's, in CI mode), runner, build server
+
+**wrq job**:
+One run of a named check on wrq, such as a Project's lint or test suite. It has an id, a result and a duration, and may wait in the queue before it runs. A Pipeline's Step names the ones it needs as Evidence, and an Agent's done names the ids of those it ran.
+_Avoid_: job (that is a stretch of work on an issue), CI run, check (that is the Forge's; in the docs a failed check is the Forge's, and a job is a wrq job)
+
+**Content hash**:
+The id of the tree a wrq job ran on, as `git` would write it (untracked files in, ignored files out), which Evidence is compared with the tree at the head of the issue's branch on.
+_Avoid_: checksum, commit (a rebase leaves the tree unchanged and the hash with it)
+
+**Evidence**:
+The ids of the wrq jobs that an Agent's done names to show its work passed, where its Step needs them. The Factory verifies each against wrq's API, including that the tree the job ran on is the tree at the head of the issue's branch, and refuses a done whose Evidence is missing or does not hold.
+_Avoid_: Receipt (the working name), proof, report (that is the Agent's whole done), log
+
+**CI mode**:
+A Project's choice of where CI must pass before an issue's merge: on the Forge, for the head to be merged (`forge`), or only on the default branch after it (`main`), the Agent's Evidence being the gate before.
+_Avoid_: CI strategy (a Strategy places Agents on Roles), CI policy
+
+**Repair mode**:
+A Project's choice, in CI mode `main`, of what follows a check that fails on its default branch: a separate issue while other merges go on (`issue`), the same issue while other merges wait (`block`), or no issue, the issues that merge then rebasing and fixing it themselves (`rebase`). It is mandatory in CI mode `main`.
+_Avoid_: merge strategy (git's word for an algorithm, and a Strategy places Agents on Roles), repair policy
+
+**Intent**:
+The record, made in the transaction that decides it, of a write to a Forge that is not safe to repeat (creating an issue, a comment or a merge request, and merging), with its visible id and where the object goes. The Factory looks on the Forge for the object before it sends, and again after an outcome it cannot know.
+_Avoid_: pending write, Command (that is an Outpost's)
+
+**Visible id**:
+The short id of an Intent, such as `ji:D34F2C`, shown in plain sight in the text of what the Factory writes to a Forge, so that it is found again, by a person too. It is never hidden.
+_Avoid_: marker, hidden id, tag
+
+**Status comment**:
+The one comment the Factory keeps on an issue's merge request and rewrites when its state changes: the current Step and its last outcome, the open Findings, why a merge waits, and a link to the issue in the Factory UI.
+_Avoid_: bot comment, summary
+
+**Guarded path**:
+A path of a Project's repository, by default its CI configuration, its wrq configuration, `.jidoka/`, the configuration of mise and what its CI configuration includes, that an Agent may change but whose change the Factory merges only once a person or their Manager approves it for the head commit it covers.
+_Avoid_: protected path (a protected branch is the Forge's), sensitive file
 
 **Course**:
 An issue's passage through its Pipeline: where it stands (at a Step, waiting for the Coordinator to decide an optional Step, or complete) and the visits marked done so far, each with its outcome.
@@ -75,15 +119,31 @@ The approval, by the owner of an Outpost on the Factory's consent page with a ta
 _Avoid_: grant (that is an Access of a User on a Project), login, token
 
 **Outpost**:
-A program a User runs that connects out to the Factory and provides one or more Hosts, running and driving the Agents on them. The User who registered it is its owner.
+A program a User runs that connects out to the Factory and provides zero or more Hosts on its own machine, running and driving the Agents on them; one with none carries only a Manager's calls, such as the one a Manager uses. The User who registered it is its owner.
 _Avoid_: relay, gateway, runner, daemon
 
+**Forge key**:
+The SSH key an Outpost makes for each Project it serves: the Factory registers its public half on the repository as a deploy key that may push, and only the Outpost holds the private half, with which it pushes for its Agents.
+_Avoid_: credential (a Forge's token is the Factory's), SSH key
+
+**Clone**:
+A Project's repository as an Agent works in it: made by the user of the Agents on its machine, with Worktrees of it, no remote and no Forge credential. It is not the Mirror, and a Worktree is one working tree of it.
+_Avoid_: checkout (that is a Worktree), copy
+
+**Mirror**:
+The bare repository of a Project that an Outpost keeps for itself, owned by its own user: it fetches from the Forge into it and pushes from it with its Forge key, and exchanges commits with its Agents only as bundles.
+_Avoid_: relay, clone (that is an Agent's), remote
+
+**Enrolment code**:
+A one-time secret that a User makes in the Factory UI and gives to a new Outpost, which presents it once to register itself, under that User, as an Outpost. It expires, is kept by the Factory only as a hash, and gives nothing else.
+_Avoid_: token, invitation (that is a User's), pairing code, password
+
 **Host**:
-A machine Agents run on, provided by an Outpost, with a number of slots, one per Worker it can hold. A Host that has a fault takes no new work of a Role past that Role's fast threshold, counted from the fault, and past its slow threshold the Workers of the Role on it are replaced on another Host that has room.
+A named share of the machine of an Outpost that Agents run on, with a directory for their Worktrees and a number of slots, one per Worker it can hold. A Host that has a fault takes no new work of a Role past that Role's fast threshold, counted from the fault, and past its slow threshold the Workers of the Role on it are replaced on another Host that has room.
 _Avoid_: server, box, node
 
 **Brief**:
-The text an Agent starts with for its Role, built from Brief sections.
+The text an Agent starts with for its Role, built from Brief sections. It holds the Factory's and the Project's own instructions, and the ids and means of reading what the Agent works on, never a copy of that.
 _Avoid_: prompt, system prompt, instructions
 
 **Brief section**:
@@ -101,6 +161,18 @@ _Avoid_: subagent, child, agent (for the binding)
 **Run**:
 One invocation of a Worker's Agent, from the Outpost starting its program to that program ending. A Worker has a Run at a time, and restarting the Agent in its window starts a new Run of the same Worker. The Agent's bearer lasts one Run.
 _Avoid_: session (that is the conversation), job, execution
+
+**Strategy**:
+A named rule set that assigns Agent kinds and models to the Roles of a Pipeline, such as a reviewer on another Agent kind than the developer. A Project picks one for each of its Pipelines, and the Factory follows it when it places a Job.
+_Avoid_: policy, profile, preset, assignment
+
+**Telemetry**:
+The record of what a Run did, as the Agent exports it over OpenTelemetry: its turns and tool calls and how long each took, and the text of what the Agent was told and said, but not what its tools read or the edits it made. No decision of the Factory reads it.
+_Avoid_: logs, Events (an Event changes what the Factory tracks; Telemetry changes nothing)
+
+**Usage**:
+The tokens a Run consumed, as the Agent exports them over OpenTelemetry, accounted to the Run's Job. Usage the Agent did not export is unknown, with the reason, and never counted as zero.
+_Avoid_: cost, spend, billing (they imply money, and a subscription login has none per token)
 
 **Worktree**:
 A working copy of a Project's repository on one Host, belonging to the issue and Role it serves, or, for the Coordinator, to its Project.
@@ -128,6 +200,10 @@ _Avoid_: notifications, queue
 A recorded change to something the Factory tracks, about one subject: what, why, when.
 _Avoid_: activity, log entry
 
+**Cause**:
+The one reason, from a closed list, that a Job ended or a Failure opened, derived from typed Events and never from text. It says what follows, and the Factory refuses to record a Job end or a Failure without one.
+_Avoid_: reason, status, error code
+
 **Failure**:
 A fault in the machinery, not the work (hardware, network, a service, a crashed or silent Agent), with one subject (a Host, an Outpost, a Forge, a Worker, the Coordinator's included, ..., or one of these as seen by one Project), tracked as a single record however many Events report it. A Failure is a state visible to everyone who can see what it affects; Messages about it are attached to it and hide when it is resolved.
 _Avoid_: incident, error
@@ -143,7 +219,7 @@ A Message type: something cannot move forward without a decision or data, sent t
 _Avoid_: hurdle, stop, blocker, stuck
 
 **Handoff**:
-A Message type: an Agent hands the work to someone who has to look, a person or their Manager, for a Step the Coordinator can do nothing about by design, such as a UI or docs review, or because it clearly cannot decide. It goes to the human Inbox.
+A Message type: an Agent hands the work to someone who has to look, a person or their Manager, for a Step the Coordinator can do nothing about by design, such as a UI or docs review, or because it clearly cannot decide; the Factory sends one too, for a change to a guarded path or a setting a Project has not selected. It goes to the human Inbox.
 _Avoid_: approval, ask
 
 **Escalation**:
@@ -151,8 +227,12 @@ A Message type: the Coordinator, unable to resolve a Decision request, passes it
 _Avoid_: question, ask
 
 **Reply**:
-A Message type: the answer to a Decision request that an Agent sent, delivered to the Agent's Inbox. It needs no answer. (The first reply to any Message closes it; that is a reply, not a Reply.)
+A Message type: the answer to a Decision request that an Agent sent, or the Factory's refusal of its done with what is missing, delivered to the Agent's Inbox. It needs no answer. (The first reply to any Message closes it; that is a reply, not a Reply.)
 _Avoid_: response, answer message
+
+**Input**:
+A Message type: a comment a User with write Access made on the Forge, on the issue, on the merge request or on a place in its code, delivered to the Inbox of the Role whose Step the issue is at, or to the human and Coordinator's Inboxes when that Step has no Agent. The Agent decides whether it changes the plan or the code or only needs an answer, and must reply to it or route it to another Role. The thread it starts on the Forge (a thread is the Forge's, not an Agent's conversation) blocks the merge while it is open.
+_Avoid_: feedback, review comment (that is the Forge's), Finding (that is what an Agent reports)
 
 **Notice**:
 A Message type: the Coordinator tells a person a decision it made that really matters. It needs no answer.
