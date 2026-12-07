@@ -173,6 +173,26 @@ model WorkerStatus {
   message: string;
 }
 
+/**
+ * The tokens one model call of an Agent consumed, as the Agent exported them to the Outpost over OpenTelemetry: the Factory can sum them per
+ * Worker, and through its Job per issue, Role and Project. A call that was not exported is not an Event, and its Usage is unknown.
+ */
+model WorkerUsage {
+  kind: "worker_usage";
+  worker: WorkerId;
+
+  /** The model that answered, as the Agent names it. */
+  `model`: string;
+  input_tokens: int64;
+  output_tokens: int64;
+
+  /** The tokens read from the prompt cache. */
+  cache_read_tokens: int64;
+
+  /** The tokens written to the prompt cache. */
+  cache_creation_tokens: int64;
+}
+
 /** One of the Outpost's Hosts has a fault, as of the time of the Event: the Factory places no new work there past a Role's fast threshold. */
 model HostFault {
   kind: "host_fault";
@@ -196,6 +216,7 @@ union EventBody {
   agent_done: AgentDone,
   agent_asked: AgentAsked,
   worker_status: WorkerStatus,
+  worker_usage: WorkerUsage,
   host_fault: HostFault,
   host_clear: HostClear,
 }

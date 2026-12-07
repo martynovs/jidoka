@@ -510,6 +510,8 @@ impl<A: Api, S: OutpostStore + 'static, D: Driver + 'static> Outpost<A, S, D> {
                 session: &session,
                 extension: &extension,
                 directory: &directory,
+                telemetry: mcp.url.strip_suffix("/mcp"),
+                worker: &worker.0,
             },
         );
         Ok(Launched {

@@ -14,6 +14,8 @@ fn launch() -> Launch<'static> {
         session: "i1-developer-1a2b",
         extension: Path::new("/run/w1.pi.mjs"),
         directory: Path::new("/work/w1"),
+        telemetry: Some("http://127.0.0.1:18111"),
+        worker: "w1",
     }
 }
 
@@ -58,7 +60,7 @@ fn codex_takes_its_configuration_as_overrides_and_the_brief_as_its_first_prompt(
     assert_eq!(argv[0], "codex");
     assert!(argv.contains(&r#"mcp_servers.jidoka.url="http://127.0.0.1:18111/mcp""#.to_owned()));
     assert!(argv.last().unwrap().contains("/run/w1.brief.md"));
-    assert!(env.is_empty());
+    assert_eq!(env.len(), 1, "only the tag of its exports: {env:?}");
     assert!(argv.contains(&"--dangerously-bypass-approvals-and-sandbox".to_owned()));
     assert!(
         argv.contains(&r#"projects={"/work/w1"={trust_level="trusted"}}"#.to_owned()),
@@ -164,8 +166,108 @@ fn an_agent_that_resumes_goes_on_with_the_conversation_of_its_directory() {
     // Before the prompt, after the settings.
     assert_eq!(at + 3, argv.len());
     assert!(argv[..at].contains(&"check_for_update_on_startup=false".to_owned()));
+    assert!(
+        argv[..at]
+            .iter()
+            .any(|arg| arg.starts_with("otel.exporter=")),
+        "a Codex that resumes still exports: {argv:?}"
+    );
 
     // A first run is not one that resumes, and a kind with no command line has none either way.
     let (argv, _) = command(AgentKind::ClaudeCode, &launch());
     assert!(!argv.contains(&"--continue".to_owned()));
+}
+
+#[test]
+fn claude_code_exports_its_logs_as_json_to_the_receiver_tagged_with_its_worker() {
+    let (_, env) = command(AgentKind::ClaudeCode, &launch());
+    let var = |name: &str| env.get(name).map(String::as_str);
+    assert_eq!(var("CLAUDE_CODE_ENABLE_TELEMETRY"), Some("1"));
+    assert_eq!(var("OTEL_LOGS_EXPORTER"), Some("otlp"));
+    assert_eq!(var("OTEL_METRICS_EXPORTER"), Some("none"));
+    assert_eq!(var("OTEL_EXPORTER_OTLP_PROTOCOL"), Some("http/json"));
+    assert_eq!(
+        var("OTEL_EXPORTER_OTLP_ENDPOINT"),
+        Some("http://127.0.0.1:18111")
+    );
+    assert_eq!(var("OTEL_RESOURCE_ATTRIBUTES"), Some("jidoka.worker=w1"));
+    assert_eq!(var("OTEL_LOG_USER_PROMPTS"), None, "no text is exported");
+}
+
+#[test]
+fn pi_is_given_the_endpoint_and_tag_for_its_extension_to_export_with() {
+    let (_, env) = command(AgentKind::Pi, &launch());
+    assert_eq!(
+        env.get("OTEL_EXPORTER_OTLP_ENDPOINT").map(String::as_str),
+        Some("http://127.0.0.1:18111")
+    );
+    assert_eq!(
+        env.get("OTEL_RESOURCE_ATTRIBUTES").map(String::as_str),
+        Some("jidoka.worker=w1")
+    );
+}
+
+#[test]
+fn no_agent_is_told_to_export_when_the_outpost_has_no_receiver() {
+    let silent = Launch {
+        telemetry: None,
+        ..launch()
+    };
+    for kind in ADVERTISED {
+        let (argv, env) = command(kind, &silent);
+        assert!(
+            env.keys()
+                .all(|name| !name.starts_with("OTEL_") && name != "CLAUDE_CODE_ENABLE_TELEMETRY"),
+            "{kind:?}: {env:?}"
+        );
+        assert!(
+            argv.iter().all(|arg| !arg.contains("otel")),
+            "{kind:?}: {argv:?}"
+        );
+    }
+}
+
+#[test]
+fn codex_is_told_where_to_export_its_logs_by_its_own_configuration_and_whose_they_are_by_the_environment()
+ {
+    let (argv, env) = command(AgentKind::Codex, &launch());
+    let at = argv.iter().position(|a| a.starts_with("otel.")).unwrap();
+    assert_eq!(argv[at - 1], "-c");
+    assert_eq!(
+        argv[at],
+        r#"otel.exporter={otlp-http={endpoint="http://127.0.0.1:18111/v1/logs",protocol="json"}}"#
+    );
+    assert!(
+        argv.last().unwrap().contains("/run/w1.brief.md"),
+        "the Brief stays the last argument, which a resume replaces"
+    );
+    assert_eq!(
+        env.get("OTEL_RESOURCE_ATTRIBUTES").map(String::as_str),
+        Some("jidoka.worker=w1")
+    );
+    assert!(
+        !argv.iter().any(|arg| arg.contains("metrics")),
+        "only logs are exported"
+    );
+}
+
+#[test]
+fn the_extension_the_outpost_writes_exports_nothing_for_the_registered_one_to_do_twice() {
+    let text = jidoka_outpost_cli::agent::pi_extension("http://x/mcp", "helper");
+    for needle in [
+        "message_end",
+        "api_request",
+        "fetch(",
+        "delegation:registry",
+        "/v1/logs",
+        "OTEL_",
+        "pi.on(",
+    ] {
+        assert!(!text.contains(needle), "{needle}: {text}");
+    }
+    assert!(text.contains("pi.registerMcpServer"), "{text}");
+    assert!(
+        text.trim_end().ends_with('}'),
+        "the default export is closed: {text}"
+    );
 }

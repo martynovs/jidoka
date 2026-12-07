@@ -149,6 +149,7 @@ fn kind(body: &wire::EventBody) -> &'static str {
         wire::EventBody::AgentDone(_) => "agent_done",
         wire::EventBody::AgentAsked(_) => "agent_asked",
         wire::EventBody::WorkerStatus(_) => "worker_status",
+        wire::EventBody::WorkerUsage(_) => "worker_usage",
         wire::EventBody::HostFault(_) => "host_fault",
         wire::EventBody::HostClear(_) => "host_clear",
     }

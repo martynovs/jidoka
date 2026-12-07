@@ -352,6 +352,7 @@ pub enum EventBody {
     AgentDone(AgentDone),
     AgentAsked(AgentAsked),
     WorkerStatus(WorkerStatus),
+    WorkerUsage(WorkerUsage),
     HostFault(HostFault),
     HostClear(HostClear),
 }
@@ -541,6 +542,46 @@ fn literal_workerstatus_kind<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<String, D::Error> {
     one_of(deserializer, &["worker_status"])
+}
+
+/// The tokens one model call of an Agent consumed, as the Agent exported them to the Outpost over OpenTelemetry: the Factory can sum them per
+/// Worker, and through its Job per issue, Role and Project. A call that was not exported is not an Event, and its Usage is unknown.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WorkerUsage {
+    #[serde(rename = "kind", deserialize_with = "literal_workerusage_kind")]
+    pub kind: String,
+    #[serde(rename = "worker")]
+    pub worker: WorkerId,
+    /// The model that answered, as the Agent names it.
+    #[serde(rename = "model")]
+    pub model: String,
+    #[serde(rename = "input_tokens")]
+    pub input_tokens: i64,
+    #[serde(rename = "output_tokens")]
+    pub output_tokens: i64,
+    /// The tokens read from the prompt cache.
+    #[serde(rename = "cache_read_tokens")]
+    pub cache_read_tokens: i64,
+    /// The tokens written to the prompt cache.
+    #[serde(rename = "cache_creation_tokens")]
+    pub cache_creation_tokens: i64,
+}
+
+impl WorkerUsage {
+    pub const DESCRIPTION: &'static str = r#"The tokens one model call of an Agent consumed, as the Agent exported them to the Outpost over OpenTelemetry: the Factory can sum them per
+Worker, and through its Job per issue, Role and Project. A call that was not exported is not an Event, and its Usage is unknown."#;
+    pub const MODEL_DESCRIPTION: &'static str =
+        r#"The model that answered, as the Agent names it."#;
+    pub const CACHE_READ_TOKENS_DESCRIPTION: &'static str =
+        r#"The tokens read from the prompt cache."#;
+    pub const CACHE_CREATION_TOKENS_DESCRIPTION: &'static str =
+        r#"The tokens written to the prompt cache."#;
+}
+
+fn literal_workerusage_kind<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<String, D::Error> {
+    one_of(deserializer, &["worker_usage"])
 }
 
 /// One of the Outpost's Hosts has a fault, as of the time of the Event: the Factory places no new work there past a Role's fast threshold.

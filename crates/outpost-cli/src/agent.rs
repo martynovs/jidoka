@@ -28,11 +28,53 @@ pub struct Launch<'a> {
     pub extension: &'a Path,
     /// The directory the Agent runs in: Codex is told it is trusted.
     pub directory: &'a Path,
+    /// The address of the Outpost's receiver of OpenTelemetry, when it serves one: an Agent that can export is told to export there.
+    pub telemetry: Option<&'a str>,
+    /// The id of the Worker, as what the Agent exports is tagged.
+    pub worker: &'a str,
+}
+
+/// Whose an Agent's exports are, as the variable that every exporter reads says it: none when the Outpost has no receiver.
+fn tag(launch: &Launch<'_>) -> BTreeMap<String, String> {
+    launch.telemetry.map_or_else(BTreeMap::new, |_| {
+        BTreeMap::from([(
+            "OTEL_RESOURCE_ATTRIBUTES".to_owned(),
+            format!("{}={}", crate::otlp::WORKER, launch.worker),
+        )])
+    })
+}
+
+/// What an Agent that exports from the environment is told: where, and whose it is.
+fn telemetry(launch: &Launch<'_>) -> BTreeMap<String, String> {
+    let mut env = tag(launch);
+    if let Some(url) = launch.telemetry {
+        env.insert("OTEL_EXPORTER_OTLP_ENDPOINT".to_owned(), url.to_owned());
+    }
+    env
+}
+
+/// What Claude Code needs to export its logs, and only its logs, as `http/json`, which is what the Outpost takes.
+fn claude_telemetry(launch: &Launch<'_>) -> BTreeMap<String, String> {
+    let mut env = telemetry(launch);
+    if !env.is_empty() {
+        env.extend(
+            [
+                ("CLAUDE_CODE_ENABLE_TELEMETRY", "1"),
+                ("OTEL_LOGS_EXPORTER", "otlp"),
+                ("OTEL_METRICS_EXPORTER", "none"),
+                ("OTEL_EXPORTER_OTLP_PROTOCOL", "http/json"),
+            ]
+            .map(|(key, value)| (key.to_owned(), value.to_owned())),
+        );
+    }
+    env
 }
 
 /// The extension that gives a Pi run the Outpost's MCP endpoint, as research found Pi takes one for a single run and with nothing in the
 /// repository: the endpoint is registered when Pi loads it, its tools are declared to the model, and the bearer is what `bearer_helper`
-/// prints when Pi asks for it, so that none is in the file or the argument list.
+/// prints when Pi asks for it, so that none is in the file or the argument list. It exports nothing: Pi's Usage is posted by the
+/// `@martynovs/pi-token-usage-otel` extension registered in the Pi configuration of the machine, which reads what `telemetry` sets, and a call
+/// counted by both would be counted twice.
 #[must_use]
 pub fn pi_extension(mcp_url: &str, bearer_helper: &str) -> String {
     let text = |value: &str| serde_json::to_string(value).unwrap_or_default();
@@ -100,39 +142,50 @@ fn started(kind: AgentKind, launch: &Launch<'_>) -> (Vec<String>, BTreeMap<Strin
                 brief,
                 "Begin the work described in your Brief.".to_owned(),
             ],
-            BTreeMap::from([("DISABLE_UPDATES".to_owned(), "1".to_owned())]),
+            [("DISABLE_UPDATES".to_owned(), "1".to_owned())]
+                .into_iter()
+                .chain(claude_telemetry(launch))
+                .collect(),
         ),
         AgentKind::Codex => {
             let setting = |key: &str, value: &str| {
                 format!("{key}={}", serde_json::to_string(value).unwrap_or_default())
             };
-            (
-                vec![
-                    "codex".to_owned(),
-                    // No approval and no sandbox: the Agent works unrestricted, and its Worktree is trusted without a dialog.
-                    "--dangerously-bypass-approvals-and-sandbox".to_owned(),
-                    "-c".to_owned(),
-                    format!(
-                        "projects={{{}={{trust_level=\"trusted\"}}}}",
-                        serde_json::to_string(&launch.directory.display().to_string())
-                            .unwrap_or_default()
-                    ),
-                    "-c".to_owned(),
-                    setting("mcp_servers.jidoka.url", launch.mcp_url),
-                    "-c".to_owned(),
-                    setting(
-                        "mcp_servers.jidoka.http_headers_helper",
-                        launch.bearer_helper,
-                    ),
-                    "-c".to_owned(),
-                    "mcp_servers.jidoka.default_tools_approval_mode=\"approve\"".to_owned(),
-                    "-c".to_owned(),
-                    "check_for_update_on_startup=false".to_owned(),
-                    // Codex takes the Brief as its first prompt: it is told where the file is.
-                    format!("Your Brief is in {brief}: read it first, and follow it."),
-                ],
-                BTreeMap::new(),
-            )
+            let mut argv = vec![
+                "codex".to_owned(),
+                // No approval and no sandbox: the Agent works unrestricted, and its Worktree is trusted without a dialog.
+                "--dangerously-bypass-approvals-and-sandbox".to_owned(),
+                "-c".to_owned(),
+                format!(
+                    "projects={{{}={{trust_level=\"trusted\"}}}}",
+                    serde_json::to_string(&launch.directory.display().to_string())
+                        .unwrap_or_default()
+                ),
+                "-c".to_owned(),
+                setting("mcp_servers.jidoka.url", launch.mcp_url),
+                "-c".to_owned(),
+                setting(
+                    "mcp_servers.jidoka.http_headers_helper",
+                    launch.bearer_helper,
+                ),
+                "-c".to_owned(),
+                "mcp_servers.jidoka.default_tools_approval_mode=\"approve\"".to_owned(),
+                "-c".to_owned(),
+                "check_for_update_on_startup=false".to_owned(),
+            ];
+            // Codex exports its logs where its own configuration says, and only its logs: no metrics exporter is named.
+            if let Some(url) = launch.telemetry {
+                argv.push("-c".to_owned());
+                argv.push(format!(
+                    "otel.exporter={{otlp-http={{endpoint={},protocol=\"json\"}}}}",
+                    serde_json::to_string(&format!("{url}/v1/logs")).unwrap_or_default()
+                ));
+            }
+            // Codex takes the Brief as its first prompt: it is told where the file is.
+            argv.push(format!(
+                "Your Brief is in {brief}: read it first, and follow it."
+            ));
+            (argv, tag(launch))
         }
         AgentKind::Pi => (
             vec![
@@ -148,10 +201,13 @@ fn started(kind: AgentKind, launch: &Launch<'_>) -> (Vec<String>, BTreeMap<Strin
                 "Begin the work described in your Brief.".to_owned(),
             ],
             // The version check would ask the network; the program status is how the Factory's driver sees whether it works.
-            BTreeMap::from([
+            [
                 ("PI_SKIP_VERSION_CHECK".to_owned(), "1".to_owned()),
                 ("PI_PROGRAM_STATUS".to_owned(), "1".to_owned()),
-            ]),
+            ]
+            .into_iter()
+            .chain(telemetry(launch))
+            .collect(),
         ),
     }
 }

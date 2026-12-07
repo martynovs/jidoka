@@ -18,6 +18,7 @@ use jidoka_transport::{ALPN, Config, address, bind, client};
 use crate::engine;
 use crate::hosts::{DiskFree, Host};
 use crate::mcp::{self, Tokens};
+use crate::otlp;
 use crate::sync::{Mcp, Outpost, Settings};
 
 /// The Outpost.
@@ -238,7 +239,7 @@ async fn run_agents<D: Driver + 'static>(
     ended
 }
 
-/// Serve the MCP endpoint on `address` and say how Agents are told of it.
+/// Serve the MCP endpoint and the receiver of OpenTelemetry on `address`, and say how Agents are told of it.
 async fn serve_mcp(
     address: &str,
     store: &Arc<Dynamic>,
@@ -261,7 +262,8 @@ async fn serve_mcp(
         Arc::clone(&tokens),
         Arc::clone(store),
         Arc::new(mcp::OverLink(link)),
-    );
+    )
+    .merge(otlp::router(Arc::clone(&tokens), Arc::clone(store)));
     let task = tokio::spawn(async move { drop(axum::serve(listener, router).await) });
     Ok((
         Mcp {
