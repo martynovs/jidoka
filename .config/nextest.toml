@@ -7,4 +7,4 @@ slow-timeout = { period = "5s", terminate-after = 2 }
 
 # `just itest`: the few tests that need Postgres or `hc`. They start real systems, so they get more time than the gate allows.
 [profile.itest]
-slow-timeout = { period = "30s", terminate-after = 4 }
+slow-timeout = { period = "10s", terminate-after = 3 }
