@@ -78,10 +78,8 @@ carries no `If-None-Match`.
 
 Run `just ci test` for these, then `just ci gate`.
 
-## To check while building
-
-That `ureq` 3, configured with `max_redirects(0)`, hands a 304 back as a response and not as an error. I could not read its source here;
-the first adapter test shows it either way.
+`ureq` 3.5.2, configured as `Client::new` does (`max_redirects(0)`, no error on too many), hands a 304 back as a response (its
+`src/run.rs`), so only the status check in `Client` has to let it through.
 
 ## Unsure / left out
 
