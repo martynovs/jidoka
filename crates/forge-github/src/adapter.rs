@@ -1,4 +1,7 @@
-use jidoka_forge::http::Client;
+use std::collections::BTreeMap;
+use std::sync::{Mutex, PoisonError};
+
+use jidoka_forge::http::{Client, Conditional};
 use jidoka_forge::{Error, Forge, Issue, Repo};
 use serde_json::{Value, json};
 
@@ -7,9 +10,32 @@ const PAGE: usize = 100;
 /// The last page GitHub serves at 100 an item: it refuses the next with 422.
 const GITHUB_MAX_PAGE: usize = 10;
 
+#[derive(Clone)]
+struct CachedPage {
+    etag: String,
+    issues: Vec<Issue>,
+    /// Whether the unfiltered JSON page was full (pull requests included), which decides if another page follows.
+    full: bool,
+}
+
+enum CacheUpdate {
+    Keep,
+    Store(CachedPage),
+    Remove,
+}
+
+struct PageOutcome {
+    issues: Vec<Issue>,
+    full: bool,
+    update: CacheUpdate,
+}
+
+type PageKey = (String, String, usize);
+
 /// A GitHub at `base`, reached with a token.
 pub struct Github {
     client: Client,
+    pages: Mutex<BTreeMap<PageKey, CachedPage>>,
 }
 
 impl Github {
@@ -18,8 +44,113 @@ impl Github {
     pub fn new(base: &str, token: &str) -> Self {
         Self {
             client: Client::new(base, ("Authorization", format!("Bearer {token}"))),
+            pages: Mutex::new(BTreeMap::new()),
         }
     }
+
+    fn cached_page(&self, repo: &Repo, page: usize) -> Option<CachedPage> {
+        let guard = self.pages.lock().unwrap_or_else(PoisonError::into_inner);
+        guard
+            .get(&(repo.owner.clone(), repo.name.clone(), page))
+            .cloned()
+    }
+
+    fn clear_repo_cache(&self, repo: &Repo) {
+        let mut guard = self.pages.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.retain(|(owner, name, _), _| owner != &repo.owner || name != &repo.name);
+    }
+
+    fn commit_pages(&self, repo: &Repo, updates: Vec<(usize, CacheUpdate)>, last_page: usize) {
+        let mut guard = self.pages.lock().unwrap_or_else(PoisonError::into_inner);
+        for (page, update) in updates {
+            let key = (repo.owner.clone(), repo.name.clone(), page);
+            match update {
+                CacheUpdate::Keep => {}
+                CacheUpdate::Store(cached) => {
+                    guard.insert(key, cached);
+                }
+                CacheUpdate::Remove => {
+                    guard.remove(&key);
+                }
+            }
+        }
+        guard.retain(|(owner, name, page), _| {
+            owner != &repo.owner || name != &repo.name || *page <= last_page
+        });
+    }
+
+    fn fetch_page(&self, repo: &Repo, page: usize) -> Result<PageOutcome, Error> {
+        let query = format!(
+            "{}/issues?state=open&per_page={PAGE}&page={page}",
+            path(repo)
+        );
+        let cached = self.cached_page(repo, page);
+        let etag = cached.as_ref().map(|hit| hit.etag.as_str());
+        match self.client.get_conditional(&query, etag)? {
+            Conditional::NotModified => {
+                let hit = cached.ok_or_else(|| Error::Bad(format!("GET {query}: HTTP 304")))?;
+                Ok(PageOutcome {
+                    issues: hit.issues,
+                    full: hit.full,
+                    update: CacheUpdate::Keep,
+                })
+            }
+            Conditional::Modified { body, etag } => {
+                let (issues, full) = parse_page(&body)?;
+                let update = etag.map_or(CacheUpdate::Remove, |etag| {
+                    CacheUpdate::Store(CachedPage {
+                        etag,
+                        issues: issues.clone(),
+                        full,
+                    })
+                });
+                Ok(PageOutcome {
+                    issues,
+                    full,
+                    update,
+                })
+            }
+        }
+    }
+
+    fn list_open_issues(&self, repo: &Repo) -> Result<Vec<Issue>, Error> {
+        let mut issues = Vec::new();
+        let mut updates = Vec::new();
+        let mut last_page = 0;
+        for page in 1.. {
+            if page > GITHUB_MAX_PAGE {
+                // GitHub answers 422 for a page past the tenth of 100: say what the limit is, and do not ask.
+                return Err(Error::Bad(format!(
+                    "GitHub lists at most {} issues and pull requests of a repository by page, and this one has that many open or more",
+                    GITHUB_MAX_PAGE * PAGE
+                )));
+            }
+            let outcome = self.fetch_page(repo, page)?;
+            updates.push((page, outcome.update));
+            issues.extend(outcome.issues);
+            last_page = page;
+            // A page that is not full is the last: the next would be empty, or refused where GitHub cuts a listing short.
+            if !outcome.full {
+                break;
+            }
+        }
+        self.commit_pages(repo, updates, last_page);
+        Ok(issues)
+    }
+}
+
+fn parse_page(listing: &Value) -> Result<(Vec<Issue>, bool), Error> {
+    let items = listing
+        .as_array()
+        .ok_or_else(|| Error::Bad(format!("a list of issues was expected: {listing}")))?;
+    let mut issues = Vec::new();
+    for item in items
+        .iter()
+        .filter(|item| item.get("pull_request").is_none_or(Value::is_null))
+    {
+        issues.push(issue_of(item)?);
+    }
+    Ok((issues, items.len() >= PAGE))
 }
 
 fn path(repo: &Repo) -> String {
@@ -60,38 +191,13 @@ fn issue_of(value: &Value) -> Result<Issue, Error> {
 
 impl Forge for Github {
     fn open_issues(&self, repo: &Repo) -> Result<Vec<Issue>, Error> {
-        let mut issues = Vec::new();
-        for page in 1.. {
-            if page > GITHUB_MAX_PAGE {
-                // GitHub answers 422 for a page past the tenth of 100: say what the limit is, and do not ask.
-                return Err(Error::Bad(format!(
-                    "GitHub lists at most {} issues and pull requests of a repository by page, and this one has that many open or more",
-                    GITHUB_MAX_PAGE * PAGE
-                )));
-            }
-            let listing = self.client.call(
-                "GET",
-                &format!(
-                    "{}/issues?state=open&per_page={PAGE}&page={page}",
-                    path(repo)
-                ),
-                None,
-            )?;
-            let items = listing
-                .as_array()
-                .ok_or_else(|| Error::Bad(format!("a list of issues was expected: {listing}")))?;
-            for item in items
-                .iter()
-                .filter(|item| item.get("pull_request").is_none_or(Value::is_null))
-            {
-                issues.push(issue_of(item)?);
-            }
-            // A page that is not full is the last: the next would be empty, or refused where GitHub cuts a listing short.
-            if items.len() < PAGE {
-                break;
+        match self.list_open_issues(repo) {
+            Ok(issues) => Ok(issues),
+            Err(error) => {
+                self.clear_repo_cache(repo);
+                Err(error)
             }
         }
-        Ok(issues)
     }
 
     fn create_issue(&self, repo: &Repo, title: &str, body: &str) -> Result<Issue, Error> {

@@ -1477,3 +1477,80 @@ impl jidoka_factory_store::Managers for Gone {
         Err(gone())
     }
 }
+
+#[test]
+fn poller_from_store_reuses_github_etag_cache_until_row_or_token_changes() {
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+    use std::sync::Mutex;
+
+    use jidoka_factory_store::Registry as _;
+    use jidoka_secrets::{Secret, Seed, Vault};
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let seen = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+    let seen_server = Arc::clone(&seen);
+    std::thread::spawn(move || {
+        for stream in listener.incoming().take(3) {
+            let mut stream = stream.unwrap();
+            let mut buf = [0u8; 4096];
+            let read = stream.read(&mut buf).unwrap();
+            let req = String::from_utf8_lossy(&buf[..read]);
+            let inm = req.lines().find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("if-none-match")
+                    .then(|| value.trim().to_owned())
+            });
+            let hit = inm.as_deref() == Some("W/\"v1\"");
+            seen_server.lock().unwrap().push(inm);
+            let reply = if hit {
+                "HTTP/1.1 304 Not Modified\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_owned()
+            } else {
+                let body = r#"[{"number":1,"title":"one","body":"","state":"open","labels":[]}]"#;
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nETag: W/\"v1\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+            };
+            stream.write_all(reply.as_bytes()).unwrap();
+        }
+    });
+
+    let store = Arc::new(Sqlite::memory().unwrap());
+    let sealing = Arc::new(Vault::new(Arc::new(
+        Seed::new(&[Secret::new("M4jQ8wRp2YvK9nLx5TbHd3ZsCf6gNu1A")]).unwrap(),
+    )));
+    let row = ProjectRow {
+        id: "widgets".to_owned(),
+        forge: "github".to_owned(),
+        url,
+        repo: "acme/widgets".to_owned(),
+        close_on_completion: true,
+        token_last_four: String::new(),
+    };
+    let seal = || {
+        sealing
+            .seal("project/widgets/token", &Secret::new("secret"))
+            .unwrap()
+    };
+    store.set_project(&row, Some(&seal())).unwrap();
+    let poller = Poller::from_store(Arc::clone(&store), Some(Arc::clone(&sealing)));
+
+    let (first, troubles) = poller.poll();
+    assert!(troubles.is_empty(), "{troubles:?}");
+    assert_eq!(first.len(), 1);
+
+    let (second, troubles) = poller.poll();
+    assert!(troubles.is_empty(), "{troubles:?}");
+    assert_eq!(second.len(), 0);
+
+    // Re-sealing the token produces a new ciphertext, invalidating the cached adapter.
+    store.set_project(&row, Some(&seal())).unwrap();
+    let (_, troubles) = poller.poll();
+    assert!(troubles.is_empty(), "{troubles:?}");
+
+    let headers = seen.lock().unwrap().clone();
+    assert_eq!(headers, vec![None, Some("W/\"v1\"".to_owned()), None]);
+}

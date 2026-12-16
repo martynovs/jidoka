@@ -6,7 +6,7 @@
 - [ ] 1.3 Add periodic read-only stranded-Course reconciler emitting an Alert on invariant violations.
 
 ## 2. Forge Polling Hygiene
-- [ ] 2.1 Implement per-page `ETag` / `If-None-Match` conditional polling in `Github::open_issues` and `crates/forge/src/http.rs` without changing `Client::call` for Forgejo/GitLab (tracked in `#1`).
+- [x] 2.1 Implement per-page `ETag` / `If-None-Match` conditional polling in `Github::open_issues` and `crates/forge/src/http.rs` without changing `Client::call` for Forgejo/GitLab (tracked in `#1`).
 - [ ] 2.2 Extend conditional polling (`If-None-Match` / `If-Modified-Since`) with periodic full-sweep fallback to remaining Forge poll endpoints as needed.
 - [ ] 2.3 Implement newest-run-per-check-name grouping and `(head_sha, check_name)` failure deduplication.
 - [ ] 2.4 Add `checks_awaiting_approval` Event for `ACTION_REQUIRED` check suites, wiring merge Step Wait and human Inbox Handoff.

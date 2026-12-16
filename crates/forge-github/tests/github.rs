@@ -306,3 +306,253 @@ fn a_repository_that_fills_exactly_the_pages_it_may_read_is_refused_and_one_shor
         assert_eq!(outcome.is_ok(), listed, "{count}: {outcome:?}");
     }
 }
+
+struct RecordedRequest {
+    page: usize,
+    if_none_match: Option<String>,
+    status: u16,
+}
+
+struct EtagServer {
+    url: String,
+    state: std::sync::Arc<std::sync::Mutex<EtagState>>,
+    server: std::sync::Arc<tiny_http::Server>,
+}
+
+struct EtagState {
+    issues: Vec<ModelIssue>,
+    override_reply: Option<(u16, String)>,
+    requests: Vec<RecordedRequest>,
+}
+
+impl Drop for EtagServer {
+    fn drop(&mut self) {
+        self.server.unblock();
+    }
+}
+
+impl EtagServer {
+    fn start(issues: Vec<ModelIssue>) -> Self {
+        let server = std::sync::Arc::new(tiny_http::Server::http("127.0.0.1:0").unwrap());
+        let url = format!("http://{}", server.server_addr().to_ip().unwrap());
+        let state = std::sync::Arc::new(std::sync::Mutex::new(EtagState {
+            issues,
+            override_reply: None,
+            requests: Vec::new(),
+        }));
+        let (listening, shared) = (
+            std::sync::Arc::clone(&server),
+            std::sync::Arc::clone(&state),
+        );
+        std::thread::spawn(move || {
+            for request in listening.incoming_requests() {
+                let page: usize = request
+                    .url()
+                    .split("&page=")
+                    .nth(1)
+                    .and_then(|rest| rest.split('&').next())
+                    .and_then(|page| page.parse().ok())
+                    .unwrap_or(1);
+                let if_none_match = request
+                    .headers()
+                    .iter()
+                    .find(|header| {
+                        header
+                            .field
+                            .as_str()
+                            .as_str()
+                            .eq_ignore_ascii_case("if-none-match")
+                    })
+                    .map(|header| header.value.as_str().to_owned());
+                let (status, body, etag) = {
+                    let mut guard = shared.lock().unwrap();
+                    if let Some((status, body)) = guard.override_reply.take() {
+                        guard.requests.push(RecordedRequest {
+                            page,
+                            if_none_match,
+                            status,
+                        });
+                        (status, body, None)
+                    } else {
+                        let slice: Vec<Value> = guard
+                            .issues
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, issue)| issue.open)
+                            .skip((page - 1) * 100)
+                            .take(100)
+                            .map(|(index, issue)| issue_json((index + 1) as u64, issue))
+                            .collect();
+                        let body = Value::Array(slice).to_string();
+                        // Weak ETag as GitHub sends it.
+                        let etag = format!(
+                            "W/\"p{page}-{}-{}\"",
+                            body.len(),
+                            body.bytes().fold(0u64, |acc, byte| acc
+                                .wrapping_mul(31)
+                                .wrapping_add(u64::from(byte)))
+                        );
+                        let status = if if_none_match.as_deref() == Some(etag.as_str()) {
+                            304
+                        } else {
+                            200
+                        };
+                        guard.requests.push(RecordedRequest {
+                            page,
+                            if_none_match,
+                            status,
+                        });
+                        if status == 304 {
+                            (304, String::new(), Some(etag))
+                        } else {
+                            (200, body, Some(etag))
+                        }
+                    }
+                };
+                let mut response = tiny_http::Response::from_string(body)
+                    .with_status_code(status)
+                    .with_header(
+                        tiny_http::Header::from_bytes("Content-Type", "application/json").unwrap(),
+                    );
+                if let Some(etag) = etag {
+                    response = response.with_header(
+                        tiny_http::Header::from_bytes("ETag", etag.as_bytes()).unwrap(),
+                    );
+                }
+                drop(request.respond(response));
+            }
+        });
+        Self { url, state, server }
+    }
+
+    fn take_requests(&self) -> Vec<RecordedRequest> {
+        std::mem::take(&mut self.state.lock().unwrap().requests)
+    }
+}
+
+#[test]
+fn conditional_requests_reuse_cached_pages_and_update_only_changed_pages() {
+    let repo = Repo {
+        owner: "acme".into(),
+        name: "widgets".into(),
+    };
+    // 105 items across 2 pages, with one pull request on page 1 to verify unfiltered full-page pagination on 304.
+    let mut initial: Vec<ModelIssue> = (1..=105)
+        .map(|n| ModelIssue {
+            title: format!("issue {n}"),
+            open: true,
+            pull_request: n == 50,
+            ..ModelIssue::default()
+        })
+        .collect();
+    let server = EtagServer::start(initial.clone());
+    let github = Github::new(&server.url, "secret");
+
+    // Poll 1: plain requests, both pages 200.
+    let first = github.open_issues(&repo).unwrap();
+    assert_eq!(first.len(), 104);
+    let poll1 = server.take_requests();
+    assert_eq!(poll1.len(), 2);
+    assert!(
+        poll1
+            .iter()
+            .all(|req| req.if_none_match.is_none() && req.status == 200)
+    );
+
+    // Poll 2 (unchanged): both pages send If-None-Match and get 304, returning the same issues.
+    let second = github.open_issues(&repo).unwrap();
+    assert_eq!(second, first);
+    let poll2 = server.take_requests();
+    assert_eq!(poll2.len(), 2);
+    assert!(
+        poll2
+            .iter()
+            .all(|req| req.if_none_match.is_some() && req.status == 304)
+    );
+
+    // Change one issue on page 2: page 1 stays 304, page 2 refreshes with 200.
+    server.state.lock().unwrap().issues[102].title = "edited on page 2".into();
+    let third = github.open_issues(&repo).unwrap();
+    assert_eq!(third.len(), 104);
+    assert!(third.iter().any(|issue| issue.title == "edited on page 2"));
+    let poll3 = server.take_requests();
+    assert_eq!(poll3.len(), 2);
+    assert_eq!((poll3[0].page, poll3[0].status), (1, 304));
+    assert_eq!((poll3[1].page, poll3[1].status), (2, 200));
+    assert!(poll3[0].if_none_match.is_some());
+    assert!(poll3[1].if_none_match.is_some());
+
+    // Shrink below one page: only page 1 is requested and no stale page 2 items remain.
+    initial.truncate(3);
+    server.state.lock().unwrap().issues = initial;
+    let fourth = github.open_issues(&repo).unwrap();
+    assert_eq!(fourth.len(), 3);
+    let poll4 = server.take_requests();
+    assert_eq!(poll4.len(), 1);
+    assert_eq!((poll4[0].page, poll4[0].status), (1, 200));
+
+    // Grow back past one page: page 2 was pruned on shrink, so it sends no stale If-None-Match.
+    let regrown: Vec<ModelIssue> = (1..=102)
+        .map(|n| ModelIssue {
+            title: format!("regrown {n}"),
+            open: true,
+            ..ModelIssue::default()
+        })
+        .collect();
+    server.state.lock().unwrap().issues = regrown;
+    let fifth = github.open_issues(&repo).unwrap();
+    assert_eq!(fifth.len(), 102);
+    let poll5 = server.take_requests();
+    assert_eq!(poll5.len(), 2);
+    assert!(poll5[0].if_none_match.is_some());
+    assert!(poll5[1].if_none_match.is_none());
+}
+
+#[test]
+fn uncached_304_errors_and_failures_leave_no_stale_cache() {
+    let repo = Repo {
+        owner: "acme".into(),
+        name: "widgets".into(),
+    };
+    let server = EtagServer::start(vec![ModelIssue {
+        title: "one".into(),
+        open: true,
+        ..ModelIssue::default()
+    }]);
+    let github = Github::new(&server.url, "secret");
+
+    // 304 for a page the adapter holds nothing for is an error.
+    server.state.lock().unwrap().override_reply = Some((304, String::new()));
+    assert!(matches!(github.open_issues(&repo), Err(Error::Bad(_))));
+    let _ = server.take_requests();
+
+    // Good poll caches page 1.
+    let good = github.open_issues(&repo).unwrap();
+    assert_eq!(good.len(), 1);
+    let _ = server.take_requests();
+
+    // Error status after a good poll returns an error and clears cache (next poll sends no If-None-Match).
+    server.state.lock().unwrap().override_reply = Some((500, "{}".into()));
+    assert!(matches!(
+        github.open_issues(&repo),
+        Err(Error::Unreachable(_))
+    ));
+    let _ = server.take_requests();
+
+    let recovered = github.open_issues(&repo).unwrap();
+    assert_eq!(recovered, good);
+    let after_error = server.take_requests();
+    assert_eq!(after_error.len(), 1);
+    assert!(after_error[0].if_none_match.is_none());
+
+    // Unreadable body after a good poll returns an error and clears cache.
+    server.state.lock().unwrap().override_reply = Some((200, "not valid json".into()));
+    assert!(matches!(github.open_issues(&repo), Err(Error::Bad(_))));
+    let _ = server.take_requests();
+
+    let after_bad_body_issues = github.open_issues(&repo).unwrap();
+    assert_eq!(after_bad_body_issues, good);
+    let after_bad_body = server.take_requests();
+    assert_eq!(after_bad_body.len(), 1);
+    assert!(after_bad_body[0].if_none_match.is_none());
+}

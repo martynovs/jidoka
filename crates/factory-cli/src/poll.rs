@@ -2,7 +2,7 @@
 //! adopted Project's Forge and registers an issue it has no record of, which goes through a Job in the Triage Role
 //! ([work](../../../docs/work.md#from-an-issue-to-jobs)): in one transaction the issue is recorded and a Triage Worker placed for it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use jidoka_factory_store::{
@@ -122,23 +122,44 @@ pub fn tracking<S: Registry + 'static>(
     store: Arc<S>,
     vault: Option<Arc<Vault>>,
 ) -> Arc<dyn Tracked> {
-    Arc::new(Rows { store, vault })
+    Arc::new(Rows {
+        store,
+        vault,
+        cached: Mutex::new(BTreeMap::new()),
+    })
+}
+
+struct CachedProject {
+    row: ProjectRow,
+    sealed: jidoka_secrets::Sealed,
+    project: Arc<Project>,
 }
 
 struct Rows<S> {
     store: Arc<S>,
     vault: Option<Arc<Vault>>,
+    /// Kept per Project while its row and sealed token are unchanged so adapter state (such as GitHub's `ETag` cache) survives across polls.
+    cached: Mutex<BTreeMap<String, CachedProject>>,
 }
 
 impl<S: Registry> Rows<S> {
     /// The Project a row says, or what is wrong with its token or its Forge.
-    fn reach(&self, row: &ProjectRow) -> Result<Project, String> {
+    fn reach(&self, row: &ProjectRow) -> Result<Arc<Project>, String> {
         let name = project_token(&row.id);
         let sealed = self
             .store
             .secret(&name)
             .map_err(|error| error.to_string())?
             .ok_or("it has no token")?;
+        {
+            let guard = self.cached.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(entry) = guard.get(&row.id)
+                && entry.row == *row
+                && entry.sealed == sealed
+            {
+                return Ok(Arc::clone(&entry.project));
+            }
+        }
         let vault = self
             .vault
             .as_ref()
@@ -146,7 +167,17 @@ impl<S: Registry> Rows<S> {
         let token = vault
             .open(&name, &sealed)
             .map_err(|error| format!("its token does not open: {error}"))?;
-        connect(row, token.expose())
+        let project = Arc::new(connect(row, token.expose())?);
+        let mut guard = self.cached.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.insert(
+            row.id.clone(),
+            CachedProject {
+                row: row.clone(),
+                sealed,
+                project: Arc::clone(&project),
+            },
+        );
+        Ok(project)
     }
 }
 
@@ -164,9 +195,13 @@ impl<S: Registry> Tracked for Rows<S> {
             }
         };
         let (mut reached, mut troubles) = (Vec::new(), Vec::new());
+        let mut active = BTreeSet::new();
         for row in &rows {
             match self.reach(row) {
-                Ok(project) => reached.push(Arc::new(project)),
+                Ok(project) => {
+                    active.insert(row.id.clone());
+                    reached.push(project);
+                }
                 Err(what) => troubles.push(Trouble {
                     project: row.id.clone(),
                     what,
@@ -174,6 +209,10 @@ impl<S: Registry> Tracked for Rows<S> {
                 }),
             }
         }
+        self.cached
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|id, _| active.contains(id));
         (reached, troubles)
     }
 
@@ -185,7 +224,7 @@ impl<S: Registry> Tracked for Rows<S> {
             .into_iter()
             .find(|row| row.id == id)?;
         match self.reach(&row) {
-            Ok(project) => Some(Arc::new(project)),
+            Ok(project) => Some(project),
             Err(why) => {
                 tracing::warn!(project = id, %why, "a Project cannot be reached");
                 None
