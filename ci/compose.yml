@@ -33,7 +33,7 @@ services:
       args: { TAG: "${JIDOKA_CI_TAG:?}", RUN: "${JIDOKA_CI_RUN:?}" }
     working_dir: /work
     # The tests that keep a database in a file keep it in memory here: the host's disk syncs too slowly for the gate's few seconds.
-    tmpfs: [/tmp]
+    tmpfs: ["/tmp:size=2G"]
     entrypoint: [just]
     environment:
       CARGO_BUILD_JOBS: ${JIDOKA_CI_CPUS:?}
