@@ -227,7 +227,7 @@ A Message type: the Coordinator, unable to resolve a Decision request, passes it
 _Avoid_: question, ask
 
 **Reply**:
-A Message type: the answer to a Decision request that an Agent sent, or the Factory's refusal of its done with what is missing, delivered to the Agent's Inbox. It needs no answer. (The first reply to any Message closes it; that is a reply, not a Reply.)
+A Message type: the answer to a Decision request that an Agent sent, or the Factory's refusal of its done with what is missing, delivered to the Agent's Inbox. It needs no answer. (A follow-up reply on an open Escalation or Handoff steers without closing it; an explicit decision action closes it.)
 _Avoid_: response, answer message
 
 **Input**:
