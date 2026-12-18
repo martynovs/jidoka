@@ -116,4 +116,4 @@ the Forge holds. The first Worker of a Host stopped at the trust dialog once and
 ## What has not been run
 
 What ran for real is above, against a fake Forge. Not yet run: a real Forgejo (its sign-in, its listing of issues, the push and the merge), a
-change to this repository itself, and Codex.
+change to this repository itself, Codex and `agy` (the Antigravity CLI: the owner runs `agy login` once as the Agents' user, and the checks that [the research](./research/agy-agent.md) lists are still to be made).

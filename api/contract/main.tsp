@@ -552,7 +552,7 @@ model RoleView {
   /** The section of the Brief that says what the Role does. */
   section?: string;
 
-  /** The kind of Agent its Workers are: `claude-code`, `codex` or `pi`. */
+  /** The kind of Agent its Workers are: `claude-code`, `codex`, `pi` or `agy`. */
   kind?: string;
 
   /** How many minutes without an Event make a Worker of the Role silent, from 1 to a week. */

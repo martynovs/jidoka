@@ -14,6 +14,7 @@ fn launch() -> Launch<'static> {
         session: "i1-developer-1a2b",
         extension: Path::new("/run/w1.pi.mjs"),
         directory: Path::new("/work/w1"),
+        config: Path::new("/run/w1.agy"),
         telemetry: Some("http://127.0.0.1:18111"),
         worker: "w1",
     }
@@ -106,6 +107,77 @@ fn the_extension_registers_the_endpoint_and_runs_a_command_for_the_bearer() {
         "{text}"
     );
     assert!(text.contains(r#"exposure: "direct""#));
+}
+
+#[test]
+fn agy_is_given_the_endpoint_by_a_directory_it_is_added_and_the_brief_as_its_first_prompt() {
+    let (argv, env) = command(AgentKind::Agy, &launch());
+    assert_eq!(argv[0], "agy");
+    let at = |flag: &str| argv.iter().position(|a| a == flag).unwrap();
+    assert_eq!(argv[at("--add-dir") + 1], "/run/w1.agy");
+    assert_eq!(
+        argv[at("--settings") + 1],
+        r#"{"trustedWorkspaces":["/work/w1","/run/w1.agy"]}"#
+    );
+    assert!(argv.contains(&"--dangerously-skip-permissions".to_owned()));
+    assert_eq!(argv[argv.len() - 2], "-i");
+    assert!(argv.last().unwrap().contains("/run/w1.brief.md"));
+    assert!(env.is_empty(), "{env:?}");
+    assert!(!argv.join(" ").contains("Bearer"));
+    // A run that resumes starts the same way, with another first prompt: no conversation is picked by `--continue`.
+    let resumed = Launch {
+        resume: true,
+        ..launch()
+    };
+    let (again, _) = command(AgentKind::Agy, &resumed);
+    assert_eq!(again[..again.len() - 1], argv[..argv.len() - 1]);
+    assert!(again.last().unwrap().contains("go on"), "{again:?}");
+    assert!(!again.contains(&"--continue".to_owned()));
+}
+
+#[test]
+fn the_agy_configuration_holds_the_endpoint_and_the_bearer_as_a_header() {
+    let text = jidoka_outpost_cli::agent::agy_mcp_config("http://127.0.0.1:18111/mcp", "s3cret");
+    let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let server = &json["mcpServers"]["jidoka"];
+    assert_eq!(server["serverUrl"], "http://127.0.0.1:18111/mcp");
+    assert_eq!(server["headers"]["Authorization"], "Bearer s3cret");
+}
+
+#[test]
+fn an_agy_configuration_that_defines_the_jidoka_server_is_found_and_others_are_not() {
+    use jidoka_outpost_cli::agent::{agy_config_files, agy_defines_jidoka};
+
+    let dir = std::env::temp_dir().join(format!("jidoka-agy-config-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let write = |name: &str, text: &str| {
+        let file = dir.join(name);
+        std::fs::write(&file, text).unwrap();
+        file
+    };
+    let other = write("other.json", r#"{"mcpServers":{"repo":{"serverUrl":"x"}}}"#);
+    let bare = write("bare.json", "{}");
+    let jidoka = write("jidoka.json", r#"{"mcpServers":{"jidoka":{}}}"#);
+    let broken = write("broken.json", "this is {not json");
+    let none = dir.join("absent.json");
+    let files = [other, bare, broken, none, jidoka.clone()];
+    assert_eq!(agy_defines_jidoka(&files), Some(jidoka.as_path()));
+    assert_eq!(agy_defines_jidoka(&files[..4]), None);
+    assert_eq!(agy_defines_jidoka(&[]), None);
+
+    let cwd = dir.join("work").join("w1");
+    let layers = agy_config_files(&cwd);
+    assert!(layers.contains(&cwd.join(".agents").join("mcp_config.json")));
+    assert!(
+        layers.contains(&dir.join(".agents").join("mcp_config.json")),
+        "a directory above is the workspace's too"
+    );
+    assert!(
+        layers
+            .iter()
+            .any(|file| file.ends_with(".gemini/config/mcp_config.json"))
+    );
+    drop(std::fs::remove_dir_all(dir));
 }
 
 #[test]

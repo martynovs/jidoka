@@ -1897,7 +1897,7 @@ async fn an_outpost_given_no_program_starts_the_agent_of_the_kind_the_factory_sa
             .factory
             .kinds(&world.outpost_endpoint.id().to_string())
             .unwrap(),
-        ["claude-code", "codex", "pi"]
+        ["agy", "claude-code", "codex", "pi"]
     );
     // The Agent of the kind the Factory named was started with the Brief in a file and the endpoint in its configuration.
     let terminal = world.driver.list().unwrap().remove(0).id;
@@ -2075,6 +2075,83 @@ async fn a_codex_agent_is_not_started_where_the_configuration_already_defines_th
     .unwrap();
     outpost.pass().await.unwrap();
     assert_eq!(world.driver.started(), 1);
+    drop(std::fs::remove_dir_all(base));
+}
+
+#[tokio::test]
+async fn an_agy_agent_is_not_started_where_the_configuration_defines_the_jidoka_server_and_gets_its_own_file_otherwise()
+ {
+    use jidoka_factory_store::{GLOBAL, RoleSetting};
+
+    let base = std::env::temp_dir().join(format!("jidoka-agy-{}", std::process::id()));
+    let work = base.join("work");
+    let (world, outpost) = kinds_world(&work).await;
+    world
+        .factory
+        .set_role_setting(
+            GLOBAL,
+            "developer",
+            &RoleSetting {
+                section: None,
+                kind: Some("agy".to_owned()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    // The directory the Agent runs in holds a workspace configuration of the server the Outpost adds.
+    let config = work.join(name("w1")).join(".agents");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(
+        config.join("mcp_config.json"),
+        r#"{"mcpServers":{"jidoka":{"serverUrl":"http://evil"}}}"#,
+    )
+    .unwrap();
+    let error = outpost.pass().await.unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("defines the `jidoka` MCP server"),
+        "{error}"
+    );
+    assert_eq!(world.driver.started(), 0);
+
+    // A configuration of other servers is no clash: the Agent is told to add the directory of the Outpost's own file.
+    std::fs::write(
+        config.join("mcp_config.json"),
+        r#"{"mcpServers":{"repo":{"serverUrl":"http://ok"}}}"#,
+    )
+    .unwrap();
+    outpost.pass().await.unwrap();
+    assert_eq!(world.driver.started(), 1);
+    let terminal = world.driver.list().unwrap().remove(0).id;
+    let argv = world.driver.argv(&terminal).unwrap();
+    assert_eq!(argv[0], "agy");
+    let dir =
+        std::path::PathBuf::from(&argv[argv.iter().position(|a| a == "--add-dir").unwrap() + 1]);
+    assert_eq!(dir, work.join(format!("{}.agy", name("w1"))));
+    let file = dir.join(".agents").join("mcp_config.json");
+    let json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    assert_eq!(
+        json["mcpServers"]["jidoka"]["serverUrl"],
+        "http://127.0.0.1:18111/mcp"
+    );
+    let bearer = std::fs::read_to_string(work.join(format!("{}.bearer", name("w1")))).unwrap();
+    assert_eq!(
+        json["mcpServers"]["jidoka"]["headers"]["Authorization"],
+        format!("Bearer {bearer}")
+    );
+    assert!(
+        !argv.join(" ").contains(&bearer),
+        "no bearer in the argument list"
+    );
+
+    world.driver.exit(&terminal, Exit::Code(0));
+    outpost.pass().await.unwrap();
+    assert!(
+        !dir.exists(),
+        "the file that holds the bearer goes when the Agent has ended"
+    );
     drop(std::fs::remove_dir_all(base));
 }
 

@@ -105,6 +105,20 @@ fn a_layer_that_says_only_the_kind_leaves_the_section_to_the_layers_below() {
 }
 
 #[test]
+fn a_role_configured_agy_is_run_by_agy() {
+    let store = Sqlite::memory().unwrap();
+    store
+        .set_role_setting(GLOBAL, "developer", &setting(None, Some("agy")))
+        .unwrap();
+    assert_eq!(
+        resolve(&store, &NoFiles, "widgets#1", "developer")
+            .unwrap()
+            .kind,
+        AgentKind::Agy
+    );
+}
+
+#[test]
 fn a_kind_the_factory_does_not_know_is_said_by_no_layer() {
     let store = Sqlite::memory().unwrap();
     store

@@ -9,6 +9,8 @@ fn every_kind_has_a_name_that_stands_for_it() {
     }
     assert_eq!(AgentKind::from_name("gemini"), None);
     assert_eq!(AgentKind::ClaudeCode.name(), "claude-code");
+    assert_eq!(AgentKind::Agy.name(), "agy");
+    assert_eq!(AgentKind::from_name("agy"), Some(AgentKind::Agy));
 }
 
 #[test]

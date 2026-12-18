@@ -36,7 +36,7 @@ scalar IssueId extends string;
 @maxLength(64)
 scalar RoleName extends string;
 
-/** The name of a kind of Agent: `claude-code`, `codex` or `pi`. */
+/** The name of a kind of Agent: `claude-code`, `codex`, `pi` or `agy`. */
 @minLength(1)
 @maxLength(32)
 scalar AgentKind extends string;

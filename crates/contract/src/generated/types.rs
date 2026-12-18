@@ -1059,7 +1059,7 @@ pub struct RoleView {
     #[schema(value_type = String, required = false)]
     #[serde(rename = "section", default, skip_serializing_if = "Option::is_none")]
     pub section: Option<String>,
-    /// The kind of Agent its Workers are: `claude-code`, `codex` or `pi`.
+    /// The kind of Agent its Workers are: `claude-code`, `codex`, `pi` or `agy`.
     #[schema(value_type = String, required = false)]
     #[serde(rename = "kind", default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
@@ -1090,7 +1090,7 @@ impl RoleView {
     pub const SECTION_DESCRIPTION: &'static str =
         r#"The section of the Brief that says what the Role does."#;
     pub const KIND_DESCRIPTION: &'static str =
-        r#"The kind of Agent its Workers are: `claude-code`, `codex` or `pi`."#;
+        r#"The kind of Agent its Workers are: `claude-code`, `codex`, `pi` or `agy`."#;
     pub const SILENT_AFTER_DESCRIPTION: &'static str =
         r#"How many minutes without an Event make a Worker of the Role silent, from 1 to a week."#;
     pub const WAIT_DESCRIPTION: &'static str = r#"How many minutes a Worker that asked for a decision waits for the answer before it can be silent, from 1 to a week."#;

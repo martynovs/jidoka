@@ -130,6 +130,8 @@ struct Launched {
     directory: PathBuf,
     /// Whether that directory is a Worktree, which an Agent that has run in leaves a conversation in.
     worktree: bool,
+    /// The directory of the MCP configuration of an Agy run, which is written once the Agent has its bearer.
+    agy_config: Option<PathBuf>,
 }
 
 /// What lives only as long as the process: claims already refused are not asked for again, and the driver's changes are read once.
@@ -417,6 +419,16 @@ impl<A: Api, S: OutpostStore + 'static, D: Driver + 'static> Outpost<A, S, D> {
                 None => by_role(known, mcp),
             };
             let file = self.give_bearer(worker, mcp, &tools)?;
+            if let Some(dir) = &launched.agy_config {
+                let bearer = std::fs::read_to_string(&file)
+                    .map_err(|error| Error::Driver(format!("{}: {error}", file.display())))?;
+                let agents = dir.join(".agents");
+                std::fs::create_dir_all(&agents)
+                    .map_err(|error| Error::Driver(format!("{}: {error}", agents.display())))?;
+                let config = agents.join("mcp_config.json");
+                write_private(&config, &agent::agy_mcp_config(&mcp.url, &bearer))
+                    .map_err(|error| Error::Driver(format!("{}: {error}", config.display())))?;
+            }
             open.env
                 .insert("JIDOKA_MCP_URL".to_owned(), mcp.url.clone());
             open.env
@@ -445,6 +457,7 @@ impl<A: Api, S: OutpostStore + 'static, D: Driver + 'static> Outpost<A, S, D> {
                 tools: None,
                 directory,
                 worktree,
+                agy_config: None,
             });
         }
         let Some(mcp) = &self.settings.mcp else {
@@ -468,6 +481,15 @@ impl<A: Api, S: OutpostStore + 'static, D: Driver + 'static> Outpost<A, S, D> {
         {
             return Err(Error::Driver(format!(
                 "{} defines the `jidoka` MCP server, which Codex would merge with the Outpost's: the Agent is not started",
+                file.display()
+            )));
+        }
+        if kind == AgentKind::Agy
+            && let files = agent::agy_config_files(&directory)
+            && let Some(file) = agent::agy_defines_jidoka(&files)
+        {
+            return Err(Error::Driver(format!(
+                "{} defines the `jidoka` MCP server, which Agy would merge with the Outpost's: the Agent is not started",
                 file.display()
             )));
         }
@@ -496,6 +518,7 @@ impl<A: Api, S: OutpostStore + 'static, D: Driver + 'static> Outpost<A, S, D> {
             )
             .map_err(|error| Error::Driver(format!("{}: {error}", extension.display())))?;
         }
+        let agy_config = self.agy_config_dir(worker);
         let session = known.map_or_else(
             || terminal_name(worker),
             |known| terminal_name(&WorkerId(format!("{}-{}", known.issue, known.role))),
@@ -510,6 +533,7 @@ impl<A: Api, S: OutpostStore + 'static, D: Driver + 'static> Outpost<A, S, D> {
                 session: &session,
                 extension: &extension,
                 directory: &directory,
+                config: &agy_config,
                 telemetry: mcp.url.strip_suffix("/mcp"),
                 worker: &worker.0,
             },
@@ -520,6 +544,7 @@ impl<A: Api, S: OutpostStore + 'static, D: Driver + 'static> Outpost<A, S, D> {
             tools: Some(brief.tools),
             directory,
             worktree,
+            agy_config: (kind == AgentKind::Agy).then_some(agy_config),
         })
     }
 
@@ -1012,7 +1037,15 @@ impl<A: Api, S: OutpostStore + 'static, D: Driver + 'static> Outpost<A, S, D> {
             mcp.tokens.revoke(worker);
             drop(std::fs::remove_file(self.bearer_file(worker)));
             drop(std::fs::remove_file(self.brief_file(worker)));
+            drop(std::fs::remove_dir_all(self.agy_config_dir(worker)));
         }
+    }
+
+    /// Where the MCP configuration of an Agy run is written: beside the Worker's bearer, outside every Worktree.
+    fn agy_config_dir(&self, worker: &WorkerId) -> PathBuf {
+        self.settings
+            .work_dir
+            .join(format!("{}.agy", terminal_name(worker)))
     }
 
     fn brief_file(&self, worker: &WorkerId) -> PathBuf {

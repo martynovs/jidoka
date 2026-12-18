@@ -639,7 +639,7 @@ impl Advertised {
     pub const HOSTS_DESCRIPTION: &'static str = r#"The Hosts of the Outpost, as it says them on every pass; an Outpost that does not say keeps the Hosts it said before."#;
 }
 
-/// The name of a kind of Agent: `claude-code`, `codex` or `pi`.
+/// The name of a kind of Agent: `claude-code`, `codex`, `pi` or `agy`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct AgentKind(pub String);
@@ -653,7 +653,7 @@ impl AgentKind {
     pub const MIN_LENGTH: usize = 1;
     pub const MAX_LENGTH: usize = 32;
     pub const DESCRIPTION: &'static str =
-        r#"The name of a kind of Agent: `claude-code`, `codex` or `pi`."#;
+        r#"The name of a kind of Agent: `claude-code`, `codex`, `pi` or `agy`."#;
 }
 
 /// A Host of an Outpost: the name the Outpost gives it, and how many Workers it holds at once.

@@ -9,7 +9,12 @@ use std::path::{Path, PathBuf};
 use jidoka_domain::agent::AgentKind;
 
 /// The kinds of Agent this Outpost advertises.
-pub const ADVERTISED: [AgentKind; 3] = [AgentKind::ClaudeCode, AgentKind::Codex, AgentKind::Pi];
+pub const ADVERTISED: [AgentKind; 4] = [
+    AgentKind::ClaudeCode,
+    AgentKind::Codex,
+    AgentKind::Pi,
+    AgentKind::Agy,
+];
 
 /// What an Agent is started with.
 #[derive(Debug, Clone, Copy)]
@@ -26,8 +31,10 @@ pub struct Launch<'a> {
     pub session: &'a str,
     /// The file that registers the MCP endpoint with Pi for this run (`pi_extension`).
     pub extension: &'a Path,
-    /// The directory the Agent runs in: Codex is told it is trusted.
+    /// The directory the Agent runs in: Codex and Agy are told it is trusted.
     pub directory: &'a Path,
+    /// The directory that holds the MCP configuration of an Agy run (`agy_mcp_config`), outside every Worktree.
+    pub config: &'a Path,
     /// The address of the Outpost's receiver of OpenTelemetry, when it serves one: an Agent that can export is told to export there.
     pub telemetry: Option<&'a str>,
     /// The id of the Worker, as what the Agent exports is tagged.
@@ -85,6 +92,17 @@ pub fn pi_extension(mcp_url: &str, bearer_helper: &str) -> String {
     )
 }
 
+/// The MCP configuration that gives an Agy run the Outpost's endpoint: Agy has no flag, no variable and no header helper for it, so the
+/// bearer is in the file, which only the Outpost's user reads and which is removed when the Agent ends.
+#[must_use]
+pub fn agy_mcp_config(mcp_url: &str, bearer: &str) -> String {
+    serde_json::json!({"mcpServers": {"jidoka": {
+        "serverUrl": mcp_url,
+        "headers": {"Authorization": format!("Bearer {bearer}")},
+    }}})
+    .to_string()
+}
+
 /// The program, its arguments and its environment for the Agent of a kind. A Session is the conversation of the directory the Agent is run
 /// in, which is the Worktree of an issue and a Role: a run that resumes goes on with the latest of it, and so a Worker that replaces another
 /// one continues what the other had begun.
@@ -95,6 +113,10 @@ pub fn command(kind: AgentKind, launch: &Launch<'_>) -> (Vec<String>, BTreeMap<S
     // The last argument is the first prompt: a run that resumes says another.
     if launch.resume {
         drop(argv.pop());
+        let reread = format!(
+            "Your Brief is in {}: it may have changed since you last read it, so read it again, and go on from where you stood.",
+            launch.brief.display()
+        );
         if kind == AgentKind::ClaudeCode {
             argv.insert(1, "--continue".to_owned());
             argv.push(
@@ -107,13 +129,13 @@ pub fn command(kind: AgentKind, launch: &Launch<'_>) -> (Vec<String>, BTreeMap<S
                 "Go on with the work described in your Brief, from where the conversation stands."
                     .to_owned(),
             );
+        } else if kind == AgentKind::Agy {
+            // Which conversation `--continue` would pick is not documented, so the Worktree is all an Agy run goes on from.
+            argv.push(reread);
         } else {
             argv.push("resume".to_owned());
             argv.push("--last".to_owned());
-            argv.push(format!(
-                "Your Brief is in {}: it may have changed since you last read it, so read it again, and go on from where you stood.",
-                launch.brief.display()
-            ));
+            argv.push(reread);
         }
     }
     (argv, env)
@@ -187,6 +209,26 @@ fn started(kind: AgentKind, launch: &Launch<'_>) -> (Vec<String>, BTreeMap<Strin
             ));
             (argv, tag(launch))
         }
+        AgentKind::Agy => {
+            let config = launch.config.display().to_string();
+            (
+                vec![
+                    "agy".to_owned(),
+                    // No permission prompt waits for a person: the Agent works unrestricted, on a machine and in a Worktree that are its own.
+                    "--dangerously-skip-permissions".to_owned(),
+                    // The directory whose `.agents/mcp_config.json` gives the Agent the Outpost's endpoint.
+                    "--add-dir".to_owned(),
+                    config.clone(),
+                    "--settings".to_owned(),
+                    serde_json::json!({"trustedWorkspaces": [launch.directory, config]})
+                        .to_string(),
+                    // Interactive, so that the session goes on after the first turn; Agy takes the Brief as its first prompt.
+                    "-i".to_owned(),
+                    format!("Your Brief is in {brief}: read it first, and follow it."),
+                ],
+                BTreeMap::new(),
+            )
+        }
         AgentKind::Pi => (
             vec![
                 "pi".to_owned(),
@@ -248,6 +290,42 @@ pub fn defines_jidoka(files: &[PathBuf]) -> Option<&Path> {
                         .map(|_| ())
                 })
                 .is_some()
+        })
+        .map(PathBuf::as_path)
+}
+
+/// The files whose `mcpServers` Agy may merge with those of the directory it is added: the `.agents/mcp_config.json` of `cwd` and of each
+/// directory above it, and the user's (`~/.gemini/config`).
+#[must_use]
+pub fn agy_config_files(cwd: &Path) -> Vec<PathBuf> {
+    let mut files: Vec<PathBuf> = cwd
+        .ancestors()
+        .map(|dir| dir.join(".agents").join("mcp_config.json"))
+        .collect();
+    files.extend(std::env::var_os("HOME").map(|home| {
+        PathBuf::from(home)
+            .join(".gemini")
+            .join("config")
+            .join("mcp_config.json")
+    }));
+    files
+}
+
+/// The first of `files` that defines the `jidoka` MCP server: Agy documents no rule for configurations of one server name, so such a run is
+/// not started. A file that is not there, cannot be read or is not JSON defines nothing.
+#[must_use]
+pub fn agy_defines_jidoka(files: &[PathBuf]) -> Option<&Path> {
+    files
+        .iter()
+        .find(|file| {
+            std::fs::read_to_string(file)
+                .ok()
+                .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+                .is_some_and(|json| {
+                    json.get("mcpServers")
+                        .and_then(|servers| servers.get("jidoka"))
+                        .is_some()
+                })
         })
         .map(PathBuf::as_path)
 }
