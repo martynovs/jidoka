@@ -10,6 +10,7 @@ use quint_connect::{Config, Driver, State, Step, quint_run, switch};
 use serde::Deserialize;
 
 #[derive(Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct Msg {
     kind: String,
     inbox: String,
@@ -19,6 +20,8 @@ struct Msg {
     hidden: bool,
     open: bool,
     by: String,
+    follow_ups: usize,
+    head: u64,
 }
 
 #[derive(Debug, PartialEq, Eq, Deserialize)]
@@ -27,6 +30,7 @@ struct Observed {
     msgs: BTreeMap<u64, Msg>,
     next_id: u64,
     resolved: BTreeSet<u64>,
+    current_head: u64,
 }
 
 impl State<Replay> for Observed {
@@ -73,21 +77,38 @@ impl State<Replay> for Observed {
                             hidden: message.hidden,
                             open: message.state == Standing::Open,
                             by: by.to_owned(),
+                            follow_ups: driver.book.follow_ups(*id).len(),
+                            head: driver
+                                .book
+                                .head_of(*id)
+                                .and_then(|h| h.parse().ok())
+                                .unwrap_or(0),
                         },
                     )
                 })
                 .collect(),
             next_id: driver.book.next_id().0,
             resolved: driver.resolved.clone(),
+            current_head: driver.current_head,
         })
     }
 }
 
-#[derive(Default)]
 struct Replay {
     book: Book,
     /// The Failures that are over, which the Book is not told of except by hiding their Alerts.
     resolved: BTreeSet<u64>,
+    current_head: u64,
+}
+
+impl Default for Replay {
+    fn default() -> Self {
+        Self {
+            book: Book::default(),
+            resolved: BTreeSet::new(),
+            current_head: 1,
+        }
+    }
 }
 
 impl Driver for Replay {
@@ -113,7 +134,8 @@ impl Driver for Replay {
                 self.book.request("p", from, "a request");
             },
             sendHandoff => {
-                self.book.hand_off("p", "a handoff");
+                self.book
+                    .hand_off_for_head("p", &self.current_head.to_string(), "a handoff");
             },
             sendNotice => {
                 self.book.notice("p", "a notice");
@@ -122,6 +144,14 @@ impl Driver for Replay {
                 if let Err(refusal) = self.book.escalate(MessageId(id), "an escalation") {
                     bail!("the model escalated what the code refuses: {refusal:?}");
                 }
+            },
+            followUp(id: u64) => {
+                if let Err(refusal) = self.book.follow_up(MessageId(id), "a follow-up") {
+                    bail!("the model followed up where the code refuses: {refusal:?}");
+                }
+            },
+            branchMove => {
+                self.current_head += 1;
             },
             alert(f: u64, inbox: String) => {
                 ensure!(!self.resolved.contains(&f), "the model sent an Alert about a Failure that is over");
@@ -138,7 +168,8 @@ impl Driver for Replay {
             },
             reply(id: u64, by: String) => {
                 let by = if by == "coord" { Replier::Coordinator } else { Replier::Person };
-                if let Err(refusal) = self.book.reply(MessageId(id), by, "a reply") {
+                let head = self.current_head.to_string();
+                if let Err(refusal) = self.book.decide(MessageId(id), by, Some(&head), "a reply") {
                     bail!("the model replied where the code refuses: {refusal:?}");
                 }
             },

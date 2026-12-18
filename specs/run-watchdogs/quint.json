@@ -1,0 +1,54 @@
+{
+  "spec": "run_watchdogs.qnt",
+  "max_steps": 15,
+  "samples": 20000,
+  "invariants": [
+    "LateSignalsNeverMutate",
+    "ConsecutiveOverflowOpensFailure",
+    "AuthFailureNeverRestarts",
+    "OutageNeverBurnsRestarts",
+    "RefusalStopsAtLimit",
+    "WatchdogPausedDuringWrq"
+  ],
+  "witnesses": [
+    "NeverRenewed",
+    "NeverOverflowFailed",
+    "NeverAuthFailed",
+    "NeverOutageBackedOff",
+    "NeverRefusalFailed",
+    "NeverIgnoredLate",
+    "NeverWatchdogCut"
+  ],
+  "mutants": [
+    {
+      "knob": "CHECK_GEN",
+      "to": "false",
+      "violates": "LateSignalsNeverMutate"
+    },
+    {
+      "knob": "ONE_SHOT_RENEWAL",
+      "to": "false",
+      "violates": "ConsecutiveOverflowOpensFailure"
+    },
+    {
+      "knob": "AUTH_NO_RESTART",
+      "to": "false",
+      "violates": "AuthFailureNeverRestarts"
+    },
+    {
+      "knob": "OUTAGE_FREE_BACKOFF",
+      "to": "false",
+      "violates": "OutageNeverBurnsRestarts"
+    },
+    {
+      "knob": "REFUSAL_CAP",
+      "to": "false",
+      "violates": "RefusalStopsAtLimit"
+    },
+    {
+      "knob": "WRQ_PAUSES_WATCHDOG",
+      "to": "false",
+      "violates": "WatchdogPausedDuringWrq"
+    }
+  ]
+}

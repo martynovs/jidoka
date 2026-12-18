@@ -1,7 +1,7 @@
 //! The replay of `specs/hosts`: executions of the Quint model run against `jidoka_domain::hosts`, the state compared after each step.
 //! `just quint` runs it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::Result;
 use jidoka_domain::hosts::{Hosts, Placed};
@@ -26,6 +26,7 @@ struct Row {
 #[derive(Debug, PartialEq, Eq, Deserialize)]
 struct Observed {
     faulty: BTreeMap<i64, i64>,
+    pressured: BTreeSet<i64>,
     workers: BTreeMap<i64, Row>,
     now: i64,
 }
@@ -34,16 +35,18 @@ impl State<Replay> for Observed {
     fn from_driver(driver: &Replay) -> Result<Self> {
         Ok(Self {
             faulty: driver.faulty.clone(),
+            pressured: driver.pressured.clone(),
             workers: driver.workers.clone(),
             now: driver.now,
         })
     }
 }
 
-/// What the shell keeps between looks: the Hosts that have a fault, the Workers and the clock. The rules are the code's `Hosts`.
+/// What the shell keeps between looks: the Hosts that have a fault or pressure, the Workers and the clock. The rules are the code's `Hosts`.
 #[derive(Default)]
 struct Replay {
     faulty: BTreeMap<i64, i64>,
+    pressured: BTreeSet<i64>,
     workers: BTreeMap<i64, Row>,
     now: i64,
 }
@@ -79,7 +82,8 @@ impl Replay {
                 )
             })
             .collect();
-        Hosts::restore(slots, faulty, workers)
+        let pressured = self.pressured.iter().map(ToString::to_string).collect();
+        Hosts::restore(slots, faulty, workers).with_pressured(pressured)
     }
 }
 
@@ -110,6 +114,12 @@ impl Driver for Replay {
             },
             clear(h: i64) => {
                 self.faulty.remove(&h);
+            },
+            pressure(h: i64) => {
+                self.pressured.insert(h);
+            },
+            relieve(h: i64) => {
+                self.pressured.remove(&h);
             },
             tick => {
                 self.now += 1;

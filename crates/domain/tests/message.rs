@@ -188,3 +188,36 @@ fn an_alert_needs_no_answer_and_hides_with_its_failure() {
     );
     assert_eq!(book.hide_alerts(FailureId(1)), [], "hidden once");
 }
+
+#[test]
+fn follow_up_replies_keep_open_and_head_bound_handoff_rejects_stale_head() {
+    let mut book = Book::default();
+    let request = book.request("p", Sender::Machine, "q");
+    assert_eq!(
+        book.follow_up(request, "clarify"),
+        Err(Refusal::NotFollowUpable)
+    );
+    assert_eq!(
+        book.follow_up(MessageId(99), "missing"),
+        Err(Refusal::NoSuchMessage)
+    );
+    let escalation = book.escalate(request, "needs person").unwrap();
+    book.follow_up(escalation, "what about X?").unwrap();
+    assert_eq!(book.follow_ups(escalation), ["what about X?"]);
+    assert_eq!(book.messages()[&escalation].state, State::Open);
+
+    let handoff = book.hand_off_for_head("p", "abc123", "approve guarded path");
+    assert_eq!(book.head_of(handoff), Some("abc123"));
+    book.follow_up(handoff, "check diff").unwrap();
+    assert_eq!(book.follow_ups(handoff), ["check diff"]);
+    assert_eq!(
+        book.decide(handoff, Replier::Person, Some("def456"), "approve"),
+        Err(Refusal::StaleHead)
+    );
+    assert_eq!(book.messages()[&handoff].state, State::Open);
+    let closed = book
+        .decide(handoff, Replier::Person, Some("abc123"), "approve")
+        .unwrap();
+    assert_eq!(closed.closed, [handoff]);
+    assert_eq!(book.follow_up(handoff, "late"), Err(Refusal::NotOpen));
+}

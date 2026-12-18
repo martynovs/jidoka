@@ -135,3 +135,18 @@ fn new_work_goes_to_the_host_with_the_lowest_name_that_takes_it() {
     assert_eq!(at(&[("h1", 0), ("h2", 0)], &[("w3", "h3", 3, 9)], 4), None);
     assert_eq!(hosts(&[], &[], &[]).place(3, 0), None);
 }
+
+#[test]
+fn pressured_host_rejects_new_work_and_replacements_without_moving_its_own_workers() {
+    let slots = [("h1", 2), ("h2", 1)];
+    let pressured: std::collections::BTreeSet<String> = ["h1".to_owned()].into_iter().collect();
+    let world = hosts(&slots, &[], &[("w1", "h1", 1, 2)]).with_pressured(pressured);
+    assert!(!world.takes("h1", 1, 0));
+    assert_eq!(world.place(1, 0).as_deref(), Some("h2"));
+    // Running Workers on a pressured Host stay put.
+    assert_eq!(world.sweep(10), []);
+    // A pressured Host is not chosen as a replacement target for a faulty Host either.
+    let faulty_h2 = hosts(&slots, &[("h2", 0)], &[("w2", "h2", 1, 2)])
+        .with_pressured(["h1".to_owned()].into_iter().collect());
+    assert_eq!(faulty_h2.sweep(3), []);
+}

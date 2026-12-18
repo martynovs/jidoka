@@ -34,6 +34,7 @@ pub struct Sweep {
 pub struct Watch {
     workers: BTreeMap<String, Watched>,
     open: BTreeSet<String>,
+    wrq_busy: BTreeSet<String>,
     link_quiet: bool,
 }
 
@@ -48,15 +49,24 @@ impl Watch {
         Self {
             workers,
             open,
+            wrq_busy: BTreeSet::new(),
             link_quiet,
         }
     }
 
+    /// Mark Workers currently waiting on a tracked `wrq job` so they are exempt from new silence Failures.
+    #[must_use]
+    pub fn with_wrq_busy(mut self, wrq_busy: BTreeSet<String>) -> Self {
+        self.wrq_busy = wrq_busy;
+        self
+    }
+
     /// Whether a Worker is silent at `now`: it was last heard more than its limit ago.
-    fn silent(&self, watched: &Watched, now: i64) -> bool {
+    fn silent(&self, worker: &str, watched: &Watched, now: i64) -> bool {
         now.saturating_sub(watched.heard) > watched.limit
             && now > watched.waiting_until
             && !watched.faulty
+            && !self.wrq_busy.contains(worker)
             && !self.link_quiet
     }
 
@@ -66,7 +76,7 @@ impl Watch {
         let silent: BTreeSet<String> = self
             .workers
             .iter()
-            .filter(|(_, watched)| self.silent(watched, now))
+            .filter(|(worker, watched)| self.silent(worker, watched, now))
             .map(|(worker, _)| worker.clone())
             .collect();
         let heard_again = |worker: &String| {

@@ -9,12 +9,14 @@
     "OnlySilentWorkersGetAFailure",
     "NoNewFailureWhileWaiting",
     "NoNewFailureForAFaultyWorker",
+    "NoNewFailureWhileInWrq",
     "NoNewFailureWhileTheLinkIsQuiet"
   ],
   "witnesses": [
     "NeverOpened",
     "NeverWaited",
-    "NeverFinished"
+    "NeverFinished",
+    "NeverInWrq"
   ],
   "mutants": [
     {
@@ -31,6 +33,11 @@
       "knob": "EXEMPT_FAULTY",
       "to": "false",
       "violates": "NoNewFailureForAFaultyWorker"
+    },
+    {
+      "knob": "EXEMPT_WRQ",
+      "to": "false",
+      "violates": "NoNewFailureWhileInWrq"
     },
     {
       "knob": "EXEMPT_LINK",

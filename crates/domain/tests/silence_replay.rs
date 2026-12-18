@@ -19,6 +19,7 @@ struct Row {
     limit: i64,
     waiting_until: i64,
     faulty: bool,
+    wrq_busy: bool,
 }
 
 #[derive(Debug, PartialEq, Eq, Deserialize)]
@@ -44,6 +45,7 @@ impl State<Replay> for Observed {
                             limit: watched.limit,
                             waiting_until: watched.waiting_until,
                             faulty: watched.faulty,
+                            wrq_busy: driver.wrq_busy.contains(worker),
                         },
                     )
                 })
@@ -60,6 +62,7 @@ impl State<Replay> for Observed {
 struct Replay {
     workers: BTreeMap<String, Watched>,
     open: BTreeSet<String>,
+    wrq_busy: BTreeSet<String>,
     link_quiet: bool,
     now: i64,
 }
@@ -104,10 +107,18 @@ impl Driver for Replay {
             close(w: String) => {
                 self.workers.remove(&w);
                 self.open.remove(&w);
+                self.wrq_busy.remove(&w);
             },
             fault(w: String, faulty: bool) => {
                 if let Some(watched) = self.workers.get_mut(&w) {
                     watched.faulty = faulty;
+                }
+            },
+            wrq(w: String, busy: bool) => {
+                if busy {
+                    self.wrq_busy.insert(w);
+                } else {
+                    self.wrq_busy.remove(&w);
                 }
             },
             link(quiet: bool) => {
@@ -118,6 +129,7 @@ impl Driver for Replay {
             },
             sweep => {
                 let swept = Watch::restore(self.workers.clone(), self.open.clone(), self.link_quiet)
+                    .with_wrq_busy(self.wrq_busy.clone())
                     .sweep(self.now);
                 self.open.extend(swept.opened);
                 for worker in swept.cleared {

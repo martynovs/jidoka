@@ -3,7 +3,7 @@
 //! one a new Worker takes the place of each affected Worker of that Role on another Host that is not affected and has a slot free, and the old
 //! Worker is superseded. A Worker that has nowhere to go stays where it is. The capacity of a Host is its slots: a Worker holds one.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Where a current Worker is, and the two thresholds of its Role.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,6 +30,7 @@ pub struct Move {
 pub struct Hosts {
     slots: BTreeMap<String, usize>,
     faulty_since: BTreeMap<String, i64>,
+    pressured: BTreeSet<String>,
     workers: BTreeMap<String, Placed>,
 }
 
@@ -44,8 +45,16 @@ impl Hosts {
         Self {
             slots,
             faulty_since,
+            pressured: BTreeSet::new(),
             workers,
         }
+    }
+
+    /// Mark Hosts reporting live resource pressure (RAM, disk, CPU) so they accept no new placements or replacements without closing running Workers.
+    #[must_use]
+    pub fn with_pressured(mut self, pressured: BTreeSet<String>) -> Self {
+        self.pressured = pressured;
+        self
     }
 
     /// How long a Host has had its fault at `now`: nothing for one that has none.
@@ -72,14 +81,15 @@ impl Hosts {
         occupied
     }
 
-    /// Whether a Host takes new work of a Role with this fast threshold at `now`: its fault is not older than the threshold, and a slot is free.
+    /// Whether a Host takes new work of a Role with this fast threshold at `now`: its fault is not older than the threshold, it is not under
+    /// live resource pressure, and a slot is free.
     #[must_use]
     pub fn takes(&self, host: &str, fast: i64, now: i64) -> bool {
         let Some(slots) = self.slots.get(host) else {
             return false;
         };
         let open = !self.affected(host) || self.age(host, now) <= fast;
-        open && Self::held(&self.occupancy(), host) < *slots
+        open && !self.pressured.contains(host) && Self::held(&self.occupancy(), host) < *slots
     }
 
     /// The Host that takes new work of a Role with this fast threshold at `now`: the one with the lowest name of those that take it. None
@@ -141,14 +151,15 @@ impl Hosts {
         self.destination(placed, &self.occupancy()).cloned()
     }
 
-    /// Where a Worker's replacement goes, given where the Workers are: the Host with the lowest name, not the Worker's, that is not affected
-    /// and has a slot free.
+    /// Where a Worker's replacement goes, given where the Workers are: the Host with the lowest name, not the Worker's, that is not affected,
+    /// not under live resource pressure, and has a slot free.
     fn destination(&self, placed: &Placed, occupied: &BTreeMap<String, usize>) -> Option<&String> {
         self.slots
             .iter()
             .find(|(host, slots)| {
                 **host != placed.host
                     && !self.affected(host)
+                    && !self.pressured.contains(*host)
                     && Self::held(occupied, host) < **slots
             })
             .map(|(host, _)| host)

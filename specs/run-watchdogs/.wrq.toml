@@ -1,0 +1,8 @@
+[jobs.run-watchdogs]
+kind = "quint"
+model = "run_watchdogs.qnt"
+module = "run_watchdogs"
+init = "init"
+step = "step"
+invariants = ["LateSignalsNeverMutate", "ConsecutiveOverflowOpensFailure", "AuthFailureNeverRestarts", "OutageNeverBurnsRestarts", "RefusalStopsAtLimit", "WatchdogPausedDuringWrq"]
+size = "small"

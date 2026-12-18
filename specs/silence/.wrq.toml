@@ -4,5 +4,5 @@ model = "silence.qnt"
 module = "silence"
 init = "init"
 step = "step"
-invariants = ["OnlyLiveWorkersAreOpen", "NoFailureForAWorkerHeardSinceTheSweep", "EverySilentWorkerHasAFailure", "OnlySilentWorkersGetAFailure", "NoNewFailureWhileWaiting", "NoNewFailureForAFaultyWorker", "NoNewFailureWhileTheLinkIsQuiet"]
+invariants = ["OnlyLiveWorkersAreOpen", "NoFailureForAWorkerHeardSinceTheSweep", "EverySilentWorkerHasAFailure", "OnlySilentWorkersGetAFailure", "NoNewFailureWhileWaiting", "NoNewFailureForAFaultyWorker", "NoNewFailureWhileInWrq", "NoNewFailureWhileTheLinkIsQuiet"]
 size = "small"

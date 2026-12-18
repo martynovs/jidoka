@@ -119,6 +119,10 @@ pub enum Refusal {
     NotARequest,
     /// The Decision request was escalated already.
     AlreadyEscalated,
+    /// Follow-up replies apply only to open Escalations and Handoffs.
+    NotFollowUpable,
+    /// The Handoff was bound to an older branch head commit.
+    StaleHead,
 }
 
 /// What a reply did.
@@ -134,6 +138,8 @@ pub struct Replied {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Book {
     messages: BTreeMap<MessageId, Message>,
+    follow_ups: BTreeMap<MessageId, Vec<String>>,
+    heads: BTreeMap<MessageId, String>,
     next: u64,
 }
 
@@ -141,6 +147,8 @@ impl Default for Book {
     fn default() -> Self {
         Self {
             messages: BTreeMap::new(),
+            follow_ups: BTreeMap::new(),
+            heads: BTreeMap::new(),
             next: 1,
         }
     }
@@ -152,6 +160,8 @@ impl Book {
     pub fn restore(messages: BTreeMap<MessageId, Message>, next: MessageId) -> Self {
         Self {
             messages,
+            follow_ups: BTreeMap::new(),
+            heads: BTreeMap::new(),
             next: next.0,
         }
     }
@@ -196,6 +206,41 @@ impl Book {
             body: body.to_owned(),
             state: State::Open,
         })
+    }
+
+    /// A Handoff bound to a specific branch head commit.
+    pub fn hand_off_for_head(&mut self, project: &str, head: &str, body: &str) -> MessageId {
+        let id = self.hand_off(project, body);
+        self.heads.insert(id, head.to_owned());
+        id
+    }
+
+    /// The branch head commit a Handoff is bound to, if any.
+    #[must_use]
+    pub fn head_of(&self, id: MessageId) -> Option<&str> {
+        self.heads.get(&id).map(String::as_str)
+    }
+
+    /// Follow-up replies recorded on an Escalation or Handoff.
+    #[must_use]
+    pub fn follow_ups(&self, id: MessageId) -> &[String] {
+        self.follow_ups.get(&id).map_or(&[], Vec::as_slice)
+    }
+
+    /// Record a follow-up reply on an open Escalation or Handoff without closing it.
+    ///
+    /// # Errors
+    /// [`Refusal::NoSuchMessage`], [`Refusal::NotOpen`], or [`Refusal::NotFollowUpable`].
+    pub fn follow_up(&mut self, id: MessageId, body: &str) -> Result<(), Refusal> {
+        let message = self.messages.get(&id).ok_or(Refusal::NoSuchMessage)?;
+        if message.state != State::Open {
+            return Err(Refusal::NotOpen);
+        }
+        if !matches!(message.kind, Kind::Escalation | Kind::Handoff) {
+            return Err(Refusal::NotFollowUpable);
+        }
+        self.follow_ups.entry(id).or_default().push(body.to_owned());
+        Ok(())
     }
 
     /// A Notice, delivered to the Project's human Inbox: nothing awaits a reply to it.
@@ -275,16 +320,34 @@ impl Book {
         }))
     }
 
-    /// Reply to a Message: the first reply closes it. A reply to an Escalation answers the request it attaches, and a person's reply to an
-    /// escalated request answers the Escalation too. The answer to a Decision request that an Agent sent is delivered to the Agent's Inbox.
+    /// Reply to a Message: closes it when no branch head binding applies.
     ///
     /// # Errors
     /// [`Refusal::NoSuchMessage`], [`Refusal::NotOpen`], or [`Refusal::NotYours`]: a person answering a Decision request that the Coordinator has
     /// not escalated.
     pub fn reply(&mut self, id: MessageId, by: Replier, body: &str) -> Result<Replied, Refusal> {
+        self.decide(id, by, None, body)
+    }
+
+    /// Explicit decision action on a Message: closes it, refusing if a head-bound Handoff does not match `current_head`.
+    ///
+    /// # Errors
+    /// [`Refusal::NoSuchMessage`], [`Refusal::NotOpen`], [`Refusal::NotYours`], or [`Refusal::StaleHead`].
+    pub fn decide(
+        &mut self,
+        id: MessageId,
+        by: Replier,
+        current_head: Option<&str>,
+        body: &str,
+    ) -> Result<Replied, Refusal> {
         let message = self.messages.get(&id).ok_or(Refusal::NoSuchMessage)?;
         if message.state != State::Open {
             return Err(Refusal::NotOpen);
+        }
+        if let Some(bound) = self.heads.get(&id)
+            && current_head != Some(bound.as_str())
+        {
+            return Err(Refusal::StaleHead);
         }
         let (request, escalation) = match message.kind {
             Kind::DecisionRequest => (Some(id), self.escalation_of(id)),

@@ -26,6 +26,7 @@ module hosts {
   pure val WAITS_FOR_SLOW = true
   pure val ONLY_AFFECTED = true
   pure val AVOIDS_AFFECTED_HOSTS = true
+  pure val RESPECTS_PRESSURE = true
 
   // Where a Worker is, and the two thresholds of its Role, in ticks after a fault: the fast one is no later than the slow one.
   type Placed = { host: int, fast: int, slow: int }
@@ -33,19 +34,22 @@ module hosts {
   type State = {
     // The Hosts that have a fault, and the tick it began at: a Host with none is not here.
     faulty: int -> int,
+    // The Hosts under live resource pressure (RAM, disk, CPU): they accept no new work or replacements, without closing running Workers.
+    pressured: Set[int],
     // The current Workers.
     workers: int -> Placed,
     now: int,
     // The Workers that have been placed, so that an id is placed once.
     ever: Set[int],
-    // Ghosts: the Workers placed on a Host past the fast threshold, those replaced before the slow one, those replaced though their Host is not
-    // affected, those replaced onto a Host that is affected or full, those that took another's place, and those whose placement was refused.
-    late: Set[int],
-    early: Set[int],
-    needless: Set[int],
-    misplaced: Set[int],
-    moved: Set[int],
-    refused: Set[int],
+    // Ghosts: whether any Worker was placed past the fast threshold, placed on a pressured Host, replaced before the slow one, replaced
+    // though its Host is not affected, replaced onto a Host that is affected, pressured or full, moved, or refused.
+    late: bool,
+    placedPressured: bool,
+    early: bool,
+    needless: bool,
+    misplaced: bool,
+    moved: bool,
+    refused: bool,
     // The last step was a look, and the Factory has looked since the clock last ticked: it looks at least once between two ticks.
     fresh: bool,
     looked: bool,
@@ -54,8 +58,8 @@ module hosts {
   var s: State
 
   action init = s' = {
-    faulty: Map(), workers: Map(), now: 0, ever: Set(), late: Set(), early: Set(), needless: Set(), misplaced: Set(), moved: Set(),
-    refused: Set(), fresh: false, looked: false,
+    faulty: Map(), pressured: Set(), workers: Map(), now: 0, ever: Set(), late: false, placedPressured: false, early: false, needless: false,
+    misplaced: false, moved: false, refused: false, fresh: false, looked: false,
   }
 
   def affected(st: State, h: int): bool = st.faulty.keys().contains(h)
@@ -73,6 +77,7 @@ module hosts {
   // What a Factory with the knobs does.
   def takes(st: State, h: int, fast: int): bool = and {
     not(STOPS_PLACING) or open(st, h, fast),
+    not(RESPECTS_PRESSURE) or not(st.pressured.contains(h)),
     not(RESPECTS_SLOTS) or room(st, h),
   }
 
@@ -82,8 +87,8 @@ module hosts {
     and { affected(st, x.host), age(st, x.host) > x.slow }
   }
 
-  // The Hosts a Worker can be replaced on by the rules: not its own, not affected, with a slot free.
-  def targetsBy(st: State, w: int): Set[int] = HOSTS.filter(h => and { h != st.workers.get(w).host, not(affected(st, h)), room(st, h) })
+  // The Hosts a Worker can be replaced on by the rules: not its own, not affected, not pressured, with a slot free.
+  def targetsBy(st: State, w: int): Set[int] = HOSTS.filter(h => and { h != st.workers.get(w).host, not(affected(st, h)), not(st.pressured.contains(h)), room(st, h) })
 
   // What the sweep takes as due, and as a Host to go to, with the knobs.
   def dueSwept(st: State, w: int): bool = {
@@ -95,6 +100,7 @@ module hosts {
   def targetsSwept(st: State, w: int): Set[int] = HOSTS.filter(h => and {
     h != st.workers.get(w).host,
     not(AVOIDS_AFFECTED_HOSTS) or not(affected(st, h)),
+    not(RESPECTS_PRESSURE) or not(st.pressured.contains(h)),
     not(RESPECTS_SLOTS) or room(st, h),
   })
 
@@ -114,10 +120,10 @@ module hosts {
         {
           ...st,
           workers: st.workers.keys().exclude(Set(w)).mapBy(k => st.workers.get(k)).put(n, { host: h, fast: x.fast, slow: x.slow }),
-          moved: st.moved.union(Set(n)),
-          early: if (age(st, x.host) > x.slow) st.early else st.early.union(Set(n)),
-          needless: if (affected(st, x.host)) st.needless else st.needless.union(Set(n)),
-          misplaced: if (and { not(affected(st, h)), room(st, h) }) st.misplaced else st.misplaced.union(Set(n)),
+          moved: true,
+          early: st.early or not(age(st, x.host) > x.slow),
+          needless: st.needless or not(affected(st, x.host)),
+          misplaced: st.misplaced or not(and { not(affected(st, h)), not(st.pressured.contains(h)), room(st, h) }),
         }
       }
     }
@@ -131,11 +137,12 @@ module hosts {
         ...s,
         workers: s.workers.put(w, { host: h, fast: fast, slow: slow }),
         ever: s.ever.union(Set(w)),
-        late: if (open(s, h, fast)) s.late else s.late.union(Set(w)),
+        late: s.late or not(open(s, h, fast)),
+        placedPressured: s.placedPressured or s.pressured.contains(h),
         fresh: false,
       }
     } else {
-      s' = { ...s, refused: s.refused.union(Set(w)), fresh: false }
+      s' = { ...s, refused: true, fresh: false }
     },
   }
 
@@ -154,6 +161,17 @@ module hosts {
   action clear(h: int): bool = all {
     affected(s, h),
     s' = { ...s, faulty: s.faulty.keys().exclude(Set(h)).mapBy(k => s.faulty.get(k)), fresh: false },
+  }
+
+  // The Outpost reports live resource pressure on a Host, or that pressure has cleared.
+  action pressure(h: int): bool = all {
+    not(s.pressured.contains(h)),
+    s' = { ...s, pressured: s.pressured.union(Set(h)), fresh: false },
+  }
+
+  action relieve(h: int): bool = all {
+    s.pressured.contains(h),
+    s' = { ...s, pressured: s.pressured.exclude(Set(h)), fresh: false },
   }
 
   action tick: bool = all { s.now < MAX_NOW, s.looked, s' = { ...s, now: s.now + 1, fresh: false, looked: false } }
@@ -179,6 +197,10 @@ module hosts {
     fault(h),
     nondet h = HOSTS.oneOf()
     clear(h),
+    nondet h = HOSTS.oneOf()
+    pressure(h),
+    nondet h = HOSTS.oneOf()
+    relieve(h),
     tick,
     sweep,
     stop,
@@ -188,24 +210,28 @@ module hosts {
   val SlotsAreNotExceeded = HOSTS.forall(h => onHost(s, h) <= slotsOf(h))
 
   // No new work of a Role is placed on a Host past the fast threshold of the Role...
-  val NoNewWorkPastTheFastThreshold = s.late.size() == 0
+  val NoNewWorkPastTheFastThreshold = not(s.late)
+
+  // ...and no new work is placed on a Host under live resource pressure...
+  val NoNewWorkOnPressuredHost = not(s.placedPressured)
 
   // ...no Worker is replaced before the slow threshold of its Role...
-  val NoReplacementBeforeTheSlowThreshold = s.early.size() == 0
+  val NoReplacementBeforeTheSlowThreshold = not(s.early)
 
   // ...none that is on a Host that has no fault...
-  val OnlyAffectedHostsAreLeft = s.needless.size() == 0
+  val OnlyAffectedHostsAreLeft = not(s.needless)
 
   // ...none onto a Host that is affected or full...
-  val ReplacementsGoToHostsWithRoom = s.misplaced.size() == 0
+  val ReplacementsGoToHostsWithRoom = not(s.misplaced)
 
   // ...and after a look every Worker past the slow threshold has been replaced, unless no Host is left to take it.
   val EveryWorkerPastTheSlowThresholdIsMovedOrHasNowhereToGo =
     not(s.fresh) or s.workers.keys().forall(w => or { not(due(s, w)), targetsBy(s, w).size() == 0 })
 
   // Witnesses: each is false where the behaviour is reached.
-  val NeverMoved = s.moved.size() == 0
+  val NeverMoved = not(s.moved)
   val NeverAffected = s.faulty.keys().size() == 0
-  val NeverRefused = s.refused.size() == 0
+  val NeverRefused = not(s.refused)
+  val NeverPressured = s.pressured.size() == 0
   val NeverStuck = not(s.fresh) or s.workers.keys().forall(w => not(due(s, w)))
 }

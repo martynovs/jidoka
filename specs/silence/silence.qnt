@@ -19,9 +19,10 @@ module silence {
   pure val EXEMPT_WAITING = true
   pure val EXEMPT_FAULTY = true
   pure val EXEMPT_LINK = true
+  pure val EXEMPT_WRQ = true
   pure val CLEARS_WHEN_HEARD = true
 
-  type Watched = { heard: int, waitingUntil: int, faulty: bool, limit: int }
+  type Watched = { heard: int, waitingUntil: int, faulty: bool, wrqBusy: bool, limit: int }
 
   type State = {
     workers: str -> Watched,
@@ -50,6 +51,7 @@ module silence {
       st.now - x.heard > x.limit,
       st.now > x.waitingUntil,
       not(x.faulty),
+      not(x.wrqBusy),
       not(st.linkQuiet),
     }
   }
@@ -61,6 +63,7 @@ module silence {
       st.now - x.heard > x.limit,
       not(EXEMPT_WAITING) or st.now > x.waitingUntil,
       not(EXEMPT_FAULTY) or not(x.faulty),
+      not(EXEMPT_WRQ) or not(x.wrqBusy),
       not(EXEMPT_LINK) or not(st.linkQuiet),
     }
   }
@@ -68,7 +71,7 @@ module silence {
   // A Worker becomes the current one for its Role, which says how long it may go unheard, and is heard at that moment.
   action place(w: str, limit: int): bool = all {
     not(s.workers.keys().contains(w)),
-    s' = { ...s, workers: s.workers.put(w, { heard: s.now, waitingUntil: 0, faulty: false, limit: limit }), fresh: false },
+    s' = { ...s, workers: s.workers.put(w, { heard: s.now, waitingUntil: 0, faulty: false, wrqBusy: false, limit: limit }), fresh: false },
   }
 
   // An Event shows the Worker working.
@@ -124,6 +127,12 @@ module silence {
     s' = { ...s, workers: s.workers.put(w, { ...s.workers.get(w), faulty: faulty }), fresh: false },
   }
 
+  // A tracked wrq job starts or finishes for the Worker: while running, it is waiting on wrq and not silent.
+  action wrq(w: str, busy: bool): bool = all {
+    s.workers.keys().contains(w),
+    s' = { ...s, workers: s.workers.put(w, { ...s.workers.get(w), wrqBusy: busy }), fresh: false },
+  }
+
   action link(quiet: bool): bool = s' = { ...s, linkQuiet: quiet, fresh: false }
 
   action tick: bool = all { s.now < MAX_NOW, s.looked, s' = { ...s, now: s.now + 1, fresh: false, looked: false } }
@@ -161,6 +170,9 @@ module silence {
     nondet w = WORKERS.oneOf()
     nondet faulty = Set(true, false).oneOf()
     fault(w, faulty),
+    nondet w = WORKERS.oneOf()
+    nondet busy = Set(true, false).oneOf()
+    wrq(w, busy),
     nondet quiet = Set(true, false).oneOf()
     link(quiet),
     tick,
@@ -186,6 +198,9 @@ module silence {
   // ...that have no Failure of their own...
   val NoNewFailureForAFaultyWorker = not(s.fresh) or s.justOpened.forall(w => not(s.workers.get(w).faulty))
 
+  // ...that are not waiting on a tracked wrq job...
+  val NoNewFailureWhileInWrq = not(s.fresh) or s.justOpened.forall(w => not(s.workers.get(w).wrqBusy))
+
   // ...and none while the link to the Outpost is quiet, which is a Failure of the Outpost.
   val NoNewFailureWhileTheLinkIsQuiet = not(s.fresh) or not(s.linkQuiet) or s.justOpened.size() == 0
 
@@ -193,4 +208,5 @@ module silence {
   val NeverOpened = s.open.size() == 0
   val NeverWaited = s.workers.keys().forall(w => s.workers.get(w).waitingUntil == 0)
   val NeverFinished = s.workers.keys().forall(w => s.workers.get(w).waitingUntil != FOREVER)
+  val NeverInWrq = s.workers.keys().forall(w => not(s.workers.get(w).wrqBusy))
 }

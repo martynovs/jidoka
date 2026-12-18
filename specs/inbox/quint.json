@@ -9,13 +9,17 @@
     "CoordinatorAnswersOnlyUnescalatedRequests",
     "AnAgentIsAnswered",
     "HiddenWhenItsFailureIsResolved",
-    "APersonAnswersARequestOnlyOnceEscalated"
+    "APersonAnswersARequestOnlyOnceEscalated",
+    "FollowUpDoesNotClose",
+    "NoStaleHeadDecision"
   ],
   "witnesses": [
     "NeverEscalated",
     "NeverDelivered",
     "NeverAPersonClosedAnEscalated",
-    "NeverHidden"
+    "NeverHidden",
+    "NeverFollowedUp",
+    "NeverMovedBranch"
   ],
   "mutants": [
     {
@@ -42,6 +46,16 @@
       "knob": "PERSON_AFTER_ESCALATION",
       "to": "false",
       "violates": "APersonAnswersARequestOnlyOnceEscalated"
+    },
+    {
+      "knob": "FOLLOWUP_KEEPS_OPEN",
+      "to": "false",
+      "violates": "FollowUpDoesNotClose"
+    },
+    {
+      "knob": "HEAD_CHECKED",
+      "to": "false",
+      "violates": "NoStaleHeadDecision"
     }
   ],
   "crate": "jidoka-domain",
