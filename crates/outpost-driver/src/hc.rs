@@ -3,53 +3,18 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::process::Command;
 use std::sync::Mutex;
 
 use serde_json::Value;
 
+use crate::cli::Program;
+pub use crate::cli::{Cli, Output};
 use crate::{
     Change, Driver, Error, Exit, Input, Key, Observation, Open, Probe, State, Terminal, TerminalId,
 };
 
 /// A label that marks the terminals of one Outpost, so that it lists and observes only its own.
 const OWNER: &str = "jidoka-outpost";
-
-/// What a call of the `hc` command line came to.
-pub struct Output {
-    /// Whether it exited with success.
-    pub success: bool,
-    /// What it printed.
-    pub stdout: String,
-    /// What it printed as errors.
-    pub stderr: String,
-}
-
-/// The `hc` command line, as the adapter calls it: the program starts a process, and a test can answer in memory.
-pub trait Cli: Send + Sync {
-    /// Call `hc` with the arguments.
-    ///
-    /// # Errors
-    /// A message when the call could not be made at all.
-    fn call(&self, arguments: &[&str]) -> Result<Output, String>;
-}
-
-/// The `hc` program, started for each call.
-struct Program(PathBuf);
-
-impl Cli for Program {
-    fn call(&self, arguments: &[&str]) -> Result<Output, String> {
-        let output = Command::new(&self.0)
-            .args(arguments)
-            .output()
-            .map_err(|error| format!("{}: {error}", self.0.display()))?;
-        Ok(Output {
-            success: output.status.success(),
-            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-        })
-    }
-}
 
 /// The `hc` driver of one Outpost.
 pub struct Hc {

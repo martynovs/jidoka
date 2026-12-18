@@ -4,7 +4,9 @@
 //!
 //! An Agent's state is what it reports in its terminal and how it exited; no hook is written into an Agent's configuration.
 
+mod cli;
 pub mod hc;
+pub mod orca;
 mod port;
 
 pub use port::*;

@@ -2,18 +2,19 @@
 
 use std::future::Future;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context as _, Result};
-use clap::{Args, Parser, Subcommand};
-use jidoka_outpost_driver::Driver;
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use jidoka_outpost_driver::hc::Hc;
+use jidoka_outpost_driver::orca::Orca;
+use jidoka_outpost_driver::{Driver, Error as DriverError, Probe};
 use jidoka_outpost_store::{Dynamic, OutpostStore, Secrets};
 use jidoka_protocol::client::jidoka_link::Api;
 use jidoka_protocol::irpc::jidoka_link::{Protocol, Remote};
-use jidoka_transport::{ALPN, Config, address, bind, client};
+use jidoka_transport::{ALPN, Config, Endpoint, address, bind, client};
 
 use crate::engine;
 use crate::hosts::{DiskFree, Host};
@@ -28,6 +29,35 @@ pub struct Cli {
     /// What to do.
     #[command(subcommand)]
     pub command: Command,
+}
+
+/// Which terminal driver an Outpost can use to run Agents.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum DriverKind {
+    /// Orca CLI (`orca` on macOS, `orca-ide` on Linux).
+    Orca,
+    /// herdr-core (`hc`).
+    Hc,
+}
+
+impl DriverKind {
+    /// Short identifier of this driver.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Orca => "orca",
+            Self::Hc => "hc",
+        }
+    }
+}
+
+/// Reachable terminal drivers discovered by probing every configured driver in preference order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProbedDrivers {
+    /// Every reachable driver and its probe result, in configured preference order.
+    pub available: Vec<(DriverKind, Probe)>,
+    /// The preferred driver (first reachable entry in `available`).
+    pub preferred: DriverKind,
 }
 
 /// What an Outpost runs with.
@@ -82,6 +112,15 @@ pub struct Run {
     /// The program that makes the checkouts of the repositories the Factory names (`git`, with this Outpost's own credentials).
     #[arg(long, env = "JIDOKA_OUTPOST_GIT", default_value = "git")]
     pub git: PathBuf,
+    /// Supported terminal drivers in preference order (`orca`, `hc`; repeatable or comma separated).
+    #[arg(
+        long,
+        env = "JIDOKA_OUTPOST_DRIVERS",
+        value_enum,
+        value_delimiter = ',',
+        default_values_t = [DriverKind::Orca, DriverKind::Hc]
+    )]
+    pub drivers: Vec<DriverKind>,
     /// Make one pass and exit.
     #[arg(long)]
     pub once: bool,
@@ -108,12 +147,107 @@ pub enum Command {
     Run(Box<Run>),
 }
 
+fn write_header(file: &Path, raw: bool, out: &mut (dyn Write + Send)) -> Result<()> {
+    let bearer = std::fs::read_to_string(file).with_context(|| file.display().to_string())?;
+    let value = format!("Bearer {}", bearer.trim());
+    if raw {
+        writeln!(out, "{value}")?;
+    } else {
+        writeln!(out, "{}", serde_json::json!({"Authorization": value}))?;
+    }
+    Ok(())
+}
+
+fn probe_driver(kind: DriverKind) -> std::result::Result<Probe, DriverError> {
+    match kind {
+        DriverKind::Orca => Orca::new(Orca::default_program(), "", None).probe(),
+        DriverKind::Hc => Hc::new("hc", "").probe(),
+    }
+}
+
+/// Probe every configured driver in preference order, returning all reachable drivers and selecting the first reachable one as preferred.
+///
+/// # Errors
+/// When no configured driver answers `probe`.
+pub fn probe_drivers_with(
+    configured: &[DriverKind],
+    probe_one: impl Fn(DriverKind) -> std::result::Result<Probe, DriverError>,
+) -> Result<ProbedDrivers> {
+    let mut seen = Vec::new();
+    let mut available = Vec::new();
+    let mut failures = Vec::new();
+    for &kind in configured {
+        if seen.contains(&kind) {
+            continue;
+        }
+        seen.push(kind);
+        match probe_one(kind) {
+            Ok(probe) => available.push((kind, probe)),
+            Err(error) => failures.push(format!("{}: {error}", kind.name())),
+        }
+    }
+    let Some(&(preferred, _)) = available.first() else {
+        anyhow::bail!(
+            "no configured terminal driver is reachable ({})",
+            failures.join("; ")
+        );
+    };
+    Ok(ProbedDrivers {
+        available,
+        preferred,
+    })
+}
+
 /// Run a command; `shutdown` ends a `run`.
 ///
 /// # Errors
 /// What went wrong, with its context.
 pub async fn run(cli: Cli, shutdown: impl Future<Output = ()> + Send) -> Result<()> {
-    run_with(cli, shutdown, |owner| Arc::new(Hc::new("hc", owner))).await
+    run_with_probe(cli, shutdown, probe_driver).await
+}
+
+/// [`run`] using `probe_one` to probe every configured terminal driver before selecting the preferred reachable one.
+///
+/// # Errors
+/// What went wrong, with its context.
+pub async fn run_with_probe(
+    cli: Cli,
+    shutdown: impl Future<Output = ()> + Send,
+    probe_one: impl Fn(DriverKind) -> std::result::Result<Probe, DriverError>,
+) -> Result<()> {
+    let mut out = std::io::stdout();
+    match cli.command {
+        Command::Header { file, raw } => write_header(&file, raw, &mut out),
+        Command::Run(args) => {
+            let (args, prepared) = prepare_run(*args, &mut out).await?;
+            let probed = probe_drivers_with(&args.drivers, probe_one)?;
+            let available: Vec<&str> = probed
+                .available
+                .iter()
+                .map(|(kind, _)| kind.name())
+                .collect();
+            tracing::info!(
+                available = ?available,
+                preferred = probed.preferred.name(),
+                "probed terminal drivers"
+            );
+            let state_path = args.work_dir.join("orca-terminals.json");
+            match probed.preferred {
+                DriverKind::Orca => {
+                    run_prepared(args, prepared, &mut out, shutdown, move |owner| {
+                        Arc::new(Orca::new(Orca::default_program(), owner, Some(state_path)))
+                    })
+                    .await
+                }
+                DriverKind::Hc => {
+                    run_prepared(args, prepared, &mut out, shutdown, move |owner| {
+                        Arc::new(Hc::new("hc", owner))
+                    })
+                    .await
+                }
+            }
+        }
+    }
 }
 
 /// [`run`] with the terminal driver of the caller's choice, given the id of the endpoint that owns its terminals.
@@ -139,27 +273,22 @@ pub async fn run_to<D: Driver + 'static>(
     driver: impl FnOnce(&str) -> Arc<D> + Send,
 ) -> Result<()> {
     match cli.command {
-        Command::Header { file, raw } => {
-            let bearer =
-                std::fs::read_to_string(&file).with_context(|| file.display().to_string())?;
-            let value = format!("Bearer {}", bearer.trim());
-            if raw {
-                writeln!(out, "{value}")?;
-            } else {
-                writeln!(out, "{}", serde_json::json!({"Authorization": value}))?;
-            }
+        Command::Header { file, raw } => write_header(&file, raw, out)?,
+        Command::Run(args) => {
+            let (args, prepared) = prepare_run(*args, out).await?;
+            run_prepared(args, prepared, out, shutdown, driver).await?;
         }
-        Command::Run(args) => run_agents(*args, out, shutdown, driver).await?,
     }
     Ok(())
 }
 
-async fn run_agents<D: Driver + 'static>(
-    args: Run,
-    out: &mut (dyn Write + Send),
-    shutdown: impl Future<Output = ()> + Send,
-    driver: impl FnOnce(&str) -> Arc<D> + Send,
-) -> Result<()> {
+struct Prepared {
+    store: Arc<Dynamic>,
+    endpoint: Endpoint,
+    link: Remote,
+}
+
+async fn prepare_run(mut args: Run, out: &mut (dyn Write + Send)) -> Result<(Run, Prepared)> {
     anyhow::ensure!(
         !args.agent.is_empty() || args.mcp_bind.is_some(),
         "give a program after `--`, or `--mcp-bind` so that each Worker gets the Agent of its kind"
@@ -171,8 +300,8 @@ async fn run_agents<D: Driver + 'static>(
             .await??,
     );
     let key = {
-        let seeds: Vec<jidoka_secrets::Secret> = std::iter::once(args.secret_seed)
-            .chain(args.secret_seed_previous)
+        let seeds: Vec<jidoka_secrets::Secret> = std::iter::once(args.secret_seed.clone())
+            .chain(std::mem::take(&mut args.secret_seed_previous))
             .collect();
         let vault = jidoka_secrets::Vault::new(Arc::new(jidoka_secrets::Seed::new(&seeds)?));
         let store = Arc::clone(&store);
@@ -189,7 +318,7 @@ async fn run_agents<D: Driver + 'static>(
     let endpoint = bind(Config {
         alpn: ALPN.to_vec(),
         secret_key: Some(key),
-        relays: args.relay,
+        relays: std::mem::take(&mut args.relay),
         bind: None,
     })
     .await?;
@@ -201,6 +330,28 @@ async fn run_agents<D: Driver + 'static>(
         args.factory_relay.as_deref(),
     )?;
     let link = Remote(client::<Protocol>(endpoint.clone(), target, ALPN));
+    Ok((
+        args,
+        Prepared {
+            store,
+            endpoint,
+            link,
+        },
+    ))
+}
+
+async fn run_prepared<D: Driver + 'static>(
+    args: Run,
+    prepared: Prepared,
+    out: &mut (dyn Write + Send),
+    shutdown: impl Future<Output = ()> + Send,
+    driver: impl FnOnce(&str) -> Arc<D> + Send,
+) -> Result<()> {
+    let Prepared {
+        store,
+        endpoint,
+        link,
+    } = prepared;
     let driver = driver(&endpoint.id().to_string());
     // The terminal driver runs its programs from its own directory: the Workers' directories are named absolutely.
     std::fs::create_dir_all(&args.work_dir).with_context(|| args.work_dir.display().to_string())?;
