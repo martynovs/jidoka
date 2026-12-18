@@ -1,3 +1,5 @@
+use jidoka_domain::checks::Run;
+
 /// One repository: its owner (a user, an organization or a GitLab group path) and its name.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Repo {
@@ -76,6 +78,20 @@ pub trait Forge: Send + Sync {
     /// # Errors
     /// [`Error`] when the Forge cannot be reached or refuses, or answers with what is not a text file.
     fn read_file(&self, repo: &Repo, path: &str) -> Result<Option<String>, Error>;
+
+    /// Every run of every check on the commit `head`, the ones a rerun superseded too.
+    ///
+    /// A Forge that has no checks to read (Forgejo and GitLab report statuses and pipelines) answers [`Error::Bad`] and not an empty list,
+    /// which would read as no check to wait for.
+    ///
+    /// # Errors
+    /// [`Error`] when the Forge cannot be reached or refuses, or has no checks to read.
+    fn check_runs(&self, repo: &Repo, head: &str) -> Result<Vec<Run>, Error> {
+        let _ = (repo, head);
+        Err(Error::Bad(
+            "this Forge's checks are not read by this adapter".to_owned(),
+        ))
+    }
 }
 
 /// What an adapter does with an HTTP failure, the same on every Forge. A Forge that is overloaded or failing (429, 5xx) has not answered: it

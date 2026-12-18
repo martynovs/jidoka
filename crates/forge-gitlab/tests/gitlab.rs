@@ -237,3 +237,16 @@ fn a_listing_that_never_ends_is_an_error_and_not_a_poll_that_never_returns() {
         Err(Error::Bad(_))
     ));
 }
+
+#[test]
+fn checks_are_not_read_and_are_not_an_empty_list() {
+    let stub = Stub::start(api);
+    let repo = Repo {
+        owner: "acme".into(),
+        name: "widgets".into(),
+    };
+    assert!(matches!(
+        Gitlab::new(stub.url(), "secret").check_runs(&repo, "abc123"),
+        Err(Error::Bad(_))
+    ));
+}

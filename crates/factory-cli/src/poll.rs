@@ -5,8 +5,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, PoisonError};
 
+use jidoka_domain::checks::{Seen, Verdict, judge};
 use jidoka_factory_store::{
-    Failures, Fleet, Issue, ProjectRow, Registry, Store, WorkerId, project_token,
+    Failures, Fleet, Issue, Messages, ProjectRow, Registry, Store, WorkerId, project_token,
 };
 use jidoka_forge::{Forge, Repo};
 use jidoka_forge_forgejo::Forgejo;
@@ -256,6 +257,22 @@ pub struct Trouble {
     pub again: bool,
 }
 
+/// What the Factory has said of the checks on the heads of a Project.
+#[derive(Default)]
+struct Said {
+    failed: Seen,
+    awaiting: Seen,
+}
+
+/// What the checks on a head say, and which of the checks it names were found for the first time.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Checked {
+    /// The verdict on the required checks.
+    pub verdict: Verdict,
+    /// The checks of a `Failed` or `AwaitingApproval` verdict that no earlier look at this head found: the ones to bounce for or to say.
+    pub fresh: BTreeSet<String>,
+}
+
 /// The Factory's tracking of its Projects' Forges.
 pub struct Poller<S> {
     store: Arc<S>,
@@ -263,6 +280,7 @@ pub struct Poller<S> {
     outposts: Outposts,
     /// What each Project's issues waited for at the last poll that found them waiting.
     waiting: Mutex<BTreeMap<String, String>>,
+    said: Mutex<BTreeMap<String, Said>>,
 }
 
 impl<S: Store + Failures + Fleet> Poller<S> {
@@ -292,6 +310,7 @@ impl<S: Store + Failures + Fleet> Poller<S> {
             projects: Arc::new(Projects(tracked)),
             outposts: Outposts::default(),
             waiting: Mutex::new(BTreeMap::new()),
+            said: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -586,6 +605,65 @@ impl Files for Projects {
                 Ok(None)
             }
         }
+    }
+}
+
+impl<S: Store + Messages> Poller<S> {
+    /// Read the Forge's checks on `head`, the commit at the tip of an issue's branch, and judge the `required` ones by their newest runs. A
+    /// check that waits for a person to approve it is said once per `(head, check)`: a `checks_awaiting_approval` Event and a Handoff to the
+    /// Project's human Inbox. What was not said, because the Forge or the store failed, is said at the next look.
+    ///
+    /// # Errors
+    /// What went wrong: the Project is not tracked, its Forge cannot be read for checks, or the store failed.
+    pub fn judge_checks(
+        &self,
+        project: &str,
+        head: &str,
+        required: &BTreeSet<String>,
+    ) -> Result<Checked, String> {
+        let tracked = self
+            .projects
+            .0
+            .project(project)
+            .ok_or_else(|| format!("{project} is not a Project that can be reached"))?;
+        let runs = tracked
+            .forge
+            .check_runs(&tracked.repo, head)
+            .map_err(|error| error.to_string())?;
+        let verdict = judge(&runs, required);
+        let mut said = self.said.lock().unwrap_or_else(PoisonError::into_inner);
+        let said = said.entry(project.to_owned()).or_default();
+        let (failed, awaiting) = match &verdict {
+            Verdict::Failed(names) => (names.clone(), BTreeSet::new()),
+            Verdict::AwaitingApproval(names) => (BTreeSet::new(), names.clone()),
+            Verdict::Passed | Verdict::Pending(_) => (BTreeSet::new(), BTreeSet::new()),
+        };
+        let fresh_failed = said.failed.fresh(head, &failed);
+        let fresh_awaiting = said.awaiting.fresh(head, &awaiting);
+        if !fresh_awaiting.is_empty() {
+            let at = clock::now_ms();
+            let checks: Vec<&str> = fresh_awaiting.iter().map(String::as_str).collect();
+            let body = serde_json::json!({"project": project, "head": head, "checks": checks});
+            self.store
+                .record_change("checks_awaiting_approval", &body.to_string(), at)
+                .map_err(|error| error.to_string())?;
+            self.store
+                .send_handoff(
+                    project,
+                    &format!(
+                        "The checks {} on {head} wait for a maintainer to approve them on the Forge: they are neither passed nor failed.",
+                        checks.join(", ")
+                    ),
+                    at,
+                )
+                .map_err(|error| error.to_string())?;
+        }
+        said.failed.keep(head, failed);
+        said.awaiting.keep(head, awaiting);
+        Ok(Checked {
+            verdict,
+            fresh: fresh_failed.into_iter().chain(fresh_awaiting).collect(),
+        })
     }
 }
 

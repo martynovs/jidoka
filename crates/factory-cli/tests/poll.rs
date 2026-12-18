@@ -8,11 +8,13 @@
     reason = "the helpers of a test: a failed step is a failed test, and a Forge that panics is the case"
 )]
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use jidoka_domain::checks::Verdict;
 use jidoka_factory_cli::poll::{Poller, Project, connect};
-use jidoka_factory_store::{ProjectRow, Store};
+use jidoka_factory_store::{Inbox, MessageId, Messages, ProjectRow, Store};
 use jidoka_factory_store_sqlite::Sqlite;
 use jidoka_forge_conformance::{Model, ModelIssue, Reply, Request, Stub};
 use serde_json::{Value, json};
@@ -1553,4 +1555,149 @@ fn poller_from_store_reuses_github_etag_cache_until_row_or_token_changes() {
 
     let headers = seen.lock().unwrap().clone();
     assert_eq!(headers, vec![None, Some("W/\"v1\"".to_owned()), None]);
+}
+
+/// A stand-in GitHub whose check runs on the commit `abc` are whatever the test last put in `runs`.
+fn github_checks(runs: &Arc<std::sync::Mutex<Vec<Value>>>) -> Stub {
+    let runs = Arc::clone(runs);
+    Stub::start(move |_, request| {
+        assert!(
+            request
+                .path
+                .starts_with("/repos/acme/widgets/commits/abc/check-runs?filter=all"),
+            "{}",
+            request.path
+        );
+        Reply {
+            status: 200,
+            body: json!({"check_runs": *runs.lock().unwrap()}),
+        }
+    })
+}
+
+fn check_run(id: u64, conclusion: &str) -> Value {
+    json!({"id": id, "name": "test", "status": "completed", "conclusion": conclusion})
+}
+
+fn required() -> BTreeSet<String> {
+    BTreeSet::from(["test".to_owned()])
+}
+
+fn github_poller(dir: &Dir, stub: &Stub) -> (Arc<Sqlite>, Poller<Sqlite>) {
+    let store = Arc::new(Sqlite::memory().unwrap());
+    let list = json!([config(dir, "github", stub.url(), "acme/widgets", "widgets")]).to_string();
+    let poller = Poller::new(Arc::clone(&store), projects(&list).unwrap());
+    (store, poller)
+}
+
+fn count(store: &Sqlite, kind: &str) -> usize {
+    store
+        .events(0, 50)
+        .unwrap()
+        .iter()
+        .filter(|event| event.kind == kind)
+        .count()
+}
+
+fn handoffs(store: &Sqlite) -> usize {
+    store
+        .inbox(Some("widgets"), &Inbox::Human, false, MessageId(0), 10)
+        .unwrap()
+        .len()
+}
+
+#[test]
+fn checks_that_await_approval_are_said_once_to_the_inbox_and_are_no_failure() {
+    let dir = Dir::new("approval");
+    let runs = Arc::new(std::sync::Mutex::new(vec![
+        check_run(1, "failure"),
+        check_run(2, "action_required"),
+    ]));
+    let stub = github_checks(&runs);
+    let (store, poller) = github_poller(&dir, &stub);
+
+    let first = poller.judge_checks("widgets", "abc", &required()).unwrap();
+    assert_eq!(first.verdict, Verdict::AwaitingApproval(required()));
+    assert_eq!(first.fresh, required());
+    assert_eq!(
+        (count(&store, "checks_awaiting_approval"), handoffs(&store)),
+        (1, 1)
+    );
+    let body: Value = serde_json::from_str(
+        &store
+            .events(0, 50)
+            .unwrap()
+            .into_iter()
+            .find(|event| event.kind == "checks_awaiting_approval")
+            .unwrap()
+            .body,
+    )
+    .unwrap();
+    assert_eq!(
+        body,
+        json!({"project": "widgets", "head": "abc", "checks": ["test"]})
+    );
+
+    let again = poller.judge_checks("widgets", "abc", &required()).unwrap();
+    assert_eq!(again.verdict, Verdict::AwaitingApproval(required()));
+    assert_eq!(again.fresh, BTreeSet::new());
+    assert_eq!(
+        (count(&store, "checks_awaiting_approval"), handoffs(&store)),
+        (1, 1),
+        "a second poll says nothing new"
+    );
+}
+
+#[test]
+fn a_failure_is_fresh_once_and_a_passing_rerun_supersedes_it() {
+    let dir = Dir::new("failure");
+    let runs = Arc::new(std::sync::Mutex::new(vec![check_run(1, "failure")]));
+    let stub = github_checks(&runs);
+    let (store, poller) = github_poller(&dir, &stub);
+    let look = || poller.judge_checks("widgets", "abc", &required()).unwrap();
+
+    let failed = look();
+    assert_eq!(failed.verdict, Verdict::Failed(required()));
+    assert_eq!(failed.fresh, required());
+    assert_eq!(look().fresh, BTreeSet::new());
+
+    runs.lock().unwrap().push(check_run(2, "success"));
+    assert_eq!(look().verdict, Verdict::Passed);
+
+    runs.lock().unwrap().push(check_run(3, "failure"));
+    assert_eq!(
+        look().fresh,
+        required(),
+        "red again on the same head after a green rerun is a new failure"
+    );
+    assert_eq!(
+        (count(&store, "checks_awaiting_approval"), handoffs(&store)),
+        (0, 0)
+    );
+}
+
+#[test]
+fn checks_that_cannot_be_read_are_an_error_and_not_a_pass() {
+    let dir = Dir::new("unread");
+    let stub = Stub::start(forgejo);
+    let store = Arc::new(Sqlite::memory().unwrap());
+    let list = json!([config(
+        &dir,
+        "forgejo",
+        stub.url(),
+        "acme/widgets",
+        "widgets"
+    )])
+    .to_string();
+    let poller = Poller::new(store, projects(&list).unwrap());
+    assert!(
+        poller
+            .judge_checks("widgets", "abc", &required())
+            .is_err_and(|why| why.contains("checks"))
+    );
+    assert!(
+        poller
+            .judge_checks("nowhere", "abc", &required())
+            .is_err_and(|why| why.contains("nowhere"))
+    );
 }

@@ -6,6 +6,7 @@
     reason = "the helpers of a test: a failed step is a failed test"
 )]
 
+use jidoka_domain::checks::Conclusion;
 use jidoka_forge::{Error, Forge, Repo};
 use jidoka_forge_conformance::{Model, ModelIssue, Reply, Request, Stub, conformance, file_reply};
 use jidoka_forge_github::Github;
@@ -555,4 +556,117 @@ fn uncached_304_errors_and_failures_leave_no_stale_cache() {
     let after_bad_body = server.take_requests();
     assert_eq!(after_bad_body.len(), 1);
     assert!(after_bad_body[0].if_none_match.is_none());
+}
+
+fn check_run(id: u64, name: &str, status: &str, conclusion: Option<&str>) -> Value {
+    json!({"id": id, "name": name, "status": status, "conclusion": conclusion})
+}
+
+fn repo() -> Repo {
+    Repo {
+        owner: "acme".into(),
+        name: "widgets".into(),
+    }
+}
+
+#[test]
+fn check_runs_maps_every_conclusion_and_keeps_superseded_runs() {
+    let stub = Stub::start(|_, request| {
+        assert_eq!(
+            request.path,
+            "/repos/acme/widgets/commits/abc123/check-runs?filter=all&per_page=100&page=1"
+        );
+        Reply {
+            status: 200,
+            body: json!({"total_count": 9, "check_runs": [
+                check_run(1, "test", "completed", Some("failure")),
+                check_run(2, "test", "completed", Some("success")),
+                check_run(3, "lint", "completed", Some("cancelled")),
+                check_run(4, "fmt", "completed", Some("timed_out")),
+                check_run(5, "docs", "completed", Some("neutral")),
+                check_run(6, "bench", "completed", Some("skipped")),
+                check_run(7, "deploy", "completed", Some("action_required")),
+                check_run(8, "slow", "in_progress", None),
+                check_run(9, "old", "completed", Some("stale")),
+            ]}),
+        }
+    });
+    let runs = Github::new(stub.url(), "secret")
+        .check_runs(&repo(), "abc123")
+        .unwrap();
+    let seen: Vec<(u64, &str, Conclusion)> = runs
+        .iter()
+        .map(|run| (run.id, run.name.as_str(), run.conclusion))
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            (1, "test", Conclusion::Failure),
+            (2, "test", Conclusion::Success),
+            (3, "lint", Conclusion::Cancelled),
+            (4, "fmt", Conclusion::TimedOut),
+            (5, "docs", Conclusion::Neutral),
+            (6, "bench", Conclusion::Skipped),
+            (7, "deploy", Conclusion::ActionRequired),
+            (8, "slow", Conclusion::Pending),
+            (9, "old", Conclusion::Pending),
+        ]
+    );
+}
+
+#[test]
+fn check_runs_reads_the_pages_to_the_one_that_is_not_full() {
+    let stub = Stub::start(|_, request| {
+        let page: u64 = request
+            .path
+            .rsplit("page=")
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let count = if page == 1 { 100 } else { 3 };
+        Reply {
+            status: 200,
+            body: json!({"total_count": 103, "check_runs": (0..count)
+                .map(|n| check_run((page - 1) * 100 + n, "test", "completed", Some("success")))
+                .collect::<Vec<_>>()}),
+        }
+    });
+    let runs = Github::new(stub.url(), "secret")
+        .check_runs(&repo(), "abc123")
+        .unwrap();
+    assert_eq!(runs.len(), 103);
+}
+
+#[test]
+fn check_runs_that_never_end_or_are_not_runs_are_bad_and_a_refusal_is_denied() {
+    let endless = Stub::start(|_, _| Reply {
+        status: 200,
+        body: json!({"check_runs": (0..100)
+            .map(|n| check_run(n, "test", "completed", Some("success")))
+            .collect::<Vec<_>>()}),
+    });
+    assert!(matches!(
+        Github::new(endless.url(), "secret").check_runs(&repo(), "abc123"),
+        Err(Error::Bad(_))
+    ));
+    for body in [
+        json!({"not": "runs"}),
+        json!({"check_runs": [{"id": 1, "status": "completed"}]}),
+        json!({"check_runs": [{"name": "test", "status": "completed"}]}),
+    ] {
+        let stub = Stub::start(move |_, _| Reply {
+            status: 200,
+            body: body.clone(),
+        });
+        assert!(matches!(
+            Github::new(stub.url(), "secret").check_runs(&repo(), "abc123"),
+            Err(Error::Bad(_))
+        ));
+    }
+    let stub = Stub::start(api);
+    assert!(matches!(
+        Github::new(stub.url(), "wrong").check_runs(&repo(), "abc123"),
+        Err(Error::Denied(_))
+    ));
 }

@@ -4,6 +4,7 @@
 //! ([ADR 0006](../../../docs/adr/0006-state-machines-are-sans-io-and-model-replayed.md)).
 
 pub mod agent;
+pub mod checks;
 pub mod command;
 pub mod cursor;
 pub mod failure;

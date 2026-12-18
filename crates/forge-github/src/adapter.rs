@@ -1,8 +1,9 @@
 use std::collections::BTreeMap;
 use std::sync::{Mutex, PoisonError};
 
+use jidoka_domain::checks::{Conclusion, Run};
 use jidoka_forge::http::{Client, Conditional};
-use jidoka_forge::{Error, Forge, Issue, Repo};
+use jidoka_forge::{Error, Forge, Issue, MAX_PAGES, Repo};
 use serde_json::{Value, json};
 
 const PAGE: usize = 100;
@@ -189,6 +190,33 @@ fn issue_of(value: &Value) -> Result<Issue, Error> {
     })
 }
 
+fn run_of(value: &Value) -> Result<Run, Error> {
+    let bad = |what: &str| Error::Bad(format!("a check run without {what}: {value}"));
+    let completed = value.get("status").and_then(Value::as_str) == Some("completed");
+    let conclusion = match value.get("conclusion").and_then(Value::as_str) {
+        Some("success") if completed => Conclusion::Success,
+        Some("failure") if completed => Conclusion::Failure,
+        Some("cancelled") if completed => Conclusion::Cancelled,
+        Some("timed_out") if completed => Conclusion::TimedOut,
+        Some("neutral") if completed => Conclusion::Neutral,
+        Some("skipped") if completed => Conclusion::Skipped,
+        Some("action_required") => Conclusion::ActionRequired,
+        _ => Conclusion::Pending,
+    };
+    Ok(Run {
+        name: value
+            .get("name")
+            .and_then(Value::as_str)
+            .ok_or_else(|| bad("a name"))?
+            .to_owned(),
+        id: value
+            .get("id")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| bad("an id"))?,
+        conclusion,
+    })
+}
+
 impl Forge for Github {
     fn open_issues(&self, repo: &Repo) -> Result<Vec<Issue>, Error> {
         match self.list_open_issues(repo) {
@@ -237,6 +265,36 @@ impl Forge for Github {
                 Some(&json!({"state": "closed"})),
             )
             .map(drop)
+    }
+
+    fn check_runs(&self, repo: &Repo, head: &str) -> Result<Vec<Run>, Error> {
+        let mut runs = Vec::new();
+        for page in 1..=MAX_PAGES {
+            // `filter=all` keeps the runs a rerun superseded, which the Factory judges by their ids; the default hides them.
+            let answer = self.client.call(
+                "GET",
+                &format!(
+                    "{}/commits/{head}/check-runs?filter=all&per_page={PAGE}&page={page}",
+                    path(repo)
+                ),
+                None,
+            )?;
+            let items = answer
+                .get("check_runs")
+                .and_then(Value::as_array)
+                .ok_or_else(|| {
+                    Error::Bad(format!("a list of check runs was expected: {answer}"))
+                })?;
+            for item in items {
+                runs.push(run_of(item)?);
+            }
+            if items.len() < PAGE {
+                return Ok(runs);
+            }
+        }
+        Err(Error::Bad(format!(
+            "the check runs of {head} go on past {MAX_PAGES} pages"
+        )))
     }
 
     fn read_file(&self, repo: &Repo, file: &str) -> Result<Option<String>, Error> {
