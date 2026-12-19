@@ -126,6 +126,8 @@ struct Launched {
     argv: Vec<String>,
     env: BTreeMap<String, String>,
     tools: Option<Vec<String>>,
+    /// The Agent kind when started by kind (rather than an explicit program after `--`).
+    kind: Option<AgentKind>,
     /// Where its Agent works: its Worktree when the Factory named a repository, and a directory of its own otherwise.
     directory: PathBuf,
     /// Whether that directory is a Worktree, which an Agent that has run in leaves a conversation in.
@@ -159,6 +161,7 @@ pub struct Outpost<A, S, D> {
     store: Arc<S>,
     driver: Arc<D>,
     settings: Settings,
+    advertised: Vec<AgentKind>,
     local: Mutex<Local>,
     provided: Option<Provided>,
     worktrees: Option<Worktrees>,
@@ -203,11 +206,19 @@ impl<A: Api, S: OutpostStore + 'static, D: Driver + 'static> Outpost<A, S, D> {
             store,
             driver,
             settings,
+            advertised: ADVERTISED.to_vec(),
             local: Mutex::new(Local::default()),
             provided: None,
             worktrees: None,
             close_after: CLOSE_AFTER,
         }
+    }
+
+    /// Advertise only these Agent kinds (for example, those whose binaries are provisioned on `PATH`).
+    #[must_use]
+    pub fn with_agents(mut self, kinds: Vec<AgentKind>) -> Self {
+        self.advertised = kinds;
+        self
     }
 
     /// The Agent of a Worker that said its Step is done is closed `milliseconds` after the Outpost saw it say so, and not after the usual
@@ -417,6 +428,24 @@ impl<A: Api, S: OutpostStore + 'static, D: Driver + 'static> Outpost<A, S, D> {
                 None => by_role(known, mcp),
             };
             let file = self.give_bearer(worker, mcp, &tools)?;
+            if matches!(launched.kind, Some(AgentKind::Agy | AgentKind::Freehand)) {
+                let bearer = std::fs::read_to_string(&file)
+                    .map_err(|error| Error::Driver(format!("{}: {error}", file.display())))?;
+                let token = bearer.trim();
+                if launched.kind == Some(AgentKind::Agy) {
+                    let plugin_dir = self.agy_plugin_dir(worker);
+                    agent::prepare_agy_plugin(&open.cwd, &plugin_dir, &mcp.url, token, &tools)
+                        .map_err(|error| {
+                            Error::Driver(format!("{}: {error}", plugin_dir.display()))
+                        })?;
+                } else {
+                    let home = self.freehand_home(worker);
+                    let host =
+                        std::env::var_os("HOME").map(|dir| PathBuf::from(dir).join(".freehand"));
+                    agent::prepare_freehand_home(&home, host.as_deref(), &mcp.url, token)
+                        .map_err(|error| Error::Driver(format!("{}: {error}", home.display())))?;
+                }
+            }
             open.env
                 .insert("JIDOKA_MCP_URL".to_owned(), mcp.url.clone());
             open.env
@@ -443,6 +472,7 @@ impl<A: Api, S: OutpostStore + 'static, D: Driver + 'static> Outpost<A, S, D> {
                 argv: self.settings.agent.clone(),
                 env: BTreeMap::new(),
                 tools: None,
+                kind: None,
                 directory,
                 worktree,
             });
@@ -468,6 +498,14 @@ impl<A: Api, S: OutpostStore + 'static, D: Driver + 'static> Outpost<A, S, D> {
         {
             return Err(Error::Driver(format!(
                 "{} defines the `jidoka` MCP server, which Codex would merge with the Outpost's: the Agent is not started",
+                file.display()
+            )));
+        }
+        if kind == AgentKind::Agy
+            && let Some(file) = agent::defines_agy_jidoka(&directory)
+        {
+            return Err(Error::Driver(format!(
+                "{} defines the `jidoka` MCP server, which Antigravity would load alongside the Outpost's: the Agent is not started",
                 file.display()
             )));
         }
@@ -500,15 +538,19 @@ impl<A: Api, S: OutpostStore + 'static, D: Driver + 'static> Outpost<A, S, D> {
             || terminal_name(worker),
             |known| terminal_name(&WorkerId(format!("{}-{}", known.issue, known.role))),
         );
+        let bearer_file = self.bearer_file(worker);
+        let freehand_home = self.freehand_home(worker);
         let (argv, env) = agent::command(
             kind,
             &Launch {
                 mcp_url: &mcp.url,
                 bearer_helper: &helper,
+                bearer_file: &bearer_file,
                 brief: &file,
                 resume: worktree && Worktrees::resumable(&directory),
                 session: &session,
                 extension: &extension,
+                freehand_home: &freehand_home,
                 directory: &directory,
                 telemetry: mcp.url.strip_suffix("/mcp"),
                 worker: &worker.0,
@@ -518,6 +560,7 @@ impl<A: Api, S: OutpostStore + 'static, D: Driver + 'static> Outpost<A, S, D> {
             argv,
             env,
             tools: Some(brief.tools),
+            kind: Some(kind),
             directory,
             worktree,
         })
@@ -676,7 +719,8 @@ impl<A: Api, S: OutpostStore + 'static, D: Driver + 'static> Outpost<A, S, D> {
 
     /// Say which kinds of Agent this Outpost can run, so that the Factory sends it only Workers of those.
     async fn advertise(&self) -> Result<(), Error> {
-        let kinds = ADVERTISED
+        let kinds = self
+            .advertised
             .iter()
             .map(|kind| wire::AgentKind(kind.name().to_owned()))
             .collect();
@@ -1012,6 +1056,10 @@ impl<A: Api, S: OutpostStore + 'static, D: Driver + 'static> Outpost<A, S, D> {
             mcp.tokens.revoke(worker);
             drop(std::fs::remove_file(self.bearer_file(worker)));
             drop(std::fs::remove_file(self.brief_file(worker)));
+            drop(std::fs::remove_dir_all(self.agy_plugin_dir(worker)));
+            drop(std::fs::remove_file(
+                self.freehand_home(worker).join("config.json"),
+            ));
         }
     }
 
@@ -1025,6 +1073,18 @@ impl<A: Api, S: OutpostStore + 'static, D: Driver + 'static> Outpost<A, S, D> {
         self.settings
             .work_dir
             .join(format!("{}.bearer", terminal_name(worker)))
+    }
+
+    fn agy_plugin_dir(&self, worker: &WorkerId) -> PathBuf {
+        self.settings
+            .work_dir
+            .join(format!("{}.agy-plugins", terminal_name(worker)))
+    }
+
+    fn freehand_home(&self, worker: &WorkerId) -> PathBuf {
+        self.settings
+            .work_dir
+            .join(format!("{}.freehand", terminal_name(worker)))
     }
 
     /// The tools of a running Agent whose bearer is lost: those its Role has, according to the Factory, that this endpoint serves, or, for a

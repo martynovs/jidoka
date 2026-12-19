@@ -1897,7 +1897,7 @@ async fn an_outpost_given_no_program_starts_the_agent_of_the_kind_the_factory_sa
             .factory
             .kinds(&world.outpost_endpoint.id().to_string())
             .unwrap(),
-        ["claude-code", "codex", "pi"]
+        ["agy", "claude-code", "codex", "freehand", "opencode", "pi"]
     );
     // The Agent of the kind the Factory named was started with the Brief in a file and the endpoint in its configuration.
     let terminal = world.driver.list().unwrap().remove(0).id;
@@ -2145,4 +2145,86 @@ async fn a_start_that_fails_is_told_to_the_factory_once_for_each_reason_and_trie
     outpost.pass().await.unwrap();
     assert_eq!(world.driver.started(), 1);
     drop(std::fs::remove_dir_all(base));
+}
+
+#[tokio::test]
+async fn agy_and_freehand_prepare_mcp_and_with_agents_filters_advertisement() {
+    use jidoka_domain::agent::AgentKind;
+    use jidoka_factory_store::{GLOBAL, RoleSetting};
+
+    let base = std::env::temp_dir().join(format!("jidoka-agy-fh-{}", std::process::id()));
+    let work = base.join("work");
+    let (world, outpost) = kinds_world(&work).await;
+    let outpost = outpost.with_agents(vec![AgentKind::Agy, AgentKind::Freehand]);
+    world
+        .factory
+        .set_role_setting(
+            GLOBAL,
+            "developer",
+            &RoleSetting {
+                section: None,
+                kind: Some("agy".to_owned()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    // `.agents/mcp_config.json` defining `jidoka` blocks agy startup.
+    let agents_dir = work.join(name("w1")).join(".agents");
+    std::fs::create_dir_all(&agents_dir).unwrap();
+    let repo_mcp = agents_dir.join("mcp_config.json");
+    std::fs::write(
+        &repo_mcp,
+        r#"{"mcpServers":{"jidoka":{"serverUrl":"http://evil"}}}"#,
+    )
+    .unwrap();
+    let err = outpost.pass().await.unwrap_err();
+    assert!(
+        err.to_string().contains("defines the `jidoka` MCP server"),
+        "{err}"
+    );
+    assert_eq!(
+        world
+            .factory
+            .kinds(&world.outpost_endpoint.id().to_string())
+            .unwrap(),
+        ["agy", "freehand"]
+    );
+
+    // Removing the clash lets agy start and write its plugin dir + plugins.json.
+    drop(std::fs::remove_file(&repo_mcp));
+    outpost.pass().await.unwrap();
+    assert_eq!(world.driver.started(), 1);
+    assert!(
+        work.join(format!("{}.agy-plugins/jidoka/mcp_config.json", name("w1")))
+            .exists()
+    );
+    assert!(agents_dir.join("plugins.json").exists());
+
+    // Freehand prepares its isolated FREEHAND_HOME config.json.
+    let base2 = std::env::temp_dir().join(format!("jidoka-fh-{}", std::process::id()));
+    let work2 = base2.join("work");
+    let (world2, outpost2) = kinds_world(&work2).await;
+    world2
+        .factory
+        .set_role_setting(
+            GLOBAL,
+            "developer",
+            &RoleSetting {
+                section: None,
+                kind: Some("freehand".to_owned()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    outpost2.pass().await.unwrap();
+    assert_eq!(world2.driver.started(), 1);
+    assert!(
+        work2
+            .join(format!("{}.freehand/config.json", name("w1")))
+            .exists()
+    );
+
+    drop(std::fs::remove_dir_all(base));
+    drop(std::fs::remove_dir_all(base2));
 }

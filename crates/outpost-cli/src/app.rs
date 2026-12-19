@@ -377,7 +377,9 @@ async fn run_prepared<D: Driver + 'static>(
             mcp,
         },
     );
-    outpost = outpost.with_worktrees(crate::worktree::Worktrees::new(args.git));
+    outpost = outpost
+        .with_agents(crate::agent::provisioned_agents())
+        .with_worktrees(crate::worktree::Worktrees::new(args.git));
     if !args.host.is_empty() {
         let least = args.min_free_mb.saturating_mul(1024 * 1024);
         outpost = outpost.with_hosts(args.host, Arc::new(DiskFree { least }));

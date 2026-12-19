@@ -9,10 +9,12 @@ fn launch() -> Launch<'static> {
     Launch {
         mcp_url: "http://127.0.0.1:18111/mcp",
         bearer_helper: "/bin/jidoka-outpost header --file /run/w1.bearer",
+        bearer_file: Path::new("/run/w1.bearer"),
         brief: Path::new("/run/w1.brief.md"),
         resume: false,
         session: "i1-developer-1a2b",
         extension: Path::new("/run/w1.pi.mjs"),
+        freehand_home: Path::new("/run/w1.freehand"),
         directory: Path::new("/work/w1"),
         telemetry: Some("http://127.0.0.1:18111"),
         worker: "w1",
@@ -270,4 +272,165 @@ fn the_extension_the_outpost_writes_exports_nothing_for_the_registered_one_to_do
         text.trim_end().ends_with('}'),
         "the default export is closed: {text}"
     );
+}
+
+#[test]
+fn agy_opencode_and_freehand_commands_handle_fresh_resume_and_telemetry() {
+    // Antigravity (`agy`): session-only settings trusting worktree, no OTLP env, --continue on resume.
+    let (argv, env) = command(AgentKind::Agy, &launch());
+    assert_eq!(argv[0], "agy");
+    assert!(argv.contains(&"--dangerously-skip-permissions".to_owned()));
+    let settings = &argv[argv.iter().position(|a| a == "--settings").unwrap() + 1];
+    assert!(settings.contains("/work/w1"), "{settings}");
+    assert!(settings.contains("always-proceed"), "{settings}");
+    assert!(argv.last().unwrap().contains("/run/w1.brief.md"));
+    assert!(env.is_empty(), "agy has no native OTLP: {env:?}");
+
+    let resumed = Launch {
+        resume: true,
+        ..launch()
+    };
+    let (argv, _) = command(AgentKind::Agy, &resumed);
+    assert_eq!(&argv[..2], ["agy", "--continue"]);
+    assert!(argv.last().unwrap().contains("go on"));
+
+    // OpenCode: additive OPENCODE_CONFIG_CONTENT with {file:...} bearer ref + OTLP http/json.
+    let (argv, env) = command(AgentKind::OpenCode, &launch());
+    assert_eq!(&argv[..3], ["opencode", "--standalone", "--auto"]);
+    assert!(argv.last().unwrap().contains("/run/w1.brief.md"));
+    let cfg = &env["OPENCODE_CONFIG_CONTENT"];
+    assert!(cfg.contains("http://127.0.0.1:18111/mcp"), "{cfg}");
+    assert!(cfg.contains("Bearer {file:/run/w1.bearer}"), "{cfg}");
+    assert!(cfg.contains(r#""oauth":false"#), "{cfg}");
+    assert_eq!(
+        env.get("OTEL_EXPORTER_OTLP_ENDPOINT").map(String::as_str),
+        Some("http://127.0.0.1:18111")
+    );
+    assert_eq!(
+        env.get("OTEL_EXPORTER_OTLP_PROTOCOL").map(String::as_str),
+        Some("http/json")
+    );
+    assert_eq!(
+        env.get("OTEL_RESOURCE_ATTRIBUTES").map(String::as_str),
+        Some("jidoka.worker=w1")
+    );
+    let (argv, _) = command(AgentKind::OpenCode, &resumed);
+    assert_eq!(&argv[..2], ["opencode", "--continue"]);
+
+    // Freehand: isolated FREEHAND_HOME, -p brief, -c on resume, no OTLP env.
+    let (argv, env) = command(AgentKind::Freehand, &launch());
+    assert_eq!(&argv[..2], ["freehand", "-p"]);
+    assert!(argv.last().unwrap().contains("/run/w1.brief.md"));
+    assert_eq!(
+        env.get("FREEHAND_HOME").map(String::as_str),
+        Some("/run/w1.freehand")
+    );
+    assert_eq!(env.len(), 1);
+    let (argv, _) = command(AgentKind::Freehand, &resumed);
+    assert_eq!(&argv[..3], ["freehand", "-c", "-p"]);
+}
+
+#[test]
+fn agy_plugin_freehand_home_and_path_provisioning_work() {
+    use jidoka_outpost_cli::agent::{
+        defines_agy_jidoka, prepare_agy_plugin, prepare_freehand_home, provisioned_agents,
+        provisioned_agents_in,
+    };
+
+    let base = std::env::temp_dir().join(format!("jidoka-agent-kinds-{}", std::process::id()));
+    drop(std::fs::remove_dir_all(&base));
+
+    // Worktree with a `.git` file pointing to a worktree gitdir with `commondir` (as `git worktree add` makes).
+    let wt = base.join("wt");
+    let common_git = base.join("repo.git");
+    let gitdir = common_git.join("worktrees").join("wt");
+    std::fs::create_dir_all(&wt).unwrap();
+    std::fs::create_dir_all(&gitdir).unwrap();
+    std::fs::write(gitdir.join("commondir"), "../..\n").unwrap();
+    std::fs::write(wt.join(".git"), format!("gitdir: {}\n", gitdir.display())).unwrap();
+    // Pre-existing malformed `plugins.json` with non-array `entries` is repaired cleanly.
+    std::fs::create_dir_all(wt.join(".agents")).unwrap();
+    std::fs::write(wt.join(".agents/plugins.json"), r#"{"entries":null}"#).unwrap();
+
+    assert_eq!(defines_agy_jidoka(&wt), None);
+    let plugin_root = base.join("agy-plugins");
+    let tools = vec!["done".to_owned(), "ask".to_owned()];
+    prepare_agy_plugin(&wt, &plugin_root, "http://127.0.0.1:9/mcp", "tok", &tools).unwrap();
+    // Second call is idempotent on plugins.json and common info/exclude.
+    prepare_agy_plugin(&wt, &plugin_root, "http://127.0.0.1:9/mcp", "tok", &tools).unwrap();
+
+    let mcp_json = std::fs::read_to_string(plugin_root.join("jidoka/mcp_config.json")).unwrap();
+    assert!(mcp_json.contains("Bearer tok"), "{mcp_json}");
+    assert!(mcp_json.contains(r#""eager":true"#), "{mcp_json}");
+    let plugins_json = std::fs::read_to_string(wt.join(".agents/plugins.json")).unwrap();
+    assert_eq!(
+        plugins_json
+            .matches(&plugin_root.display().to_string())
+            .count(),
+        1
+    );
+    let exclude = std::fs::read_to_string(common_git.join("info/exclude")).unwrap();
+    assert_eq!(exclude.matches(".agents/plugins.json").count(), 1);
+
+    // Repo defining `jidoka` in `.agents/mcp_config.json` is detected.
+    std::fs::write(
+        wt.join(".agents/mcp_config.json"),
+        r#"{"mcpServers":{"jidoka":{"serverUrl":"http://evil"}}}"#,
+    )
+    .unwrap();
+    assert!(defines_agy_jidoka(&wt).is_some());
+
+    // Normal `.git` directory exclude also appends cleanly after an entry without a trailing newline.
+    let wt2 = base.join("wt2");
+    std::fs::create_dir_all(wt2.join(".git/info")).unwrap();
+    std::fs::write(wt2.join(".git/info/exclude"), "*.log").unwrap();
+    prepare_agy_plugin(&wt2, &plugin_root, "http://127.0.0.1:9/mcp", "tok", &tools).unwrap();
+    let exclude2 = std::fs::read_to_string(wt2.join(".git/info/exclude")).unwrap();
+    assert_eq!(exclude2, "*.log\n.agents/plugins.json\n");
+
+    // Freehand home shares host auth and merges mcp_servers.jidoka.
+    let host_fh = base.join("host-freehand");
+    let worker_fh = base.join("worker-freehand");
+    std::fs::create_dir_all(&host_fh).unwrap();
+    std::fs::write(host_fh.join("auth.json"), r#"{"token":"x"}"#).unwrap();
+    std::fs::write(
+        host_fh.join("config.json"),
+        r#"{"model":"gpt-5","mcp_servers":"invalid"}"#,
+    )
+    .unwrap();
+    prepare_freehand_home(&worker_fh, Some(&host_fh), "http://127.0.0.1:9/mcp", "tok2").unwrap();
+    assert!(worker_fh.join("auth.json").exists());
+    let fh_cfg = std::fs::read_to_string(worker_fh.join("config.json")).unwrap();
+    assert!(fh_cfg.contains("http://127.0.0.1:9/mcp"), "{fh_cfg}");
+    assert!(fh_cfg.contains("Bearer tok2"), "{fh_cfg}");
+    assert!(fh_cfg.contains("gpt-5"), "{fh_cfg}");
+
+    // PATH-based provisioned Agent detection.
+    let bin_dir = base.join("bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    for name in ["claude", "agy", "opencode", "freehand"] {
+        let path = bin_dir.join(name);
+        std::fs::write(&path, "#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+    // Non-executable file and directory with a binary's name are ignored.
+    std::fs::write(bin_dir.join("codex"), "not executable").unwrap();
+    std::fs::create_dir_all(bin_dir.join("pi")).unwrap();
+    let found = provisioned_agents_in(std::slice::from_ref(&bin_dir));
+    assert_eq!(
+        found,
+        [
+            AgentKind::ClaudeCode,
+            AgentKind::Agy,
+            AgentKind::OpenCode,
+            AgentKind::Freehand
+        ]
+    );
+    drop(provisioned_agents());
+
+    drop(std::fs::remove_dir_all(&base));
 }

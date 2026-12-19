@@ -10,11 +10,24 @@ pub enum AgentKind {
     Codex,
     /// Pi.
     Pi,
+    /// Antigravity CLI (`agy`).
+    Agy,
+    /// `OpenCode` (`opencode`).
+    OpenCode,
+    /// Freehand (`freehand`).
+    Freehand,
 }
 
 impl AgentKind {
     /// Every kind.
-    pub const ALL: [Self; 3] = [Self::ClaudeCode, Self::Codex, Self::Pi];
+    pub const ALL: [Self; 6] = [
+        Self::ClaudeCode,
+        Self::Codex,
+        Self::Pi,
+        Self::Agy,
+        Self::OpenCode,
+        Self::Freehand,
+    ];
 
     /// The name the configuration and the link use.
     #[must_use]
@@ -23,6 +36,9 @@ impl AgentKind {
             Self::ClaudeCode => "claude-code",
             Self::Codex => "codex",
             Self::Pi => "pi",
+            Self::Agy => "agy",
+            Self::OpenCode => "opencode",
+            Self::Freehand => "freehand",
         }
     }
 

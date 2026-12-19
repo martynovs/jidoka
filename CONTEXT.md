@@ -103,7 +103,7 @@ The part played on an issue, in a Step or, for Triage, before it has a Pipeline,
 _Avoid_: job kind, persona, type
 
 **Agent**:
-A running coding agent. Its program is its Agent kind: Claude Code, Codex or Pi.
+A running coding agent. Its program is its Agent kind: Claude Code, Codex, Pi, Antigravity (`agy`), OpenCode or Freehand.
 _Avoid_: bot, process
 
 **Coordinator**:

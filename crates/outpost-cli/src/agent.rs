@@ -8,8 +8,60 @@ use std::path::{Path, PathBuf};
 
 use jidoka_domain::agent::AgentKind;
 
-/// The kinds of Agent this Outpost advertises.
-pub const ADVERTISED: [AgentKind; 3] = [AgentKind::ClaudeCode, AgentKind::Codex, AgentKind::Pi];
+/// The kinds of Agent this Outpost knows how to start.
+pub const ADVERTISED: [AgentKind; 6] = AgentKind::ALL;
+
+/// The executable name of an Agent kind on `PATH`.
+#[must_use]
+pub const fn binary_name(kind: AgentKind) -> &'static str {
+    match kind {
+        AgentKind::ClaudeCode => "claude",
+        AgentKind::Codex => "codex",
+        AgentKind::Pi => "pi",
+        AgentKind::Agy => "agy",
+        AgentKind::OpenCode => "opencode",
+        AgentKind::Freehand => "freehand",
+    }
+}
+
+/// The Agent kinds whose executable is present on `PATH`.
+#[must_use]
+pub fn provisioned_agents() -> Vec<AgentKind> {
+    let dirs: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|paths| std::env::split_paths(&paths).collect())
+        .unwrap_or_default();
+    provisioned_agents_in(&dirs)
+}
+
+/// The Agent kinds whose executable is present in any directory of `dirs`.
+#[must_use]
+pub fn provisioned_agents_in(dirs: &[PathBuf]) -> Vec<AgentKind> {
+    ADVERTISED
+        .into_iter()
+        .filter(|&kind| {
+            dirs.iter()
+                .any(|dir| is_executable(&dir.join(binary_name(kind))))
+        })
+        .collect()
+}
+
+fn is_executable(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
 
 /// What an Agent is started with.
 #[derive(Debug, Clone, Copy)]
@@ -18,6 +70,8 @@ pub struct Launch<'a> {
     pub mcp_url: &'a str,
     /// The command that prints the Agent's bearer header; the Agent runs it, so no bearer is in the argument list.
     pub bearer_helper: &'a str,
+    /// The file that holds the Agent's per-Run bearer token.
+    pub bearer_file: &'a Path,
     /// The file that holds the Brief.
     pub brief: &'a Path,
     /// Whether the Worktree already holds a conversation of an Agent of this kind: it goes on from where it stands.
@@ -26,7 +80,9 @@ pub struct Launch<'a> {
     pub session: &'a str,
     /// The file that registers the MCP endpoint with Pi for this run (`pi_extension`).
     pub extension: &'a Path,
-    /// The directory the Agent runs in: Codex is told it is trusted.
+    /// The per-Worker `FREEHAND_HOME` directory prepared for Freehand.
+    pub freehand_home: &'a Path,
+    /// The directory the Agent runs in: Codex and Antigravity are told it is trusted.
     pub directory: &'a Path,
     /// The address of the Outpost's receiver of OpenTelemetry, when it serves one: an Agent that can export is told to export there.
     pub telemetry: Option<&'a str>,
@@ -95,25 +151,38 @@ pub fn command(kind: AgentKind, launch: &Launch<'_>) -> (Vec<String>, BTreeMap<S
     // The last argument is the first prompt: a run that resumes says another.
     if launch.resume {
         drop(argv.pop());
-        if kind == AgentKind::ClaudeCode {
-            argv.insert(1, "--continue".to_owned());
-            argv.push(
-                "Go on with the work described in your Brief, from where the conversation stands."
-                    .to_owned(),
-            );
-        } else if kind == AgentKind::Pi {
-            // The session id opens the conversation of the directory when there is one, so the same arguments start and resume.
-            argv.push(
-                "Go on with the work described in your Brief, from where the conversation stands."
-                    .to_owned(),
-            );
-        } else {
-            argv.push("resume".to_owned());
-            argv.push("--last".to_owned());
-            argv.push(format!(
-                "Your Brief is in {}: it may have changed since you last read it, so read it again, and go on from where you stood.",
-                launch.brief.display()
-            ));
+        let brief_resume = format!(
+            "Your Brief is in {}: it may have changed since you last read it, so read it again, and go on from where you stood.",
+            launch.brief.display()
+        );
+        match kind {
+            AgentKind::ClaudeCode => {
+                argv.insert(1, "--continue".to_owned());
+                argv.push(
+                    "Go on with the work described in your Brief, from where the conversation stands."
+                        .to_owned(),
+                );
+            }
+            AgentKind::Pi => {
+                // The session id opens the conversation of the directory when there is one, so the same arguments start and resume.
+                argv.push(
+                    "Go on with the work described in your Brief, from where the conversation stands."
+                        .to_owned(),
+                );
+            }
+            AgentKind::Codex => {
+                argv.push("resume".to_owned());
+                argv.push("--last".to_owned());
+                argv.push(brief_resume);
+            }
+            AgentKind::Agy | AgentKind::OpenCode => {
+                argv.insert(1, "--continue".to_owned());
+                argv.push(brief_resume);
+            }
+            AgentKind::Freehand => {
+                argv.insert(1, "-c".to_owned());
+                argv.push(brief_resume);
+            }
         }
     }
     (argv, env)
@@ -209,7 +278,82 @@ fn started(kind: AgentKind, launch: &Launch<'_>) -> (Vec<String>, BTreeMap<Strin
             .chain(telemetry(launch))
             .collect(),
         ),
+        AgentKind::Agy => started_agy(launch, &brief),
+        AgentKind::OpenCode => started_opencode(launch, &brief),
+        AgentKind::Freehand => started_freehand(launch, &brief),
     }
+}
+
+fn started_agy(launch: &Launch<'_>, brief: &str) -> (Vec<String>, BTreeMap<String, String>) {
+    let settings = serde_json::json!({
+        "trustedWorkspaces": [launch.directory.display().to_string()],
+        "artifactReviewPolicy": "always-proceed",
+        "notifications": false,
+        "showTips": false,
+        "showFeedbackSurvey": false,
+    })
+    .to_string();
+    (
+        vec![
+            "agy".to_owned(),
+            "--dangerously-skip-permissions".to_owned(),
+            "--settings".to_owned(),
+            settings,
+            "-i".to_owned(),
+            format!("Your Brief is in {brief}: read it first, and follow it."),
+        ],
+        BTreeMap::new(),
+    )
+}
+
+fn started_opencode(launch: &Launch<'_>, brief: &str) -> (Vec<String>, BTreeMap<String, String>) {
+    let bearer_ref = format!("Bearer {{file:{}}}", launch.bearer_file.display());
+    let config = serde_json::json!({
+        "mcp": {
+            "jidoka": {
+                "type": "remote",
+                "url": launch.mcp_url,
+                "enabled": true,
+                "oauth": false,
+                "headers": {
+                    "Authorization": bearer_ref,
+                }
+            }
+        }
+    })
+    .to_string();
+    let mut env = telemetry(launch);
+    if !env.is_empty() {
+        env.insert(
+            "OTEL_EXPORTER_OTLP_PROTOCOL".to_owned(),
+            "http/json".to_owned(),
+        );
+    }
+    env.insert("OPENCODE_CONFIG_CONTENT".to_owned(), config);
+    (
+        vec![
+            "opencode".to_owned(),
+            "--standalone".to_owned(),
+            "--auto".to_owned(),
+            "--prompt".to_owned(),
+            format!("Your Brief is in {brief}: read it first, and follow it."),
+        ],
+        env,
+    )
+}
+
+fn started_freehand(launch: &Launch<'_>, brief: &str) -> (Vec<String>, BTreeMap<String, String>) {
+    (
+        vec![
+            "freehand".to_owned(),
+            "-p".to_owned(),
+            format!("Your Brief is in {brief}: read it first, and follow it."),
+        ],
+        BTreeMap::from([(
+            "FREEHAND_HOME".to_owned(),
+            launch.freehand_home.display().to_string(),
+        )]),
+    )
 }
 
 /// The files whose `mcp_servers` Codex merges with the `-c` settings of a run started in `cwd`: the `.codex/config.toml` of the directory and
@@ -250,4 +394,194 @@ pub fn defines_jidoka(files: &[PathBuf]) -> Option<&Path> {
                 .is_some()
         })
         .map(PathBuf::as_path)
+}
+
+/// Returns the Worktree's `.agents/mcp_config.json` path if it already defines an MCP server named `jidoka`.
+#[must_use]
+pub fn defines_agy_jidoka(worktree: &Path) -> Option<PathBuf> {
+    let file = worktree.join(".agents").join("mcp_config.json");
+    let text = std::fs::read_to_string(&file).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+    value
+        .get("mcpServers")?
+        .as_object()?
+        .get("jidoka")
+        .map(|_| file)
+}
+
+fn write_private_file(path: &Path, body: &str) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::io::Write as _;
+        use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)?;
+        file.write_all(body.as_bytes())?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(path, body)
+    }
+}
+
+fn git_exclude_path(worktree: &Path) -> Option<PathBuf> {
+    let dot_git = worktree.join(".git");
+    if dot_git.is_dir() {
+        return Some(dot_git.join("info").join("exclude"));
+    }
+    let text = std::fs::read_to_string(&dot_git).ok()?;
+    let raw = text.trim().strip_prefix("gitdir:")?.trim();
+    let git_dir = PathBuf::from(raw);
+    let resolved = if git_dir.is_absolute() {
+        git_dir
+    } else {
+        worktree.join(git_dir)
+    };
+    let common = std::fs::read_to_string(resolved.join("commondir"))
+        .ok()
+        .map(|rel| {
+            let path = PathBuf::from(rel.trim());
+            if path.is_absolute() {
+                path
+            } else {
+                resolved.join(path)
+            }
+        })
+        .unwrap_or(resolved);
+    Some(common.join("info").join("exclude"))
+}
+
+fn ensure_git_excluded(worktree: &Path, pattern: &str) -> std::io::Result<()> {
+    let Some(exclude) = git_exclude_path(worktree) else {
+        return Ok(());
+    };
+    if let Some(parent) = exclude.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let existing = std::fs::read_to_string(&exclude).unwrap_or_default();
+    if existing.lines().any(|line| line.trim() == pattern) {
+        return Ok(());
+    }
+    let mut updated = existing;
+    if !updated.is_empty() && !updated.ends_with('\n') {
+        updated.push('\n');
+    }
+    updated.push_str(pattern);
+    updated.push('\n');
+    std::fs::write(&exclude, updated)
+}
+
+/// Prepare a per-Worker Antigravity plugin directory outside the Worktree and link it from git-excluded `.agents/plugins.json`.
+///
+/// # Errors
+/// Returns an I/O error if any plugin or exclusion file cannot be written.
+pub fn prepare_agy_plugin(
+    worktree: &Path,
+    plugin_root: &Path,
+    mcp_url: &str,
+    bearer: &str,
+    tools: &[String],
+) -> std::io::Result<()> {
+    let plugin_dir = plugin_root.join("jidoka");
+    std::fs::create_dir_all(&plugin_dir)?;
+    let manifest = serde_json::json!({
+        "name": "jidoka",
+        "version": "0.1.0",
+        "description": "Jidoka Outpost MCP",
+    });
+    std::fs::write(plugin_dir.join("plugin.json"), manifest.to_string())?;
+    let eager_tools: serde_json::Map<String, serde_json::Value> = tools
+        .iter()
+        .map(|tool| (tool.clone(), serde_json::json!({ "eager": true })))
+        .collect();
+    let mcp = serde_json::json!({
+        "mcpServers": {
+            "jidoka": {
+                "serverUrl": mcp_url,
+                "headers": { "Authorization": format!("Bearer {bearer}") },
+                "tools": eager_tools,
+            }
+        }
+    });
+    write_private_file(&plugin_dir.join("mcp_config.json"), &mcp.to_string())?;
+
+    let agents_dir = worktree.join(".agents");
+    std::fs::create_dir_all(&agents_dir)?;
+    let plugins_file = agents_dir.join("plugins.json");
+    let mut doc = std::fs::read_to_string(&plugins_file)
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .filter(serde_json::Value::is_object)
+        .unwrap_or_else(|| serde_json::json!({}));
+    let target = plugin_root.display().to_string();
+    if let Some(obj) = doc.as_object_mut() {
+        let entries = obj
+            .entry("entries")
+            .or_insert_with(|| serde_json::json!([]));
+        if !entries.is_array() {
+            *entries = serde_json::json!([]);
+        }
+        if let Some(list) = entries.as_array_mut()
+            && !list
+                .iter()
+                .any(|item| item.get("path").and_then(serde_json::Value::as_str) == Some(&target))
+        {
+            list.push(serde_json::json!({ "path": target }));
+        }
+    }
+    std::fs::write(&plugins_file, doc.to_string())?;
+    ensure_git_excluded(worktree, ".agents/plugins.json")
+}
+
+/// Prepare a per-Worker `FREEHAND_HOME` directory sharing host auth files and injecting `mcp_servers.jidoka` into `config.json`.
+///
+/// # Errors
+/// Returns an I/O error if the directory or config file cannot be written.
+pub fn prepare_freehand_home(
+    home_dir: &Path,
+    host_home: Option<&Path>,
+    mcp_url: &str,
+    bearer: &str,
+) -> std::io::Result<()> {
+    std::fs::create_dir_all(home_dir)?;
+    let mut config = serde_json::Map::new();
+    if let Some(host) = host_home {
+        for shared in ["auth.json", "models.json"] {
+            let src = host.join(shared);
+            let dst = home_dir.join(shared);
+            if src.exists() && dst.symlink_metadata().is_err() {
+                #[cfg(unix)]
+                drop(std::os::unix::fs::symlink(&src, &dst));
+                #[cfg(not(unix))]
+                drop(std::fs::copy(&src, &dst));
+            }
+        }
+        if let Ok(text) = std::fs::read_to_string(host.join("config.json"))
+            && let Ok(serde_json::Value::Object(map)) = serde_json::from_str(&text)
+        {
+            config = map;
+        }
+    }
+    let servers = config
+        .entry("mcp_servers")
+        .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+    if !servers.is_object() {
+        *servers = serde_json::Value::Object(serde_json::Map::new());
+    }
+    if let Some(map) = servers.as_object_mut() {
+        map.insert(
+            "jidoka".to_owned(),
+            serde_json::json!({
+                "url": mcp_url,
+                "headers": { "Authorization": format!("Bearer {bearer}") },
+            }),
+        );
+    }
+    let text = serde_json::Value::Object(config).to_string();
+    write_private_file(&home_dir.join("config.json"), &text)
 }
