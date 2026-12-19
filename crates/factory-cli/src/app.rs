@@ -78,6 +78,13 @@ pub struct Serve {
         value_delimiter = ','
     )]
     pub secret_seed_previous: Vec<jidoka_secrets::Secret>,
+    /// Lifetime of newly created Outpost enrolment codes, in seconds.
+    #[arg(
+        long,
+        env = "JIDOKA_FACTORY_ENROLMENT_TTL_SECS",
+        default_value_t = crate::enrolment::DEFAULT_TTL_SECS
+    )]
+    pub enrolment_ttl_secs: u64,
 }
 
 /// Run the Factory; `shutdown` ends it.
@@ -140,8 +147,22 @@ async fn serve(
         }
     };
     let admins = signing.admins.clone();
+    let enrolment_ttl_ms = i64::try_from(args.enrolment_ttl_secs)
+        .unwrap_or(900)
+        .saturating_mul(1000);
     let api = match &args.http {
-        Some(address) => Some(http(address, &store, &registered, signing, vault, out).await?),
+        Some(address) => Some(
+            http(
+                address,
+                &store,
+                &registered,
+                signing,
+                vault,
+                enrolment_ttl_ms,
+                out,
+            )
+            .await?,
+        ),
         None => None,
     };
     let http_serving = async {
@@ -267,6 +288,7 @@ async fn http(
     outposts: &Outposts,
     signing: SignIn,
     vault: Option<Arc<Vault>>,
+    enrolment_ttl_ms: i64,
     out: &mut (dyn Write + Send),
 ) -> Result<(tokio::net::TcpListener, axum::Router)> {
     let listener = tokio::net::TcpListener::bind(address)
@@ -275,6 +297,7 @@ async fn http(
     writeln!(out, "http address {}", listener.local_addr()?)?;
     let mut api = ui::Ui::new(Arc::clone(store), std::collections::BTreeSet::new())
         .registered_by(outposts.clone())
+        .with_enrolment_ttl(enrolment_ttl_ms)
         .signed_in_by(
             Arc::new(cookie::CookieCallers::new(Arc::clone(store))),
             signing.admins,

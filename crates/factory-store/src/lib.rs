@@ -4,6 +4,7 @@
 //! The port is blocking: an engine is a database, and a shell that is asynchronous runs a call on a thread of its own.
 
 mod directory;
+mod enrolments;
 mod failures;
 mod fleet;
 mod managers;
@@ -14,6 +15,7 @@ mod registry;
 mod signins;
 
 pub use directory::*;
+pub use enrolments::*;
 pub use failures::*;
 pub use fleet::*;
 pub use jidoka_secrets::{Error as SecretError, Sealed};

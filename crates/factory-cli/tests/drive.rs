@@ -1051,6 +1051,53 @@ impl jidoka_factory_store::People for Panicking {
     }
 }
 
+impl jidoka_factory_store::Enrolments for Panicking {
+    fn create_enrolment(
+        &self,
+        _: &str,
+        _: jidoka_auth::UserId,
+        _: &[u8; 32],
+        _: i64,
+        _: i64,
+    ) -> Result<(), StoreError> {
+        panic!("create_enrolment")
+    }
+    fn list_enrolments(
+        &self,
+        _: Option<jidoka_auth::UserId>,
+        _: i64,
+    ) -> Result<Vec<jidoka_factory_store::Enrolment>, StoreError> {
+        panic!("list_enrolments")
+    }
+    fn cancel_enrolment(
+        &self,
+        _: &str,
+        _: jidoka_auth::UserId,
+        _: bool,
+        _: i64,
+    ) -> Result<jidoka_factory_store::CancelEnrolment, StoreError> {
+        panic!("cancel_enrolment")
+    }
+    fn redeem_enrolment(
+        &self,
+        _: &jidoka_factory_store::Admins,
+        _: &str,
+        _: &[u8; 32],
+        _: i64,
+    ) -> Result<Result<jidoka_auth::UserId, jidoka_factory_store::EnrolRefusal>, StoreError> {
+        panic!("redeem_enrolment")
+    }
+    fn record_enrolment_refusal(&self, _: &str, _: &str, _: i64) -> Result<(), StoreError> {
+        panic!("record_enrolment_refusal")
+    }
+    fn count_enrolment_refusals(&self, _: i64) -> Result<u32, StoreError> {
+        panic!("count_enrolment_refusals")
+    }
+    fn reregister_outpost(&self, _: &str, _: i64) -> Result<u64, StoreError> {
+        panic!("reregister_outpost")
+    }
+}
+
 fn start_failed(worker: &str, reason: &str) -> String {
     serde_json::json!({"kind": "worker_start_failed", "worker": worker, "reason": reason})
         .to_string()

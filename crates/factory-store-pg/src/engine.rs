@@ -56,6 +56,15 @@ CREATE TABLE IF NOT EXISTS grants (
 CREATE TABLE IF NOT EXISTS registered_outposts (
     endpoint TEXT PRIMARY KEY, owner BIGINT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS outpost_streams (
+    outpost TEXT PRIMARY KEY, epoch BIGINT NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS enrolments (
+    id TEXT PRIMARY KEY, owner BIGINT NOT NULL, code_hash BYTEA NOT NULL,
+    created_at BIGINT NOT NULL, expires_at BIGINT NOT NULL,
+    spent_at BIGINT, cancelled_at BIGINT, expired_logged BOOLEAN NOT NULL DEFAULT FALSE,
+    outpost_id TEXT
+);
 CREATE TABLE IF NOT EXISTS sign_ins (
     id TEXT PRIMARY KEY, person BIGINT NOT NULL, method TEXT NOT NULL, created BIGINT NOT NULL, last_seen BIGINT NOT NULL
 );
@@ -476,7 +485,8 @@ impl Store for Postgres {
 
     fn accept_events(&self, outpost: &str, events: &[Event]) -> Result<u64, Error> {
         self.transact(|transaction| {
-            let held = held(transaction, outpost)?;
+            let stream = crate::enrolments::active_stream(transaction, outpost)?;
+            let held = held(transaction, &stream)?;
             let (Some(first), Some(last)) = (events.first(), events.last()) else {
                 return Ok(held);
             };
@@ -497,7 +507,7 @@ impl Store for Postgres {
                     transaction
                         .execute(
                             "INSERT INTO outpost_events (outpost, seq, at, kind, body) VALUES ($1, $2, $3, $4, $5)",
-                            &[&outpost, &signed(event.seq)?, &event.at, &event.kind, &event.body],
+                            &[&stream, &signed(event.seq)?, &event.at, &event.kind, &event.body],
                         )
                         .map_err(storage)?;
                 }
@@ -507,7 +517,10 @@ impl Store for Postgres {
     }
 
     fn held(&self, outpost: &str) -> Result<u64, Error> {
-        self.transact(|transaction| held(transaction, outpost))
+        self.transact(|transaction| {
+            let stream = crate::enrolments::active_stream(transaction, outpost)?;
+            held(transaction, &stream)
+        })
     }
 
     fn events(&self, after: u64, limit: u32) -> Result<Vec<Event>, Error> {
@@ -523,10 +536,11 @@ impl Store for Postgres {
 
     fn outpost_events(&self, outpost: &str, after: u64, limit: u32) -> Result<Vec<Event>, Error> {
         let mut client = self.lock()?;
+        let stream = crate::enrolments::active_stream(&mut *client, outpost)?;
         let rows = client
             .query(
                 "SELECT seq, at, kind, body FROM outpost_events WHERE outpost = $1 AND seq > $2 ORDER BY seq LIMIT $3",
-                &[&outpost, &signed(after)?, &i64::from(limit)],
+                &[&stream, &signed(after)?, &i64::from(limit)],
             )
             .map_err(storage)?;
         events_of(&rows)
@@ -559,8 +573,9 @@ impl Store for Postgres {
 
     fn driven(&self, outpost: &str) -> Result<u64, Error> {
         let mut client = self.lock()?;
+        let stream = crate::enrolments::active_stream(&mut *client, outpost)?;
         let row = client
-            .query_opt("SELECT seq FROM driven WHERE outpost = $1", &[&outpost])
+            .query_opt("SELECT seq FROM driven WHERE outpost = $1", &[&stream])
             .map_err(storage)?;
         row.map_or(Ok(0), |row| unsigned(row.get(0)))
     }
@@ -826,11 +841,12 @@ impl Store for Postgres {
             if let Some(change) = change {
                 write_course(transaction, change, at)?;
             }
+            let stream = crate::enrolments::active_stream(transaction, outpost)?;
             transaction
                 .execute(
                     "INSERT INTO driven (outpost, seq) VALUES ($1, $2)
                      ON CONFLICT (outpost) DO UPDATE SET seq = GREATEST(driven.seq, excluded.seq)",
-                    &[&outpost, &signed(upto)?],
+                    &[&stream, &signed(upto)?],
                 )
                 .map_err(storage)?;
             Ok(())

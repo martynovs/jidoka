@@ -15,8 +15,8 @@ use jidoka_auth::{ProjectId, UserId};
 use jidoka_contract::api::{Refused, jidoka_api};
 use jidoka_contract::types as wire;
 use jidoka_factory_store::{
-    Failure, FailureId, FailureRow, Failures, Inbox, Managers, Message, MessageId, Messages,
-    Pendings, People, Registry, Replier, SignIns, Store,
+    Enrolments, Failure, FailureId, FailureRow, Failures, Inbox, Managers, Message, MessageId,
+    Messages, Pendings, People, Registry, Replier, SignIns, Store,
 };
 
 use crate::clock;
@@ -54,12 +54,12 @@ impl Callers for Nobody {
 
 /// What the UI API asks of a store: the whole of the Factory's, which every engine is.
 pub trait Backing:
-    Store + Messages + Failures + People + SignIns + Pendings + Registry + Managers
+    Store + Messages + Failures + People + SignIns + Pendings + Registry + Managers + Enrolments
 {
 }
 
 impl<T> Backing for T where
-    T: Store + Messages + Failures + People + SignIns + Pendings + Registry + Managers
+    T: Store + Messages + Failures + People + SignIns + Pendings + Registry + Managers + Enrolments
 {
 }
 
@@ -73,6 +73,7 @@ pub struct Ui<S> {
     forges: Option<Arc<dyn jidoka_auth::ForgeLogin>>,
     passkeys: Option<Arc<dyn jidoka_auth::Passkeys>>,
     vault: Option<Arc<jidoka_secrets::Vault>>,
+    enrolment_ttl_ms: i64,
 }
 
 impl<S: Backing + 'static> Ui<S> {
@@ -88,7 +89,17 @@ impl<S: Backing + 'static> Ui<S> {
             forges: None,
             passkeys: None,
             vault: None,
+            enrolment_ttl_ms: i64::try_from(crate::enrolment::DEFAULT_TTL_SECS)
+                .unwrap_or(900)
+                .saturating_mul(1000),
         }
+    }
+
+    /// Set the lifetime of newly created Outpost enrolment codes, in milliseconds.
+    #[must_use]
+    pub fn with_enrolment_ttl(mut self, ttl_ms: i64) -> Self {
+        self.enrolment_ttl_ms = ttl_ms.max(1000);
+        self
     }
 
     /// The Outposts that are registered, as that copy keeps them, and not those the API was made with.

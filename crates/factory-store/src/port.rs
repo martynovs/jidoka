@@ -9,8 +9,9 @@ use jidoka_domain::pipeline::{Course, Outcome, Pipeline, State as CourseState, S
 
 use crate::AccessRefusal;
 use crate::{
-    Admins, Bound, Directory, Failures, Fleet, ForgeRow, HostRow, Manager, ManagerRequest,
-    Managers, Messages, Pendings, People, ProjectRow, Registry, Sealed, Settings, SignIns,
+    Admins, Bound, CancelEnrolment, Directory, EnrolRefusal, Enrolment, Enrolments, Failures,
+    Fleet, ForgeRow, HostRow, Manager, ManagerRequest, Managers, Messages, Pendings, People,
+    ProjectRow, Registry, Sealed, Settings, SignIns,
 };
 
 /// The issue and Role that one record of Commands is for.
@@ -407,12 +408,21 @@ pub struct Dynamic(Box<dyn Engine>);
 /// What an engine is: a [`Store`] that also keeps the [`Messages`], the [`Failures`], the [`People`], the [`SignIns`], the [`Pendings`], the
 /// [`Registry`], the [`Fleet`] and the [`Managers`].
 trait Engine:
-    Store + Messages + Failures + People + SignIns + Pendings + Registry + Fleet + Managers
+    Store + Messages + Failures + People + SignIns + Pendings + Registry + Fleet + Managers + Enrolments
 {
 }
 
 impl<T> Engine for T where
-    T: Store + Messages + Failures + People + SignIns + Pendings + Registry + Fleet + Managers
+    T: Store
+        + Messages
+        + Failures
+        + People
+        + SignIns
+        + Pendings
+        + Registry
+        + Fleet
+        + Managers
+        + Enrolments
 {
 }
 
@@ -429,6 +439,7 @@ impl Dynamic {
         + Registry
         + Fleet
         + Managers
+        + Enrolments
         + 'static,
     ) -> Self {
         Self(Box::new(engine))
@@ -876,5 +887,55 @@ impl Managers for Dynamic {
 
     fn manager_of(&self, hash: &str, outpost: &str, at: i64) -> Result<Option<Manager>, Error> {
         self.0.manager_of(hash, outpost, at)
+    }
+}
+
+impl Enrolments for Dynamic {
+    fn create_enrolment(
+        &self,
+        id: &str,
+        owner: UserId,
+        code_hash: &[u8; 32],
+        at: i64,
+        expires_at: i64,
+    ) -> Result<(), Error> {
+        self.0
+            .create_enrolment(id, owner, code_hash, at, expires_at)
+    }
+
+    fn list_enrolments(&self, owner: Option<UserId>, at: i64) -> Result<Vec<Enrolment>, Error> {
+        self.0.list_enrolments(owner, at)
+    }
+
+    fn cancel_enrolment(
+        &self,
+        id: &str,
+        actor: UserId,
+        is_admin: bool,
+        at: i64,
+    ) -> Result<CancelEnrolment, Error> {
+        self.0.cancel_enrolment(id, actor, is_admin, at)
+    }
+
+    fn redeem_enrolment(
+        &self,
+        admins: &Admins,
+        outpost: &str,
+        code_hash: &[u8; 32],
+        at: i64,
+    ) -> Result<Result<UserId, EnrolRefusal>, Error> {
+        self.0.redeem_enrolment(admins, outpost, code_hash, at)
+    }
+
+    fn record_enrolment_refusal(&self, outpost: &str, reason: &str, at: i64) -> Result<(), Error> {
+        self.0.record_enrolment_refusal(outpost, reason, at)
+    }
+
+    fn count_enrolment_refusals(&self, since: i64) -> Result<u32, Error> {
+        self.0.count_enrolment_refusals(since)
+    }
+
+    fn reregister_outpost(&self, outpost: &str, at: i64) -> Result<u64, Error> {
+        self.0.reregister_outpost(outpost, at)
     }
 }

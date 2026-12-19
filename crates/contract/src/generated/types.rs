@@ -1924,3 +1924,90 @@ pub struct Anon114 {
     #[serde(rename = "message")]
     pub message: String,
 }
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Anon115 {
+    #[serde(rename = "message")]
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Anon116 {
+    #[serde(rename = "message")]
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Anon117 {
+    #[serde(rename = "message")]
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Anon118 {
+    #[serde(rename = "id")]
+    pub id: String,
+    #[serde(rename = "code")]
+    pub code: String,
+    #[serde(rename = "expiresAt")]
+    pub expires_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Anon119 {
+    #[serde(rename = "message")]
+    pub message: String,
+}
+
+/// Pending enrolment codes visible to the caller, plus last-hour refusal count for Factory admins.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct EnrolmentList {
+    #[serde(rename = "enrolments")]
+    pub enrolments: Vec<EnrolmentView>,
+    #[schema(value_type = u32, required = false)]
+    #[serde(
+        rename = "refusedLastHour",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub refused_last_hour: Option<u32>,
+}
+
+impl EnrolmentList {
+    pub const DESCRIPTION: &'static str = r#"Pending enrolment codes visible to the caller, plus last-hour refusal count for Factory admins."#;
+}
+
+/// A pending Outpost enrolment code without its secret.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct EnrolmentView {
+    #[serde(rename = "id")]
+    pub id: String,
+    #[serde(rename = "owner")]
+    pub owner: String,
+    #[serde(rename = "createdAt")]
+    pub created_at: i64,
+    #[serde(rename = "expiresAt")]
+    pub expires_at: i64,
+}
+
+impl EnrolmentView {
+    pub const DESCRIPTION: &'static str = r#"A pending Outpost enrolment code without its secret."#;
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Anon120 {
+    #[serde(rename = "message")]
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Anon121 {
+    #[serde(rename = "message")]
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Anon122 {
+    #[serde(rename = "message")]
+    pub message: String,
+}

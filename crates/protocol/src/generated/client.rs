@@ -607,6 +607,94 @@ pub mod jidoka_link {
         }
     }
 
+    pub mod enrol {
+        use super::*;
+
+        /// What the operation is called with: its parameters, as text, and its body.
+        #[derive(Debug, serde::Serialize, serde::Deserialize)]
+        pub struct Request {
+            pub body: crate::types::EnrolRequest,
+        }
+
+        pub type Answer = crate::types::EnrolAnswer;
+
+        /// The refusals this operation lists, by status, with the body each carries.
+        #[derive(Debug, serde::Serialize, serde::Deserialize)]
+        pub enum Refusal {
+            Status409(crate::types::Anon4),
+        }
+
+        pub type Error = super::super::Error<Refusal>;
+
+        /// The HTTP request for this operation, to send as it is or to change first (sign it, say).
+        pub fn request(base: &str, input: &Request) -> Result<http::Request<Bytes>, Error> {
+            if base.contains(['?', '#']) {
+                return Err(Error::Request(
+                    "the base address has a query or a fragment: give it as scheme://host[/prefix]"
+                        .to_owned(),
+                ));
+            }
+            let mut uri = String::from(base.trim_end_matches('/'));
+            uri.push_str("/enrol");
+            let mut query = String::new();
+
+            if !query.is_empty() {
+                uri.push('?');
+                uri.push_str(&query);
+            }
+            let mut builder = http::Request::builder()
+                .method(http::Method::POST)
+                .uri(uri)
+                .header(http::header::ACCEPT, "application/json");
+
+            let body = &input.body;
+            builder = builder.header(http::header::CONTENT_TYPE, "application/json");
+            let payload = Bytes::from(
+                serde_json::to_vec(body).map_err(|error| Error::Request(error.to_string()))?,
+            );
+            builder
+                .body(payload)
+                .map_err(|error| Error::Request(error.to_string()))
+        }
+
+        /// Reads the response to this operation into its answer, or the way it failed.
+        pub async fn response(response: http::Response<ByteStream>) -> Result<Answer, Error> {
+            let (parts, body) = response.into_parts();
+            match parts.status.as_u16() {
+                200 => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    let value = serde_json::from_slice::<crate::types::EnrolAnswer>(&bytes)
+                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
+                    Ok(value)
+                }
+                409 => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    let value = serde_json::from_slice::<crate::types::Anon4>(&bytes)
+                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
+                    Err(Error::Refused(Refusal::Status409(value)))
+                }
+                _ => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    Err(Error::Unlisted {
+                        status: parts.status,
+                        body: bytes,
+                    })
+                }
+            }
+        }
+
+        /// Sends the request through the transport and reads the response.
+        pub async fn send<T: Transport>(
+            transport: &T,
+            base: &str,
+            input: &Request,
+        ) -> Result<Answer, Error> {
+            let request = request(base, input)?;
+            let response = transport.send(request).await.map_err(Error::Transport)?;
+            self::response(response).await
+        }
+    }
+
     pub mod report_events {
         use super::*;
 
@@ -1778,6 +1866,10 @@ pub mod jidoka_link {
             &self,
             request: claim::Request,
         ) -> impl Future<Output = Result<claim::Answer, claim::Error>> + Send;
+        fn enrol(
+            &self,
+            request: enrol::Request,
+        ) -> impl Future<Output = Result<enrol::Answer, enrol::Error>> + Send;
         fn report_events(
             &self,
             request: report_events::Request,
@@ -1851,6 +1943,12 @@ pub mod jidoka_link {
             request: claim::Request,
         ) -> impl Future<Output = Result<claim::Answer, claim::Error>> + Send {
             async move { claim::send(&self.transport, &self.base, &request).await }
+        }
+        fn enrol(
+            &self,
+            request: enrol::Request,
+        ) -> impl Future<Output = Result<enrol::Answer, enrol::Error>> + Send {
+            async move { enrol::send(&self.transport, &self.base, &request).await }
         }
         fn report_events(
             &self,
@@ -1980,6 +2078,10 @@ pub mod jidoka_link {
 
         pub async fn claim(&self, request: claim::Request) -> Result<claim::Answer, claim::Error> {
             claim::send(&self.transport, &self.base, &request).await
+        }
+
+        pub async fn enrol(&self, request: enrol::Request) -> Result<enrol::Answer, enrol::Error> {
+            enrol::send(&self.transport, &self.base, &request).await
         }
 
         pub async fn report_events(

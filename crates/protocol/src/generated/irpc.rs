@@ -262,6 +262,9 @@ pub mod jidoka_link {
         #[rpc(tx = oneshot::Sender<Reply<api::decide_step::Answer, api::decide_step::Refusal>>)]
         #[wrap(DecideStep)]
         DecideStep(Wire<api::decide_step::Request>, String),
+        #[rpc(tx = oneshot::Sender<Reply<api::enrol::Answer, api::enrol::Refusal>>)]
+        #[wrap(Enrol)]
+        Enrol(Wire<api::enrol::Request>, String),
         #[rpc(tx = oneshot::Sender<Reply<api::escalate_request::Answer, api::escalate_request::Refusal>>)]
         #[wrap(EscalateRequest)]
         EscalateRequest(Wire<api::escalate_request::Request>, String),
@@ -370,6 +373,20 @@ pub mod jidoka_link {
             async move {
                 let reply: Reply<_, _> = client
                     .rpc(DecideStep(Wire(request), "decide_step".to_owned()))
+                    .await
+                    .map_err(|error| Error::Transport(TransportError::new(error)))?;
+                reply.into()
+            }
+        }
+
+        fn enrol(
+            &self,
+            request: api::enrol::Request,
+        ) -> impl Future<Output = Result<api::enrol::Answer, api::enrol::Error>> + Send {
+            let client = self.0.clone();
+            async move {
+                let reply: Reply<_, _> = client
+                    .rpc(Enrol(Wire(request), "enrol".to_owned()))
                     .await
                     .map_err(|error| Error::Transport(TransportError::new(error)))?;
                 reply.into()
@@ -639,6 +656,20 @@ pub mod jidoka_link {
                         tx.send(Reply::from(api.decide_step(request).await))
                             .await
                             .ok();
+                    });
+                }
+                Message::Enrol(WithChannels { inner, tx, .. }) => {
+                    let Enrol(Wire(request), operation) = inner;
+                    tokio::spawn(async move {
+                        if operation != "enrol" {
+                            tx.send(Reply::Failed(Failure::Request(wrong_contract(
+                                &operation, "enrol",
+                            ))))
+                            .await
+                            .ok();
+                            return;
+                        }
+                        tx.send(Reply::from(api.enrol(request).await)).await.ok();
                     });
                 }
                 Message::EscalateRequest(WithChannels { inner, tx, .. }) => {

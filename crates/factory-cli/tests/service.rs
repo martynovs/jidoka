@@ -1939,3 +1939,69 @@ impl jidoka_factory_store::People for Huge {
         Err(storage())
     }
 }
+
+macro_rules! broken_enrolments {
+    ($t:ty) => {
+        impl jidoka_factory_store::Enrolments for $t {
+            fn create_enrolment(
+                &self,
+                _: &str,
+                _: jidoka_auth::UserId,
+                _: &[u8; 32],
+                _: i64,
+                _: i64,
+            ) -> Result<(), jidoka_factory_store::Error> {
+                Err(storage())
+            }
+            fn list_enrolments(
+                &self,
+                _: Option<jidoka_auth::UserId>,
+                _: i64,
+            ) -> Result<Vec<jidoka_factory_store::Enrolment>, jidoka_factory_store::Error> {
+                Err(storage())
+            }
+            fn cancel_enrolment(
+                &self,
+                _: &str,
+                _: jidoka_auth::UserId,
+                _: bool,
+                _: i64,
+            ) -> Result<jidoka_factory_store::CancelEnrolment, jidoka_factory_store::Error> {
+                Err(storage())
+            }
+            fn redeem_enrolment(
+                &self,
+                _: &jidoka_factory_store::Admins,
+                _: &str,
+                _: &[u8; 32],
+                _: i64,
+            ) -> Result<
+                Result<jidoka_auth::UserId, jidoka_factory_store::EnrolRefusal>,
+                jidoka_factory_store::Error,
+            > {
+                Err(storage())
+            }
+            fn record_enrolment_refusal(
+                &self,
+                _: &str,
+                _: &str,
+                _: i64,
+            ) -> Result<(), jidoka_factory_store::Error> {
+                Err(storage())
+            }
+            fn count_enrolment_refusals(&self, _: i64) -> Result<u32, jidoka_factory_store::Error> {
+                Err(storage())
+            }
+            fn reregister_outpost(
+                &self,
+                _: &str,
+                _: i64,
+            ) -> Result<u64, jidoka_factory_store::Error> {
+                Err(storage())
+            }
+        }
+    };
+}
+
+broken_enrolments!(Broken);
+broken_enrolments!(Huge);

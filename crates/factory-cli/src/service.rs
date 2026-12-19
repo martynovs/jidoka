@@ -6,12 +6,12 @@ use jidoka_domain::agent::AgentKind;
 use jidoka_domain::command::{CommandId, WorkerId};
 use jidoka_domain::message::Inbox;
 use jidoka_factory_store::{
-    Answer, Event, Fleet, Managers, MessageId, Messages, People, Registry, Sender, Status, Store,
-    Stored,
+    Answer, EnrolRefusal as StoreEnrolRefusal, Enrolments, Event, Fleet, Managers, MessageId,
+    Messages, People, Registry, Sender, Status, Store, Stored,
 };
 use jidoka_protocol::client::Error;
 use jidoka_protocol::client::jidoka_link::{
-    Api, advertise, answer_request, ask_for_manager, claim, decide_step, escalate_request,
+    Api, advertise, answer_request, ask_for_manager, claim, decide_step, enrol, escalate_request,
     manager_reply, read_brief, read_commands, read_held, read_replies, read_requests,
     read_superseded, report_events, send_notice, take_manager_token,
 };
@@ -19,9 +19,10 @@ use jidoka_protocol::irpc::jidoka_link::{Protocol, handler};
 use jidoka_protocol::types as wire;
 use jidoka_transport::Endpoint;
 
+use crate::enrolment::RateLimiter;
 use crate::layers::{Files, NoFiles};
 use crate::outposts::Outposts;
-use crate::{brief, clock, coordinator, managers};
+use crate::{brief, clock, coordinator, enrolment, managers};
 
 const DEFAULT_PAGE: u32 = 100;
 const MAX_PAGE: u32 = 1000;
@@ -35,9 +36,13 @@ pub struct Service<S> {
     limits_files: Arc<dyn Files>,
     /// The Factory admins the configuration names, by Forge and username: a Manager has the Access of its User, and an admin's is that of one.
     admins: Arc<Vec<(String, String)>>,
+    /// Shared registered Outpost set: when present, every non-`enrol` call requires membership, and successful `enrol` inserts immediately.
+    registered: Option<Outposts>,
+    /// Global rate limiter for enrolment redemptions.
+    enrol_limiter: Arc<RateLimiter>,
 }
 
-impl<S: Store + Messages + Fleet + Registry + Managers + People + 'static> Service<S> {
+impl<S: Store + Messages + Fleet + Registry + Managers + People + Enrolments + 'static> Service<S> {
     /// The service for the Outpost with endpoint id `outpost`.
     #[must_use]
     pub fn new(store: Arc<S>, outpost: String) -> Self {
@@ -47,7 +52,23 @@ impl<S: Store + Messages + Fleet + Registry + Managers + People + 'static> Servi
             files: Arc::new(NoFiles),
             limits_files: Arc::new(NoFiles),
             admins: Arc::new(Vec::new()),
+            registered: None,
+            enrol_limiter: Arc::new(RateLimiter::default()),
         }
+    }
+
+    /// Configure enrolment admission against `registered` and global rate limiter `limiter`.
+    #[must_use]
+    pub fn with_enrolment(mut self, registered: Outposts, limiter: Arc<RateLimiter>) -> Self {
+        self.registered = Some(registered);
+        self.enrol_limiter = limiter;
+        self
+    }
+
+    fn is_admitted(&self) -> bool {
+        self.registered
+            .as_ref()
+            .is_none_or(|registered| registered.contains(&self.outpost))
     }
 
     /// The service, knowing the Factory admins that the configuration names.
@@ -65,8 +86,19 @@ impl<S: Store + Messages + Fleet + Registry + Managers + People + 'static> Servi
         self
     }
 
-    /// Run a store call off the async threads: the port is blocking.
+    /// Run a store call off the async threads for a registered Outpost.
     async fn call<T: Send + 'static>(
+        &self,
+        body: impl FnOnce(&S) -> Result<T, jidoka_factory_store::Error> + Send + 'static,
+    ) -> Result<T, String> {
+        if !self.is_admitted() {
+            return Err("outpost is not registered".to_owned());
+        }
+        self.call_unrestricted(body).await
+    }
+
+    /// Run a store call off the async threads regardless of registration (used by `enrol`).
+    async fn call_unrestricted<T: Send + 'static>(
         &self,
         body: impl FnOnce(&S) -> Result<T, jidoka_factory_store::Error> + Send + 'static,
     ) -> Result<T, String> {
@@ -169,7 +201,9 @@ fn stored_event<R>(event: &wire::Event) -> Result<Event, Error<R>> {
     })
 }
 
-impl<S: Store + Messages + Fleet + Registry + Managers + People + 'static> Api for Service<S> {
+impl<S: Store + Messages + Fleet + Registry + Managers + People + Enrolments + 'static> Api
+    for Service<S>
+{
     async fn read_commands(
         &self,
         request: read_commands::Request,
@@ -284,8 +318,14 @@ impl<S: Store + Messages + Fleet + Registry + Managers + People + 'static> Api f
             .call(move |store| match store.worker_standing(&worker)? {
                 // Only the Worker now current for its Role on the issue is told what to do: one that was superseded has no work left.
                 Some((_, true)) => {
-                    let host = store
-                        .bound()?
+                    let bound = store.bound()?;
+                    if bound
+                        .iter()
+                        .any(|b| b.worker == worker && b.outpost != outpost)
+                    {
+                        return Ok(None);
+                    }
+                    let host = bound
                         .into_iter()
                         .find(|bound| bound.worker == worker && bound.outpost == outpost)
                         .map(|bound| bound.host);
@@ -317,11 +357,19 @@ impl<S: Store + Messages + Fleet + Registry + Managers + People + 'static> Api f
         request: read_replies::Request,
     ) -> Result<read_replies::Answer, read_replies::Error> {
         let worker = WorkerId(request.id);
+        let outpost = self.outpost.clone();
         let after = cursor(request.after.as_ref(), "after")?;
         let limit = page(request.limit.as_ref())?;
         let read = self
             .call(move |store| {
-                // Only the Worker now current for its Role on the issue has an Inbox: one that was superseded has no Agent to answer.
+                // Only the Worker now current for its Role on the issue and not bound to another Outpost has an Inbox to read.
+                if store
+                    .bound()?
+                    .into_iter()
+                    .any(|bound| bound.worker == worker && bound.outpost != outpost)
+                {
+                    return Ok(None);
+                }
                 let Some((key, true)) = store.worker_standing(&worker)? else {
                     return Ok(None);
                 };
@@ -646,11 +694,69 @@ impl<S: Store + Messages + Fleet + Registry + Managers + People + 'static> Api f
             .map_or(number(after)?, |last| last.seq.clone());
         Ok(wire::SupersededPage { superseded, next })
     }
+
+    async fn enrol(&self, request: enrol::Request) -> Result<enrol::Answer, enrol::Error> {
+        let now = clock::now_ms();
+        let outpost = self.outpost.clone();
+        if !self.enrol_limiter.allow(now) {
+            let peer = outpost.clone();
+            drop(
+                self.call_unrestricted(move |store| {
+                    store.record_enrolment_refusal(&peer, "rate_limited", now)
+                })
+                .await,
+            );
+            return Err(Error::Refused(enrol::Refusal::Status409(wire::Anon4 {
+                reason: wire::EnrolRefusal::RateLimited,
+            })));
+        }
+        let Some(hash) = enrolment::parse_and_hash(&request.body.code) else {
+            let peer = outpost.clone();
+            drop(
+                self.call_unrestricted(move |store| {
+                    store.record_enrolment_refusal(&peer, "invalid", now)
+                })
+                .await,
+            );
+            return Err(Error::Refused(enrol::Refusal::Status409(wire::Anon4 {
+                reason: wire::EnrolRefusal::Invalid,
+            })));
+        };
+        let admins = Arc::clone(&self.admins);
+        let peer = outpost.clone();
+        let outcome = self
+            .call_unrestricted(move |store| store.redeem_enrolment(&admins, &peer, &hash, now))
+            .await
+            .map_err(|message| internal(&message))?;
+        match outcome {
+            Ok(_) => {
+                if let Some(registered) = &self.registered {
+                    registered.insert(outpost.clone());
+                }
+                Ok(wire::EnrolAnswer { outpost })
+            }
+            Err(why) => Err(Error::Refused(enrol::Refusal::Status409(wire::Anon4 {
+                reason: wire_enrol_refusal(why),
+            }))),
+        }
+    }
+}
+
+fn wire_enrol_refusal(why: StoreEnrolRefusal) -> wire::EnrolRefusal {
+    match why {
+        StoreEnrolRefusal::Invalid => wire::EnrolRefusal::Invalid,
+        StoreEnrolRefusal::Expired => wire::EnrolRefusal::Expired,
+        StoreEnrolRefusal::Spent => wire::EnrolRefusal::Spent,
+        StoreEnrolRefusal::Cancelled => wire::EnrolRefusal::Cancelled,
+        StoreEnrolRefusal::AlreadyRegistered => wire::EnrolRefusal::AlreadyRegistered,
+    }
 }
 
 /// Serve the link on `endpoint` to the registered Outposts, each with its own service over the one store, and the repositories of the
 /// Projects for the configuration of a Role that a Project keeps in its own.
-pub fn serve_with<S: Store + Messages + Fleet + Registry + Managers + People + 'static>(
+pub fn serve_with<
+    S: Store + Messages + Fleet + Registry + Managers + People + Enrolments + 'static,
+>(
     endpoint: Endpoint,
     store: Arc<S>,
     registered: Outposts,
@@ -660,21 +766,23 @@ pub fn serve_with<S: Store + Messages + Fleet + Registry + Managers + People + '
 }
 
 /// [`serve_with`], knowing the Factory admins that the configuration names, whose Access a Manager of theirs has.
-pub async fn serve_as<S: Store + Messages + Fleet + Registry + Managers + People + 'static>(
+pub async fn serve_as<
+    S: Store + Messages + Fleet + Registry + Managers + People + Enrolments + 'static,
+>(
     endpoint: Endpoint,
     store: Arc<S>,
     registered: Outposts,
     files: Arc<dyn Files>,
     admins: Arc<Vec<(String, String)>>,
 ) {
+    let limiter = Arc::new(RateLimiter::default());
     jidoka_transport::serve::<Protocol>(endpoint, move |peer| {
-        registered.contains(&peer.to_string()).then(|| {
-            handler(Arc::new(
-                Service::new(Arc::clone(&store), peer.to_string())
-                    .with_files(Arc::clone(&files))
-                    .with_admins(Arc::clone(&admins)),
-            ))
-        })
+        Some(handler(Arc::new(
+            Service::new(Arc::clone(&store), peer.to_string())
+                .with_files(Arc::clone(&files))
+                .with_admins(Arc::clone(&admins))
+                .with_enrolment(registered.clone(), Arc::clone(&limiter)),
+        )))
     })
     .await;
 }

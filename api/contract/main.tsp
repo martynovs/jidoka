@@ -974,3 +974,61 @@ model OutpostRemoved {
 @route("/api/outposts/{id}")
 @delete
 op removeOutpost(@path id: OutpostId): OutpostRemoved | NotSignedIn | Forbidden | OutpostNotFound;
+
+/** The Outpost's Event stream was reset to a fresh identity while keeping its prior Events as history. */
+model OutpostReregistered {
+  @statusCode _: 204;
+}
+
+/** A Factory admin re-registers an existing Outpost whose local database was lost, giving it a fresh Event stream identity. */
+@route("/api/outposts/{id}/reregister")
+@post
+op reregisterOutpost(@path id: OutpostId): OutpostReregistered | NotSignedIn | Forbidden | OutpostNotFound;
+
+/** A newly minted one-time Outpost enrolment code, shown once to its creator. */
+model EnrolmentCreated {
+  @statusCode _: 201;
+  id: string;
+  code: string;
+  expiresAt: int64;
+}
+
+/** A pending Outpost enrolment code without its secret. */
+model EnrolmentView {
+  id: string;
+  owner: string;
+  createdAt: int64;
+  expiresAt: int64;
+}
+
+/** Pending enrolment codes visible to the caller, plus last-hour refusal count for Factory admins. */
+model EnrolmentList {
+  enrolments: EnrolmentView[];
+  refusedLastHour?: uint32;
+}
+
+/** No pending enrolment code of that id exists. */
+@error
+model EnrolmentNotFound {
+  @statusCode _: 404;
+}
+
+/** The pending enrolment code was cancelled. */
+model EnrolmentCancelled {
+  @statusCode _: 204;
+}
+
+/** A signed-in User creates a short-lived, single-use enrolment code for a new Outpost. */
+@route("/api/outpost-enrolments")
+@post
+op createEnrolment(): EnrolmentCreated | NotSignedIn;
+
+/** Pending enrolment codes: a User sees their own, and a Factory admin sees all plus the hourly refused count. */
+@route("/api/outpost-enrolments")
+@get
+op listEnrolments(): EnrolmentList | NotSignedIn;
+
+/** The owner of a pending enrolment code, or a Factory admin, cancels it. */
+@route("/api/outpost-enrolments/{id}")
+@delete
+op cancelEnrolment(@path id: string): EnrolmentCancelled | NotSignedIn | Forbidden | EnrolmentNotFound;

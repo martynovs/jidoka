@@ -669,6 +669,61 @@ impl jidoka_factory_store::People for Unwell {
     }
 }
 
+impl jidoka_factory_store::Enrolments for Unwell {
+    fn create_enrolment(
+        &self,
+        _: &str,
+        _: jidoka_auth::UserId,
+        _: &[u8; 32],
+        _: i64,
+        _: i64,
+    ) -> Result<(), jidoka_factory_store::Error> {
+        Err(sick())
+    }
+    fn list_enrolments(
+        &self,
+        _: Option<jidoka_auth::UserId>,
+        _: i64,
+    ) -> Result<Vec<jidoka_factory_store::Enrolment>, jidoka_factory_store::Error> {
+        Err(sick())
+    }
+    fn cancel_enrolment(
+        &self,
+        _: &str,
+        _: jidoka_auth::UserId,
+        _: bool,
+        _: i64,
+    ) -> Result<jidoka_factory_store::CancelEnrolment, jidoka_factory_store::Error> {
+        Err(sick())
+    }
+    fn redeem_enrolment(
+        &self,
+        _: &jidoka_factory_store::Admins,
+        _: &str,
+        _: &[u8; 32],
+        _: i64,
+    ) -> Result<
+        Result<jidoka_auth::UserId, jidoka_factory_store::EnrolRefusal>,
+        jidoka_factory_store::Error,
+    > {
+        Err(sick())
+    }
+    fn record_enrolment_refusal(
+        &self,
+        _: &str,
+        _: &str,
+        _: i64,
+    ) -> Result<(), jidoka_factory_store::Error> {
+        Err(sick())
+    }
+    fn count_enrolment_refusals(&self, _: i64) -> Result<u32, jidoka_factory_store::Error> {
+        Err(sick())
+    }
+    fn reregister_outpost(&self, _: &str, _: i64) -> Result<u64, jidoka_factory_store::Error> {
+        Err(sick())
+    }
+}
+
 #[tokio::test]
 async fn without_a_sign_in_nothing_that_needs_access_is_answered() {
     let served = build(false, false).await;

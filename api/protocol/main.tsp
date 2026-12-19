@@ -522,3 +522,35 @@ model ManagerRefused {
 @route("/manager/messages/{message}/reply")
 @post
 op managerReply(@path message: Cursor, @body says: ManagerSays): RequestAnswered | ManagerRefused | RequestRefused;
+
+/** A one-time enrolment code an unregistered Outpost presents to register its endpoint id under the code's owner. */
+model EnrolRequest {
+  code: string;
+}
+
+/** The Outpost's endpoint id was registered under the code's owner. */
+model EnrolAnswer {
+  outpost: string;
+}
+
+/** Why an enrolment redemption was refused. */
+enum EnrolRefusal {
+  invalid,
+  expired,
+  spent,
+  cancelled,
+  already_registered,
+  rate_limited,
+}
+
+/** The Factory refused to redeem the enrolment code. */
+@error
+model EnrolRefused {
+  @statusCode _: 409;
+  reason: EnrolRefusal;
+}
+
+/** An unregistered Outpost redeems a one-time enrolment code to register its endpoint id under the code's owner. */
+@route("/enrol")
+@post
+op enrol(@body request: EnrolRequest): EnrolAnswer | EnrolRefused;

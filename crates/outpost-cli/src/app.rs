@@ -12,8 +12,9 @@ use jidoka_outpost_driver::hc::Hc;
 use jidoka_outpost_driver::orca::Orca;
 use jidoka_outpost_driver::{Driver, Error as DriverError, Probe};
 use jidoka_outpost_store::{Dynamic, OutpostStore, Secrets};
-use jidoka_protocol::client::jidoka_link::Api;
+use jidoka_protocol::client::jidoka_link::{Api, enrol};
 use jidoka_protocol::irpc::jidoka_link::{Protocol, Remote};
+use jidoka_protocol::types as wire;
 use jidoka_transport::{ALPN, Config, Endpoint, address, bind, client};
 
 use crate::engine;
@@ -121,6 +122,9 @@ pub struct Run {
         default_values_t = [DriverKind::Orca, DriverKind::Hc]
     )]
     pub drivers: Vec<DriverKind>,
+    /// One-time enrolment code minted in the Factory UI to register this Outpost on first start.
+    #[arg(long, env = "JIDOKA_OUTPOST_ENROL", hide_env_values = true)]
+    pub enrol: Option<jidoka_secrets::Secret>,
     /// Make one pass and exit.
     #[arg(long)]
     pub once: bool,
@@ -366,6 +370,9 @@ async fn run_prepared<D: Driver + 'static>(
         }
         None => (None, None),
     };
+    if let Some(code) = &args.enrol {
+        redeem_enrolment(&link, code.expose()).await?;
+    }
     let mut outpost = Outpost::new(
         link,
         store,
@@ -390,6 +397,33 @@ async fn run_prepared<D: Driver + 'static>(
     }
     endpoint.close().await;
     ended
+}
+
+/// Redeem a one-time enrolment code with the Factory; if this Outpost is already registered, continue normally.
+///
+/// # Errors
+/// When the Factory refuses the code for any reason other than `AlreadyRegistered`, or the link fails.
+pub async fn redeem_enrolment<A: Api>(link: &A, code: &str) -> Result<()> {
+    match link
+        .enrol(enrol::Request {
+            body: wire::EnrolRequest {
+                code: code.to_owned(),
+            },
+        })
+        .await
+    {
+        Ok(_) => {
+            tracing::info!("outpost enrolled with the Factory");
+            Ok(())
+        }
+        Err(jidoka_protocol::client::Error::Refused(enrol::Refusal::Status409(refused)))
+            if refused.reason == wire::EnrolRefusal::AlreadyRegistered =>
+        {
+            tracing::info!("outpost is already registered; continuing");
+            Ok(())
+        }
+        Err(error) => Err(anyhow::anyhow!("enrolment refused: {error}")),
+    }
 }
 
 /// Serve the MCP endpoint and the receiver of OpenTelemetry on `address`, and say how Agents are told of it.

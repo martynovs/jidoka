@@ -309,11 +309,15 @@ pub mod jidoka_api {
         WhoAmI(super::Route),
         DecideStep(super::Route),
         ReplyToMessage(super::Route),
+        ListEnrolments(super::Route),
+        CreateEnrolment(super::Route),
+        CancelEnrolment(super::Route),
         ListOutposts(super::Route),
         RemoveOutpost(super::Route),
         RegisterOutpost(super::Route),
         ListOutpostEvents(super::Route),
         ListOutpostInbox(super::Route),
+        ReregisterOutpost(super::Route),
         FinishPasskeyRegistration(super::Route),
         StartPasskeyRegistration(super::Route),
         FinishPasskeySignIn(super::Route),
@@ -437,6 +441,21 @@ pub mod jidoka_api {
             path: "/api/messages/{id}/reply",
             extensions: &[],
         });
+        pub const LIST_ENROLMENTS: Operation = Operation::ListEnrolments(super::Route {
+            method: AxMethod::GET,
+            path: "/api/outpost-enrolments",
+            extensions: &[],
+        });
+        pub const CREATE_ENROLMENT: Operation = Operation::CreateEnrolment(super::Route {
+            method: AxMethod::POST,
+            path: "/api/outpost-enrolments",
+            extensions: &[],
+        });
+        pub const CANCEL_ENROLMENT: Operation = Operation::CancelEnrolment(super::Route {
+            method: AxMethod::DELETE,
+            path: "/api/outpost-enrolments/{id}",
+            extensions: &[],
+        });
         pub const LIST_OUTPOSTS: Operation = Operation::ListOutposts(super::Route {
             method: AxMethod::GET,
             path: "/api/outposts",
@@ -460,6 +479,11 @@ pub mod jidoka_api {
         pub const LIST_OUTPOST_INBOX: Operation = Operation::ListOutpostInbox(super::Route {
             method: AxMethod::GET,
             path: "/api/outposts/{id}/inbox/messages",
+            extensions: &[],
+        });
+        pub const REREGISTER_OUTPOST: Operation = Operation::ReregisterOutpost(super::Route {
+            method: AxMethod::POST,
+            path: "/api/outposts/{id}/reregister",
             extensions: &[],
         });
         pub const FINISH_PASSKEY_REGISTRATION: Operation =
@@ -596,7 +620,7 @@ pub mod jidoka_api {
             extensions: &[],
         });
 
-        pub const ALL: [Operation; 49] = [
+        pub const ALL: [Operation; 53] = [
             Self::LIST_COMMANDS,
             Self::LIST_FORGES,
             Self::LIST_GLOBAL_PIPELINES,
@@ -615,11 +639,15 @@ pub mod jidoka_api {
             Self::WHO_AM_I,
             Self::DECIDE_STEP,
             Self::REPLY_TO_MESSAGE,
+            Self::LIST_ENROLMENTS,
+            Self::CREATE_ENROLMENT,
+            Self::CANCEL_ENROLMENT,
             Self::LIST_OUTPOSTS,
             Self::REMOVE_OUTPOST,
             Self::REGISTER_OUTPOST,
             Self::LIST_OUTPOST_EVENTS,
             Self::LIST_OUTPOST_INBOX,
+            Self::REREGISTER_OUTPOST,
             Self::FINISH_PASSKEY_REGISTRATION,
             Self::START_PASSKEY_REGISTRATION,
             Self::FINISH_PASSKEY_SIGN_IN,
@@ -670,11 +698,15 @@ pub mod jidoka_api {
                 | Self::WhoAmI(route)
                 | Self::DecideStep(route)
                 | Self::ReplyToMessage(route)
+                | Self::ListEnrolments(route)
+                | Self::CreateEnrolment(route)
+                | Self::CancelEnrolment(route)
                 | Self::ListOutposts(route)
                 | Self::RemoveOutpost(route)
                 | Self::RegisterOutpost(route)
                 | Self::ListOutpostEvents(route)
                 | Self::ListOutpostInbox(route)
+                | Self::ReregisterOutpost(route)
                 | Self::FinishPasskeyRegistration(route)
                 | Self::StartPasskeyRegistration(route)
                 | Self::FinishPasskeySignIn(route)
@@ -2901,6 +2933,326 @@ pub mod jidoka_api {
         }
     }
 
+    pub trait ListEnrolments: Send + Sync {
+        /// The handler of this operation, or `None` when this node cannot serve it, so the router does not mount the route. The handler
+        /// takes only what it needs from the node (`list_enrolments::call` boxes a function of the request).
+        fn list_enrolments_handler(&self) -> Option<list_enrolments::Call>;
+    }
+
+    pub mod list_enrolments {
+        use super::*;
+        use axum::extract::FromRequest as _;
+        use axum::response::IntoResponse as _;
+
+        pub const DESCRIPTION: &'static str = r#"Pending enrolment codes: a User sees their own, and a Factory admin sees all plus the hourly refused count."#;
+
+        #[derive(Debug)]
+        pub struct Input {
+            /// How many query pairs name a parameter this operation does not list.
+            pub unknown: usize,
+        }
+
+        pub type Answer = crate::types::EnrolmentList;
+
+        fn respond(answer: Answer) -> AxResponse {
+            let mut response = AxJson(answer).into_response();
+            *response.status_mut() = AxStatusCode::from_u16(200).expect("contract status");
+            response
+        }
+
+        pub type Call = std::sync::Arc<
+            dyn std::ops::Fn(
+                    AxParts,
+                    Input,
+                ) -> std::pin::Pin<
+                    std::boxed::Box<
+                        dyn std::future::Future<Output = Result<Answer, super::super::Refused>>
+                            + Send,
+                    >,
+                > + Send
+                + Sync,
+        >;
+
+        /// A handler made of a function of the request: boxes the function's future.
+        pub fn call<F, Fut>(handler: F) -> Call
+        where
+            F: Fn(AxParts, Input) -> Fut + Send + Sync + 'static,
+            Fut: std::future::Future<Output = Result<Answer, super::super::Refused>>
+                + Send
+                + 'static,
+        {
+            std::sync::Arc::new(move |parts, input| std::boxed::Box::pin(handler(parts, input)))
+        }
+
+        /// A handler made of a function of a state and the request, such as `State::list_enrolments` for an `async fn list_enrolments(self: Arc<Self>, ..)`:
+        /// each request gets a clone of the `Arc`.
+        pub fn call_with_state<T, F, Fut>(state: std::sync::Arc<T>, handler: F) -> Call
+        where
+            T: Send + Sync + 'static,
+            F: Fn(std::sync::Arc<T>, AxParts, Input) -> Fut + Send + Sync + 'static,
+            Fut: std::future::Future<Output = Result<Answer, super::super::Refused>>
+                + Send
+                + 'static,
+        {
+            std::sync::Arc::new(move |parts, input| {
+                std::boxed::Box::pin(handler(state.clone(), parts, input))
+            })
+        }
+
+        /// Mounts this operation's route on `router` when the node has a handler for it, and leaves `router` as it is when not.
+        pub fn mount<S: ListEnrolments>(router: AxRouter, api: &S) -> AxRouter {
+            match api.list_enrolments_handler() {
+                Some(call) => router.route(
+                    Operation::LIST_ENROLMENTS.as_ref().path,
+                    axum::routing::get(run).with_state(call),
+                ),
+                None => router,
+            }
+        }
+
+        #[utoipa::path(
+            get,
+            path = "/api/outpost-enrolments",
+            operation_id = "listEnrolments",
+            description = "Pending enrolment codes: a User sees their own, and a Factory admin sees all plus the hourly refused count.",
+            responses((status = 200, description = "The request has succeeded.", body = crate::types::EnrolmentList, content_type = "application/json"), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon120, content_type = "application/json")),
+        )]
+        pub(crate) async fn run(AxState(call): AxState<Call>, request: AxRequest) -> AxResponse {
+            let (mut parts, body) = request.into_parts();
+            if let Err(message) = query_within_bounds(&parts.uri) {
+                return reject(AxStatusCode::UNAUTHORIZED, message);
+            }
+            let unknown =
+                form_urlencoded::parse(parts.uri.query().unwrap_or("").as_bytes()).count();
+            let input = Input { unknown };
+            match call(parts, input).await {
+                Ok(answer) => respond(answer),
+                Err(refused) => refused.into_response(),
+            }
+        }
+    }
+
+    pub trait CreateEnrolment: Send + Sync {
+        /// The handler of this operation, or `None` when this node cannot serve it, so the router does not mount the route. The handler
+        /// takes only what it needs from the node (`create_enrolment::call` boxes a function of the request).
+        fn create_enrolment_handler(&self) -> Option<create_enrolment::Call>;
+    }
+
+    pub mod create_enrolment {
+        use super::*;
+        use axum::extract::FromRequest as _;
+        use axum::response::IntoResponse as _;
+
+        pub const DESCRIPTION: &'static str = r#"A signed-in User creates a short-lived, single-use enrolment code for a new Outpost."#;
+
+        #[derive(Debug)]
+        pub struct Input {
+            /// How many query pairs name a parameter this operation does not list.
+            pub unknown: usize,
+        }
+
+        pub type Answer = crate::types::Anon118;
+
+        fn respond(answer: Answer) -> AxResponse {
+            let mut response = AxJson(answer).into_response();
+            *response.status_mut() = AxStatusCode::from_u16(201).expect("contract status");
+            response
+        }
+
+        pub type Call = std::sync::Arc<
+            dyn std::ops::Fn(
+                    AxParts,
+                    Input,
+                ) -> std::pin::Pin<
+                    std::boxed::Box<
+                        dyn std::future::Future<Output = Result<Answer, super::super::Refused>>
+                            + Send,
+                    >,
+                > + Send
+                + Sync,
+        >;
+
+        /// A handler made of a function of the request: boxes the function's future.
+        pub fn call<F, Fut>(handler: F) -> Call
+        where
+            F: Fn(AxParts, Input) -> Fut + Send + Sync + 'static,
+            Fut: std::future::Future<Output = Result<Answer, super::super::Refused>>
+                + Send
+                + 'static,
+        {
+            std::sync::Arc::new(move |parts, input| std::boxed::Box::pin(handler(parts, input)))
+        }
+
+        /// A handler made of a function of a state and the request, such as `State::create_enrolment` for an `async fn create_enrolment(self: Arc<Self>, ..)`:
+        /// each request gets a clone of the `Arc`.
+        pub fn call_with_state<T, F, Fut>(state: std::sync::Arc<T>, handler: F) -> Call
+        where
+            T: Send + Sync + 'static,
+            F: Fn(std::sync::Arc<T>, AxParts, Input) -> Fut + Send + Sync + 'static,
+            Fut: std::future::Future<Output = Result<Answer, super::super::Refused>>
+                + Send
+                + 'static,
+        {
+            std::sync::Arc::new(move |parts, input| {
+                std::boxed::Box::pin(handler(state.clone(), parts, input))
+            })
+        }
+
+        /// Mounts this operation's route on `router` when the node has a handler for it, and leaves `router` as it is when not.
+        pub fn mount<S: CreateEnrolment>(router: AxRouter, api: &S) -> AxRouter {
+            match api.create_enrolment_handler() {
+                Some(call) => router.route(
+                    Operation::CREATE_ENROLMENT.as_ref().path,
+                    axum::routing::post(run).with_state(call),
+                ),
+                None => router,
+            }
+        }
+
+        #[utoipa::path(
+            post,
+            path = "/api/outpost-enrolments",
+            operation_id = "createEnrolment",
+            description = "A signed-in User creates a short-lived, single-use enrolment code for a new Outpost.",
+            responses((status = 201, description = "A newly minted one-time Outpost enrolment code, shown once to its creator.", body = crate::types::Anon118, content_type = "application/json"), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon119, content_type = "application/json")),
+        )]
+        pub(crate) async fn run(AxState(call): AxState<Call>, request: AxRequest) -> AxResponse {
+            let (mut parts, body) = request.into_parts();
+            if let Err(message) = query_within_bounds(&parts.uri) {
+                return reject(AxStatusCode::UNAUTHORIZED, message);
+            }
+            let unknown =
+                form_urlencoded::parse(parts.uri.query().unwrap_or("").as_bytes()).count();
+            let input = Input { unknown };
+            match call(parts, input).await {
+                Ok(answer) => respond(answer),
+                Err(refused) => refused.into_response(),
+            }
+        }
+    }
+
+    pub trait CancelEnrolment: Send + Sync {
+        /// The handler of this operation, or `None` when this node cannot serve it, so the router does not mount the route. The handler
+        /// takes only what it needs from the node (`cancel_enrolment::call` boxes a function of the request).
+        fn cancel_enrolment_handler(&self) -> Option<cancel_enrolment::Call>;
+    }
+
+    pub mod cancel_enrolment {
+        use super::*;
+        use axum::extract::FromRequest as _;
+        use axum::response::IntoResponse as _;
+
+        /// Where `id` sits in `/api/outpost-enrolments/{id}`: its index among the path's `/`-separated texts, the empty text before the first `/` being 0.
+        const ID_SEGMENT: usize = 3;
+        pub const DESCRIPTION: &'static str =
+            r#"The owner of a pending enrolment code, or a Factory admin, cancels it."#;
+
+        #[derive(Debug)]
+        pub struct Input {
+            /// How many query pairs name a parameter this operation does not list.
+            pub unknown: usize,
+            pub id: String,
+        }
+
+        pub type Answer = ();
+
+        fn respond(answer: Answer) -> AxResponse {
+            let mut response = ().into_response();
+            *response.status_mut() = AxStatusCode::from_u16(204).expect("contract status");
+            response
+        }
+
+        pub type Call = std::sync::Arc<
+            dyn std::ops::Fn(
+                    AxParts,
+                    Input,
+                ) -> std::pin::Pin<
+                    std::boxed::Box<
+                        dyn std::future::Future<Output = Result<Answer, super::super::Refused>>
+                            + Send,
+                    >,
+                > + Send
+                + Sync,
+        >;
+
+        /// A handler made of a function of the request: boxes the function's future.
+        pub fn call<F, Fut>(handler: F) -> Call
+        where
+            F: Fn(AxParts, Input) -> Fut + Send + Sync + 'static,
+            Fut: std::future::Future<Output = Result<Answer, super::super::Refused>>
+                + Send
+                + 'static,
+        {
+            std::sync::Arc::new(move |parts, input| std::boxed::Box::pin(handler(parts, input)))
+        }
+
+        /// A handler made of a function of a state and the request, such as `State::cancel_enrolment` for an `async fn cancel_enrolment(self: Arc<Self>, ..)`:
+        /// each request gets a clone of the `Arc`.
+        pub fn call_with_state<T, F, Fut>(state: std::sync::Arc<T>, handler: F) -> Call
+        where
+            T: Send + Sync + 'static,
+            F: Fn(std::sync::Arc<T>, AxParts, Input) -> Fut + Send + Sync + 'static,
+            Fut: std::future::Future<Output = Result<Answer, super::super::Refused>>
+                + Send
+                + 'static,
+        {
+            std::sync::Arc::new(move |parts, input| {
+                std::boxed::Box::pin(handler(state.clone(), parts, input))
+            })
+        }
+
+        /// Mounts this operation's route on `router` when the node has a handler for it, and leaves `router` as it is when not.
+        pub fn mount<S: CancelEnrolment>(router: AxRouter, api: &S) -> AxRouter {
+            match api.cancel_enrolment_handler() {
+                Some(call) => router.route(
+                    Operation::CANCEL_ENROLMENT.as_ref().path,
+                    axum::routing::delete(run).with_state(call),
+                ),
+                None => router,
+            }
+        }
+
+        #[utoipa::path(
+            delete,
+            path = "/api/outpost-enrolments/{id}",
+            operation_id = "cancelEnrolment",
+            description = "The owner of a pending enrolment code, or a Factory admin, cancels it.",
+            params(("id" = String, Path)),
+            responses((status = 204, description = "The pending enrolment code was cancelled."), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon121, content_type = "application/json"), (status = 403, description = "The signed-in User has not the Access that this needs.", body = crate::types::Anon122, content_type = "application/json"), (status = 404, description = "No pending enrolment code of that id exists.")),
+        )]
+        pub(crate) async fn run(AxState(call): AxState<Call>, request: AxRequest) -> AxResponse {
+            let (mut parts, body) = request.into_parts();
+            if let Err(message) = query_within_bounds(&parts.uri) {
+                return reject(AxStatusCode::UNAUTHORIZED, message);
+            }
+            let mut path_param0: Option<String> = None;
+            for (index, segment) in parts.uri.path().split('/').enumerate() {
+                match index {
+                    ID_SEGMENT => {
+                        path_param0 = Some(match decode_segment(segment) {
+                            Ok(text) => text,
+                            Err(message) => return reject(AxStatusCode::UNAUTHORIZED, message),
+                        })
+                    }
+                    _ => {}
+                }
+            }
+            let Some(path_param0) = path_param0 else {
+                return missing_segment();
+            };
+            let unknown =
+                form_urlencoded::parse(parts.uri.query().unwrap_or("").as_bytes()).count();
+            let input = Input {
+                unknown,
+                id: path_param0,
+            };
+            match call(parts, input).await {
+                Ok(answer) => respond(answer),
+                Err(refused) => refused.into_response(),
+            }
+        }
+    }
+
     pub trait ListOutposts: Send + Sync {
         /// The handler of this operation, or `None` when this node cannot serve it, so the router does not mount the route. The handler
         /// takes only what it needs from the node (`list_outposts::call` boxes a function of the request).
@@ -3500,6 +3852,127 @@ pub mod jidoka_api {
                 unknown,
                 id: path_param0,
                 after: param0,
+            };
+            match call(parts, input).await {
+                Ok(answer) => respond(answer),
+                Err(refused) => refused.into_response(),
+            }
+        }
+    }
+
+    pub trait ReregisterOutpost: Send + Sync {
+        /// The handler of this operation, or `None` when this node cannot serve it, so the router does not mount the route. The handler
+        /// takes only what it needs from the node (`reregister_outpost::call` boxes a function of the request).
+        fn reregister_outpost_handler(&self) -> Option<reregister_outpost::Call>;
+    }
+
+    pub mod reregister_outpost {
+        use super::*;
+        use axum::extract::FromRequest as _;
+        use axum::response::IntoResponse as _;
+
+        /// Where `id` sits in `/api/outposts/{id}/reregister`: its index among the path's `/`-separated texts, the empty text before the first `/` being 0.
+        const ID_SEGMENT: usize = 3;
+        pub const DESCRIPTION: &'static str = r#"A Factory admin re-registers an existing Outpost whose local database was lost, giving it a fresh Event stream identity."#;
+
+        #[derive(Debug)]
+        pub struct Input {
+            /// How many query pairs name a parameter this operation does not list.
+            pub unknown: usize,
+            pub id: String,
+        }
+
+        pub type Answer = ();
+
+        fn respond(answer: Answer) -> AxResponse {
+            let mut response = ().into_response();
+            *response.status_mut() = AxStatusCode::from_u16(204).expect("contract status");
+            response
+        }
+
+        pub type Call = std::sync::Arc<
+            dyn std::ops::Fn(
+                    AxParts,
+                    Input,
+                ) -> std::pin::Pin<
+                    std::boxed::Box<
+                        dyn std::future::Future<Output = Result<Answer, super::super::Refused>>
+                            + Send,
+                    >,
+                > + Send
+                + Sync,
+        >;
+
+        /// A handler made of a function of the request: boxes the function's future.
+        pub fn call<F, Fut>(handler: F) -> Call
+        where
+            F: Fn(AxParts, Input) -> Fut + Send + Sync + 'static,
+            Fut: std::future::Future<Output = Result<Answer, super::super::Refused>>
+                + Send
+                + 'static,
+        {
+            std::sync::Arc::new(move |parts, input| std::boxed::Box::pin(handler(parts, input)))
+        }
+
+        /// A handler made of a function of a state and the request, such as `State::reregister_outpost` for an `async fn reregister_outpost(self: Arc<Self>, ..)`:
+        /// each request gets a clone of the `Arc`.
+        pub fn call_with_state<T, F, Fut>(state: std::sync::Arc<T>, handler: F) -> Call
+        where
+            T: Send + Sync + 'static,
+            F: Fn(std::sync::Arc<T>, AxParts, Input) -> Fut + Send + Sync + 'static,
+            Fut: std::future::Future<Output = Result<Answer, super::super::Refused>>
+                + Send
+                + 'static,
+        {
+            std::sync::Arc::new(move |parts, input| {
+                std::boxed::Box::pin(handler(state.clone(), parts, input))
+            })
+        }
+
+        /// Mounts this operation's route on `router` when the node has a handler for it, and leaves `router` as it is when not.
+        pub fn mount<S: ReregisterOutpost>(router: AxRouter, api: &S) -> AxRouter {
+            match api.reregister_outpost_handler() {
+                Some(call) => router.route(
+                    Operation::REREGISTER_OUTPOST.as_ref().path,
+                    axum::routing::post(run).with_state(call),
+                ),
+                None => router,
+            }
+        }
+
+        #[utoipa::path(
+            post,
+            path = "/api/outposts/{id}/reregister",
+            operation_id = "reregisterOutpost",
+            description = "A Factory admin re-registers an existing Outpost whose local database was lost, giving it a fresh Event stream identity.",
+            params(("id" = crate::types::OutpostId, Path)),
+            responses((status = 204, description = "The Outpost's Event stream was reset to a fresh identity while keeping its prior Events as history."), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon115, content_type = "application/json"), (status = 403, description = "The signed-in User has not the Access that this needs.", body = crate::types::Anon116, content_type = "application/json"), (status = 404, description = "There is no such Outpost.", body = crate::types::Anon117, content_type = "application/json")),
+        )]
+        pub(crate) async fn run(AxState(call): AxState<Call>, request: AxRequest) -> AxResponse {
+            let (mut parts, body) = request.into_parts();
+            if let Err(message) = query_within_bounds(&parts.uri) {
+                return reject(AxStatusCode::UNAUTHORIZED, message);
+            }
+            let mut path_param0: Option<String> = None;
+            for (index, segment) in parts.uri.path().split('/').enumerate() {
+                match index {
+                    ID_SEGMENT => {
+                        path_param0 = Some(match decode_segment(segment) {
+                            Ok(text) => text,
+                            Err(message) => return reject(AxStatusCode::UNAUTHORIZED, message),
+                        })
+                    }
+                    _ => {}
+                }
+            }
+            let Some(path_param0) = path_param0 else {
+                return missing_segment();
+            };
+            let unknown =
+                form_urlencoded::parse(parts.uri.query().unwrap_or("").as_bytes()).count();
+            let input = Input {
+                unknown,
+                id: path_param0,
             };
             match call(parts, input).await {
                 Ok(answer) => respond(answer),
@@ -6973,11 +7446,15 @@ pub mod jidoka_api {
             + WhoAmI
             + DecideStep
             + ReplyToMessage
+            + ListEnrolments
+            + CreateEnrolment
+            + CancelEnrolment
             + ListOutposts
             + RemoveOutpost
             + RegisterOutpost
             + ListOutpostEvents
             + ListOutpostInbox
+            + ReregisterOutpost
             + FinishPasskeyRegistration
             + StartPasskeyRegistration
             + FinishPasskeySignIn
@@ -7023,11 +7500,15 @@ pub mod jidoka_api {
         let router = who_am_i::mount(router, api);
         let router = decide_step::mount(router, api);
         let router = reply_to_message::mount(router, api);
+        let router = list_enrolments::mount(router, api);
+        let router = create_enrolment::mount(router, api);
+        let router = cancel_enrolment::mount(router, api);
         let router = list_outposts::mount(router, api);
         let router = remove_outpost::mount(router, api);
         let router = register_outpost::mount(router, api);
         let router = list_outpost_events::mount(router, api);
         let router = list_outpost_inbox::mount(router, api);
+        let router = reregister_outpost::mount(router, api);
         let router = finish_passkey_registration::mount(router, api);
         let router = start_passkey_registration::mount(router, api);
         let router = finish_passkey_sign_in::mount(router, api);
@@ -7083,11 +7564,15 @@ pub mod jidoka_api {
             who_am_i::run,
             decide_step::run,
             reply_to_message::run,
+            list_enrolments::run,
+            create_enrolment::run,
+            cancel_enrolment::run,
             list_outposts::run,
             remove_outpost::run,
             register_outpost::run,
             list_outpost_events::run,
             list_outpost_inbox::run,
+            reregister_outpost::run,
             finish_passkey_registration::run,
             start_passkey_registration::run,
             finish_passkey_sign_in::run,
@@ -7160,6 +7645,8 @@ pub mod jidoka_api {
             crate::types::WorkerReplaced,
             crate::types::ManagerRequestView,
             crate::types::ManagerAuthorizationView,
+            crate::types::EnrolmentView,
+            crate::types::EnrolmentList,
             crate::types::OutpostId,
             crate::types::Seq,
             crate::types::Anon3,
@@ -7202,6 +7689,11 @@ pub mod jidoka_api {
             crate::types::Anon15,
             crate::types::Anon16,
             crate::types::Anon17,
+            crate::types::Anon120,
+            crate::types::Anon118,
+            crate::types::Anon119,
+            crate::types::Anon121,
+            crate::types::Anon122,
             crate::types::Anon1,
             crate::types::Anon2,
             crate::types::Anon112,
@@ -7214,6 +7706,9 @@ pub mod jidoka_api {
             crate::types::Anon7,
             crate::types::Anon10,
             crate::types::Anon11,
+            crate::types::Anon115,
+            crate::types::Anon116,
+            crate::types::Anon117,
             crate::types::Anon30,
             crate::types::Anon31,
             crate::types::Anon27,
@@ -7306,11 +7801,15 @@ pub mod jidoka_api {
                 ("whoAmI", &[], false, None),
                 ("decideStep", &[], false, Some(true)),
                 ("replyToMessage", &[], false, Some(true)),
+                ("listEnrolments", &[], false, None),
+                ("createEnrolment", &[], false, None),
+                ("cancelEnrolment", &[], false, None),
                 ("listOutposts", &[], false, None),
                 ("removeOutpost", &[], false, None),
                 ("registerOutpost", &[], false, None),
                 ("listOutpostEvents", &[], false, None),
                 ("listOutpostInbox", &[], false, None),
+                ("reregisterOutpost", &[], false, None),
                 ("finishPasskeyRegistration", &[], false, Some(true)),
                 ("startPasskeyRegistration", &[], false, None),
                 ("finishPasskeySignIn", &[], false, Some(true)),

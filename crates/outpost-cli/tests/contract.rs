@@ -216,6 +216,18 @@ impl Api for Link {
     ) -> impl Future<Output = Result<read_brief::Answer, read_brief::Error>> + Send {
         ready((self.read_brief)())
     }
+
+    fn enrol(
+        &self,
+        _: jidoka_protocol::client::jidoka_link::enrol::Request,
+    ) -> impl Future<
+        Output = Result<
+            jidoka_protocol::client::jidoka_link::enrol::Answer,
+            jidoka_protocol::client::jidoka_link::enrol::Error,
+        >,
+    > + Send {
+        ready(Err(LinkError::Request("not under test".to_owned())))
+    }
 }
 
 fn settings() -> Settings {

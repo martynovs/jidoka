@@ -3,6 +3,7 @@
 
 mod directory;
 mod engine;
+mod enrolments;
 mod failures;
 mod fleet;
 mod managers;

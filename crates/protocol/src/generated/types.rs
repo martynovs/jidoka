@@ -929,3 +929,52 @@ impl ManagerSays {
     pub const DESCRIPTION: &'static str =
         r#"What the Manager says, with the token that authorizes it."#;
 }
+
+/// The Outpost's endpoint id was registered under the code's owner.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EnrolAnswer {
+    #[serde(rename = "outpost")]
+    pub outpost: String,
+}
+
+impl EnrolAnswer {
+    pub const DESCRIPTION: &'static str =
+        r#"The Outpost's endpoint id was registered under the code's owner."#;
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Anon4 {
+    #[serde(rename = "reason")]
+    pub reason: EnrolRefusal,
+}
+
+/// Why an enrolment redemption was refused.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EnrolRefusal {
+    #[serde(rename = "invalid")]
+    Invalid,
+    #[serde(rename = "expired")]
+    Expired,
+    #[serde(rename = "spent")]
+    Spent,
+    #[serde(rename = "cancelled")]
+    Cancelled,
+    #[serde(rename = "already_registered")]
+    AlreadyRegistered,
+    #[serde(rename = "rate_limited")]
+    RateLimited,
+}
+impl EnrolRefusal {
+    pub const DESCRIPTION: &'static str = r#"Why an enrolment redemption was refused."#;
+}
+
+/// A one-time enrolment code an unregistered Outpost presents to register its endpoint id under the code's owner.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EnrolRequest {
+    #[serde(rename = "code")]
+    pub code: String,
+}
+
+impl EnrolRequest {
+    pub const DESCRIPTION: &'static str = r#"A one-time enrolment code an unregistered Outpost presents to register its endpoint id under the code's owner."#;
+}

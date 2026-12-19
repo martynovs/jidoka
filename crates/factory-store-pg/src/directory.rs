@@ -9,7 +9,7 @@ use postgres::{GenericClient, Transaction};
 
 use crate::engine::{Postgres, signed, storage, unsigned};
 
-fn load(client: &mut impl GenericClient) -> Result<DirectoryRows, Error> {
+pub(crate) fn load(client: &mut impl GenericClient) -> Result<DirectoryRows, Error> {
     let mut rows = DirectoryRows::default();
     for row in client
         .query(
@@ -75,14 +75,17 @@ fn load(client: &mut impl GenericClient) -> Result<DirectoryRows, Error> {
     Ok(rows)
 }
 
-fn directory_of(rows: DirectoryRows, admins: &Admins) -> Result<Directory, Error> {
+pub(crate) fn directory_of(rows: DirectoryRows, admins: &Admins) -> Result<Directory, Error> {
     Ok(Directory::restore(
         Snapshot::try_from(rows).map_err(Error::Storage)?,
         admins,
     ))
 }
 
-fn replace(transaction: &mut Transaction<'_>, rows: &DirectoryRows) -> Result<(), Error> {
+pub(crate) fn replace(
+    transaction: &mut Transaction<'_>,
+    rows: &DirectoryRows,
+) -> Result<(), Error> {
     for table in [
         "people",
         "passkeys",

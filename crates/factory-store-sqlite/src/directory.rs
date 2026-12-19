@@ -24,7 +24,7 @@ fn all<T>(
         .map_err(storage)
 }
 
-fn load(connection: &Connection) -> Result<DirectoryRows, Error> {
+pub(crate) fn load(connection: &Connection) -> Result<DirectoryRows, Error> {
     let users = all(
         connection,
         "SELECT id, forge, account_id, username, factory_admin FROM people ORDER BY id",
@@ -91,14 +91,14 @@ fn load(connection: &Connection) -> Result<DirectoryRows, Error> {
     })
 }
 
-fn directory_of(rows: DirectoryRows, admins: &Admins) -> Result<Directory, Error> {
+pub(crate) fn directory_of(rows: DirectoryRows, admins: &Admins) -> Result<Directory, Error> {
     Ok(Directory::restore(
         Snapshot::try_from(rows).map_err(Error::Storage)?,
         admins,
     ))
 }
 
-fn replace(transaction: &Transaction<'_>, rows: &DirectoryRows) -> Result<(), Error> {
+pub(crate) fn replace(transaction: &Transaction<'_>, rows: &DirectoryRows) -> Result<(), Error> {
     for table in [
         "people",
         "passkeys",

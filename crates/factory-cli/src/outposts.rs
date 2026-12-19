@@ -37,6 +37,14 @@ impl Outposts {
             .contains(id)
     }
 
+    /// Admit a newly enrolled Outpost immediately without waiting for the next Directory refresh.
+    pub fn insert(&self, id: String) {
+        self.0
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(id);
+    }
+
     /// Make the copy say what the Directory says now. Blocking: the store is.
     ///
     /// # Errors

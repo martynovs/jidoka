@@ -9,6 +9,7 @@ pub mod coordinator;
 pub mod decisions;
 pub mod drive;
 pub mod engine;
+pub mod enrolment;
 pub mod faults;
 pub mod forges;
 pub mod hosts;
