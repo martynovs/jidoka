@@ -174,7 +174,9 @@ fn is_missing(message: &str) -> bool {
     lower.contains("not_found")
         || lower.contains("not found")
         || lower.contains("no terminal")
+        || lower.contains("no live terminal")
         || lower.contains("unknown terminal")
+        || lower.contains("terminal_handle_stale")
 }
 
 fn is_unregistered_worktree(message: &str) -> bool {

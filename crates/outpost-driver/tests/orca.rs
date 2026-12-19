@@ -481,7 +481,7 @@ fn tracked_terminal_omitted_from_list_is_probed_directly_and_never_respawned() {
                 ok_json(&json!({"ok": true, "result": {"terminals": []}})),
                 fail("runtime_timeout"),
                 ok_json(&json!({"ok": true, "result": {"terminals": []}})),
-                fail("terminal_not_found"),
+                fail("terminal_handle_stale"),
                 ok_json(&json!({"ok": true, "result": {"terminals": []}})),
             ])),
         }),
