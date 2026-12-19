@@ -21,6 +21,8 @@ fn launch() -> Launch<'static> {
         model: None,
         effort: None,
         subscription: None,
+        read_only: false,
+        git_hooks_dir: None,
     }
 }
 
@@ -509,4 +511,103 @@ fn model_effort_and_subscription_are_wired_for_all_six_agent_kinds() {
     let (argv, env) = command(AgentKind::Pi, &blank);
     assert!(!argv.iter().any(|a| a == "--model" || a == "--thinking"));
     assert!(!env.contains_key("JIDOKA_SUBSCRIPTION"));
+}
+
+#[test]
+fn read_only_roles_use_restricted_flags_and_help_verification_catches_missing_flags() {
+    use jidoka_outpost_cli::agent::{
+        check_help_flags, read_only_flags, supports_read_only, verify_binary_flags,
+        verify_read_only_support,
+    };
+
+    assert!(!supports_read_only(AgentKind::Freehand));
+    assert_eq!(read_only_flags(AgentKind::Freehand), &[] as &[&str]);
+    verify_read_only_support(AgentKind::Freehand).unwrap_err();
+    verify_read_only_support(AgentKind::Codex).unwrap();
+
+    let ro = Launch {
+        read_only: true,
+        git_hooks_dir: Some(Path::new("/tmp/ro-hooks")),
+        ..launch()
+    };
+
+    let (argv, env) = command(AgentKind::ClaudeCode, &ro);
+    assert!(!argv.iter().any(|a| a == "--dangerously-skip-permissions"));
+    assert!(argv.windows(2).any(|w| w == ["--permission-mode", "plan"]));
+    assert!(argv.iter().any(|a| a == "--disallowedTools"));
+    assert_eq!(env.get("JIDOKA_READ_ONLY").map(String::as_str), Some("1"));
+    assert_eq!(env.get("GIT_CONFIG_COUNT").map(String::as_str), Some("1"));
+    assert_eq!(
+        env.get("GIT_CONFIG_KEY_0").map(String::as_str),
+        Some("core.hooksPath")
+    );
+    assert_eq!(
+        env.get("GIT_CONFIG_VALUE_0").map(String::as_str),
+        Some("/tmp/ro-hooks")
+    );
+
+    let (argv, _) = command(AgentKind::Codex, &ro);
+    assert!(
+        !argv
+            .iter()
+            .any(|a| a == "--dangerously-bypass-approvals-and-sandbox")
+    );
+    assert!(argv.windows(2).any(|w| w == ["--sandbox", "read-only"]));
+    assert!(
+        argv.windows(2)
+            .any(|w| w == ["--ask-for-approval", "never"])
+    );
+
+    let (argv, _) = command(AgentKind::Pi, &ro);
+    assert!(!argv.iter().any(|a| a == "--approve"));
+    assert!(
+        argv.windows(2)
+            .any(|w| w == ["--tools", "read,grep,find,ls"])
+    );
+
+    let (argv, _) = command(AgentKind::Agy, &ro);
+    assert!(!argv.iter().any(|a| a == "--dangerously-skip-permissions"));
+    assert!(argv.windows(2).any(|w| w == ["--sandbox", "read-only"]));
+
+    let (argv, env) = command(AgentKind::OpenCode, &ro);
+    assert!(!argv.iter().any(|a| a == "--auto"));
+    assert!(env["OPENCODE_CONFIG_CONTENT"].contains(r#""bash":"deny""#));
+
+    for kind in ADVERTISED.into_iter().filter(|&k| supports_read_only(k)) {
+        let fake_help = read_only_flags(kind).join(" ");
+        check_help_flags(kind, &fake_help).unwrap();
+        assert!(check_help_flags(kind, "usage: tool --version").is_err());
+    }
+    assert!(verify_binary_flags(AgentKind::Codex, Path::new("/nonexistent/binary")).is_err());
+
+    // Happy path: real executable script advertising required flags passes --help verification.
+    let dir = std::env::temp_dir().join(format!("jidoka-help-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let bin = dir.join("fake-codex");
+    std::fs::write(
+        &bin,
+        "#!/bin/sh\necho 'usage: codex --sandbox <mode> --ask-for-approval <policy>'\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    verify_binary_flags(AgentKind::Codex, &bin).unwrap();
+    // Missing flag on a binary found in PATH dirs fails verify_read_only_in with flag names.
+    let bad_bin = dir.join("codex");
+    std::fs::write(&bad_bin, "#!/bin/sh\necho 'usage: codex --version'\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&bad_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let err = jidoka_outpost_cli::agent::verify_read_only_in(
+        AgentKind::Codex,
+        std::slice::from_ref(&dir),
+    )
+    .unwrap_err();
+    assert!(err.contains("--sandbox"), "{err}");
+    drop(std::fs::remove_dir_all(&dir));
 }

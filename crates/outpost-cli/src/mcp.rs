@@ -28,6 +28,7 @@ use crate::mirror::{MirrorError, Mirrors};
 struct Grant {
     worker: WorkerId,
     tools: BTreeSet<String>,
+    read_only: bool,
 }
 
 /// The bearers that are good now: minted when an Agent starts, revoked when it is stopped or ends.
@@ -56,9 +57,24 @@ impl Tokens {
                 Grant {
                     worker: worker.clone(),
                     tools: tools.iter().map(|tool| (*tool).to_owned()).collect(),
+                    read_only: false,
                 },
             );
         Ok(bearer)
+    }
+
+    /// Mark an existing bearer grant as `read_only`, revoking write/push git tools and structurally tainting outputs.
+    pub fn mark_read_only(&self, bearer: &str) {
+        if let Some(grant) = self
+            .grants
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_mut(bearer)
+        {
+            grant.read_only = true;
+            grant.tools.remove("push");
+            grant.tools.remove("sync");
+        }
     }
 
     /// Whether a Worker has a bearer that is good now.
@@ -180,6 +196,12 @@ impl WorkerGit {
         }
     }
 
+    /// Access the underlying Mirror manager.
+    #[must_use]
+    pub fn mirrors(&self) -> &Mirrors {
+        &self.mirrors
+    }
+
     /// Register `worker`'s Worktree and issue branch.
     pub fn bind(&self, worker: WorkerId, binding: WorkerBinding) {
         self.bindings
@@ -196,7 +218,7 @@ impl WorkerGit {
             .remove(worker);
     }
 
-    fn binding(&self, worker: &WorkerId) -> Option<WorkerBinding> {
+    pub(crate) fn binding(&self, worker: &WorkerId) -> Option<WorkerBinding> {
         self.bindings
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -269,6 +291,26 @@ fn failure(id: &Value, code: i64, message: &str) -> Response {
         .into_response()
 }
 
+fn escalate_tool_schema() -> Value {
+    json!({
+        "name": "escalate",
+        "description": "Pass a Decision request that you cannot or may not decide to the people, structured in 5 parts (original requirement, proposed expansion or tradeoff, smallest compliant alternative, concrete consequences of accept vs. decline, recommendation with rationale). A person answers it.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "request": {"type": "integer", "minimum": 1, "description": "The number of the request."},
+                "requirement": {"type": "string", "description": "1. Original requirement."},
+                "tradeoff": {"type": "string", "description": "2. Proposed expansion or tradeoff."},
+                "smallest_alternative": {"type": "string", "description": "3. Smallest compliant alternative."},
+                "consequences": {"type": "string", "description": "4. Concrete consequences of accept vs. decline."},
+                "recommendation": {"type": "string", "description": "5. Recommendation with rationale."},
+                "reason": {"type": "string", "description": "Fallback free-text reason when structured parts are not provided."},
+            },
+            "required": ["request"],
+        },
+    })
+}
+
 /// The tools an Agent can be granted.
 fn tool_list(granted: &BTreeSet<String>) -> Vec<Value> {
     let mut tools = Vec::new();
@@ -333,18 +375,7 @@ fn tool_list(granted: &BTreeSet<String>) -> Vec<Value> {
         }));
     }
     if granted.contains("escalate") {
-        tools.push(json!({
-            "name": "escalate",
-            "description": "Pass a Decision request that you cannot or may not decide to the people, with what you could not decide and why. A person answers it.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "request": {"type": "integer", "minimum": 1, "description": "The number of the request."},
-                    "reason": {"type": "string", "description": "What could not be decided, and why."},
-                },
-                "required": ["request", "reason"],
-            },
-        }));
+        tools.push(escalate_tool_schema());
     }
     if granted.contains("notice") {
         tools.push(json!({
@@ -481,6 +512,7 @@ async fn call<S: OutpostStore + 'static>(
         return failure(id, -32602, &format!("{said} is at most {longest} bytes"));
     }
     if name == "done"
+        && !grant.read_only
         && grant.tools.contains("push")
         && let Some(git) = &shared.git
         && let Some(binding) = git.binding(&grant.worker)
@@ -491,7 +523,12 @@ async fn call<S: OutpostStore + 'static>(
             json!({"content": [{"type": "text", "text": message}], "isError": true}),
         );
     }
-    let body = json!({"worker": grant.worker.0, field: text}).to_string();
+    let body = if grant.read_only && name == "ask" {
+        let tainted = format!("[tainted: derived from untrusted Forge text]\n{text}");
+        json!({"worker": grant.worker.0, field: tainted}).to_string()
+    } else {
+        json!({"worker": grant.worker.0, field: text}).to_string()
+    };
     let store = Arc::clone(&shared.store);
     let recorded =
         tokio::task::spawn_blocking(move || store.record_event(kind, &body, clock::now_ms())).await;
@@ -693,10 +730,44 @@ fn parse(name: &str, arguments: &Value) -> Result<Call, &'static str> {
             .zip(arguments.get("run").and_then(Value::as_bool))
             .map(|(request, run)| Call::Decide(request, run))
             .ok_or("request is a number, and run is true or false"),
-        "escalate" => number("request")
-            .zip(text("reason"))
-            .map(|(request, body)| Call::Escalate(request, body))
-            .ok_or("request is a number, and reason is text with no NUL"),
+        "escalate" => {
+            let structured_keys = [
+                "requirement",
+                "tradeoff",
+                "smallest_alternative",
+                "consequences",
+                "recommendation",
+            ];
+            let has_any_structured = arguments
+                .as_object()
+                .is_some_and(|obj| structured_keys.iter().any(|k| obj.contains_key(*k)));
+            let body = if has_any_structured {
+                let (Some(req), Some(tr), Some(alt), Some(cons), Some(rec)) = (
+                    text("requirement"),
+                    text("tradeoff"),
+                    text("smallest_alternative"),
+                    text("consequences"),
+                    text("recommendation"),
+                ) else {
+                    return Err(
+                        "structured escalate requires all 5 non-empty fields: requirement, tradeoff, smallest_alternative, consequences, recommendation",
+                    );
+                };
+                let formatted = format!(
+                    "1. Original requirement: {req}\n2. Proposed expansion or tradeoff: {tr}\n3. Smallest compliant alternative: {alt}\n4. Consequences (accept vs. decline): {cons}\n5. Recommendation: {rec}"
+                );
+                if formatted.len() > MAX_QUESTION {
+                    return Err("structured escalate exceeds maximum length");
+                }
+                Some(formatted)
+            } else {
+                text("reason")
+            };
+            number("request")
+                .zip(body)
+                .map(|(request, body)| Call::Escalate(request, body))
+                .ok_or("request is a number, and either the 5 structured escalation fields or reason is required with no NUL")
+        }
         _ => text("text")
             .map(Call::Notice)
             .ok_or("text is required, as text with no NUL"),

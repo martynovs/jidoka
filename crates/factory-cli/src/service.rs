@@ -423,6 +423,7 @@ impl<S: Store + Messages + Fleet + Registry + Managers + People + Enrolments + Q
                 model: built.model,
                 effort: built.effort,
                 subscription: built.subscription,
+                read_only: built.read_only.then_some(true),
             })
             .ok_or(Error::Refused(read_brief::Refusal::Status404))
     }

@@ -244,6 +244,76 @@ impl Mirrors {
         Ok(mirror)
     }
 
+    /// Read a file (such as `.jidoka/teardown.toml`) exclusively from the Mirror's default branch (`HEAD`),
+    /// never from an issue's Worktree. Returns `Ok(None)` when the path does not exist on `HEAD`.
+    ///
+    /// # Errors
+    /// [`MirrorError`] when the mirror cannot be prepared or `git show` fails for a reason other than missing path.
+    pub fn read_default_branch_file(
+        &self,
+        project: &str,
+        url: &str,
+        path: &str,
+    ) -> Result<Option<String>, MirrorError> {
+        let rel = path.trim_start_matches("./");
+        if rel.is_empty()
+            || rel.starts_with('/')
+            || rel.contains('\0')
+            || rel.split('/').any(|part| part == "..")
+        {
+            return Err(MirrorError::Git(format!("invalid mirror path: {path}")));
+        }
+        let lock = self.project_lock(project);
+        let _guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let mirror = self.ensure_mirror(project, url)?;
+        // Refresh the default branch on existing mirrors so merged .jidoka/ changes take effect.
+        let proto = protocol_for(url);
+        let ssh = ssh_for(&self.project_dir(project), url);
+        drop(
+            self.hardened_git(Some(&mirror), proto, ssh.as_deref())
+                .args([
+                    "fetch",
+                    "--quiet",
+                    "--update-head-ok",
+                    "origin",
+                    "HEAD:HEAD",
+                ])
+                .output(),
+        );
+        let spec = format!("HEAD:{rel}");
+        let output = self
+            .hardened_git(Some(&mirror), "file", None)
+            .args(["show", &spec])
+            .output()
+            .map_err(|e| MirrorError::Git(format!("git show {spec}: {e}")))?;
+        if output.status.success() {
+            return Ok(Some(String::from_utf8_lossy(&output.stdout).into_owned()));
+        }
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if stderr.contains("does not exist")
+            || stderr.contains("exists on disk, but not in")
+            || stderr.contains("invalid object name")
+        {
+            return Ok(None);
+        }
+        Err(MirrorError::Git(format!(
+            "git show {spec} failed: {}",
+            stderr.trim()
+        )))
+    }
+
+    /// Configured OS user for Agent-side commands, if any.
+    #[must_use]
+    pub fn agent_user(&self) -> Option<&str> {
+        self.agent_user.as_deref()
+    }
+
+    /// Path to the `git` executable used by this Mirror manager.
+    #[must_use]
+    pub fn git_program(&self) -> &Path {
+        &self.git
+    }
+
     fn mirror_ref(&self, mirror: &Path, full_ref: &str) -> Option<String> {
         run_ok(self.hardened_git(Some(mirror), "file", None).args([
             "rev-parse",

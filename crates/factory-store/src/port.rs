@@ -175,6 +175,8 @@ pub struct RoleSetting {
     pub section: Option<String>,
     /// The name of the kind of Agent the Role's Workers are.
     pub kind: Option<String>,
+    /// Whether Workers of the Role run under driver-enforced read-only restrictions (no shell, no writes).
+    pub read_only: Option<bool>,
     /// The model identifier for the Role's Workers.
     pub model: Option<String>,
     /// The reasoning or thinking effort level for the Role's Workers.

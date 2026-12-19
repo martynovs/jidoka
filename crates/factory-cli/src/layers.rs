@@ -127,8 +127,8 @@ pub fn read_file(
         .filter(|text| text.len() <= MAX_FILE))
 }
 
-/// Where a Project's repository says how its Roles are configured: a TOML table by Role, each with optional `section`, `kind`, `model`,
-/// `effort`, `subscription`, `candidates`, `silent_after`, `wait`, `fast_after` and `slow_after`.
+/// Where a Project's repository says how its Roles are configured: a TOML table by Role, each with optional `section`, `kind`, `read_only`,
+/// `model`, `effort`, `subscription`, `candidates`, `silent_after`, `wait`, `fast_after` and `slow_after`.
 pub const ROLES_FILE: &str = ".jidoka/roles.toml";
 
 /// What a Role is, once the layers are laid over each other.
@@ -138,6 +138,8 @@ pub struct Resolved {
     pub section: String,
     /// The kind of Agent its Workers are.
     pub kind: AgentKind,
+    /// Whether Workers of the Role run under driver-enforced read-only restrictions.
+    pub read_only: bool,
     /// The configured model identifier, if any.
     pub model: Option<String>,
     /// The configured reasoning or thinking effort level, if any.
@@ -242,6 +244,7 @@ fn from_file(text: &str, role: &str) -> RoleSetting {
     RoleSetting {
         section: text_of("section"),
         kind: text_of("kind"),
+        read_only: said("read_only").and_then(toml::Value::as_bool),
         model: text_of("model"),
         effort: text_of("effort"),
         subscription: text_of("subscription"),
@@ -333,6 +336,10 @@ pub fn resolve<S: Store>(
                 .collect()
         })
         .unwrap_or_default();
+    let read_only = layers
+        .iter()
+        .find_map(|layer| layer.read_only)
+        .unwrap_or(false);
     let fast_after = minutes(|layer| layer.fast_after, crate::hosts::FAST);
     Ok(Resolved {
         silent_after: minutes(|layer| layer.silent_after, crate::silence::LIMIT),
@@ -342,6 +349,7 @@ pub fn resolve<S: Store>(
         slow_after: minutes(|layer| layer.slow_after, crate::hosts::SLOW).max(fast_after),
         section,
         kind,
+        read_only,
         model: non_empty(|layer| layer.model.as_deref()),
         effort: non_empty(|layer| layer.effort.as_deref()),
         subscription: non_empty(|layer| layer.subscription.as_deref()),

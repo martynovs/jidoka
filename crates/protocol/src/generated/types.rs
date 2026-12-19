@@ -764,6 +764,9 @@ pub struct Brief {
         skip_serializing_if = "Option::is_none"
     )]
     pub subscription: Option<String>,
+    /// Whether the Worker's Role runs under driver-enforced read-only restrictions (no shell, no writes).
+    #[serde(rename = "readOnly", default, skip_serializing_if = "Option::is_none")]
+    pub read_only: Option<bool>,
 }
 
 impl Brief {
@@ -776,6 +779,7 @@ impl Brief {
     pub const MODEL_DESCRIPTION: &'static str = r#"The chosen model identifier for the Worker's Agent, when configured or selected by Strategy."#;
     pub const EFFORT_DESCRIPTION: &'static str = r#"The chosen reasoning or thinking effort level for the Worker's Agent, when configured or selected by Strategy."#;
     pub const SUBSCRIPTION_DESCRIPTION: &'static str = r#"The chosen Subscription backing the Worker's model, when configured or selected by Strategy."#;
+    pub const READ_ONLY_DESCRIPTION: &'static str = r#"Whether the Worker's Role runs under driver-enforced read-only restrictions (no shell, no writes)."#;
 }
 
 /// Where the work of an issue is kept on the Forge: the address to clone the Project's repository from, and the branch of the issue.

@@ -675,3 +675,92 @@ async fn a_link_with_no_coordinator_calls_tells_the_coordinator_to_try_later() {
     }
     endpoint.task.abort();
 }
+
+#[tokio::test]
+async fn read_only_grant_taints_ask_and_done_and_escalate_validates_structured_five_parts() {
+    let endpoint = endpoint().await;
+    let bearer = endpoint
+        .tokens
+        .mint(&worker("ro1"), &["done", "ask", "escalate", "push", "sync"])
+        .unwrap();
+    endpoint.tokens.mark_read_only(&bearer);
+
+    // read_only revokes push and sync MCP tools.
+    let push_denied = rpc(
+        &endpoint,
+        &bearer,
+        &json!({"jsonrpc": "2.0", "id": 99, "method": "tools/call", "params": {"name": "push", "arguments": {}}}),
+    )
+    .await;
+    assert_eq!(push_denied["error"]["code"], -32602);
+
+    let asked = rpc(
+        &endpoint,
+        &bearer,
+        &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "ask", "arguments": {"question": "Summary of issue"}}}),
+    )
+    .await;
+    assert_eq!(asked["result"]["isError"], false);
+
+    let done = rpc(
+        &endpoint,
+        &bearer,
+        &json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "done", "arguments": {"outcome": "dev"}}}),
+    )
+    .await;
+    assert_eq!(done["result"]["isError"], false);
+
+    let events = endpoint.store.events_after(0, 10).unwrap();
+    let ask_body: Value = serde_json::from_str(&events[0].body).unwrap();
+    assert!(
+        ask_body["question"]
+            .as_str()
+            .unwrap()
+            .starts_with("[tainted: derived from untrusted Forge text]\n")
+    );
+
+    // Partial structured escalate is rejected even if reason is also passed.
+    let partial = rpc(
+        &endpoint,
+        &bearer,
+        &json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "escalate", "arguments": {"request": 1, "requirement": "r", "reason": "fallback"}}}),
+    )
+    .await;
+    assert_eq!(partial["error"]["code"], -32602);
+
+    // Over-length structured escalate is rejected.
+    let too_long = rpc(
+        &endpoint,
+        &bearer,
+        &json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "escalate", "arguments": {
+            "request": 1,
+            "requirement": "a".repeat(1000),
+            "tradeoff": "b".repeat(1000),
+            "smallest_alternative": "c".repeat(1000),
+            "consequences": "d".repeat(1000),
+            "recommendation": "e".repeat(1000),
+        }}}),
+    )
+    .await;
+    assert_eq!(too_long["error"]["code"], -32602);
+
+    // Complete 5-part structured escalate passes parsing (fails at NoReplies link layer).
+    let (ok_parse, body) = call_tool(
+        &endpoint.url,
+        &bearer,
+        "escalate",
+        json!({
+            "request": 1,
+            "requirement": "Keep API small",
+            "tradeoff": "Add optional field",
+            "smallest_alternative": "Reuse existing field",
+            "consequences": "Accept: +1 field; Decline: extra round trip",
+            "recommendation": "Accept for clarity"
+        }),
+    )
+    .await;
+    assert_eq!(ok_parse["result"]["isError"], true);
+    assert!(body.contains("try again later"), "{body}");
+
+    endpoint.task.abort();
+}

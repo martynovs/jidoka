@@ -555,6 +555,9 @@ model RoleView {
   /** The kind of Agent its Workers are: `claude-code`, `codex` or `pi`. */
   kind?: string;
 
+  /** Whether Workers of the Role run under driver-enforced read-only restrictions. */
+  readOnly?: boolean;
+
   /** How many minutes without an Event make a Worker of the Role silent, from 1 to a week. */
   silentAfter?: int32;
 

@@ -89,9 +89,10 @@ CREATE TABLE IF NOT EXISTS course_visits (
     PRIMARY KEY (issue, position)
 );
 CREATE TABLE IF NOT EXISTS role_settings (
-    scope TEXT NOT NULL, role TEXT NOT NULL, section TEXT, kind TEXT,
+    scope TEXT NOT NULL, role TEXT NOT NULL, section TEXT, kind TEXT, read_only BOOLEAN,
     PRIMARY KEY (scope, role)
 );
+ALTER TABLE role_settings ADD COLUMN IF NOT EXISTS read_only BOOLEAN;
 CREATE TABLE IF NOT EXISTS role_limits (
     scope TEXT NOT NULL, role TEXT NOT NULL, silent_after INTEGER, wait INTEGER, fast_after INTEGER, slow_after INTEGER,
     PRIMARY KEY (scope, role)
@@ -750,7 +751,7 @@ impl Store for Postgres {
         ];
         let mut client = self.lock()?;
         let mut transaction = client.transaction().map_err(storage)?;
-        if setting.section.is_none() && setting.kind.is_none() {
+        if setting.section.is_none() && setting.kind.is_none() && setting.read_only.is_none() {
             transaction
                 .execute(
                     "DELETE FROM role_settings WHERE scope = $1 AND role = $2",
@@ -760,9 +761,9 @@ impl Store for Postgres {
         } else {
             transaction
                 .execute(
-                    "INSERT INTO role_settings (scope, role, section, kind) VALUES ($1, $2, $3, $4)
-                     ON CONFLICT (scope, role) DO UPDATE SET section = excluded.section, kind = excluded.kind",
-                    &[&scope, &role, &setting.section, &setting.kind],
+                    "INSERT INTO role_settings (scope, role, section, kind, read_only) VALUES ($1, $2, $3, $4, $5)
+                     ON CONFLICT (scope, role) DO UPDATE SET section = excluded.section, kind = excluded.kind, read_only = excluded.read_only",
+                    &[&scope, &role, &setting.section, &setting.kind, &setting.read_only],
                 )
                 .map_err(storage)?;
         }
@@ -819,7 +820,7 @@ impl Store for Postgres {
         let mut client = self.lock()?;
         let said = client
             .query_opt(
-                "SELECT section, kind FROM role_settings WHERE scope = $1 AND role = $2",
+                "SELECT section, kind, read_only FROM role_settings WHERE scope = $1 AND role = $2",
                 &[&scope, &role],
             )
             .map_err(storage)?
@@ -827,6 +828,7 @@ impl Store for Postgres {
                 (
                     row.get::<_, Option<String>>(0),
                     row.get::<_, Option<String>>(1),
+                    row.get::<_, Option<bool>>(2),
                 )
             });
         let limits = client
@@ -861,12 +863,13 @@ impl Store for Postgres {
                 .transpose()
                 .map_err(|error| Error::Storage(error.to_string()))
         };
-        let (section, kind) = said.unwrap_or_default();
+        let (section, kind, read_only) = said.unwrap_or_default();
         let [silent_after, wait, fast_after, slow_after] = limits.unwrap_or_default();
         let (model, effort, subscription, raw_candidates) = models.unwrap_or_default();
         Ok(Some(RoleSetting {
             section,
             kind,
+            read_only,
             model,
             effort,
             subscription,

@@ -173,6 +173,8 @@ struct Launched {
     worktree: bool,
     /// Upstream Forge binding for MCP `push` / `sync`, when the Brief named a repository.
     binding: Option<WorkerBinding>,
+    /// Whether the Worker's Role runs under `read_only` restrictions.
+    read_only: bool,
 }
 
 /// What lives only as long as the process: claims already refused are not asked for again, and the driver's changes are read once.
@@ -498,7 +500,7 @@ impl<A: Api, S: OutpostStore + 'static, D: Driver + 'static> Outpost<A, S, D> {
                 Some(said) => served(said, mcp),
                 None => by_role(known, mcp),
             };
-            let file = self.give_bearer(worker, mcp, &tools)?;
+            let file = self.give_bearer(worker, mcp, &tools, launched.read_only)?;
             if matches!(launched.kind, Some(AgentKind::Agy | AgentKind::Freehand)) {
                 let bearer = std::fs::read_to_string(&file)
                     .map_err(|error| Error::Driver(format!("{}: {error}", file.display())))?;
@@ -550,6 +552,7 @@ impl<A: Api, S: OutpostStore + 'static, D: Driver + 'static> Outpost<A, S, D> {
                 directory,
                 worktree,
                 binding: None,
+                read_only: false,
             });
         }
         let Some(mcp) = &self.settings.mcp else {
@@ -597,8 +600,13 @@ impl<A: Api, S: OutpostStore + 'static, D: Driver + 'static> Outpost<A, S, D> {
             || terminal_name(worker),
             |known| terminal_name(&WorkerId(format!("{}-{}", known.issue, known.role))),
         );
-        let bearer_file = self.bearer_file(worker);
-        let freehand_home = self.freehand_home(worker);
+        let (bearer_file, freehand_home) = (self.bearer_file(worker), self.freehand_home(worker));
+        let read_only = brief.read_only.unwrap_or(false);
+        if read_only {
+            agent::verify_read_only_support(kind).map_err(Error::Driver)?;
+        }
+        let hooks_dir = self.trailer_hooks_dir(brief.repository.as_ref(), known);
+        let hooks_dir = hooks_dir.await;
         let (argv, env) = agent::command(
             kind,
             &Launch {
@@ -616,6 +624,8 @@ impl<A: Api, S: OutpostStore + 'static, D: Driver + 'static> Outpost<A, S, D> {
                 model: brief.model.as_deref(),
                 effort: brief.effort.as_deref(),
                 subscription: brief.subscription.as_deref(),
+                read_only,
+                git_hooks_dir: hooks_dir.as_deref(),
             },
         );
         let binding = worker_binding(&brief, known, &directory);
@@ -627,7 +637,76 @@ impl<A: Api, S: OutpostStore + 'static, D: Driver + 'static> Outpost<A, S, D> {
             directory,
             worktree,
             binding,
+            read_only,
         })
+    }
+
+    async fn trailer_hooks_dir(
+        &self,
+        repo: Option<&wire::Repository>,
+        known: Option<&Known>,
+    ) -> Option<PathBuf> {
+        let (git, repo, known) = (Arc::clone(self.git.as_ref()?), repo?, known?);
+        let project = known
+            .issue
+            .rsplit_once('#')
+            .map_or(known.issue.as_str(), |(p, _)| p)
+            .to_owned();
+        let url = repo.url.clone();
+        let hooks_root = self.settings.work_dir.join("hooks");
+        tokio::task::spawn_blocking(move || {
+            let strip = git
+                .mirrors()
+                .read_default_branch_file(&project, &url, crate::teardown::TEARDOWN_FILE)
+                .ok()
+                .flatten()
+                .is_some_and(|raw| crate::teardown::parse_config(&raw).strip_ai_trailers);
+            if strip {
+                crate::teardown::ensure_trailer_hook_dir(&hooks_root).ok()
+            } else {
+                None
+            }
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
+    async fn retire_binding(git: Arc<WorkerGit>, binding: WorkerBinding) {
+        drop(
+            tokio::task::spawn_blocking(move || {
+                let config = git
+                    .mirrors()
+                    .read_default_branch_file(
+                        &binding.project,
+                        &binding.url,
+                        crate::teardown::TEARDOWN_FILE,
+                    )
+                    .ok()
+                    .flatten()
+                    .map(|raw| crate::teardown::parse_config(&raw))
+                    .unwrap_or_default();
+                let default_ref =
+                    crate::teardown::default_ref_of(git.mirrors().git_program(), &binding.worktree);
+                let report = crate::teardown::retire_worktree(
+                    git.mirrors().git_program(),
+                    &binding.worktree,
+                    &config,
+                    git.mirrors().agent_user(),
+                    &default_ref,
+                );
+                if report.has_warnings() {
+                    tracing::warn!(
+                        worktree = %binding.worktree.display(),
+                        cleanup_failures = ?report.cleanup_failures,
+                        sweep = ?report.sweep,
+                        leftovers = ?report.leftovers,
+                        "worktree teardown completed with warnings"
+                    );
+                }
+            })
+            .await,
+        );
     }
 
     /// The Host of this Outpost with this name, if the Factory named one and this Outpost has it.
@@ -1000,26 +1079,37 @@ impl<A: Api, S: OutpostStore + 'static, D: Driver + 'static> Outpost<A, S, D> {
     /// after the record: a stop that failed, or a process that died after the record, is made good by the next pass.
     async fn stop_superseded(&self) -> Result<usize, Error> {
         let seen = self.store(S::seen).await?;
+        let mut to_retire = Vec::new();
         for worker in &seen {
+            if let Some(binding) = self.git.as_ref().and_then(|git| git.binding(worker)) {
+                to_retire.push(binding);
+            }
             self.revoke(worker);
         }
         if seen.is_empty() {
             return Ok(0);
         }
-        self.driver(move |driver| {
-            let (mut stopped, mut failure) = (0, None);
-            for terminal in driver.list()? {
-                if worker_of(&terminal).is_some_and(|worker| seen.contains(&worker)) {
-                    // One terminal that will not close does not keep the others open.
-                    match driver.close(&terminal.id) {
-                        Ok(()) => stopped += 1,
-                        Err(error) => failure = failure.or(Some(error)),
+        let stopped = self
+            .driver(move |driver| {
+                let (mut stopped, mut failure) = (0, None);
+                for terminal in driver.list()? {
+                    if worker_of(&terminal).is_some_and(|worker| seen.contains(&worker)) {
+                        // One terminal that will not close does not keep the others open.
+                        match driver.close(&terminal.id) {
+                            Ok(()) => stopped += 1,
+                            Err(error) => failure = failure.or(Some(error)),
+                        }
                     }
                 }
+                failure.map_or(Ok(stopped), Err)
+            })
+            .await;
+        if let Some(git) = &self.git {
+            for binding in to_retire {
+                Self::retire_binding(Arc::clone(git), binding).await;
             }
-            failure.map_or(Ok(stopped), Err)
-        })
-        .await
+        }
+        stopped
     }
 
     /// Record how the Agents ended as Events, each ending once: what was recorded before a restart is not recorded again.
@@ -1044,7 +1134,11 @@ impl<A: Api, S: OutpostStore + 'static, D: Driver + 'static> Outpost<A, S, D> {
                     Exit::Signal(signal) => serde_json::json!(signal),
                 };
                 let body = serde_json::json!({"worker": worker.0, "status": status}).to_string();
+                let binding = self.git.as_ref().and_then(|git| git.binding(worker));
                 self.revoke(worker);
+                if let (Some(git), Some(binding)) = (&self.git, binding) {
+                    Self::retire_binding(Arc::clone(git), binding).await;
+                }
                 let terminal = observation.terminal.0.clone();
                 let worker = worker.clone();
                 let at = clock::now_ms();
@@ -1203,9 +1297,9 @@ impl<A: Api, S: OutpostStore + 'static, D: Driver + 'static> Outpost<A, S, D> {
 
     /// The tools of a running Agent whose bearer is lost: those its Role has, according to the Factory, that this endpoint serves, or, for a
     /// program the Outpost was given, those of the Role as the Outpost knows it. `None` when the Factory could not be asked.
-    async fn tools_for(&self, known: &Known, mcp: &Mcp) -> Option<Vec<String>> {
+    async fn tools_for(&self, known: &Known, mcp: &Mcp) -> Option<(Vec<String>, bool)> {
         if !self.settings.agent.is_empty() {
-            return Some(by_role(Some(known), mcp));
+            return Some((by_role(Some(known), mcp), false));
         }
         match self
             .link
@@ -1214,9 +1308,9 @@ impl<A: Api, S: OutpostStore + 'static, D: Driver + 'static> Outpost<A, S, D> {
             })
             .await
         {
-            Ok(brief) => Some(served(brief.tools, mcp)),
+            Ok(brief) => Some((served(brief.tools, mcp), brief.read_only.unwrap_or(false))),
             // The Factory has no current Worker of that id: a Worker that was replaced runs on until the Outpost stops it, with no tools.
-            Err(LinkError::Refused(_)) => Some(Vec::new()),
+            Err(LinkError::Refused(_)) => Some((Vec::new(), false)),
             Err(error) => {
                 tracing::warn!(worker = %known.worker.0, %error, "the tools of a running Agent could not be read: it has no bearer until they can");
                 None
@@ -1231,9 +1325,13 @@ impl<A: Api, S: OutpostStore + 'static, D: Driver + 'static> Outpost<A, S, D> {
         worker: &WorkerId,
         mcp: &Mcp,
         tools: &[String],
+        read_only: bool,
     ) -> Result<PathBuf, Error> {
         let tools: Vec<&str> = tools.iter().map(String::as_str).collect();
         let bearer = mcp.tokens.mint(worker, &tools).map_err(Error::Driver)?;
+        if read_only {
+            mcp.tokens.mark_read_only(&bearer);
+        }
         let file = self.bearer_file(worker);
         write_private(&file, &bearer)
             .map_err(|error| Error::Driver(format!("{}: {error}", file.display())))?;
@@ -1249,8 +1347,8 @@ impl<A: Api, S: OutpostStore + 'static, D: Driver + 'static> Outpost<A, S, D> {
         for known in self.store(S::running).await? {
             if !exited.contains(&known.worker) && !mcp.tokens.has(&known.worker) {
                 // The next pass tries again for an Agent whose tools could not be read.
-                if let Some(tools) = self.tools_for(&known, mcp).await {
-                    self.give_bearer(&known.worker, mcp, &tools)?;
+                if let Some((tools, read_only)) = self.tools_for(&known, mcp).await {
+                    self.give_bearer(&known.worker, mcp, &tools, read_only)?;
                 }
             }
         }

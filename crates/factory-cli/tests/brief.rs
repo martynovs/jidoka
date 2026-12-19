@@ -530,3 +530,95 @@ fn the_short_title_of_a_branch_ends_at_a_whole_word_within_forty_bytes() {
     );
     assert_eq!(branch_of("9", &"x".repeat(60)), "ji/feature/9");
 }
+
+#[test]
+fn read_only_role_fences_forge_text_and_fixed_sections_enforce_brief_discipline() {
+    struct StaticRoles(&'static str);
+    impl jidoka_factory_cli::layers::Files for StaticRoles {
+        fn read(&self, project: &str, path: &str) -> Result<Option<String>, String> {
+            Ok((project == "widgets" && path == ".jidoka/roles.toml").then(|| self.0.to_owned()))
+        }
+    }
+
+    use jidoka_factory_store::{ProjectRow, Registry as _};
+
+    let store = store();
+    store
+        .set_project(
+            &ProjectRow {
+                id: "widgets".into(),
+                forge: "github".into(),
+                url: "https://api.github.com".into(),
+                repo: "acme/widgets".into(),
+                close_on_completion: true,
+                token_last_four: String::new(),
+            },
+            None,
+        )
+        .unwrap();
+    let files = StaticRoles("[triage]\nread_only = true\n");
+    let triage = build(&*store, &files, &WorkerId("triage-widgets-12".into()))
+        .unwrap()
+        .unwrap();
+    assert!(triage.read_only);
+    assert!(!triage.tools.iter().any(|t| t == "push" || t == "sync"));
+    assert!(
+        triage.text.contains("<<<JIDOKA-UNTRUSTED-"),
+        "{}",
+        triage.text
+    );
+    assert!(
+        triage.text.contains("<<<END-JIDOKA-UNTRUSTED-"),
+        "{}",
+        triage.text
+    );
+    assert!(
+        triage
+            .text
+            .contains("[tainted: derived from untrusted Forge text]"),
+        "{}",
+        triage.text
+    );
+    assert!(triage.text.contains("Intent separation"), "{}", triage.text);
+
+    // Developer Brief includes pre-edit mise/wrq environment check.
+    store
+        .place(
+            &jidoka_factory_store::Key {
+                issue: "widgets#12".into(),
+                role: "developer".into(),
+            },
+            WorkerId("developer-widgets-12".into()),
+            2,
+        )
+        .unwrap();
+    let dev = build(&*store, &NoFiles, &WorkerId("developer-widgets-12".into()))
+        .unwrap()
+        .unwrap();
+    assert!(!dev.read_only);
+    assert!(
+        dev.text.contains("Pre-edit environment check"),
+        "{}",
+        dev.text
+    );
+    assert!(
+        dev.text.contains("mise") && dev.text.contains("wrq"),
+        "{}",
+        dev.text
+    );
+
+    // Coordinator Brief includes 5-part Escalation and repeated same-theme Finding escalation guidance.
+    let coord_key = jidoka_factory_cli::coordinator::key_of("widgets");
+    store
+        .place(&coord_key, WorkerId("coordinator-widgets-1".into()), 3)
+        .unwrap();
+    let coord = build(&*store, &NoFiles, &WorkerId("coordinator-widgets-1".into()))
+        .unwrap()
+        .unwrap();
+    assert!(coord.text.contains("five parts"), "{}", coord.text);
+    assert!(
+        coord.text.contains("same category or subsystem"),
+        "{}",
+        coord.text
+    );
+}

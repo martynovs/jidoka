@@ -363,6 +363,9 @@ model Brief {
 
   /** The chosen Subscription backing the Worker's model, when configured or selected by Strategy. */
   subscription?: string;
+
+  /** Whether the Worker's Role runs under driver-enforced read-only restrictions (no shell, no writes). */
+  readOnly?: boolean;
 }
 
 /** The Factory has no Worker of that id. */

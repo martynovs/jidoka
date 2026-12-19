@@ -1063,6 +1063,10 @@ pub struct RoleView {
     #[schema(value_type = String, required = false)]
     #[serde(rename = "kind", default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
+    /// Whether Workers of the Role run under driver-enforced read-only restrictions.
+    #[schema(value_type = bool, required = false)]
+    #[serde(rename = "readOnly", default, skip_serializing_if = "Option::is_none")]
+    pub read_only: Option<bool>,
     /// How many minutes without an Event make a Worker of the Role silent, from 1 to a week.
     #[schema(value_type = i32, required = false)]
     #[serde(
@@ -1091,6 +1095,8 @@ impl RoleView {
         r#"The section of the Brief that says what the Role does."#;
     pub const KIND_DESCRIPTION: &'static str =
         r#"The kind of Agent its Workers are: `claude-code`, `codex` or `pi`."#;
+    pub const READ_ONLY_DESCRIPTION: &'static str =
+        r#"Whether Workers of the Role run under driver-enforced read-only restrictions."#;
     pub const SILENT_AFTER_DESCRIPTION: &'static str =
         r#"How many minutes without an Event make a Worker of the Role silent, from 1 to a week."#;
     pub const WAIT_DESCRIPTION: &'static str = r#"How many minutes a Worker that asked for a decision waits for the answer before it can be silent, from 1 to a week."#;

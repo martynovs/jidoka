@@ -90,7 +90,7 @@ CREATE TABLE IF NOT EXISTS course_visits (
     PRIMARY KEY (issue, position)
 );
 CREATE TABLE IF NOT EXISTS role_settings (
-    scope TEXT NOT NULL, role TEXT NOT NULL, section TEXT, kind TEXT,
+    scope TEXT NOT NULL, role TEXT NOT NULL, section TEXT, kind TEXT, read_only INTEGER,
     PRIMARY KEY (scope, role)
 );
 CREATE TABLE IF NOT EXISTS role_limits (
@@ -215,6 +215,22 @@ pub struct Sqlite {
     connection: Mutex<Connection>,
 }
 
+fn ensure_role_read_only_column(connection: &Connection) -> Result<(), Error> {
+    let mut stmt = connection
+        .prepare("PRAGMA table_info(role_settings)")
+        .map_err(storage)?;
+    let has_col = stmt
+        .query_map([], |row| row.get::<_, String>(1))
+        .map_err(storage)?
+        .any(|name| name.as_deref() == Ok("read_only"));
+    if !has_col {
+        connection
+            .execute("ALTER TABLE role_settings ADD COLUMN read_only INTEGER", [])
+            .map_err(storage)?;
+    }
+    Ok(())
+}
+
 impl Sqlite {
     /// A store in memory, which is gone when it is dropped.
     ///
@@ -238,6 +254,7 @@ impl Sqlite {
             .execute_batch("PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;")
             .map_err(storage)?;
         connection.execute_batch(SCHEMA).map_err(storage)?;
+        ensure_role_read_only_column(&connection)?;
         Ok(Self {
             connection: Mutex::new(connection),
         })
@@ -777,7 +794,7 @@ impl Store for Sqlite {
     ) -> Result<(), Error> {
         let mut connection = self.lock()?;
         let transaction = connection.transaction().map_err(storage)?;
-        if setting.section.is_none() && setting.kind.is_none() {
+        if setting.section.is_none() && setting.kind.is_none() && setting.read_only.is_none() {
             transaction
                 .execute(
                     "DELETE FROM role_settings WHERE scope = ?1 AND role = ?2",
@@ -787,9 +804,9 @@ impl Store for Sqlite {
         } else {
             transaction
                 .execute(
-                    "INSERT INTO role_settings (scope, role, section, kind) VALUES (?1, ?2, ?3, ?4)
-                     ON CONFLICT (scope, role) DO UPDATE SET section = excluded.section, kind = excluded.kind",
-                    params![scope, role, setting.section, setting.kind],
+                    "INSERT INTO role_settings (scope, role, section, kind, read_only) VALUES (?1, ?2, ?3, ?4, ?5)
+                     ON CONFLICT (scope, role) DO UPDATE SET section = excluded.section, kind = excluded.kind, read_only = excluded.read_only",
+                    params![scope, role, setting.section, setting.kind, setting.read_only],
                 )
                 .map_err(storage)?;
         }
@@ -861,12 +878,13 @@ impl Store for Sqlite {
         let connection = self.lock()?;
         let said = connection
             .query_row(
-                "SELECT section, kind FROM role_settings WHERE scope = ?1 AND role = ?2",
+                "SELECT section, kind, read_only FROM role_settings WHERE scope = ?1 AND role = ?2",
                 params![scope, role],
                 |row| {
                     Ok((
                         row.get::<_, Option<String>>(0)?,
                         row.get::<_, Option<String>>(1)?,
+                        row.get::<_, Option<bool>>(2)?,
                     ))
                 },
             )
@@ -905,12 +923,13 @@ impl Store for Sqlite {
         if said.is_none() && limits.is_none() && models.is_none() {
             return Ok(None);
         }
-        let (section, kind) = said.unwrap_or_default();
+        let (section, kind, read_only) = said.unwrap_or_default();
         let [silent_after, wait, fast_after, slow_after] = limits.unwrap_or_default();
         let (model, effort, subscription, raw_candidates) = models.unwrap_or_default();
         Ok(Some(RoleSetting {
             section,
             kind,
+            read_only,
             model,
             effort,
             subscription,
@@ -1484,5 +1503,43 @@ mod tests {
             .join(),
         );
         assert!(storage_error(&store.held("o1")));
+    }
+
+    #[test]
+    fn migrates_pre_read_only_role_settings_table() {
+        let dir = std::env::temp_dir().join(format!("jidoka-sqlite-mig-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("old.db");
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE role_settings (scope TEXT NOT NULL, role TEXT NOT NULL, section TEXT, kind TEXT, PRIMARY KEY (scope, role));
+             INSERT INTO role_settings (scope, role, section, kind) VALUES ('global', 'triage', 's', 'codex');",
+        )
+        .unwrap();
+        drop(conn);
+
+        let store = Sqlite::open(&path).unwrap();
+        let found = store.role_setting("global", "triage").unwrap().unwrap();
+        assert_eq!(found.kind.as_deref(), Some("codex"));
+        assert_eq!(found.read_only, None);
+        store
+            .set_role_setting(
+                "global",
+                "triage",
+                &RoleSetting {
+                    read_only: Some(true),
+                    ..found
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            store
+                .role_setting("global", "triage")
+                .unwrap()
+                .unwrap()
+                .read_only,
+            Some(true)
+        );
+        drop(std::fs::remove_dir_all(&dir));
     }
 }

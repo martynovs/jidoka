@@ -24,6 +24,99 @@ pub const fn binary_name(kind: AgentKind) -> &'static str {
     }
 }
 
+/// Whether `kind` can structurally enforce `read_only` Roles (no shell, no writes).
+#[must_use]
+pub const fn supports_read_only(kind: AgentKind) -> bool {
+    !matches!(kind, AgentKind::Freehand)
+}
+
+/// CLI flags required on an Agent binary's `--help` output to enforce `read_only` Roles.
+#[must_use]
+pub const fn read_only_flags(kind: AgentKind) -> &'static [&'static str] {
+    match kind {
+        AgentKind::ClaudeCode => &["--permission-mode", "--disallowedTools", "--allowedTools"],
+        AgentKind::Codex => &["--sandbox", "--ask-for-approval"],
+        AgentKind::Pi => &["--tools"],
+        AgentKind::Agy => &["--sandbox"],
+        AgentKind::OpenCode => &["--standalone", "--prompt"],
+        AgentKind::Freehand => &[],
+    }
+}
+
+/// Verify that `kind` can run a `read_only` Role, searching `dirs` for its binary.
+///
+/// # Errors
+/// Describes why `kind` cannot enforce `read_only`.
+pub fn verify_read_only_in(kind: AgentKind, dirs: &[PathBuf]) -> Result<(), String> {
+    if !supports_read_only(kind) {
+        return Err(format!(
+            "{} does not support structural read_only Role enforcement",
+            kind.name()
+        ));
+    }
+    let name = binary_name(kind);
+    if let Some(binary) = dirs
+        .iter()
+        .map(|dir| dir.join(name))
+        .find(|candidate| is_executable(candidate))
+    {
+        verify_binary_flags(kind, &binary).map_err(|missing| {
+            format!(
+                "{} ({}) is missing read_only CLI flag(s): {}",
+                kind.name(),
+                binary.display(),
+                missing.join(", ")
+            )
+        })?;
+    }
+    Ok(())
+}
+
+/// Verify that `kind` can run a `read_only` Role: refuses unsupported Agent kinds fail-closed,
+/// and when the binary is present on `PATH`, verifies its `--help` lists every required flag.
+///
+/// # Errors
+/// Describes why `kind` cannot enforce `read_only`.
+pub fn verify_read_only_support(kind: AgentKind) -> Result<(), String> {
+    let dirs: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|paths| std::env::split_paths(&paths).collect())
+        .unwrap_or_default();
+    verify_read_only_in(kind, &dirs)
+}
+
+/// Verify that `help_output` lists every CLI flag required to enforce `read_only` for `kind`.
+///
+/// # Errors
+/// Returns the missing CLI flags when any required flag is absent from `help_output`.
+pub fn check_help_flags(kind: AgentKind, help_output: &str) -> Result<(), Vec<&'static str>> {
+    let missing: Vec<&'static str> = read_only_flags(kind)
+        .iter()
+        .copied()
+        .filter(|flag| !help_output.contains(flag))
+        .collect();
+    if missing.is_empty() {
+        Ok(())
+    } else {
+        Err(missing)
+    }
+}
+
+/// Run `<binary> --help` and verify every `read_only` CLI flag required for `kind` is advertised.
+///
+/// # Errors
+/// Returns the missing CLI flags (or all required flags if the binary failed to run).
+pub fn verify_binary_flags(kind: AgentKind, binary: &Path) -> Result<(), Vec<&'static str>> {
+    let Ok(output) = std::process::Command::new(binary).arg("--help").output() else {
+        return Err(read_only_flags(kind).to_vec());
+    };
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    check_help_flags(kind, &combined)
+}
+
 /// The Agent kinds whose executable is present on `PATH`.
 #[must_use]
 pub fn provisioned_agents() -> Vec<AgentKind> {
@@ -94,6 +187,10 @@ pub struct Launch<'a> {
     pub effort: Option<&'a str>,
     /// Optional Subscription identifier exposed to the Worker as `JIDOKA_SUBSCRIPTION`.
     pub subscription: Option<&'a str>,
+    /// Whether this Role runs under driver-enforced read-only restrictions (no shell, no writes).
+    pub read_only: bool,
+    /// Optional read-only hooks directory injected via `GIT_CONFIG_COUNT` for AI-trailer stripping.
+    pub git_hooks_dir: Option<&'a Path>,
 }
 
 /// Whose an Agent's exports are, as the variable that every exporter reads says it: none when the Outpost has no receiver.
@@ -161,6 +258,17 @@ pub fn command(kind: AgentKind, launch: &Launch<'_>) -> (Vec<String>, BTreeMap<S
     let (mut argv, mut env) = started(kind, &normalized);
     if let Some(sub) = normalized.subscription {
         env.insert("JIDOKA_SUBSCRIPTION".to_owned(), sub.to_owned());
+    }
+    if normalized.read_only {
+        env.insert("JIDOKA_READ_ONLY".to_owned(), "1".to_owned());
+    }
+    if let Some(hooks_dir) = normalized.git_hooks_dir {
+        env.insert("GIT_CONFIG_COUNT".to_owned(), "1".to_owned());
+        env.insert("GIT_CONFIG_KEY_0".to_owned(), "core.hooksPath".to_owned());
+        env.insert(
+            "GIT_CONFIG_VALUE_0".to_owned(),
+            hooks_dir.display().to_string(),
+        );
     }
     // The last argument is the first prompt: a run that resumes says another.
     if launch.resume {
@@ -230,13 +338,25 @@ fn started_claude(launch: &Launch<'_>, brief: String) -> (Vec<String>, BTreeMap<
             "alwaysLoad": true,
         }}})
         .to_string(),
-        // No permission prompt waits for a person: the Agent works unrestricted, on a machine and in a Worktree that are its own.
-        "--dangerously-skip-permissions".to_owned(),
-        "--allowedTools".to_owned(),
-        "mcp__jidoka__*".to_owned(),
-        "--append-system-prompt-file".to_owned(),
-        brief,
     ];
+    if launch.read_only {
+        argv.extend([
+            "--permission-mode".to_owned(),
+            "plan".to_owned(),
+            "--disallowedTools".to_owned(),
+            "Bash,Edit,Write,NotebookEdit".to_owned(),
+            "--allowedTools".to_owned(),
+            "Read,Glob,Grep,mcp__jidoka__*".to_owned(),
+        ]);
+    } else {
+        // No permission prompt waits for a person: the Agent works unrestricted, on a machine and in a Worktree that are its own.
+        argv.extend([
+            "--dangerously-skip-permissions".to_owned(),
+            "--allowedTools".to_owned(),
+            "mcp__jidoka__*".to_owned(),
+        ]);
+    }
+    argv.extend(["--append-system-prompt-file".to_owned(), brief]);
     if let Some(model) = launch.model {
         argv.push("--model".to_owned());
         argv.push(model.to_owned());
@@ -259,10 +379,19 @@ fn started_codex(launch: &Launch<'_>, brief: &str) -> (Vec<String>, BTreeMap<Str
     let setting = |key: &str, value: &str| {
         format!("{key}={}", serde_json::to_string(value).unwrap_or_default())
     };
-    let mut argv = vec![
-        "codex".to_owned(),
+    let mut argv = vec!["codex".to_owned()];
+    if launch.read_only {
+        argv.extend([
+            "--sandbox".to_owned(),
+            "read-only".to_owned(),
+            "--ask-for-approval".to_owned(),
+            "never".to_owned(),
+        ]);
+    } else {
         // No approval and no sandbox: the Agent works unrestricted, and its Worktree is trusted without a dialog.
-        "--dangerously-bypass-approvals-and-sandbox".to_owned(),
+        argv.push("--dangerously-bypass-approvals-and-sandbox".to_owned());
+    }
+    argv.extend([
         "-c".to_owned(),
         format!(
             "projects={{{}={{trust_level=\"trusted\"}}}}",
@@ -279,7 +408,7 @@ fn started_codex(launch: &Launch<'_>, brief: &str) -> (Vec<String>, BTreeMap<Str
         "mcp_servers.jidoka.default_tools_approval_mode=\"approve\"".to_owned(),
         "-c".to_owned(),
         "check_for_update_on_startup=false".to_owned(),
-    ];
+    ]);
     // Codex exports its logs where its own configuration says, and only its logs: no metrics exporter is named.
     if let Some(url) = launch.telemetry {
         argv.push("-c".to_owned());
@@ -304,17 +433,21 @@ fn started_codex(launch: &Launch<'_>, brief: &str) -> (Vec<String>, BTreeMap<Str
 }
 
 fn started_pi(launch: &Launch<'_>, brief: String) -> (Vec<String>, BTreeMap<String, String>) {
-    let mut argv = vec![
-        "pi".to_owned(),
+    let mut argv = vec!["pi".to_owned()];
+    if launch.read_only {
+        argv.extend(["--tools".to_owned(), "read,grep,find,ls".to_owned()]);
+    } else {
         // No dialog may wait for a person: the Worktree's own files are trusted, and the Agent works unrestricted.
-        "--approve".to_owned(),
+        argv.push("--approve".to_owned());
+    }
+    argv.extend([
         "--session-id".to_owned(),
         launch.session.to_owned(),
         "-e".to_owned(),
         launch.extension.display().to_string(),
         "--append-system-prompt".to_owned(),
         brief,
-    ];
+    ]);
     if let Some(model) = launch.model {
         argv.push("--model".to_owned());
         argv.push(model.to_owned());
@@ -346,12 +479,13 @@ fn started_agy(launch: &Launch<'_>, brief: &str) -> (Vec<String>, BTreeMap<Strin
         "showFeedbackSurvey": false,
     })
     .to_string();
-    let mut argv = vec![
-        "agy".to_owned(),
-        "--dangerously-skip-permissions".to_owned(),
-        "--settings".to_owned(),
-        settings,
-    ];
+    let mut argv = vec!["agy".to_owned()];
+    if launch.read_only {
+        argv.extend(["--sandbox".to_owned(), "read-only".to_owned()]);
+    } else {
+        argv.push("--dangerously-skip-permissions".to_owned());
+    }
+    argv.extend(["--settings".to_owned(), settings]);
     if let Some(model) = launch.model {
         argv.push("--model".to_owned());
         argv.push(model.to_owned());
@@ -388,6 +522,14 @@ fn started_opencode(launch: &Launch<'_>, brief: &str) -> (Vec<String>, BTreeMap<
             serde_json::Value::String(model.to_owned()),
         );
     }
+    if launch.read_only
+        && let Some(map) = config_obj.as_object_mut()
+    {
+        map.insert(
+            "permission".to_owned(),
+            serde_json::json!({"edit": "deny", "bash": "deny"}),
+        );
+    }
     let config = config_obj.to_string();
     let mut env = telemetry(launch);
     if !env.is_empty() {
@@ -397,16 +539,15 @@ fn started_opencode(launch: &Launch<'_>, brief: &str) -> (Vec<String>, BTreeMap<
         );
     }
     env.insert("OPENCODE_CONFIG_CONTENT".to_owned(), config);
-    (
-        vec![
-            "opencode".to_owned(),
-            "--standalone".to_owned(),
-            "--auto".to_owned(),
-            "--prompt".to_owned(),
-            format!("Your Brief is in {brief}: read it first, and follow it."),
-        ],
-        env,
-    )
+    let mut argv = vec!["opencode".to_owned(), "--standalone".to_owned()];
+    if !launch.read_only {
+        argv.push("--auto".to_owned());
+    }
+    argv.extend([
+        "--prompt".to_owned(),
+        format!("Your Brief is in {brief}: read it first, and follow it."),
+    ]);
+    (argv, env)
 }
 
 fn started_freehand(launch: &Launch<'_>, brief: &str) -> (Vec<String>, BTreeMap<String, String>) {

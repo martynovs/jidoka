@@ -13,4 +13,5 @@ pub mod oauth;
 pub mod otlp;
 pub mod quota;
 pub mod sync;
+pub mod teardown;
 pub mod worktree;

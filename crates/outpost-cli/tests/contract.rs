@@ -858,6 +858,7 @@ fn brief_of(kind: &str) -> wire::Brief {
         model: None,
         effort: None,
         subscription: None,
+        read_only: None,
     }
 }
 
@@ -1429,4 +1430,85 @@ async fn outpost_advertises_configured_capabilities_and_probed_quotas() {
     outpost.pass().await.unwrap();
     outpost.pass().await.unwrap();
     drop(std::fs::remove_dir_all(&dir));
+}
+
+#[tokio::test]
+async fn outpost_injects_git_config_count_hooks_when_default_branch_enables_strip_ai_trailers() {
+    use jidoka_outpost_cli::mcp::WorkerGit;
+    use jidoka_outpost_cli::mirror::Mirrors;
+    use jidoka_outpost_cli::sync::Mcp;
+
+    let root = fresh_root();
+    drop(std::fs::remove_dir_all(&root));
+    let origin = root.join("forge.git");
+    let seed = root.join("seed");
+    std::fs::create_dir_all(&origin).unwrap();
+    std::fs::create_dir_all(&seed).unwrap();
+    git(&origin, &["init", "--bare", "-b", "main"]);
+    git(&seed, &["init", "-b", "main"]);
+    std::fs::create_dir_all(seed.join(".jidoka")).unwrap();
+    std::fs::write(
+        seed.join(".jidoka/teardown.toml"),
+        "cleanup = [\"exit 1\"]\nstrip_ai_trailers = true\n",
+    )
+    .unwrap();
+    git(&seed, &["add", "."]);
+    git(&seed, &["commit", "-m", "enable trailer stripping"]);
+    git(
+        &seed,
+        &["remote", "add", "origin", &origin.display().to_string()],
+    );
+    git(&seed, &["push", "-u", "origin", "main"]);
+
+    let driver = Arc::new(FakeDriver::default());
+    let mirrors = Arc::new(Mirrors::new("git", root.join("mirrors")));
+    let work_dir = root.join("work");
+    let store = Arc::new(Sqlite::memory().unwrap());
+    let link = granting(|| {
+        Ok(wire::Brief {
+            read_only: Some(true),
+            ..brief("claude-code", None)
+        })
+    });
+    let outpost = Outpost::new(
+        link,
+        Arc::clone(&store),
+        Arc::clone(&driver),
+        Settings {
+            agent: vec![],
+            work_dir,
+            mcp: Some(Mcp {
+                tokens: Arc::new(jidoka_outpost_cli::mcp::Tokens::default()),
+                url: "http://127.0.0.1:1/mcp".to_owned(),
+                tools: vec!["done".to_owned()],
+            }),
+            ..settings()
+        },
+    )
+    .with_git(Arc::new(WorkerGit::new(mirrors)));
+    outpost.pass().await.unwrap();
+    let terminal = driver.list().unwrap().remove(0).id;
+    let env = driver.env(&terminal).unwrap();
+    assert_eq!(env.get("GIT_CONFIG_COUNT").map(String::as_str), Some("1"));
+    assert_eq!(
+        env.get("GIT_CONFIG_KEY_0").map(String::as_str),
+        Some("core.hooksPath")
+    );
+    assert!(root.join("work/hooks/commit-msg").exists());
+
+    // Mark w1 superseded in the Outpost store; next pass closes it and runs Outpost::retire_binding.
+    store
+        .reconcile(&[(1, jidoka_domain::command::WorkerId("w1".to_owned()))], 1)
+        .unwrap();
+    outpost.pass().await.unwrap();
+    assert_eq!(driver.list().unwrap().len(), 0);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        drop(std::fs::set_permissions(
+            root.join("work/hooks"),
+            std::fs::Permissions::from_mode(0o755),
+        ));
+    }
+    drop(std::fs::remove_dir_all(&root));
 }

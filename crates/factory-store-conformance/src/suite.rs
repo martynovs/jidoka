@@ -718,6 +718,7 @@ fn a_layer_says_of_a_role_what_it_was_last_told(store: &impl Store) {
     let both = RoleSetting {
         section: None,
         kind: Some("codex".to_owned()),
+        read_only: Some(true),
         ..Default::default()
     };
     store
@@ -728,6 +729,21 @@ fn a_layer_says_of_a_role_what_it_was_last_told(store: &impl Store) {
         Some(both.clone()),
         "what it is told now replaces what it was told"
     );
+    let ro_false = RoleSetting {
+        read_only: Some(false),
+        ..Default::default()
+    };
+    store
+        .set_role_setting("global", "triage", &ro_false)
+        .unwrap();
+    assert_eq!(
+        store.role_setting("global", "triage").unwrap(),
+        Some(ro_false)
+    );
+    store
+        .set_role_setting("global", "triage", &RoleSetting::default())
+        .unwrap();
+    assert_eq!(store.role_setting("global", "triage").unwrap(), None);
     assert_eq!(
         store.role_setting("project/p", "developer").unwrap(),
         None,

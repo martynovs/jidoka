@@ -77,6 +77,7 @@ fn view(setting: Option<RoleSetting>) -> wire::RoleView {
     wire::RoleView {
         section: setting.section,
         kind: setting.kind,
+        read_only: setting.read_only,
         silent_after: minutes(setting.silent_after),
         wait: minutes(setting.wait),
         fast_after: minutes(setting.fast_after),
@@ -123,6 +124,7 @@ fn setting_of(said: wire::RoleView) -> Result<RoleSetting, Refused> {
     Ok(RoleSetting {
         section,
         kind: said.kind,
+        read_only: said.read_only,
         silent_after: minutes("silentAfter", said.silent_after)?,
         wait: minutes("wait", said.wait)?,
         fast_after,
