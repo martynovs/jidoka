@@ -282,12 +282,38 @@ impl Orca {
     }
 
     fn live_entries(&self) -> Result<Vec<Value>, Error> {
-        let listing = self.json(&["terminal", "list", "--json"])?;
+        let listing = self.json(&["terminal", "list", "--limit", "500", "--json"])?;
         Ok(listing
             .pointer("/result/terminals")
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default())
+    }
+
+    fn probe_tracked(&self, handle: &str) -> Result<Option<State>, Error> {
+        let read = match self.json(&[
+            "terminal",
+            "read",
+            "--terminal",
+            handle,
+            "--limit",
+            "1",
+            "--json",
+        ]) {
+            Ok(read) => read,
+            Err(Error::Driver(message)) if is_missing(&message) => return Ok(None),
+            Err(other) => return Err(other),
+        };
+        let status = read
+            .pointer("/result/status")
+            .or_else(|| read.pointer("/result/terminal/status"))
+            .or_else(|| read.pointer("/result/terminal/verdict"))
+            .and_then(Value::as_str);
+        if status == Some("exited") {
+            Ok(Some(State::Exited(Exit::Code(0))))
+        } else {
+            Ok(Some(State::Running))
+        }
     }
 
     fn create_terminal(&self, open: &Open) -> Result<Value, Error> {
@@ -362,6 +388,7 @@ impl Driver for Orca {
             })?
             .to_owned();
         let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.tracked.retain(|_, tracked| tracked.name != open.name);
         guard.tracked.insert(
             handle.clone(),
             Tracked {
@@ -376,32 +403,64 @@ impl Driver for Orca {
 
     fn list(&self) -> Result<Vec<Terminal>, Error> {
         let entries = self.live_entries()?;
-        let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let mut out = Vec::new();
-        for entry in entries {
-            let Some(handle) = entry.get("handle").and_then(Value::as_str) else {
-                continue;
-            };
-            let Some(tracked) = guard.tracked.get(handle) else {
-                continue;
-            };
-            let cwd = entry
-                .get("worktreePath")
-                .and_then(Value::as_str)
-                .filter(|path| !path.is_empty())
-                .map_or_else(|| tracked.cwd.clone(), PathBuf::from);
-            let state = if is_live(&entry) {
-                State::Running
+        let mut seen = BTreeSet::new();
+        let missing: Vec<(String, Tracked)> = {
+            let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            for entry in entries {
+                let Some(handle) = entry.get("handle").and_then(Value::as_str) else {
+                    continue;
+                };
+                let Some(tracked) = guard.tracked.get(handle) else {
+                    continue;
+                };
+                seen.insert(handle.to_owned());
+                let cwd = entry
+                    .get("worktreePath")
+                    .and_then(Value::as_str)
+                    .filter(|path| !path.is_empty())
+                    .map_or_else(|| tracked.cwd.clone(), PathBuf::from);
+                let state = if is_live(&entry) {
+                    State::Running
+                } else {
+                    State::Exited(Exit::Code(0))
+                };
+                out.push(Terminal {
+                    id: TerminalId(handle.to_owned()),
+                    name: tracked.name.clone(),
+                    labels: tracked.labels.clone(),
+                    cwd,
+                    state,
+                });
+            }
+            guard
+                .tracked
+                .iter()
+                .filter(|(handle, _)| !seen.contains(handle.as_str()))
+                .map(|(handle, tracked)| (handle.clone(), tracked.clone()))
+                .collect()
+        };
+        // A tracked terminal omitted by `terminal list` (for example by a row limit) is still probed directly so `open` never respawns a duplicate.
+        let mut gone = Vec::new();
+        for (handle, tracked) in missing {
+            if let Some(state) = self.probe_tracked(&handle)? {
+                out.push(Terminal {
+                    id: TerminalId(handle),
+                    name: tracked.name,
+                    labels: tracked.labels,
+                    cwd: tracked.cwd,
+                    state,
+                });
             } else {
-                State::Exited(Exit::Code(0))
-            };
-            out.push(Terminal {
-                id: TerminalId(handle.to_owned()),
-                name: tracked.name.clone(),
-                labels: tracked.labels.clone(),
-                cwd,
-                state,
-            });
+                gone.push(handle);
+            }
+        }
+        if !gone.is_empty() {
+            let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            for handle in gone {
+                guard.tracked.remove(&handle);
+            }
+            self.persist(&guard.tracked)?;
         }
         Ok(out)
     }

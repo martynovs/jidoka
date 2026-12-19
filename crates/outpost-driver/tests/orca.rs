@@ -162,7 +162,7 @@ impl Cli for FakeOrca {
                 state.registered_paths.push((*path).to_owned());
                 Ok(ok_json(&json!({"ok": true, "result": {"path": path}})))
             }
-            ["terminal", "list", "--json"] => Ok(fake_list(&state)),
+            ["terminal", "list", "--limit", "500", "--json"] => Ok(fake_list(&state)),
             ["terminal", "create", ..] => {
                 if let Some(error) = state.force_create_error.take() {
                     return Ok(fail(&error));
@@ -446,6 +446,73 @@ fn default_program_and_error_paths_are_covered() {
     ));
     fake.0.lock().unwrap().force_error = Some("permission denied".to_owned());
     assert!(matches!(driver.read(&id, 10), Err(Error::Driver(_))));
+}
+
+#[test]
+fn tracked_terminal_omitted_from_list_is_probed_directly_and_never_respawned() {
+    use jidoka_outpost_driver::State;
+
+    let fake = FakeOrca::new();
+    let driver = Orca::with(Box::new(fake.clone()), "o1", None);
+    let id = driver.open(&sample_open("coord-1", "coordinator")).unwrap();
+
+    // Simulate `terminal list` truncating/omitting the tracked handle: `list` probes it directly via `terminal read`.
+    fake.0.lock().unwrap().force_json = Some(json!({"ok": true, "result": {"terminals": []}}));
+    let listed = driver.list().unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].id, id);
+    assert!(matches!(listed[0].state, State::Running));
+
+    // Re-opening while omitted from `list` reuses the existing handle instead of creating a duplicate.
+    fake.0.lock().unwrap().force_json = Some(json!({"ok": true, "result": {"terminals": []}}));
+    let reopened = driver.open(&sample_open("coord-1", "coordinator")).unwrap();
+    assert_eq!(reopened, id);
+    assert_eq!(fake.0.lock().unwrap().terminals.len(), 1);
+
+    // When `terminal read` reports `"exited"`, `list` reports `State::Exited`;
+    // a transient error propagates instead of dropping the handle; `not_found` prunes it.
+    let exited_driver = Orca::with(
+        Box::new(StubCli {
+            responses: std::sync::Mutex::new(std::collections::VecDeque::from([
+                ok_json(&json!({"ok": true, "result": {"terminals": []}})),
+                ok_json(&json!({"ok": true, "result": {"terminal": {"handle": "term_ex"}}})),
+                ok_json(&json!({"ok": true, "result": {"terminals": []}})),
+                ok_json(&json!({"ok": true, "result": {"status": "exited"}})),
+                ok_json(&json!({"ok": true, "result": {"terminals": []}})),
+                fail("runtime_timeout"),
+                ok_json(&json!({"ok": true, "result": {"terminals": []}})),
+                fail("terminal_not_found"),
+                ok_json(&json!({"ok": true, "result": {"terminals": []}})),
+            ])),
+        }),
+        "o1",
+        None,
+    );
+    let ex_id = exited_driver
+        .open(&sample_open("coord-ex", "coordinator"))
+        .unwrap();
+    assert_eq!(ex_id.0, "term_ex");
+    let ex_list = exited_driver.list().unwrap();
+    assert_eq!(ex_list.len(), 1);
+    assert!(matches!(ex_list[0].state, State::Exited(_)));
+    assert!(matches!(exited_driver.list(), Err(Error::Driver(_))));
+    assert_eq!(exited_driver.list().unwrap().len(), 0);
+    // Subsequent list needs no fallback read because the missing handle was pruned.
+    assert_eq!(exited_driver.list().unwrap().len(), 0);
+}
+
+struct StubCli {
+    responses: std::sync::Mutex<std::collections::VecDeque<Output>>,
+}
+
+impl Cli for StubCli {
+    fn call(&self, _arguments: &[&str]) -> Result<Output, String> {
+        self.responses
+            .lock()
+            .map_err(|error| error.to_string())?
+            .pop_front()
+            .ok_or_else(|| "no stubbed response left".to_owned())
+    }
 }
 
 #[test]
