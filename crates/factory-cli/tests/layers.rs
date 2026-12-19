@@ -439,3 +439,45 @@ fn how_long_after_the_fault_of_a_host_a_role_places_work_and_stays_are_the_highe
         .unwrap();
     assert_eq!(of(&store, &repo), (2 * 60_000, 30 * 60_000));
 }
+
+#[test]
+fn roles_toml_parses_model_effort_subscription_and_strategy_candidates() {
+    use jidoka_domain::strategy::SubscriptionId;
+
+    let store = Sqlite::memory().unwrap();
+    let files = Repo(Mutex::new(Some(
+        r#"
+[developer]
+kind = "codex"
+model = "gpt-5"
+effort = "high"
+subscription = "sub-codex"
+
+[[developer.candidates]]
+kind = "codex"
+model = "gpt-5"
+effort = "high"
+subscription = "sub-codex"
+max_utilization_pct = 85
+
+[[developer.candidates]]
+kind = "pi"
+model = "gemini-neon"
+effort = "medium"
+subscription = "sub-agy"
+"#
+        .to_owned(),
+    )));
+    let resolved = resolve(&store, &files, "widgets#1", "developer").unwrap();
+    assert_eq!(resolved.kind, AgentKind::Codex);
+    assert_eq!(resolved.model.as_deref(), Some("gpt-5"));
+    assert_eq!(resolved.effort.as_deref(), Some("high"));
+    assert_eq!(resolved.subscription.as_deref(), Some("sub-codex"));
+    assert_eq!(resolved.candidates.len(), 2);
+    assert_eq!(resolved.candidates[0].max_utilization_pct, 85);
+    assert_eq!(
+        resolved.candidates[1].subscription,
+        Some(SubscriptionId::new("sub-agy"))
+    );
+    assert_eq!(resolved.candidates[1].max_utilization_pct, 90);
+}

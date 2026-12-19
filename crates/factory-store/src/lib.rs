@@ -11,6 +11,7 @@ mod managers;
 mod messages;
 mod pendings;
 mod port;
+mod quotas;
 mod registry;
 mod signins;
 
@@ -23,5 +24,6 @@ pub use managers::*;
 pub use messages::*;
 pub use pendings::*;
 pub use port::*;
+pub use quotas::*;
 pub use registry::*;
 pub use signins::*;

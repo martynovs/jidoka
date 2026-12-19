@@ -88,6 +88,8 @@ fn silent() -> Link {
             Ok(wire::Advertised {
                 kinds: request.body.kinds.clone(),
                 hosts: None,
+                capabilities: request.body.capabilities.clone(),
+                quotas: request.body.quotas.clone(),
             })
         },
         read_brief: || Err(LinkError::Refused(read_brief::Refusal::Status404)),
@@ -839,6 +841,9 @@ fn brief_of(kind: &str) -> wire::Brief {
         text: "Do it.".to_owned(),
         host: None,
         repository: None,
+        model: None,
+        effort: None,
+        subscription: None,
     }
 }
 
@@ -1363,4 +1368,51 @@ async fn an_agent_that_runs_on_through_a_restart_gets_the_tools_the_factory_says
         over.decide(&w, 1, true).await,
         Err(Trouble::Refused)
     ));
+}
+
+#[tokio::test]
+async fn outpost_advertises_configured_capabilities_and_probed_quotas() {
+    use jidoka_outpost_cli::quota::{CapabilitySpec, QuotaProbeSpec};
+
+    let dir = std::env::temp_dir().join(format!("jidoka-adv-quota-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let quota_file = dir.join("sub.json");
+    std::fs::write(&quota_file, r#"{"utilization_pct": 42, "window": "5h"}"#).unwrap();
+
+    let cap: CapabilitySpec = "mac-a:pi:gemini-neon:sub-agy".parse().unwrap();
+    let probe: QuotaProbeSpec = format!("sub-agy=json:{}", quota_file.display())
+        .parse()
+        .unwrap();
+
+    let mut link = silent();
+    link.advertise = |request| {
+        let caps = request
+            .body
+            .capabilities
+            .as_ref()
+            .expect("capabilities sent");
+        assert_eq!(caps.len(), 1);
+        assert_eq!(caps[0].model, "gemini-neon");
+        let quotas = request.body.quotas.as_ref().expect("quotas sent");
+        assert_eq!(quotas.len(), 1);
+        assert_eq!(quotas[0].utilization_pct, 42);
+        Ok(wire::Advertised {
+            kinds: request.body.kinds.clone(),
+            hosts: request.body.hosts.clone(),
+            capabilities: request.body.capabilities.clone(),
+            quotas: request.body.quotas.clone(),
+        })
+    };
+
+    let outpost = Outpost::new(
+        link,
+        Arc::new(Sqlite::memory().unwrap()),
+        Arc::new(FakeDriver::default()),
+        settings(),
+    )
+    .with_capabilities_and_quotas(vec![cap], vec![probe]);
+    // Two passes: first runs the probe, second hits the cached quota branch.
+    outpost.pass().await.unwrap();
+    outpost.pass().await.unwrap();
+    drop(std::fs::remove_dir_all(&dir));
 }

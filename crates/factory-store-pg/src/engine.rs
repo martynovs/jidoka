@@ -96,6 +96,22 @@ CREATE TABLE IF NOT EXISTS role_limits (
     scope TEXT NOT NULL, role TEXT NOT NULL, silent_after INTEGER, wait INTEGER, fast_after INTEGER, slow_after INTEGER,
     PRIMARY KEY (scope, role)
 );
+CREATE TABLE IF NOT EXISTS role_models (
+    scope TEXT NOT NULL, role TEXT NOT NULL, model TEXT, effort TEXT, subscription TEXT, candidates TEXT,
+    PRIMARY KEY (scope, role)
+);
+CREATE TABLE IF NOT EXISTS outpost_capabilities (
+    outpost TEXT NOT NULL, host TEXT NOT NULL, kind TEXT NOT NULL, model TEXT NOT NULL, subscription TEXT NOT NULL,
+    PRIMARY KEY (outpost, host, kind, model, subscription)
+);
+CREATE TABLE IF NOT EXISTS subscription_quotas (
+    subscription TEXT PRIMARY KEY,
+    utilization_pct INTEGER NOT NULL,
+    quota_window TEXT NOT NULL,
+    resets_at_ms BIGINT,
+    cooldown_until_ms BIGINT,
+    reported_at_ms BIGINT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS pipelines (
     scope TEXT NOT NULL, name TEXT NOT NULL,
     PRIMARY KEY (scope, name)
@@ -757,6 +773,35 @@ impl Store for Postgres {
                 )
                 .map_err(storage)?;
         }
+        let candidates = crate::quotas::encode_candidates(setting.candidates.as_deref());
+        if setting.model.is_none()
+            && setting.effort.is_none()
+            && setting.subscription.is_none()
+            && candidates.is_none()
+        {
+            transaction
+                .execute(
+                    "DELETE FROM role_models WHERE scope = $1 AND role = $2",
+                    &[&scope, &role],
+                )
+                .map_err(storage)?;
+        } else {
+            transaction
+                .execute(
+                    "INSERT INTO role_models (scope, role, model, effort, subscription, candidates) VALUES ($1, $2, $3, $4, $5, $6)
+                     ON CONFLICT (scope, role) DO UPDATE SET model = excluded.model, effort = excluded.effort,
+                         subscription = excluded.subscription, candidates = excluded.candidates",
+                    &[
+                        &scope,
+                        &role,
+                        &setting.model,
+                        &setting.effort,
+                        &setting.subscription,
+                        &candidates,
+                    ],
+                )
+                .map_err(storage)?;
+        }
         transaction.commit().map_err(storage)
     }
 
@@ -783,7 +828,21 @@ impl Store for Postgres {
             .map(|row| {
                 [0, 1, 2, 3].map(|column| row.get::<_, Option<i32>>(column))
             });
-        if said.is_none() && limits.is_none() {
+        let models = client
+            .query_opt(
+                "SELECT model, effort, subscription, candidates FROM role_models WHERE scope = $1 AND role = $2",
+                &[&scope, &role],
+            )
+            .map_err(storage)?
+            .map(|row| {
+                (
+                    row.get::<_, Option<String>>(0),
+                    row.get::<_, Option<String>>(1),
+                    row.get::<_, Option<String>>(2),
+                    row.get::<_, Option<String>>(3),
+                )
+            });
+        if said.is_none() && limits.is_none() && models.is_none() {
             return Ok(None);
         }
         let widen = |minutes: Option<i32>| {
@@ -794,9 +853,14 @@ impl Store for Postgres {
         };
         let (section, kind) = said.unwrap_or_default();
         let [silent_after, wait, fast_after, slow_after] = limits.unwrap_or_default();
+        let (model, effort, subscription, raw_candidates) = models.unwrap_or_default();
         Ok(Some(RoleSetting {
             section,
             kind,
+            model,
+            effort,
+            subscription,
+            candidates: crate::quotas::decode_candidates(raw_candidates),
             silent_after: widen(silent_after)?,
             wait: widen(wait)?,
             fast_after: widen(fast_after)?,

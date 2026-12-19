@@ -11,3 +11,4 @@ pub mod hosts;
 pub mod message;
 pub mod pipeline;
 pub mod silence;
+pub mod strategy;

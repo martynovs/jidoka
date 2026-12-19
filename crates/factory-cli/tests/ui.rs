@@ -737,6 +737,38 @@ async fn without_a_sign_in_nothing_that_needs_access_is_answered() {
     );
 }
 
+impl jidoka_factory_store::Quotas for Unwell {
+    fn set_capabilities(
+        &self,
+        _: &str,
+        _: &[jidoka_domain::strategy::Capability],
+    ) -> Result<(), jidoka_factory_store::Error> {
+        Err(jidoka_factory_store::Error::Storage("down".to_owned()))
+    }
+    fn capabilities(
+        &self,
+    ) -> Result<Vec<jidoka_domain::strategy::Capability>, jidoka_factory_store::Error> {
+        Err(jidoka_factory_store::Error::Storage("down".to_owned()))
+    }
+    fn upsert_quotas(
+        &self,
+        _: &[jidoka_domain::strategy::QuotaReport],
+    ) -> Result<(), jidoka_factory_store::Error> {
+        Err(jidoka_factory_store::Error::Storage("down".to_owned()))
+    }
+    fn quotas(
+        &self,
+    ) -> Result<
+        std::collections::BTreeMap<
+            jidoka_domain::strategy::SubscriptionId,
+            jidoka_domain::strategy::QuotaReport,
+        >,
+        jidoka_factory_store::Error,
+    > {
+        Err(jidoka_factory_store::Error::Storage("down".to_owned()))
+    }
+}
+
 impl jidoka_factory_store::SignIns for Unwell {
     fn sign_in(
         &self,

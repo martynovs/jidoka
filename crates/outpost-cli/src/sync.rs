@@ -20,6 +20,7 @@ use jidoka_protocol::types as wire;
 use crate::agent::{self, ADVERTISED, Launch};
 use crate::hosts::{Host, Probe};
 use crate::mcp::{Tokens, WorkerBinding, WorkerGit};
+use crate::quota::{CapabilitySpec, QuotaProbeSpec, run_probe};
 use crate::worktree::Worktrees;
 use crate::{clock, events};
 
@@ -187,6 +188,10 @@ struct Local {
     /// Whether each Host had a fault when it was last looked at, as the Factory was told: a Host is told of when it is first looked at and
     /// when that changes.
     faulty: BTreeMap<String, bool>,
+    /// Last epoch millisecond when Subscription quota probes were refreshed.
+    last_quota_probe_ms: Option<i64>,
+    /// Cached real quota reports from the most recent probe refresh.
+    cached_quotas: Vec<wire::QuotaReport>,
 }
 
 /// The Hosts of the Outpost and what looks at them.
@@ -202,6 +207,8 @@ pub struct Outpost<A, S, D> {
     driver: Arc<D>,
     settings: Settings,
     advertised: Vec<AgentKind>,
+    capabilities: Vec<CapabilitySpec>,
+    quota_probes: Vec<QuotaProbeSpec>,
     local: Mutex<Local>,
     provided: Option<Provided>,
     worktrees: Option<Worktrees>,
@@ -248,6 +255,8 @@ impl<A: Api, S: OutpostStore + 'static, D: Driver + 'static> Outpost<A, S, D> {
             driver,
             settings,
             advertised: ADVERTISED.to_vec(),
+            capabilities: Vec::new(),
+            quota_probes: Vec::new(),
             local: Mutex::new(Local::default()),
             provided: None,
             worktrees: None,
@@ -267,6 +276,18 @@ impl<A: Api, S: OutpostStore + 'static, D: Driver + 'static> Outpost<A, S, D> {
     #[must_use]
     pub fn with_agents(mut self, kinds: Vec<AgentKind>) -> Self {
         self.advertised = kinds;
+        self
+    }
+
+    /// Advertise these `(host, kind, model, subscription)` capabilities and periodically run these real Subscription quota probes.
+    #[must_use]
+    pub fn with_capabilities_and_quotas(
+        mut self,
+        capabilities: Vec<CapabilitySpec>,
+        quota_probes: Vec<QuotaProbeSpec>,
+    ) -> Self {
+        self.capabilities = capabilities;
+        self.quota_probes = quota_probes;
         self
     }
 
@@ -592,6 +613,9 @@ impl<A: Api, S: OutpostStore + 'static, D: Driver + 'static> Outpost<A, S, D> {
                 directory: &directory,
                 telemetry: mcp.url.strip_suffix("/mcp"),
                 worker: &worker.0,
+                model: brief.model.as_deref(),
+                effort: brief.effort.as_deref(),
+                subscription: brief.subscription.as_deref(),
             },
         );
         let binding = worker_binding(&brief, known, &directory);
@@ -757,13 +781,58 @@ impl<A: Api, S: OutpostStore + 'static, D: Driver + 'static> Outpost<A, S, D> {
         }
     }
 
-    /// Say which kinds of Agent this Outpost can run, so that the Factory sends it only Workers of those.
+    /// Say which kinds of Agent, model capabilities, and real Subscription quota reports this Outpost provides.
     async fn advertise(&self) -> Result<(), Error> {
+        const QUOTA_PROBE_INTERVAL_MS: i64 = 60_000;
         let kinds = self
             .advertised
             .iter()
             .map(|kind| wire::AgentKind(kind.name().to_owned()))
             .collect();
+        let capabilities = (!self.capabilities.is_empty()).then(|| {
+            self.capabilities
+                .iter()
+                .map(|cap| wire::AdvertisedCapability {
+                    host: cap.host.clone(),
+                    kind: wire::AgentKind(cap.kind.name().to_owned()),
+                    model: cap.model.clone(),
+                    subscription: cap.subscription.clone(),
+                })
+                .collect()
+        });
+        let quotas = if self.quota_probes.is_empty() {
+            None
+        } else {
+            let now = clock::now_ms();
+            let needs_refresh = self
+                .local()
+                .last_quota_probe_ms
+                .is_none_or(|last| now.saturating_sub(last) >= QUOTA_PROBE_INTERVAL_MS);
+            if needs_refresh {
+                let probes = self.quota_probes.clone();
+                let reports = tokio::task::spawn_blocking(move || {
+                    probes
+                        .iter()
+                        .filter_map(|spec| run_probe(spec, now))
+                        .map(|report| wire::QuotaReport {
+                            subscription: report.subscription.0,
+                            utilization_pct: u32::from(report.utilization_pct),
+                            window: report.window,
+                            resets_at_ms: report.resets_at_ms,
+                            cooldown_until_ms: report.cooldown_until_ms,
+                            reported_at_ms: report.reported_at_ms,
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .await
+                .map_err(|error| Error::Driver(error.to_string()))?;
+                let mut local = self.local();
+                local.last_quota_probe_ms = Some(now);
+                local.cached_quotas = reports;
+            }
+            let cached = self.local().cached_quotas.clone();
+            (!cached.is_empty()).then_some(cached)
+        };
         self.link
             .advertise(advertise::Request {
                 body: wire::Advertised {
@@ -778,6 +847,8 @@ impl<A: Api, S: OutpostStore + 'static, D: Driver + 'static> Outpost<A, S, D> {
                             })
                             .collect()
                     }),
+                    capabilities,
+                    quotas,
                 },
             })
             .await

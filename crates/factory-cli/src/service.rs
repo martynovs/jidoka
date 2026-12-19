@@ -5,9 +5,10 @@ use std::sync::Arc;
 use jidoka_domain::agent::AgentKind;
 use jidoka_domain::command::{CommandId, WorkerId};
 use jidoka_domain::message::Inbox;
+use jidoka_domain::strategy::{Capability, QuotaReport, SubscriptionId};
 use jidoka_factory_store::{
     Answer, EnrolRefusal as StoreEnrolRefusal, Enrolments, Event, Fleet, Managers, MessageId,
-    Messages, People, Registry, Sender, Status, Store, Stored,
+    Messages, People, Quotas, Registry, Sender, Status, Store, Stored,
 };
 use jidoka_protocol::client::Error;
 use jidoka_protocol::client::jidoka_link::{
@@ -42,7 +43,9 @@ pub struct Service<S> {
     enrol_limiter: Arc<RateLimiter>,
 }
 
-impl<S: Store + Messages + Fleet + Registry + Managers + People + Enrolments + 'static> Service<S> {
+impl<S: Store + Messages + Fleet + Registry + Managers + People + Enrolments + Quotas + 'static>
+    Service<S>
+{
     /// The service for the Outpost with endpoint id `outpost`.
     #[must_use]
     pub fn new(store: Arc<S>, outpost: String) -> Self {
@@ -131,6 +134,58 @@ fn hosts_are_fit<R: std::fmt::Debug>(hosts: &[wire::HostSlots]) -> Result<(), Er
     Ok(())
 }
 
+fn parse_capabilities<R: std::fmt::Debug>(
+    outpost: &str,
+    caps: &[wire::AdvertisedCapability],
+) -> Result<Vec<Capability>, Error<R>> {
+    let mut out = Vec::with_capacity(caps.len());
+    for cap in caps {
+        let Some(kind) = AgentKind::from_name(&cap.kind.0) else {
+            return Err(Error::Request(format!(
+                "{:?} is not a kind of Agent",
+                cap.kind.0
+            )));
+        };
+        if cap.host.is_empty() || cap.model.is_empty() || cap.subscription.is_empty() {
+            return Err(Error::Request(
+                "each advertised capability needs a non-empty host, model, and subscription"
+                    .to_owned(),
+            ));
+        }
+        out.push(Capability {
+            outpost: outpost.to_owned(),
+            host: cap.host.clone(),
+            kind,
+            model: cap.model.clone(),
+            subscription: SubscriptionId::new(cap.subscription.clone()),
+        });
+    }
+    Ok(out)
+}
+
+fn parse_quotas<R: std::fmt::Debug>(
+    quotas: &[wire::QuotaReport],
+) -> Result<Vec<QuotaReport>, Error<R>> {
+    let mut out = Vec::with_capacity(quotas.len());
+    for report in quotas {
+        if report.subscription.is_empty() || report.utilization_pct > 100 {
+            return Err(Error::Request(
+                "each quota report needs a non-empty subscription and utilization_pct in 0..=100"
+                    .to_owned(),
+            ));
+        }
+        out.push(QuotaReport {
+            subscription: SubscriptionId::new(report.subscription.clone()),
+            utilization_pct: u8::try_from(report.utilization_pct).unwrap_or(100),
+            window: report.window.clone(),
+            resets_at_ms: report.resets_at_ms,
+            cooldown_until_ms: report.cooldown_until_ms,
+            reported_at_ms: report.reported_at_ms,
+        });
+    }
+    Ok(out)
+}
+
 fn internal<R: std::fmt::Debug>(message: &str) -> Error<R> {
     Error::Unlisted {
         status: http::StatusCode::INTERNAL_SERVER_ERROR,
@@ -201,7 +256,7 @@ fn stored_event<R>(event: &wire::Event) -> Result<Event, Error<R>> {
     })
 }
 
-impl<S: Store + Messages + Fleet + Registry + Managers + People + Enrolments + 'static> Api
+impl<S: Store + Messages + Fleet + Registry + Managers + People + Enrolments + Quotas + 'static> Api
     for Service<S>
 {
     async fn read_commands(
@@ -286,24 +341,40 @@ impl<S: Store + Messages + Fleet + Registry + Managers + People + Enrolments + '
         if let Some(hosts) = &hosts {
             hosts_are_fit(hosts)?;
         }
+        let wire_caps = request.body.capabilities.clone();
+        let parsed_caps = wire_caps
+            .as_deref()
+            .map(|caps| parse_capabilities(&self.outpost, caps))
+            .transpose()?;
+        let wire_quotas = request.body.quotas.clone();
+        let parsed_quotas = wire_quotas.as_deref().map(parse_quotas).transpose()?;
         let outpost = self.outpost.clone();
         let recorded = kinds.clone();
         let said = hosts.clone();
         self.call(move |store| {
             store.set_kinds(&outpost, &recorded)?;
-            said.map_or(Ok(()), |hosts| {
+            if let Some(hosts) = said {
                 let hosts: Vec<(String, u32)> = hosts
                     .into_iter()
                     .map(|host| (host.name, host.slots))
                     .collect();
-                store.set_hosts(&outpost, &hosts)
-            })
+                store.set_hosts(&outpost, &hosts)?;
+            }
+            if let Some(caps) = parsed_caps {
+                store.set_capabilities(&outpost, &caps)?;
+            }
+            if let Some(quotas) = parsed_quotas {
+                store.upsert_quotas(&quotas)?;
+            }
+            Ok(())
         })
         .await
         .map_err(|message| internal(&message))?;
         Ok(wire::Advertised {
             kinds: kinds.into_iter().map(wire::AgentKind).collect(),
             hosts,
+            capabilities: wire_caps,
+            quotas: wire_quotas,
         })
     }
 
@@ -348,6 +419,9 @@ impl<S: Store + Messages + Fleet + Registry + Managers + People + Enrolments + '
                     branch: repository.branch,
                     fresh: repository.fresh.then_some(true),
                 }),
+                model: built.model,
+                effort: built.effort,
+                subscription: built.subscription,
             })
             .ok_or(Error::Refused(read_brief::Refusal::Status404))
     }
@@ -755,7 +829,7 @@ fn wire_enrol_refusal(why: StoreEnrolRefusal) -> wire::EnrolRefusal {
 /// Serve the link on `endpoint` to the registered Outposts, each with its own service over the one store, and the repositories of the
 /// Projects for the configuration of a Role that a Project keeps in its own.
 pub fn serve_with<
-    S: Store + Messages + Fleet + Registry + Managers + People + Enrolments + 'static,
+    S: Store + Messages + Fleet + Registry + Managers + People + Enrolments + Quotas + 'static,
 >(
     endpoint: Endpoint,
     store: Arc<S>,
@@ -767,7 +841,7 @@ pub fn serve_with<
 
 /// [`serve_with`], knowing the Factory admins that the configuration names, whose Access a Manager of theirs has.
 pub async fn serve_as<
-    S: Store + Messages + Fleet + Registry + Managers + People + Enrolments + 'static,
+    S: Store + Messages + Fleet + Registry + Managers + People + Enrolments + Quotas + 'static,
 >(
     endpoint: Endpoint,
     store: Arc<S>,

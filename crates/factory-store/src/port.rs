@@ -151,14 +151,38 @@ pub struct Contact {
     pub since: i64,
 }
 
-/// What a layer of the configuration says of a Role: the text of its Brief section, the kind of its Agent, and how long its Workers may go
-/// unheard and wait for an answer, and how long after the fault of a Host its work goes on there and stays, each absent unless set.
+/// One ordered Strategy candidate configured for a Role in a layer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoleCandidate {
+    /// The Agent kind name (`claude-code`, `codex`, `pi`, `agy`, `opencode`, `freehand`).
+    pub kind: String,
+    /// The model identifier.
+    pub model: String,
+    /// Optional reasoning/thinking effort level.
+    pub effort: Option<String>,
+    /// Optional Subscription identifier constraint.
+    pub subscription: Option<String>,
+    /// Optional maximum Subscription utilization percentage (`1..=100`).
+    pub max_utilization_pct: Option<u8>,
+}
+
+/// What a layer of the configuration says of a Role: the text of its Brief section, the kind of its Agent, its model/effort/Subscription
+/// preferences, Strategy candidates, and how long its Workers may go unheard and wait for an answer, and how long after the fault of a Host
+/// its work goes on there and stays, each absent unless set.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RoleSetting {
     /// The section of the Brief that says what the Role does.
     pub section: Option<String>,
     /// The name of the kind of Agent the Role's Workers are.
     pub kind: Option<String>,
+    /// The model identifier for the Role's Workers.
+    pub model: Option<String>,
+    /// The reasoning or thinking effort level for the Role's Workers.
+    pub effort: Option<String>,
+    /// The preferred Subscription for the Role's Workers.
+    pub subscription: Option<String>,
+    /// Ordered Strategy candidates for adaptive placement across Agent kinds, models, and Subscriptions.
+    pub candidates: Option<Vec<RoleCandidate>>,
     /// How many minutes without an Event make a Worker of the Role silent.
     pub silent_after: Option<u32>,
     /// How many minutes a Worker of the Role that asked for a decision waits for the answer before it can be silent.
@@ -408,7 +432,17 @@ pub struct Dynamic(Box<dyn Engine>);
 /// What an engine is: a [`Store`] that also keeps the [`Messages`], the [`Failures`], the [`People`], the [`SignIns`], the [`Pendings`], the
 /// [`Registry`], the [`Fleet`] and the [`Managers`].
 trait Engine:
-    Store + Messages + Failures + People + SignIns + Pendings + Registry + Fleet + Managers + Enrolments
+    Store
+    + Messages
+    + Failures
+    + People
+    + SignIns
+    + Pendings
+    + Registry
+    + Fleet
+    + Managers
+    + Enrolments
+    + crate::Quotas
 {
 }
 
@@ -423,6 +457,7 @@ impl<T> Engine for T where
         + Fleet
         + Managers
         + Enrolments
+        + crate::Quotas
 {
 }
 
@@ -440,6 +475,7 @@ impl Dynamic {
         + Fleet
         + Managers
         + Enrolments
+        + crate::Quotas
         + 'static,
     ) -> Self {
         Self(Box::new(engine))
@@ -937,5 +973,35 @@ impl Enrolments for Dynamic {
 
     fn reregister_outpost(&self, outpost: &str, at: i64) -> Result<u64, Error> {
         self.0.reregister_outpost(outpost, at)
+    }
+}
+
+impl crate::Quotas for Dynamic {
+    fn set_capabilities(
+        &self,
+        outpost: &str,
+        capabilities: &[jidoka_domain::strategy::Capability],
+    ) -> Result<(), Error> {
+        self.0.set_capabilities(outpost, capabilities)
+    }
+
+    fn capabilities(&self) -> Result<Vec<jidoka_domain::strategy::Capability>, Error> {
+        self.0.capabilities()
+    }
+
+    fn upsert_quotas(&self, reports: &[jidoka_domain::strategy::QuotaReport]) -> Result<(), Error> {
+        self.0.upsert_quotas(reports)
+    }
+
+    fn quotas(
+        &self,
+    ) -> Result<
+        std::collections::BTreeMap<
+            jidoka_domain::strategy::SubscriptionId,
+            jidoka_domain::strategy::QuotaReport,
+        >,
+        Error,
+    > {
+        self.0.quotas()
     }
 }

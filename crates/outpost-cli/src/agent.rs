@@ -88,6 +88,12 @@ pub struct Launch<'a> {
     pub telemetry: Option<&'a str>,
     /// The id of the Worker, as what the Agent exports is tagged.
     pub worker: &'a str,
+    /// Optional model identifier to pass to the Agent at launch.
+    pub model: Option<&'a str>,
+    /// Optional reasoning or thinking effort level to pass to the Agent at launch.
+    pub effort: Option<&'a str>,
+    /// Optional Subscription identifier exposed to the Worker as `JIDOKA_SUBSCRIPTION`.
+    pub subscription: Option<&'a str>,
 }
 
 /// Whose an Agent's exports are, as the variable that every exporter reads says it: none when the Outpost has no receiver.
@@ -144,10 +150,18 @@ pub fn pi_extension(mcp_url: &str, bearer_helper: &str) -> String {
 /// The program, its arguments and its environment for the Agent of a kind. A Session is the conversation of the directory the Agent is run
 /// in, which is the Worktree of an issue and a Role: a run that resumes goes on with the latest of it, and so a Worker that replaces another
 /// one continues what the other had begun.
-///
 #[must_use]
 pub fn command(kind: AgentKind, launch: &Launch<'_>) -> (Vec<String>, BTreeMap<String, String>) {
-    let (mut argv, env) = started(kind, launch);
+    let normalized = Launch {
+        model: non_empty(launch.model),
+        effort: non_empty(launch.effort),
+        subscription: non_empty(launch.subscription),
+        ..*launch
+    };
+    let (mut argv, mut env) = started(kind, &normalized);
+    if let Some(sub) = normalized.subscription {
+        env.insert("JIDOKA_SUBSCRIPTION".to_owned(), sub.to_owned());
+    }
     // The last argument is the first prompt: a run that resumes says another.
     if launch.resume {
         drop(argv.pop());
@@ -188,100 +202,139 @@ pub fn command(kind: AgentKind, launch: &Launch<'_>) -> (Vec<String>, BTreeMap<S
     (argv, env)
 }
 
+fn non_empty(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|s| !s.is_empty())
+}
+
 fn started(kind: AgentKind, launch: &Launch<'_>) -> (Vec<String>, BTreeMap<String, String>) {
     let brief = launch.brief.display().to_string();
     match kind {
-        AgentKind::ClaudeCode => (
-            vec![
-                "claude".to_owned(),
-                "--mcp-config".to_owned(),
-                // The configuration is inline JSON: the endpoint, and the helper that prints the bearer.
-                serde_json::json!({"mcpServers": {"jidoka": {
-                    "type": "http",
-                    "url": launch.mcp_url,
-                    "headersHelper": launch.bearer_helper,
-                    "alwaysLoad": true,
-                }}})
-                .to_string(),
-                // No permission prompt waits for a person: the Agent works unrestricted, on a machine and in a Worktree that are its own.
-                "--dangerously-skip-permissions".to_owned(),
-                "--allowedTools".to_owned(),
-                "mcp__jidoka__*".to_owned(),
-                "--append-system-prompt-file".to_owned(),
-                brief,
-                "Begin the work described in your Brief.".to_owned(),
-            ],
-            [("DISABLE_UPDATES".to_owned(), "1".to_owned())]
-                .into_iter()
-                .chain(claude_telemetry(launch))
-                .collect(),
-        ),
-        AgentKind::Codex => {
-            let setting = |key: &str, value: &str| {
-                format!("{key}={}", serde_json::to_string(value).unwrap_or_default())
-            };
-            let mut argv = vec![
-                "codex".to_owned(),
-                // No approval and no sandbox: the Agent works unrestricted, and its Worktree is trusted without a dialog.
-                "--dangerously-bypass-approvals-and-sandbox".to_owned(),
-                "-c".to_owned(),
-                format!(
-                    "projects={{{}={{trust_level=\"trusted\"}}}}",
-                    serde_json::to_string(&launch.directory.display().to_string())
-                        .unwrap_or_default()
-                ),
-                "-c".to_owned(),
-                setting("mcp_servers.jidoka.url", launch.mcp_url),
-                "-c".to_owned(),
-                setting(
-                    "mcp_servers.jidoka.http_headers_helper",
-                    launch.bearer_helper,
-                ),
-                "-c".to_owned(),
-                "mcp_servers.jidoka.default_tools_approval_mode=\"approve\"".to_owned(),
-                "-c".to_owned(),
-                "check_for_update_on_startup=false".to_owned(),
-            ];
-            // Codex exports its logs where its own configuration says, and only its logs: no metrics exporter is named.
-            if let Some(url) = launch.telemetry {
-                argv.push("-c".to_owned());
-                argv.push(format!(
-                    "otel.exporter={{otlp-http={{endpoint={},protocol=\"json\"}}}}",
-                    serde_json::to_string(&format!("{url}/v1/logs")).unwrap_or_default()
-                ));
-            }
-            // Codex takes the Brief as its first prompt: it is told where the file is.
-            argv.push(format!(
-                "Your Brief is in {brief}: read it first, and follow it."
-            ));
-            (argv, tag(launch))
-        }
-        AgentKind::Pi => (
-            vec![
-                "pi".to_owned(),
-                // No dialog may wait for a person: the Worktree's own files are trusted, and the Agent works unrestricted.
-                "--approve".to_owned(),
-                "--session-id".to_owned(),
-                launch.session.to_owned(),
-                "-e".to_owned(),
-                launch.extension.display().to_string(),
-                "--append-system-prompt".to_owned(),
-                brief,
-                "Begin the work described in your Brief.".to_owned(),
-            ],
-            // The version check would ask the network; the program status is how the Factory's driver sees whether it works.
-            [
-                ("PI_SKIP_VERSION_CHECK".to_owned(), "1".to_owned()),
-                ("PI_PROGRAM_STATUS".to_owned(), "1".to_owned()),
-            ]
-            .into_iter()
-            .chain(telemetry(launch))
-            .collect(),
-        ),
+        AgentKind::ClaudeCode => started_claude(launch, brief),
+        AgentKind::Codex => started_codex(launch, &brief),
+        AgentKind::Pi => started_pi(launch, brief),
         AgentKind::Agy => started_agy(launch, &brief),
         AgentKind::OpenCode => started_opencode(launch, &brief),
         AgentKind::Freehand => started_freehand(launch, &brief),
     }
+}
+
+fn started_claude(launch: &Launch<'_>, brief: String) -> (Vec<String>, BTreeMap<String, String>) {
+    let mut argv = vec![
+        "claude".to_owned(),
+        "--mcp-config".to_owned(),
+        // The configuration is inline JSON: the endpoint, and the helper that prints the bearer.
+        serde_json::json!({"mcpServers": {"jidoka": {
+            "type": "http",
+            "url": launch.mcp_url,
+            "headersHelper": launch.bearer_helper,
+            "alwaysLoad": true,
+        }}})
+        .to_string(),
+        // No permission prompt waits for a person: the Agent works unrestricted, on a machine and in a Worktree that are its own.
+        "--dangerously-skip-permissions".to_owned(),
+        "--allowedTools".to_owned(),
+        "mcp__jidoka__*".to_owned(),
+        "--append-system-prompt-file".to_owned(),
+        brief,
+    ];
+    if let Some(model) = launch.model {
+        argv.push("--model".to_owned());
+        argv.push(model.to_owned());
+    }
+    if let Some(effort) = launch.effort {
+        argv.push("--effort".to_owned());
+        argv.push(effort.to_owned());
+    }
+    argv.push("Begin the work described in your Brief.".to_owned());
+    (
+        argv,
+        [("DISABLE_UPDATES".to_owned(), "1".to_owned())]
+            .into_iter()
+            .chain(claude_telemetry(launch))
+            .collect(),
+    )
+}
+
+fn started_codex(launch: &Launch<'_>, brief: &str) -> (Vec<String>, BTreeMap<String, String>) {
+    let setting = |key: &str, value: &str| {
+        format!("{key}={}", serde_json::to_string(value).unwrap_or_default())
+    };
+    let mut argv = vec![
+        "codex".to_owned(),
+        // No approval and no sandbox: the Agent works unrestricted, and its Worktree is trusted without a dialog.
+        "--dangerously-bypass-approvals-and-sandbox".to_owned(),
+        "-c".to_owned(),
+        format!(
+            "projects={{{}={{trust_level=\"trusted\"}}}}",
+            serde_json::to_string(&launch.directory.display().to_string()).unwrap_or_default()
+        ),
+        "-c".to_owned(),
+        setting("mcp_servers.jidoka.url", launch.mcp_url),
+        "-c".to_owned(),
+        setting(
+            "mcp_servers.jidoka.http_headers_helper",
+            launch.bearer_helper,
+        ),
+        "-c".to_owned(),
+        "mcp_servers.jidoka.default_tools_approval_mode=\"approve\"".to_owned(),
+        "-c".to_owned(),
+        "check_for_update_on_startup=false".to_owned(),
+    ];
+    // Codex exports its logs where its own configuration says, and only its logs: no metrics exporter is named.
+    if let Some(url) = launch.telemetry {
+        argv.push("-c".to_owned());
+        argv.push(format!(
+            "otel.exporter={{otlp-http={{endpoint={},protocol=\"json\"}}}}",
+            serde_json::to_string(&format!("{url}/v1/logs")).unwrap_or_default()
+        ));
+    }
+    if let Some(model) = launch.model {
+        argv.push("-m".to_owned());
+        argv.push(model.to_owned());
+    }
+    if let Some(effort) = launch.effort {
+        argv.push("-c".to_owned());
+        argv.push(setting("model_reasoning_effort", effort));
+    }
+    // Codex takes the Brief as its first prompt: it is told where the file is.
+    argv.push(format!(
+        "Your Brief is in {brief}: read it first, and follow it."
+    ));
+    (argv, tag(launch))
+}
+
+fn started_pi(launch: &Launch<'_>, brief: String) -> (Vec<String>, BTreeMap<String, String>) {
+    let mut argv = vec![
+        "pi".to_owned(),
+        // No dialog may wait for a person: the Worktree's own files are trusted, and the Agent works unrestricted.
+        "--approve".to_owned(),
+        "--session-id".to_owned(),
+        launch.session.to_owned(),
+        "-e".to_owned(),
+        launch.extension.display().to_string(),
+        "--append-system-prompt".to_owned(),
+        brief,
+    ];
+    if let Some(model) = launch.model {
+        argv.push("--model".to_owned());
+        argv.push(model.to_owned());
+    }
+    if let Some(effort) = launch.effort {
+        argv.push("--thinking".to_owned());
+        argv.push(effort.to_owned());
+    }
+    argv.push("Begin the work described in your Brief.".to_owned());
+    (
+        argv,
+        // The version check would ask the network; the program status is how the Factory's driver sees whether it works.
+        [
+            ("PI_SKIP_VERSION_CHECK".to_owned(), "1".to_owned()),
+            ("PI_PROGRAM_STATUS".to_owned(), "1".to_owned()),
+        ]
+        .into_iter()
+        .chain(telemetry(launch))
+        .collect(),
+    )
 }
 
 fn started_agy(launch: &Launch<'_>, brief: &str) -> (Vec<String>, BTreeMap<String, String>) {
@@ -293,22 +346,30 @@ fn started_agy(launch: &Launch<'_>, brief: &str) -> (Vec<String>, BTreeMap<Strin
         "showFeedbackSurvey": false,
     })
     .to_string();
-    (
-        vec![
-            "agy".to_owned(),
-            "--dangerously-skip-permissions".to_owned(),
-            "--settings".to_owned(),
-            settings,
-            "-i".to_owned(),
-            format!("Your Brief is in {brief}: read it first, and follow it."),
-        ],
-        BTreeMap::new(),
-    )
+    let mut argv = vec![
+        "agy".to_owned(),
+        "--dangerously-skip-permissions".to_owned(),
+        "--settings".to_owned(),
+        settings,
+    ];
+    if let Some(model) = launch.model {
+        argv.push("--model".to_owned());
+        argv.push(model.to_owned());
+    }
+    if let Some(effort) = launch.effort {
+        argv.push("--effort".to_owned());
+        argv.push(effort.to_owned());
+    }
+    argv.push("-i".to_owned());
+    argv.push(format!(
+        "Your Brief is in {brief}: read it first, and follow it."
+    ));
+    (argv, BTreeMap::new())
 }
 
 fn started_opencode(launch: &Launch<'_>, brief: &str) -> (Vec<String>, BTreeMap<String, String>) {
     let bearer_ref = format!("Bearer {{file:{}}}", launch.bearer_file.display());
-    let config = serde_json::json!({
+    let mut config_obj = serde_json::json!({
         "mcp": {
             "jidoka": {
                 "type": "remote",
@@ -320,8 +381,14 @@ fn started_opencode(launch: &Launch<'_>, brief: &str) -> (Vec<String>, BTreeMap<
                 }
             }
         }
-    })
-    .to_string();
+    });
+    if let (Some(model), Some(map)) = (launch.model, config_obj.as_object_mut()) {
+        map.insert(
+            "model".to_owned(),
+            serde_json::Value::String(model.to_owned()),
+        );
+    }
+    let config = config_obj.to_string();
     let mut env = telemetry(launch);
     if !env.is_empty() {
         env.insert(
@@ -343,12 +410,21 @@ fn started_opencode(launch: &Launch<'_>, brief: &str) -> (Vec<String>, BTreeMap<
 }
 
 fn started_freehand(launch: &Launch<'_>, brief: &str) -> (Vec<String>, BTreeMap<String, String>) {
+    let mut argv = vec!["freehand".to_owned()];
+    if let Some(model) = launch.model {
+        argv.push("--model".to_owned());
+        argv.push(model.to_owned());
+    }
+    if let Some(effort) = launch.effort {
+        argv.push("--effort".to_owned());
+        argv.push(effort.to_owned());
+    }
+    argv.push("-p".to_owned());
+    argv.push(format!(
+        "Your Brief is in {brief}: read it first, and follow it."
+    ));
     (
-        vec![
-            "freehand".to_owned(),
-            "-p".to_owned(),
-            format!("Your Brief is in {brief}: read it first, and follow it."),
-        ],
+        argv,
         BTreeMap::from([(
             "FREEHAND_HOME".to_owned(),
             launch.freehand_home.display().to_string(),

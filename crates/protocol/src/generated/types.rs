@@ -624,7 +624,7 @@ fn literal_hostclear_kind<'de, D: serde::Deserializer<'de>>(
     one_of(deserializer, &["host_clear"])
 }
 
-/// What an Outpost can run and where: the kinds of Agent it can run, and the Hosts it has.
+/// What an Outpost can run and where: the kinds of Agent it can run, the Hosts it has, its model capabilities and real Subscription quota reports.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Advertised {
     #[serde(rename = "kinds")]
@@ -632,11 +632,25 @@ pub struct Advertised {
     /// The Hosts of the Outpost, as it says them on every pass; an Outpost that does not say keeps the Hosts it said before.
     #[serde(rename = "hosts", default, skip_serializing_if = "Option::is_none")]
     pub hosts: Option<Vec<HostSlots>>,
+    /// The `(Host, Agent kind, model, Subscription)` capabilities this Outpost can run.
+    #[serde(
+        rename = "capabilities",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub capabilities: Option<Vec<AdvertisedCapability>>,
+    /// Real quota utilization reports observed by this Outpost for its Subscriptions.
+    #[serde(rename = "quotas", default, skip_serializing_if = "Option::is_none")]
+    pub quotas: Option<Vec<QuotaReport>>,
 }
 
 impl Advertised {
-    pub const DESCRIPTION: &'static str = r#"What an Outpost can run and where: the kinds of Agent it can run, and the Hosts it has."#;
+    pub const DESCRIPTION: &'static str = r#"What an Outpost can run and where: the kinds of Agent it can run, the Hosts it has, its model capabilities and real Subscription quota reports."#;
     pub const HOSTS_DESCRIPTION: &'static str = r#"The Hosts of the Outpost, as it says them on every pass; an Outpost that does not say keeps the Hosts it said before."#;
+    pub const CAPABILITIES_DESCRIPTION: &'static str =
+        r#"The `(Host, Agent kind, model, Subscription)` capabilities this Outpost can run."#;
+    pub const QUOTAS_DESCRIPTION: &'static str =
+        r#"Real quota utilization reports observed by this Outpost for its Subscriptions."#;
 }
 
 /// The name of a kind of Agent: `claude-code`, `codex` or `pi`.
@@ -669,6 +683,53 @@ impl HostSlots {
     pub const DESCRIPTION: &'static str = r#"A Host of an Outpost: the name the Outpost gives it, and how many Workers it holds at once."#;
 }
 
+/// A `(Host, Agent kind, model, Subscription)` capability advertised by an Outpost.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AdvertisedCapability {
+    #[serde(rename = "host")]
+    pub host: String,
+    #[serde(rename = "kind")]
+    pub kind: AgentKind,
+    #[serde(rename = "model")]
+    pub model: String,
+    #[serde(rename = "subscription")]
+    pub subscription: String,
+}
+
+impl AdvertisedCapability {
+    pub const DESCRIPTION: &'static str =
+        r#"A `(Host, Agent kind, model, Subscription)` capability advertised by an Outpost."#;
+}
+
+/// Real quota utilization report for a named Subscription, shared across all Hosts and compatible Agent kinds.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct QuotaReport {
+    #[serde(rename = "subscription")]
+    pub subscription: String,
+    #[serde(rename = "utilization_pct")]
+    pub utilization_pct: u32,
+    #[serde(rename = "window")]
+    pub window: String,
+    #[serde(
+        rename = "resets_at_ms",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub resets_at_ms: Option<i64>,
+    #[serde(
+        rename = "cooldown_until_ms",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub cooldown_until_ms: Option<i64>,
+    #[serde(rename = "reported_at_ms")]
+    pub reported_at_ms: i64,
+}
+
+impl QuotaReport {
+    pub const DESCRIPTION: &'static str = r#"Real quota utilization report for a named Subscription, shared across all Hosts and compatible Agent kinds."#;
+}
+
 /// What an Outpost needs to start the Agent of a Worker whose start it was granted: the kind of Agent, its Brief and the tools of its Role.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Brief {
@@ -690,6 +751,19 @@ pub struct Brief {
         skip_serializing_if = "Option::is_none"
     )]
     pub repository: Option<Repository>,
+    /// The chosen model identifier for the Worker's Agent, when configured or selected by Strategy.
+    #[serde(rename = "model", default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// The chosen reasoning or thinking effort level for the Worker's Agent, when configured or selected by Strategy.
+    #[serde(rename = "effort", default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    /// The chosen Subscription backing the Worker's model, when configured or selected by Strategy.
+    #[serde(
+        rename = "subscription",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub subscription: Option<String>,
 }
 
 impl Brief {
@@ -699,6 +773,9 @@ impl Brief {
         r#"The Brief as text: the fixed sections the Factory supplies and the configured ones."#;
     pub const HOST_DESCRIPTION: &'static str = r#"The Host of the Outpost that the Factory bound the Worker to, when the Outpost said its Hosts and the Worker was placed on one: its Agent works in the directory of that Host."#;
     pub const REPOSITORY_DESCRIPTION: &'static str = r#"The repository of the Worker's Project and the branch of its issue, when it works on an issue of a Project the Factory tracks: its Agent works in a checkout of it that outlives the Worker."#;
+    pub const MODEL_DESCRIPTION: &'static str = r#"The chosen model identifier for the Worker's Agent, when configured or selected by Strategy."#;
+    pub const EFFORT_DESCRIPTION: &'static str = r#"The chosen reasoning or thinking effort level for the Worker's Agent, when configured or selected by Strategy."#;
+    pub const SUBSCRIPTION_DESCRIPTION: &'static str = r#"The chosen Subscription backing the Worker's model, when configured or selected by Strategy."#;
 }
 
 /// Where the work of an issue is kept on the Forge: the address to clone the Project's repository from, and the branch of the issue.

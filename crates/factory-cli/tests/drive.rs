@@ -1051,6 +1051,38 @@ impl jidoka_factory_store::People for Panicking {
     }
 }
 
+impl jidoka_factory_store::Quotas for Panicking {
+    fn set_capabilities(
+        &self,
+        _: &str,
+        _: &[jidoka_domain::strategy::Capability],
+    ) -> Result<(), jidoka_factory_store::Error> {
+        panic!("panicking store")
+    }
+    fn capabilities(
+        &self,
+    ) -> Result<Vec<jidoka_domain::strategy::Capability>, jidoka_factory_store::Error> {
+        panic!("panicking store")
+    }
+    fn upsert_quotas(
+        &self,
+        _: &[jidoka_domain::strategy::QuotaReport],
+    ) -> Result<(), jidoka_factory_store::Error> {
+        panic!("panicking store")
+    }
+    fn quotas(
+        &self,
+    ) -> Result<
+        std::collections::BTreeMap<
+            jidoka_domain::strategy::SubscriptionId,
+            jidoka_domain::strategy::QuotaReport,
+        >,
+        jidoka_factory_store::Error,
+    > {
+        panic!("panicking store")
+    }
+}
+
 impl jidoka_factory_store::Enrolments for Panicking {
     fn create_enrolment(
         &self,

@@ -8,7 +8,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use jidoka_domain::agent::{AgentKind, default_kind};
-use jidoka_factory_store::{Error, GLOBAL, RoleSetting, Store, project_scope};
+use jidoka_domain::strategy::{Candidate, DEFAULT_MAX_UTILIZATION_PCT, SubscriptionId};
+use jidoka_factory_store::{Error, GLOBAL, RoleCandidate, RoleSetting, Store, project_scope};
 
 use crate::poll::TRIAGE;
 
@@ -126,7 +127,8 @@ pub fn read_file(
         .filter(|text| text.len() <= MAX_FILE))
 }
 
-/// Where a Project's repository says how its Roles are configured: a TOML table by Role, each with an optional `section`, `kind`, `silent_after`, `wait`, `fast_after` and `slow_after`.
+/// Where a Project's repository says how its Roles are configured: a TOML table by Role, each with optional `section`, `kind`, `model`,
+/// `effort`, `subscription`, `candidates`, `silent_after`, `wait`, `fast_after` and `slow_after`.
 pub const ROLES_FILE: &str = ".jidoka/roles.toml";
 
 /// What a Role is, once the layers are laid over each other.
@@ -136,6 +138,14 @@ pub struct Resolved {
     pub section: String,
     /// The kind of Agent its Workers are.
     pub kind: AgentKind,
+    /// The configured model identifier, if any.
+    pub model: Option<String>,
+    /// The configured reasoning or thinking effort level, if any.
+    pub effort: Option<String>,
+    /// The configured Subscription, if any.
+    pub subscription: Option<String>,
+    /// Ordered Strategy candidates for demand/quota-adaptive placement across Agent kinds, models, and Subscriptions.
+    pub candidates: Vec<Candidate>,
     /// How long, in milliseconds, a Worker of the Role may go unheard before it is silent.
     pub silent_after: i64,
     /// How long, in milliseconds, a Worker of the Role that asked for a decision waits for the answer before it can be silent.
@@ -178,6 +188,43 @@ fn built_in(role: &str) -> &'static str {
 /// The longest time, in minutes, a limit of a Role may be: a week.
 pub const MAX_MINUTES: u32 = 7 * 24 * 60;
 
+fn parse_candidates(value: Option<&toml::Value>) -> Option<Vec<RoleCandidate>> {
+    let entries = value?.as_array()?;
+    let mut out = Vec::new();
+    for entry in entries {
+        let Some(table) = entry.as_table() else {
+            continue;
+        };
+        let Some(kind) = table.get("kind").and_then(toml::Value::as_str) else {
+            continue;
+        };
+        let Some(model) = table.get("model").and_then(toml::Value::as_str) else {
+            continue;
+        };
+        let effort = table
+            .get("effort")
+            .and_then(toml::Value::as_str)
+            .map(str::to_owned);
+        let subscription = table
+            .get("subscription")
+            .and_then(toml::Value::as_str)
+            .map(str::to_owned);
+        let max_utilization_pct = table
+            .get("max_utilization_pct")
+            .and_then(toml::Value::as_integer)
+            .and_then(|v| u8::try_from(v).ok())
+            .filter(|&v| (1..=100).contains(&v));
+        out.push(RoleCandidate {
+            kind: kind.to_owned(),
+            model: model.to_owned(),
+            effort,
+            subscription,
+            max_utilization_pct,
+        });
+    }
+    Some(out)
+}
+
 /// What a Project's repository says of a Role: nothing when there is no file, or it is not what it should be. A limit that is not a whole
 /// number of minutes from 1 to a week is no limit.
 fn from_file(text: &str, role: &str) -> RoleSetting {
@@ -195,6 +242,10 @@ fn from_file(text: &str, role: &str) -> RoleSetting {
     RoleSetting {
         section: text_of("section"),
         kind: text_of("kind"),
+        model: text_of("model"),
+        effort: text_of("effort"),
+        subscription: text_of("subscription"),
+        candidates: parse_candidates(said("candidates")),
         silent_after: minutes_of("silent_after"),
         wait: minutes_of("wait"),
         fast_after: minutes_of("fast_after"),
@@ -239,6 +290,49 @@ pub fn resolve<S: Store>(
             .find(|minutes| (1..=MAX_MINUTES).contains(minutes))
             .map_or(default, |minutes| i64::from(minutes) * 60_000)
     };
+    let non_empty = |pick: fn(&RoleSetting) -> Option<&str>| {
+        layers
+            .iter()
+            .filter_map(pick)
+            .map(str::trim)
+            .find(|text| !text.is_empty())
+            .map(str::to_owned)
+    };
+    let candidates = layers
+        .iter()
+        .find_map(|layer| layer.candidates.as_ref())
+        .map(|list| {
+            list.iter()
+                .filter_map(|c| {
+                    let kind = AgentKind::from_name(&c.kind)?;
+                    let model = c.model.trim();
+                    if model.is_empty() {
+                        return None;
+                    }
+                    Some(Candidate {
+                        kind,
+                        model: model.to_owned(),
+                        effort: c
+                            .effort
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned),
+                        subscription: c
+                            .subscription
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(SubscriptionId::new),
+                        max_utilization_pct: c
+                            .max_utilization_pct
+                            .filter(|&v| (1..=100).contains(&v))
+                            .unwrap_or(DEFAULT_MAX_UTILIZATION_PCT),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     let fast_after = minutes(|layer| layer.fast_after, crate::hosts::FAST);
     Ok(Resolved {
         silent_after: minutes(|layer| layer.silent_after, crate::silence::LIMIT),
@@ -248,5 +342,9 @@ pub fn resolve<S: Store>(
         slow_after: minutes(|layer| layer.slow_after, crate::hosts::SLOW).max(fast_after),
         section,
         kind,
+        model: non_empty(|layer| layer.model.as_deref()),
+        effort: non_empty(|layer| layer.effort.as_deref()),
+        subscription: non_empty(|layer| layer.subscription.as_deref()),
+        candidates,
     })
 }

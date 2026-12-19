@@ -22,6 +22,7 @@ use crate::hosts::{DiskFree, Host};
 use crate::mcp::{self, Tokens, WorkerGit};
 use crate::mirror::{DEFAULT_MAX_BUNDLE_BYTES, Mirrors};
 use crate::otlp;
+use crate::quota::{CapabilitySpec, QuotaProbeSpec};
 use crate::sync::{Mcp, Outpost, Settings};
 
 /// The Outpost.
@@ -136,6 +137,12 @@ pub struct Run {
     /// One-time enrolment code minted in the Factory UI to register this Outpost on first start.
     #[arg(long, env = "JIDOKA_OUTPOST_ENROL", hide_env_values = true)]
     pub enrol: Option<jidoka_secrets::Secret>,
+    /// Model capability advertised by this Outpost, `host:kind:model:subscription` (repeatable or comma separated).
+    #[arg(long, env = "JIDOKA_OUTPOST_CAPABILITIES", value_delimiter = ',')]
+    pub capability: Vec<CapabilitySpec>,
+    /// Real Subscription quota probe, `subscription=agy[:group]` or `subscription=json:<path>` (repeatable or comma separated).
+    #[arg(long, env = "JIDOKA_OUTPOST_QUOTA_PROBES", value_delimiter = ',')]
+    pub quota_probe: Vec<QuotaProbeSpec>,
     /// Make one pass and exit.
     #[arg(long)]
     pub once: bool,
@@ -404,6 +411,7 @@ async fn run_prepared<D: Driver + 'static>(
     );
     outpost = outpost
         .with_agents(crate::agent::provisioned_agents())
+        .with_capabilities_and_quotas(args.capability, args.quota_probe)
         .with_git(worker_git)
         .with_worktrees(crate::worktree::Worktrees::new(args.git));
     if !args.host.is_empty() {

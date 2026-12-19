@@ -163,8 +163,12 @@ One invocation of a Worker's Agent, from the Outpost starting its program to tha
 _Avoid_: session (that is the conversation), job, execution
 
 **Strategy**:
-A named rule set that assigns Agent kinds and models to the Roles of a Pipeline, such as a reviewer on another Agent kind than the developer. A Project picks one for each of its Pipelines, and the Factory follows it when it places a Job.
+A named rule set that assigns Agent kinds, models, effort levels and Subscriptions to the Roles of a Pipeline, such as a reviewer on another Agent kind than the developer, and switches new Jobs to another eligible combination as Subscription headroom or cooldowns change. A Project picks one for each of its Pipelines, and the Factory follows it when it places a Job.
 _Avoid_: policy, profile, preset, assignment
+
+**Subscription**:
+A named credential and quota pool serving one or more models, which may be shared across multiple Hosts and compatible Agent kinds (for example `pi` routing to a Codex Subscription for Codex models and an `agy` Subscription for `agy` models). Its headroom and cooldowns come from real Agent or model-service quota reports rather than OpenTelemetry Usage estimates, and exhausting one shifts new Jobs to another eligible Subscription or enters a Wait without faulting any Host.
+_Avoid_: plan, tier, license, billing account
 
 **Telemetry**:
 The record of what a Run did, as the Agent exports it over OpenTelemetry: its turns and tool calls and how long each took, and the text of what the Agent was told and said, but not what its tools read or the edits it made. No decision of the Factory reads it.

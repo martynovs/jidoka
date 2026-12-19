@@ -4,7 +4,8 @@
 
 use jidoka_domain::agent::AgentKind;
 use jidoka_domain::pipeline::State;
-use jidoka_factory_store::{Error, Fleet, Key, ProjectRow, Registry, Store, WorkerId};
+use jidoka_domain::strategy::{PlacementDecision, Strategy, choose};
+use jidoka_factory_store::{Error, Fleet, Key, ProjectRow, Quotas, Registry, Store, WorkerId};
 
 use crate::coordinator;
 use crate::drive;
@@ -21,6 +22,12 @@ pub struct Brief {
     pub text: String,
     /// The MCP tools the Agent is granted.
     pub tools: Vec<String>,
+    /// The chosen model identifier, if any.
+    pub model: Option<String>,
+    /// The chosen reasoning or thinking effort level, if any.
+    pub effort: Option<String>,
+    /// The chosen Subscription identifier, if any.
+    pub subscription: Option<String>,
 }
 
 /// A name between backticks; one that holds a backtick or a control character, which could end the quotation or the line, as a JSON string.
@@ -48,7 +55,7 @@ fn outcomes_section(outcomes: &[String]) -> String {
 ///
 /// # Errors
 /// [`Error`] when the store fails.
-pub fn build<S: Store + Registry + Fleet>(
+pub fn build<S: Store + Registry + Fleet + Quotas>(
     store: &S,
     files: &dyn Files,
     worker: &WorkerId,
@@ -111,11 +118,72 @@ pub fn build<S: Store + Registry + Fleet>(
     if !outcomes.is_empty() {
         sections.push(format!("## Reporting\n\n{}\n", outcomes_section(&outcomes)));
     }
+    let target = select_target(store, worker, &key.role, resolved)?;
     Ok(Some(Brief {
-        kind: resolved.kind,
+        kind: target.kind,
         text: sections.join("\n"),
         tools,
+        model: target.model,
+        effort: target.effort,
+        subscription: target.subscription,
     }))
+}
+
+struct Target {
+    kind: AgentKind,
+    model: Option<String>,
+    effort: Option<String>,
+    subscription: Option<String>,
+}
+
+fn select_target<S: Fleet + Quotas>(
+    store: &S,
+    worker: &WorkerId,
+    role: &str,
+    resolved: crate::layers::Resolved,
+) -> Result<Target, Error> {
+    if !resolved.candidates.is_empty() {
+        let all_caps = store.capabilities()?;
+        if !all_caps.is_empty() {
+            let bound = store.bound()?.into_iter().find(|b| &b.worker == worker);
+            let scoped: Vec<_> = match &bound {
+                Some(b) => {
+                    let matching: Vec<_> = all_caps
+                        .iter()
+                        .filter(|c| c.outpost == b.outpost && c.host == b.host)
+                        .cloned()
+                        .collect();
+                    if matching.is_empty() {
+                        all_caps
+                    } else {
+                        matching
+                    }
+                }
+                None => all_caps,
+            };
+            let quotas = store.quotas()?;
+            let strategy = Strategy {
+                name: role.to_owned(),
+                candidates: resolved.candidates,
+            };
+            if let PlacementDecision::Place(chosen) =
+                choose(&strategy, &scoped, &quotas, crate::clock::now_ms())
+            {
+                return Ok(Target {
+                    kind: chosen.kind,
+                    model: Some(chosen.model),
+                    effort: chosen.effort,
+                    subscription: Some(chosen.subscription.0),
+                });
+            }
+        }
+    }
+    Ok(Target {
+        kind: resolved.kind,
+        model: resolved.model,
+        effort: resolved.effort,
+        subscription: resolved.subscription,
+    })
 }
 
 /// The outcomes of the Step the Course of an issue stands at, when it is a Step of this Role.

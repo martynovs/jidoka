@@ -10,5 +10,6 @@ pub mod identity;
 pub mod mcp;
 pub mod mirror;
 pub mod otlp;
+pub mod quota;
 pub mod sync;
 pub mod worktree;

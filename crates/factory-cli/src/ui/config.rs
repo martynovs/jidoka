@@ -127,6 +127,7 @@ fn setting_of(said: wire::RoleView) -> Result<RoleSetting, Refused> {
         wait: minutes("wait", said.wait)?,
         fast_after,
         slow_after,
+        ..RoleSetting::default()
     })
 }
 

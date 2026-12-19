@@ -1,9 +1,12 @@
+use jidoka_domain::agent::AgentKind;
 use jidoka_domain::pipeline::{
     Course, Next, Outcome, Pipeline, State as CourseState, Step, StepName,
 };
+use jidoka_domain::strategy::{Capability, QuotaReport, SubscriptionId};
 use jidoka_factory_store::{
     AccessRefusal, Bound, Consent, Directory, Fleet, ForgeRow, HostRow, ManagerRequest, Managers,
-    Pendings, People, ProjectRow, Registry, Sealed, SecretError, Settings, SignIns,
+    Pendings, People, ProjectRow, Quotas, Registry, RoleCandidate, Sealed, SecretError, Settings,
+    SignIns,
 };
 use jidoka_factory_store::{
     Advance, CommandId, CourseRow, Error, Event, FailureId, FailureRefusal, Failures, Inbox, Issue,
@@ -45,7 +48,16 @@ fn kinds(store: &impl Store) -> Vec<String> {
 /// # Panics
 /// When the store answers differently from the port's contract.
 pub fn conformance<
-    S: Store + Messages + Failures + People + SignIns + Pendings + Registry + Fleet + Managers,
+    S: Store
+        + Messages
+        + Failures
+        + People
+        + SignIns
+        + Pendings
+        + Registry
+        + Fleet
+        + Managers
+        + Quotas,
 >(
     make: impl Fn() -> S,
 ) {
@@ -96,6 +108,7 @@ pub fn conformance<
     sign_ins_are_made_used_ended_and_end_with_the_passkeys(&make());
     the_rules_hold_on_a_directory_that_was_kept_and_a_refused_change_keeps_nothing(&make());
     the_first_reply_closes_a_message_and_an_escalation_goes_with_its_request(&make());
+    quotas_and_capabilities_are_persisted_and_role_models_round_trip(&make());
 }
 
 fn placing_records_the_command_and_its_event(store: &impl Store) {
@@ -2299,4 +2312,91 @@ fn a_manager_is_authorized_by_an_owner_who_approves_and_the_token_is_taken_once_
     );
     assert_eq!(live(101), ["r2"]);
     assert!(!store.issue_token("r1", "o1", "h9", 101).unwrap());
+}
+
+fn quotas_and_capabilities_are_persisted_and_role_models_round_trip(store: &(impl Store + Quotas)) {
+    let caps = vec![
+        Capability {
+            outpost: "op-1".to_owned(),
+            host: "mac-a".to_owned(),
+            kind: AgentKind::Pi,
+            model: "gemini-neon".to_owned(),
+            subscription: SubscriptionId::new("sub-agy"),
+        },
+        Capability {
+            outpost: "op-1".to_owned(),
+            host: "mac-a".to_owned(),
+            kind: AgentKind::Codex,
+            model: "gpt-5".to_owned(),
+            subscription: SubscriptionId::new("sub-codex"),
+        },
+    ];
+    store.set_capabilities("op-1", &caps).unwrap();
+    let stored = store.capabilities().unwrap();
+    assert_eq!(stored.len(), 2);
+    assert!(stored.contains(&caps[0]));
+    assert!(stored.contains(&caps[1]));
+
+    // Replacing capabilities for an Outpost removes stale entries.
+    store.set_capabilities("op-1", &caps[..1]).unwrap();
+    assert_eq!(store.capabilities().unwrap(), caps[..1]);
+
+    // Shared Subscription quotas update only when reported_at_ms is newer or equal.
+    let first = QuotaReport {
+        subscription: SubscriptionId::new("sub-agy"),
+        utilization_pct: 40,
+        window: "5h".to_owned(),
+        resets_at_ms: Some(9_000),
+        cooldown_until_ms: None,
+        reported_at_ms: 2_000,
+    };
+    store.upsert_quotas(std::slice::from_ref(&first)).unwrap();
+    let stale = QuotaReport {
+        utilization_pct: 10,
+        reported_at_ms: 1_000,
+        ..first.clone()
+    };
+    store.upsert_quotas(&[stale]).unwrap();
+    assert_eq!(
+        store.quotas().unwrap().get(&SubscriptionId::new("sub-agy")),
+        Some(&first)
+    );
+    let newer = QuotaReport {
+        utilization_pct: 85,
+        cooldown_until_ms: Some(5_000),
+        reported_at_ms: 3_000,
+        ..first
+    };
+    store.upsert_quotas(std::slice::from_ref(&newer)).unwrap();
+    assert_eq!(
+        store.quotas().unwrap().get(&SubscriptionId::new("sub-agy")),
+        Some(&newer)
+    );
+
+    // Role models and Strategy candidates round-trip through RoleSetting.
+    let setting = RoleSetting {
+        kind: Some("codex".to_owned()),
+        model: Some("gpt-5".to_owned()),
+        effort: Some("high".to_owned()),
+        subscription: Some("sub-codex".to_owned()),
+        candidates: Some(vec![RoleCandidate {
+            kind: "pi".to_owned(),
+            model: "gemini-neon".to_owned(),
+            effort: Some("medium".to_owned()),
+            subscription: Some("sub-agy".to_owned()),
+            max_utilization_pct: Some(85),
+        }]),
+        ..RoleSetting::default()
+    };
+    store
+        .set_role_setting("global", "developer", &setting)
+        .unwrap();
+    assert_eq!(
+        store.role_setting("global", "developer").unwrap(),
+        Some(setting)
+    );
+    store
+        .set_role_setting("global", "developer", &RoleSetting::default())
+        .unwrap();
+    assert_eq!(store.role_setting("global", "developer").unwrap(), None);
 }

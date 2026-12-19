@@ -290,12 +290,36 @@ model HostSlots {
   slots: uint32;
 }
 
-/** What an Outpost can run and where: the kinds of Agent it can run, and the Hosts it has. */
+/** A `(Host, Agent kind, model, Subscription)` capability advertised by an Outpost. */
+model AdvertisedCapability {
+  host: string;
+  kind: AgentKind;
+  `model`: string;
+  subscription: string;
+}
+
+/** Real quota utilization report for a named Subscription, shared across all Hosts and compatible Agent kinds. */
+model QuotaReport {
+  subscription: string;
+  utilization_pct: uint32;
+  window: string;
+  resets_at_ms?: int64;
+  cooldown_until_ms?: int64;
+  reported_at_ms: int64;
+}
+
+/** What an Outpost can run and where: the kinds of Agent it can run, the Hosts it has, its model capabilities and real Subscription quota reports. */
 model Advertised {
   kinds: AgentKind[];
 
   /** The Hosts of the Outpost, as it says them on every pass; an Outpost that does not say keeps the Hosts it said before. */
   hosts?: HostSlots[];
+
+  /** The `(Host, Agent kind, model, Subscription)` capabilities this Outpost can run. */
+  capabilities?: AdvertisedCapability[];
+
+  /** Real quota utilization reports observed by this Outpost for its Subscriptions. */
+  quotas?: QuotaReport[];
 }
 
 /**
@@ -330,6 +354,15 @@ model Brief {
 
   /** The repository of the Worker's Project and the branch of its issue, when it works on an issue of a Project the Factory tracks: its Agent works in a checkout of it that outlives the Worker. */
   repository?: Repository;
+
+  /** The chosen model identifier for the Worker's Agent, when configured or selected by Strategy. */
+  `model`?: string;
+
+  /** The chosen reasoning or thinking effort level for the Worker's Agent, when configured or selected by Strategy. */
+  effort?: string;
+
+  /** The chosen Subscription backing the Worker's model, when configured or selected by Strategy. */
+  subscription?: string;
 }
 
 /** The Factory has no Worker of that id. */

@@ -8,6 +8,7 @@ mod fleet;
 mod managers;
 mod messages;
 mod pendings;
+mod quotas;
 mod registry;
 mod signins;
 

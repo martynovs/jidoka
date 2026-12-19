@@ -519,6 +519,8 @@ async fn a_store_that_fails_is_a_server_error_on_every_operation() {
                 body: wire::Advertised {
                     kinds: vec![wire::AgentKind("codex".to_owned())],
                     hosts: None,
+                    capabilities: None,
+                    quotas: None,
                 }
             })
             .await
@@ -1152,6 +1154,8 @@ async fn an_outpost_says_its_hosts_and_what_it_does_not_say_stays() {
                     })
                     .collect()
             }),
+            capabilities: None,
+            quotas: None,
         },
     };
     let answered = service
@@ -1189,6 +1193,8 @@ async fn an_outpost_says_which_kinds_of_agent_it_runs_and_only_kinds_are_taken()
                 .map(|kind| wire::AgentKind((*kind).to_owned()))
                 .collect(),
             hosts: None,
+            capabilities: None,
+            quotas: None,
         },
     };
     let answered = service
@@ -2005,3 +2011,238 @@ macro_rules! broken_enrolments {
 
 broken_enrolments!(Broken);
 broken_enrolments!(Huge);
+
+macro_rules! broken_quotas {
+    ($ty:ty) => {
+        impl jidoka_factory_store::Quotas for $ty {
+            fn set_capabilities(
+                &self,
+                _: &str,
+                _: &[jidoka_domain::strategy::Capability],
+            ) -> Result<(), jidoka_factory_store::Error> {
+                Err(storage())
+            }
+            fn capabilities(
+                &self,
+            ) -> Result<Vec<jidoka_domain::strategy::Capability>, jidoka_factory_store::Error> {
+                Err(storage())
+            }
+            fn upsert_quotas(
+                &self,
+                _: &[jidoka_domain::strategy::QuotaReport],
+            ) -> Result<(), jidoka_factory_store::Error> {
+                Err(storage())
+            }
+            fn quotas(
+                &self,
+            ) -> Result<
+                std::collections::BTreeMap<
+                    jidoka_domain::strategy::SubscriptionId,
+                    jidoka_domain::strategy::QuotaReport,
+                >,
+                jidoka_factory_store::Error,
+            > {
+                Err(storage())
+            }
+        }
+    };
+}
+
+broken_quotas!(Broken);
+broken_quotas!(Huge);
+
+fn strategy_advertise_request() -> advertise::Request {
+    advertise::Request {
+        body: wire::Advertised {
+            kinds: vec![
+                wire::AgentKind("codex".to_owned()),
+                wire::AgentKind("pi".to_owned()),
+            ],
+            hosts: Some(vec![
+                wire::HostSlots {
+                    name: "mac-a".to_owned(),
+                    slots: 2,
+                },
+                wire::HostSlots {
+                    name: "other-host".to_owned(),
+                    slots: 1,
+                },
+            ]),
+            capabilities: Some(vec![
+                wire::AdvertisedCapability {
+                    host: "mac-a".to_owned(),
+                    kind: wire::AgentKind("codex".to_owned()),
+                    model: "gpt-5".to_owned(),
+                    subscription: "sub-codex".to_owned(),
+                },
+                wire::AdvertisedCapability {
+                    host: "mac-a".to_owned(),
+                    kind: wire::AgentKind("pi".to_owned()),
+                    model: "gemini-neon".to_owned(),
+                    subscription: "sub-agy".to_owned(),
+                },
+            ]),
+            quotas: Some(vec![
+                wire::QuotaReport {
+                    subscription: "sub-codex".to_owned(),
+                    utilization_pct: 92,
+                    window: "5h".to_owned(),
+                    resets_at_ms: Some(i64::MAX),
+                    cooldown_until_ms: None,
+                    reported_at_ms: 10_000,
+                },
+                wire::QuotaReport {
+                    subscription: "sub-agy".to_owned(),
+                    utilization_pct: 15,
+                    window: "5h".to_owned(),
+                    resets_at_ms: Some(i64::MAX),
+                    cooldown_until_ms: None,
+                    reported_at_ms: 10_000,
+                },
+            ]),
+        },
+    }
+}
+
+#[tokio::test]
+async fn advertise_persists_capabilities_and_quotas_and_brief_switches_by_strategy() {
+    use jidoka_factory_store::{Quotas as _, RoleCandidate, RoleSetting};
+
+    let (store, service) = service();
+    service
+        .advertise(strategy_advertise_request())
+        .await
+        .unwrap();
+    assert_eq!(store.capabilities().unwrap().len(), 2);
+    assert_eq!(store.quotas().unwrap().len(), 2);
+
+    store
+        .set_role_setting(
+            "global",
+            "developer",
+            &RoleSetting {
+                kind: Some("codex".to_owned()),
+                candidates: Some(vec![
+                    RoleCandidate {
+                        kind: "codex".to_owned(),
+                        model: "gpt-5".to_owned(),
+                        effort: Some("high".to_owned()),
+                        subscription: Some("sub-codex".to_owned()),
+                        max_utilization_pct: Some(85),
+                    },
+                    RoleCandidate {
+                        kind: "pi".to_owned(),
+                        model: "gemini-neon".to_owned(),
+                        effort: Some("medium".to_owned()),
+                        subscription: Some("sub-agy".to_owned()),
+                        max_utilization_pct: Some(90),
+                    },
+                ]),
+                ..RoleSetting::default()
+            },
+        )
+        .unwrap();
+    store
+        .place(
+            &Key {
+                issue: "widgets#1".to_owned(),
+                role: "developer".to_owned(),
+            },
+            WorkerId("w-strat".to_owned()),
+            1,
+        )
+        .unwrap();
+    let brief = service
+        .read_brief(read_brief::Request {
+            id: "w-strat".to_owned(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(brief.kind.0, "pi");
+    assert_eq!(brief.model.as_deref(), Some("gemini-neon"));
+    assert_eq!(brief.effort.as_deref(), Some("medium"));
+    assert_eq!(brief.subscription.as_deref(), Some("sub-agy"));
+
+    // Bound worker scopes capabilities to its bound (outpost, host) and falls back if none match.
+    store
+        .bind(&WorkerId("w-strat".to_owned()), "o1", "mac-a")
+        .unwrap();
+    let scoped = service
+        .read_brief(read_brief::Request {
+            id: "w-strat".to_owned(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(scoped.kind.0, "pi");
+    store
+        .bind(&WorkerId("w-strat".to_owned()), "o1", "other-host")
+        .unwrap();
+    let fallback = service
+        .read_brief(read_brief::Request {
+            id: "w-strat".to_owned(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(fallback.kind.0, "pi");
+}
+
+#[tokio::test]
+async fn advertise_rejects_invalid_capabilities_and_quotas() {
+    let (_store, service) = service();
+    // Invalid capabilities and quota reports are rejected cleanly.
+    let bad_kind = service
+        .advertise(advertise::Request {
+            body: wire::Advertised {
+                kinds: vec![],
+                hosts: None,
+                capabilities: Some(vec![wire::AdvertisedCapability {
+                    host: "mac-a".to_owned(),
+                    kind: wire::AgentKind("unknown-kind".to_owned()),
+                    model: "m".to_owned(),
+                    subscription: "s".to_owned(),
+                }]),
+                quotas: None,
+            },
+        })
+        .await
+        .unwrap_err();
+    assert!(request_message(bad_kind).contains("not a kind of Agent"));
+
+    let bad_cap = service
+        .advertise(advertise::Request {
+            body: wire::Advertised {
+                kinds: vec![],
+                hosts: None,
+                capabilities: Some(vec![wire::AdvertisedCapability {
+                    host: String::new(),
+                    kind: wire::AgentKind("pi".to_owned()),
+                    model: "m".to_owned(),
+                    subscription: "s".to_owned(),
+                }]),
+                quotas: None,
+            },
+        })
+        .await
+        .unwrap_err();
+    assert!(request_message(bad_cap).contains("non-empty"));
+
+    let bad_quota = service
+        .advertise(advertise::Request {
+            body: wire::Advertised {
+                kinds: vec![],
+                hosts: None,
+                capabilities: None,
+                quotas: Some(vec![wire::QuotaReport {
+                    subscription: "sub-x".to_owned(),
+                    utilization_pct: 101,
+                    window: "5h".to_owned(),
+                    resets_at_ms: None,
+                    cooldown_until_ms: None,
+                    reported_at_ms: 1,
+                }]),
+            },
+        })
+        .await
+        .unwrap_err();
+    assert!(request_message(bad_quota).contains("0..=100"));
+}

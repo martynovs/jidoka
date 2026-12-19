@@ -18,6 +18,9 @@ fn launch() -> Launch<'static> {
         directory: Path::new("/work/w1"),
         telemetry: Some("http://127.0.0.1:18111"),
         worker: "w1",
+        model: None,
+        effort: None,
+        subscription: None,
     }
 }
 
@@ -433,4 +436,77 @@ fn agy_plugin_freehand_home_and_path_provisioning_work() {
     drop(provisioned_agents());
 
     drop(std::fs::remove_dir_all(&base));
+}
+
+#[test]
+fn model_effort_and_subscription_are_wired_for_all_six_agent_kinds() {
+    let base = Launch {
+        model: Some("gemini-neon"),
+        effort: Some("high"),
+        subscription: Some("sub-agy"),
+        ..launch()
+    };
+
+    let (argv, env) = command(AgentKind::ClaudeCode, &base);
+    assert!(argv.windows(2).any(|w| w == ["--model", "gemini-neon"]));
+    assert!(argv.windows(2).any(|w| w == ["--effort", "high"]));
+    assert_eq!(
+        env.get("JIDOKA_SUBSCRIPTION").map(String::as_str),
+        Some("sub-agy")
+    );
+
+    let (argv, env) = command(AgentKind::Codex, &base);
+    assert!(argv.windows(2).any(|w| w == ["-m", "gemini-neon"]));
+    assert!(
+        argv.windows(2)
+            .any(|w| w == ["-c", r#"model_reasoning_effort="high""#])
+    );
+    assert_eq!(
+        env.get("JIDOKA_SUBSCRIPTION").map(String::as_str),
+        Some("sub-agy")
+    );
+
+    let (argv, env) = command(AgentKind::Pi, &base);
+    assert!(argv.windows(2).any(|w| w == ["--model", "gemini-neon"]));
+    assert!(argv.windows(2).any(|w| w == ["--thinking", "high"]));
+    assert_eq!(
+        env.get("JIDOKA_SUBSCRIPTION").map(String::as_str),
+        Some("sub-agy")
+    );
+
+    let (argv, env) = command(AgentKind::Agy, &base);
+    assert!(argv.windows(2).any(|w| w == ["--model", "gemini-neon"]));
+    assert!(argv.windows(2).any(|w| w == ["--effort", "high"]));
+    assert_eq!(
+        env.get("JIDOKA_SUBSCRIPTION").map(String::as_str),
+        Some("sub-agy")
+    );
+
+    let (_argv, env) = command(AgentKind::OpenCode, &base);
+    let cfg: serde_json::Value = serde_json::from_str(&env["OPENCODE_CONFIG_CONTENT"]).unwrap();
+    assert_eq!(cfg["model"].as_str(), Some("gemini-neon"));
+    assert!(cfg["mcp"]["jidoka"].is_object());
+    assert_eq!(
+        env.get("JIDOKA_SUBSCRIPTION").map(String::as_str),
+        Some("sub-agy")
+    );
+
+    let (argv, env) = command(AgentKind::Freehand, &base);
+    assert!(argv.windows(2).any(|w| w == ["--model", "gemini-neon"]));
+    assert!(argv.windows(2).any(|w| w == ["--effort", "high"]));
+    assert_eq!(
+        env.get("JIDOKA_SUBSCRIPTION").map(String::as_str),
+        Some("sub-agy")
+    );
+
+    // Blank model, effort, and subscription values are ignored rather than passed as empty flags.
+    let blank = Launch {
+        model: Some("   "),
+        effort: Some(""),
+        subscription: Some(" "),
+        ..launch()
+    };
+    let (argv, env) = command(AgentKind::Pi, &blank);
+    assert!(!argv.iter().any(|a| a == "--model" || a == "--thinking"));
+    assert!(!env.contains_key("JIDOKA_SUBSCRIPTION"));
 }
