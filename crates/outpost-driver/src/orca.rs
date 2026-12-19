@@ -182,6 +182,7 @@ fn is_unregistered_worktree(message: &str) -> bool {
     lower.contains("not registered")
         || lower.contains("worktree_not_found")
         || lower.contains("no matching worktree")
+        || lower.contains("no orca workspace matched")
         || lower.contains("unknown worktree")
         || lower.contains("not a registered")
 }
@@ -308,7 +309,8 @@ impl Orca {
             Ok(created) => Ok(created),
             Err(Error::Driver(message)) if is_unregistered_worktree(&message) => {
                 let cwd = open.cwd.display().to_string();
-                let _ = self.json(&["repo", "add", &cwd, "--json"])?;
+                let _ =
+                    self.json(&["repo", "add", "--path", &cwd, "--kind", "folder", "--json"])?;
                 self.json(&args)
             }
             Err(other) => Err(other),

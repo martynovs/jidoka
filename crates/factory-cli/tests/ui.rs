@@ -95,6 +95,21 @@ async fn the_factory_says_it_is_up_and_what_it_holds() {
         get(&served.base, "/api/health").await,
         (200, json!({"status": "ok"}))
     );
+    let url = format!("{}/", served.base);
+    let (html_status, html_body) = tokio::task::spawn_blocking(move || {
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .build()
+            .into();
+        let mut response = agent.get(&url).call().unwrap();
+        let status = response.status().as_u16();
+        let body = response.body_mut().read_to_string().unwrap();
+        (status, body)
+    })
+    .await
+    .unwrap();
+    assert_eq!(html_status, 200);
+    assert!(html_body.contains("<title>Jidoka Factory</title>"));
     assert_eq!(get(&served.base, "/api/commands").await, (200, json!([])));
 
     served

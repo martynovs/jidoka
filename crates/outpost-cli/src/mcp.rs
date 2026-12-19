@@ -481,6 +481,7 @@ async fn call<S: OutpostStore + 'static>(
         return failure(id, -32602, &format!("{said} is at most {longest} bytes"));
     }
     if name == "done"
+        && grant.tools.contains("push")
         && let Some(git) = &shared.git
         && let Some(binding) = git.binding(&grant.worker)
         && let Err(message) = run_push(shared, &grant.worker, git, binding).await

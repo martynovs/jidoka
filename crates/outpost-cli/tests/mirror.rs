@@ -262,8 +262,11 @@ async fn mcp_push_sync_and_auto_push_on_done() {
             .iter()
             .any(|e| e.kind == "push_refused")
     );
+    for event in store.events_after(0, 50).unwrap() {
+        jidoka_outpost_cli::events::to_wire(&event).unwrap();
+    }
 
-    // Bind the Worker, commit, push, sync, then commit again and call done (auto-push!).
+    // Bind the Worker, push an unchanged branch (empty bundle avoided), then commit, push, sync, and call done (auto-push!).
     git_reg.bind(
         worker.clone(),
         WorkerBinding {
@@ -273,6 +276,9 @@ async fn mcp_push_sync_and_auto_push_on_done() {
             branch: branch.to_owned(),
         },
     );
+    let unchanged = call_tool("push", json!({})).await;
+    assert_eq!(unchanged["result"]["isError"], json!(false), "{unchanged}");
+
     std::fs::write(wt.join("f1.txt"), "v1\n").unwrap();
     git(&wt, &["add", "f1.txt"]);
     git(&wt, &["commit", "-m", "v1"]);
@@ -299,6 +305,54 @@ async fn mcp_push_sync_and_auto_push_on_done() {
             .iter()
             .any(|e| e.kind == "agent_done")
     );
+
+    git_reg.unbind(&worker);
+    task.abort();
+    drop(std::fs::remove_dir_all(&root));
+}
+
+#[tokio::test]
+async fn mcp_done_skips_auto_push_when_push_tool_is_not_granted() {
+    let root = std::env::temp_dir().join(format!("jidoka-mcp-ro-done-{}", std::process::id()));
+    drop(std::fs::remove_dir_all(&root));
+    std::fs::create_dir_all(&root).unwrap();
+
+    let mirrors = Arc::new(Mirrors::new("git", root.join("mirrors")));
+    let git_reg = Arc::new(WorkerGit::new(mirrors));
+    let tokens = Arc::new(Tokens::default());
+    let store = Arc::new(Sqlite::memory().unwrap());
+    let worker = WorkerId("w-ro".to_owned());
+    let bearer = tokens.mint(&worker, &["done"]).unwrap();
+    git_reg.bind(
+        worker.clone(),
+        WorkerBinding {
+            project: "p".to_owned(),
+            url: "ssh://invalid.example/none.git".to_owned(),
+            worktree: root.clone(),
+            branch: "ji/ro".to_owned(),
+        },
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mcp_url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    let app = router_with_git(
+        Arc::clone(&tokens),
+        Arc::clone(&store),
+        Arc::new(EmptyReplies),
+        Arc::clone(&git_reg),
+    );
+    let task = tokio::spawn(async move {
+        drop(axum::serve(listener, app).await);
+    });
+
+    let done = mcp_call(
+        &mcp_url,
+        &bearer,
+        "tools/call",
+        json!({"name": "done", "arguments": {"outcome": "dev"}}),
+    )
+    .await;
+    assert_eq!(done["result"]["isError"], json!(false), "{done}");
 
     git_reg.unbind(&worker);
     task.abort();

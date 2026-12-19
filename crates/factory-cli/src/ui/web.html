@@ -1,0 +1,453 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Jidoka Factory</title>
+<style>
+  :root {
+    --bg: #0f1115; --panel: #161922; --border: #262b38; --text: #e6e8ee;
+    --muted: #8b93a7; --accent: #5b9cf6; --ok: #34d399; --warn: #fbbf24; --err: #f87171;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: ui-sans-serif, system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--text); }
+  header { display: flex; align-items: center; justify-content: space-between; padding: 14px 24px; border-bottom: 1px solid var(--border); background: var(--panel); }
+  header h1 { margin: 0; font-size: 18px; letter-spacing: 0.02em; display: flex; align-items: center; gap: 10px; }
+  .pill { font-size: 12px; padding: 2px 8px; border-radius: 999px; background: #1f2533; color: var(--muted); }
+  .pill.ok { background: rgba(52,211,153,0.15); color: var(--ok); }
+  .pill.err { background: rgba(248,113,113,0.15); color: var(--err); }
+  nav { display: flex; gap: 8px; padding: 12px 24px; border-bottom: 1px solid var(--border); background: var(--panel); flex-wrap: wrap; }
+  nav button { background: transparent; border: 1px solid var(--border); color: var(--muted); padding: 6px 14px; border-radius: 6px; cursor: pointer; font-size: 13px; }
+  nav button.active { background: var(--accent); border-color: var(--accent); color: #0b0e14; font-weight: 600; }
+  main { max-width: 1180px; margin: 20px auto; padding: 0 24px 48px; }
+  .card { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 16px; margin-bottom: 16px; overflow-x: auto; }
+  .card h2 { margin: 0 0 12px; font-size: 15px; display: flex; justify-content: space-between; align-items: center; }
+  .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); vertical-align: top; word-break: break-word; overflow-wrap: anywhere; }
+  th { color: var(--muted); font-weight: 500; white-space: nowrap; }
+  code, pre { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+  pre { background: #0b0d12; padding: 10px; border-radius: 6px; overflow-x: auto; border: 1px solid var(--border); white-space: pre-wrap; word-break: break-word; margin: 0; }
+  .msg-body { white-space: pre-wrap; word-break: break-word; line-height: 1.45; max-width: 640px; }
+  .reply-row { display: flex; gap: 6px; min-width: 200px; }
+  .reply-row input { flex: 1; min-width: 110px; }
+  input, select, textarea { background: #0b0d12; color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 6px 10px; font-size: 13px; }
+  button.btn { background: var(--accent); color: #0b0e14; border: none; border-radius: 6px; padding: 6px 12px; font-weight: 600; cursor: pointer; font-size: 13px; }
+  button.btn.sec { background: #232836; color: var(--text); }
+  button.btn.danger { background: var(--err); color: #0b0e14; }
+  .muted { color: var(--muted); font-size: 13px; }
+  a { color: var(--accent); text-decoration: none; }
+  .hidden { display: none; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Jidoka Factory <span id="health" class="pill">checking...</span></h1>
+  <div class="row">
+    <span id="user-badge" class="muted"></span>
+    <span id="signin-links" class="row"></span>
+    <button id="signout-btn" class="btn sec hidden" onclick="signOut()">Sign out</button>
+    <a href="/api/openapi.json" target="_blank" class="muted">OpenAPI</a>
+  </div>
+</header>
+<nav>
+  <button class="active" data-tab="overview" onclick="showTab('overview')">Overview</button>
+  <button data-tab="projects" onclick="showTab('projects')">Projects</button>
+  <button data-tab="outposts" onclick="showTab('outposts')">Outposts &amp; Enrolments</button>
+  <button data-tab="inbox" onclick="showTab('inbox')">Inbox &amp; Failures</button>
+  <button data-tab="managers" onclick="showTab('managers')">Managers</button>
+  <button class="btn sec" style="margin-left:auto" onclick="refreshAll()">Refresh</button>
+</nav>
+<main>
+  <section id="tab-overview">
+    <div class="card">
+      <h2>Live Status</h2>
+      <div id="overview-summary" class="muted">Loading...</div>
+    </div>
+    <div class="card">
+      <h2>Recent Commands</h2>
+      <div id="commands-box" class="muted">Sign in to view Commands.</div>
+    </div>
+  </section>
+
+  <section id="tab-projects" class="hidden">
+    <div class="card">
+      <h2>Projects</h2>
+      <div id="projects-list" class="muted">Sign in to view Projects.</div>
+    </div>
+    <div class="card">
+      <h2>Adopt / Update Project</h2>
+      <div class="row">
+        <input id="p-id" placeholder="id (e.g. jidoka)" />
+        <select id="p-forge">
+          <option value="github">github</option>
+          <option value="gitlab">gitlab</option>
+          <option value="forgejo">forgejo</option>
+          <option value="gitea">gitea</option>
+        </select>
+        <input id="p-url" placeholder="https://api.github.com" value="https://api.github.com" style="min-width:210px" />
+        <input id="p-repo" placeholder="owner/repo" style="min-width:180px" />
+        <input id="p-token" type="password" placeholder="Forge token" />
+        <button class="btn" onclick="saveProject()">Save Project</button>
+      </div>
+      <div id="p-status" class="muted" style="margin-top:8px"></div>
+    </div>
+  </section>
+
+  <section id="tab-outposts" class="hidden">
+    <div class="card">
+      <h2>Outposts <button class="btn" onclick="mintEnrolment()">Mint Enrolment Code</button></h2>
+      <div id="enrol-minted" style="margin-bottom:10px"></div>
+      <div id="outposts-list" class="muted">Sign in to view Outposts.</div>
+    </div>
+    <div class="card">
+      <h2>Pending Enrolment Codes</h2>
+      <div id="enrolments-list" class="muted">Sign in to view Enrolments.</div>
+    </div>
+    <div class="card">
+      <h2>Outpost Events</h2>
+      <div class="row" style="margin-bottom:10px">
+        <select id="ev-outpost" onchange="loadEvents()" style="min-width:340px"></select>
+        <button class="btn sec" onclick="loadEvents()">Load Events</button>
+      </div>
+      <div id="events-box" class="muted">Select an Outpost to inspect its Event stream.</div>
+    </div>
+  </section>
+
+  <section id="tab-inbox" class="hidden">
+    <div class="card">
+      <h2>Project Inbox &amp; Failures</h2>
+      <div class="row" style="margin-bottom:10px">
+        <select id="in-project" onchange="loadInbox()" style="min-width:180px"></select>
+        <select id="in-inbox" onchange="loadInbox()">
+          <option value="human">human</option>
+          <option value="coordinator">coordinator</option>
+        </select>
+        <button class="btn sec" onclick="loadInbox()">Load</button>
+      </div>
+      <div id="failures-box" style="margin-bottom:14px"></div>
+      <div id="inbox-status" class="muted" style="margin-bottom:8px"></div>
+      <div id="messages-box" class="muted">Select a Project to view Inbox messages.</div>
+    </div>
+  </section>
+
+  <section id="tab-managers" class="hidden">
+    <div class="card">
+      <h2>Pending Manager Requests</h2>
+      <div id="mgr-req-list" class="muted">Sign in to view Manager requests.</div>
+    </div>
+    <div class="card">
+      <h2>Active Manager Authorizations</h2>
+      <div id="mgr-auth-list" class="muted">Sign in to view Manager authorizations.</div>
+    </div>
+  </section>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+let currentTab = 'overview';
+let me = null;
+
+function esc(s) {
+  return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
+async function api(path, opts = {}) {
+  const res = await fetch(path, { credentials: 'same-origin', ...opts });
+  const text = await res.text();
+  let data = null;
+  try { data = text ? JSON.parse(text) : null; } catch { data = text; }
+  return { ok: res.ok, status: res.status, data };
+}
+
+const TABS = ['overview', 'projects', 'outposts', 'inbox', 'managers'];
+
+function savedTab() {
+  const h = location.hash.replace(/^#/, '');
+  if (TABS.includes(h)) return h;
+  try {
+    const s = localStorage.getItem('jidoka.tab');
+    if (TABS.includes(s)) return s;
+  } catch {}
+  return 'overview';
+}
+
+function showTab(name, pushHash = true) {
+  if (!TABS.includes(name)) name = 'overview';
+  currentTab = name;
+  try { localStorage.setItem('jidoka.tab', name); } catch {}
+  if (pushHash && location.hash !== '#' + name) history.replaceState(null, '', '#' + name);
+  document.querySelectorAll('nav button[data-tab]').forEach(b => b.classList.toggle('active', b.dataset.tab === name));
+  document.querySelectorAll('main section').forEach(s => s.classList.toggle('hidden', s.id !== 'tab-' + name));
+  refreshAll();
+}
+
+async function loadHeader() {
+  const h = await api('/api/health');
+  const hp = $('health');
+  hp.textContent = h.ok ? 'healthy' : 'error ' + h.status;
+  hp.className = 'pill ' + (h.ok ? 'ok' : 'err');
+
+  const m = await api('/api/me');
+  if (m.ok && m.data) {
+    me = m.data;
+    $('user-badge').textContent = (me.username || ('User #' + me.id)) + (me.admin ? ' (admin)' : '');
+    $('signout-btn').classList.remove('hidden');
+    $('signin-links').innerHTML = '';
+  } else {
+    me = null;
+    $('user-badge').textContent = 'Not signed in';
+    $('signout-btn').classList.add('hidden');
+    const f = await api('/api/forges');
+    const forges = f.ok ? items(f.data, 'forges') : [];
+    if (forges.length) {
+      $('signin-links').innerHTML = forges.map(x => `<a class="btn sec" href="/api/sign-in/${encodeURIComponent(x.name)}/start">Sign in with ${esc(x.name)}</a>`).join('');
+    }
+  }
+}
+
+async function signOut() {
+  await api('/api/sign-out', { method: 'POST' });
+  await refreshAll();
+}
+
+function items(data, key) {
+  if (Array.isArray(data)) return data;
+  if (data && Array.isArray(data[key])) return data[key];
+  return [];
+}
+
+async function loadOverview() {
+  const [p, o, c] = await Promise.all([api('/api/projects'), api('/api/outposts'), api('/api/commands')]);
+  const projects = p.ok ? items(p.data, 'projects') : null;
+  const outposts = o.ok ? items(o.data, 'outposts') : null;
+  const commands = c.ok ? items(c.data, 'commands') : null;
+  const parts = [];
+  if (projects) parts.push(`Projects: <strong>${projects.length}</strong>`);
+  if (outposts) parts.push(`Outposts: <strong>${outposts.length}</strong>`);
+  if (commands) parts.push(`Commands: <strong>${commands.length}</strong>`);
+  $('overview-summary').innerHTML = parts.length ? parts.join(' &middot; ') : 'Sign in to inspect live Factory state (health check is OK).';
+  if (commands) {
+    $('commands-box').innerHTML = commands.length
+      ? '<table><tr><th>ID</th><th>Issue</th><th>Role</th><th>Worker</th></tr>' + commands.slice(-25).reverse().map(cmd =>
+          `<tr><td>${esc(cmd.id)}</td><td><code>${esc(cmd.issue)}</code></td><td>${esc(cmd.role)}</td><td><code>${esc(cmd.worker)}</code></td></tr>`).join('') + '</table>'
+      : '<span class="muted">No Commands recorded yet.</span>';
+  }
+}
+
+function syncSelect(id, values) {
+  const el = $(id);
+  const prev = el.value;
+  el.innerHTML = values.map(v => `<option value="${esc(v)}">${esc(v)}</option>`).join('');
+  if (prev && values.includes(prev)) el.value = prev;
+}
+
+function fmtTime(v) {
+  if (v === null || v === undefined || v === '') return '';
+  const n = Number(v);
+  const d = Number.isFinite(n) && n > 0 ? new Date(n) : new Date(v);
+  return Number.isNaN(d.getTime()) ? String(v) : d.toLocaleString();
+}
+
+function errText(r) {
+  return (r.data && r.data.message) ? r.data.message : `HTTP ${r.status}`;
+}
+
+function fmtVal(v) {
+  if (v === null || v === undefined) return '';
+  if (Array.isArray(v)) return v.map(fmtVal).join(', ');
+  if (typeof v === 'object') {
+    return Object.entries(v).map(([k, val]) => `${k}: ${fmtVal(val)}`).join(', ');
+  }
+  return String(v);
+}
+
+function fmtEventDetails(raw) {
+  let obj = raw;
+  if (typeof raw === 'string') { try { obj = JSON.parse(raw); } catch { return esc(raw); } }
+  if (!obj || typeof obj !== 'object') return esc(raw);
+  const parts = Object.entries(obj)
+    .filter(([k]) => k !== 'kind' && k !== 'worker')
+    .map(([k, v]) => `<strong>${esc(k)}</strong>: ${esc(fmtVal(v))}`);
+  return parts.join(' &middot; ') || '<span class="muted">&mdash;</span>';
+}
+
+async function loadProjects() {
+  const r = await api('/api/projects');
+  if (!r.ok) { $('projects-list').textContent = `HTTP ${r.status}: sign in required.`; return; }
+  const rows = items(r.data, 'projects');
+  syncSelect('in-project', rows.map(p => p.id));
+  $('projects-list').innerHTML = rows.length
+    ? '<table><tr><th>ID</th><th>Forge</th><th>Repo</th><th>URL</th><th>Token</th></tr>' + rows.map(p =>
+        `<tr><td><strong>${esc(p.id)}</strong></td><td>${esc(p.forge)}</td><td><code>${esc(p.repo)}</code></td><td>${esc(p.url)}</td><td><code>***${esc(p.tokenLastFour || '')}</code></td></tr>`).join('') + '</table>'
+    : '<span class="muted">No Projects adopted yet.</span>';
+}
+
+async function saveProject() {
+  const id = $('p-id').value.trim();
+  if (!id) return;
+  const body = { forge: $('p-forge').value, url: $('p-url').value.trim(), repo: $('p-repo').value.trim(), closeOnCompletion: true };
+  if ($('p-token').value) body.token = $('p-token').value;
+  const r = await api('/api/projects/' + encodeURIComponent(id), {
+    method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body)
+  });
+  $('p-status').textContent = r.ok ? `Saved project ${id}.` : `Error ${r.status}: ${errText(r)}`;
+  if (r.ok) loadProjects();
+}
+
+async function loadOutposts() {
+  const [o, e] = await Promise.all([api('/api/outposts'), api('/api/outpost-enrolments')]);
+  if (o.ok) {
+    const ops = items(o.data, 'outposts');
+    syncSelect('ev-outpost', ops.map(op => typeof op === 'string' ? op : (op.id || '')));
+    $('outposts-list').innerHTML = ops.length
+      ? '<table><tr><th>Outpost ID</th><th>Held</th><th>Actions</th></tr>' + ops.map(op => {
+          const id = typeof op === 'string' ? op : (op.id || '');
+          const held = typeof op === 'object' && op && op.held !== undefined ? op.held : '';
+          return `<tr><td><code>${esc(id)}</code></td><td>${esc(held)}</td><td><button class="btn sec" data-action="events" data-id="${esc(id)}">Events</button></td></tr>`;
+        }).join('') + '</table>'
+      : '<span class="muted">No Outposts enrolled yet.</span>';
+  } else {
+    $('outposts-list').textContent = `HTTP ${o.status}: sign in required.`;
+  }
+  if (e.ok) {
+    const ens = items(e.data, 'enrolments');
+    $('enrolments-list').innerHTML = ens.length
+      ? '<table><tr><th>ID</th><th>Expires</th><th></th></tr>' + ens.map(en =>
+          `<tr><td><code>${esc(en.id)}</code></td><td class="muted">${esc(fmtTime(en.expiresAt))}</td><td><button class="btn danger" data-action="cancel-enrol" data-id="${esc(en.id)}">Cancel</button></td></tr>`).join('') + '</table>'
+      : '<span class="muted">No pending enrolment codes.</span>';
+  } else {
+    $('enrolments-list').textContent = `HTTP ${e.status}: sign in required.`;
+  }
+}
+
+async function mintEnrolment() {
+  const r = await api('/api/outpost-enrolments', { method: 'POST' });
+  if (r.ok && r.data) {
+    $('enrol-minted').innerHTML = `<pre>jidoka-outpost run --enrol ${esc(r.data.code)}</pre>`;
+    loadOutposts();
+  } else {
+    $('enrol-minted').textContent = `Error ${r.status}: ${errText(r)}`;
+  }
+}
+
+async function cancelEnrol(id) {
+  await api('/api/outpost-enrolments/' + encodeURIComponent(id), { method: 'DELETE' });
+  loadOutposts();
+}
+
+async function loadEvents() {
+  const id = $('ev-outpost').value.trim();
+  if (!id) return;
+  const r = await api('/api/outposts/' + encodeURIComponent(id) + '/events');
+  if (!r.ok) { $('events-box').textContent = `Error ${r.status}`; return; }
+  const evs = items(r.data, 'events');
+  $('events-box').innerHTML = evs.length
+    ? '<table><tr><th>Seq</th><th>Time</th><th>Kind</th><th>Worker</th><th>Details</th></tr>' + evs.slice(-50).reverse().map(ev => {
+        let worker = '';
+        try { worker = (typeof ev.body === 'string' ? JSON.parse(ev.body) : ev.body)?.worker || ''; } catch {}
+        return `<tr><td>${esc(ev.seq)}</td><td class="muted">${esc(fmtTime(ev.at))}</td><td><code>${esc(ev.kind)}</code></td><td><code>${esc(worker)}</code></td><td>${fmtEventDetails(ev.body)}</td></tr>`;
+      }).join('') + '</table>'
+    : '<span class="muted">No events recorded yet.</span>';
+}
+
+async function loadInbox() {
+  if (!$('in-project').value) await loadProjects();
+  const project = $('in-project').value.trim();
+  const inbox = $('in-inbox').value;
+  if (!project) { $('messages-box').textContent = 'No Projects adopted yet.'; return; }
+  const [f, m] = await Promise.all([
+    api(`/api/projects/${encodeURIComponent(project)}/failures`),
+    api(`/api/projects/${encodeURIComponent(project)}/inboxes/${encodeURIComponent(inbox)}/messages`)
+  ]);
+  const fails = f.ok ? items(f.data, 'failures') : [];
+  $('failures-box').innerHTML = fails.length
+    ? '<h3>Open Failures</h3><table><tr><th>ID</th><th>Kind</th><th>Target</th><th>Name</th><th>Events</th><th>Standing</th></tr>' + fails.map(x =>
+        `<tr><td>${esc(x.id)}</td><td><span class="pill err">${esc(x.kind)}</span></td><td>${esc(x.thing)}</td><td><code>${esc(x.name)}</code></td><td>${esc(x.events)}</td><td>${esc(x.standing)}</td></tr>`).join('') + '</table>'
+    : '<span class="muted">No active Failures.</span>';
+  if (m.ok && m.data) {
+    const msgs = items(m.data, 'messages');
+    $('messages-box').innerHTML = msgs.length
+      ? '<table><tr><th>ID</th><th>Kind</th><th>Status</th><th>Body</th><th>Reply</th></tr>' + msgs.map(msg => {
+          const status = msg.answered ? '<span class="pill ok">answered</span>' : '<span class="pill">open</span>';
+          return `<tr><td>${esc(msg.id)}</td><td><code>${esc(msg.kind)}</code></td><td>${status}</td><td><div class="msg-body">${esc(msg.body)}</div></td><td><div class="reply-row"><input id="rep-${esc(msg.id)}" placeholder="reply..." /><button class="btn sec" data-action="reply" data-id="${esc(msg.id)}">Send</button></div></td></tr>`;
+        }).join('') + '</table>'
+      : '<span class="muted">Inbox is empty.</span>';
+  } else {
+    $('messages-box').textContent = `HTTP ${m.status}: sign in required.`;
+  }
+}
+
+async function replyMsg(id) {
+  const input = $('rep-' + id);
+  const body = input ? input.value.trim() : '';
+  if (!body) return;
+  const r = await api(`/api/messages/${encodeURIComponent(id)}/reply`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ body })
+  });
+  $('inbox-status').textContent = r.ok ? `Sent reply to message #${id}.` : `Reply failed: ${errText(r)}`;
+  if (r.ok) loadInbox();
+}
+
+async function loadManagers() {
+  const [req, auth] = await Promise.all([api('/api/manager-requests'), api('/api/manager-authorizations')]);
+  if (req.ok) {
+    const rows = items(req.data, 'requests');
+    $('mgr-req-list').innerHTML = rows.length
+      ? '<table><tr><th>ID</th><th>Outpost</th><th>Projects</th><th>Minutes</th><th></th></tr>' + rows.map(r =>
+          `<tr><td><code>${esc(r.id)}</code></td><td><code>${esc(r.outpost || '')}</code></td><td>${esc(fmtVal(r.projects))}</td><td>${esc(r.minutes)}</td><td><button class="btn danger" data-action="deny-mgr" data-id="${esc(r.id)}">Deny</button></td></tr>`).join('') + '</table>'
+      : '<span class="muted">No pending Manager requests.</span>';
+  } else {
+    $('mgr-req-list').textContent = `HTTP ${req.status}: sign in required.`;
+  }
+  if (auth.ok) {
+    const rows = items(auth.data, 'authorizations');
+    $('mgr-auth-list').innerHTML = rows.length
+      ? '<table><tr><th>ID</th><th>Outpost</th><th>Projects</th><th>Until</th><th></th></tr>' + rows.map(a =>
+          `<tr><td><code>${esc(a.id)}</code></td><td><code>${esc(a.outpost || '')}</code></td><td>${esc(fmtVal(a.projects))}</td><td class="muted">${esc(fmtTime(a.until))}</td><td><button class="btn danger" data-action="end-mgr" data-id="${esc(a.id)}">End</button></td></tr>`).join('') + '</table>'
+      : '<span class="muted">No active Manager authorizations.</span>';
+  } else {
+    $('mgr-auth-list').textContent = `HTTP ${auth.status}: sign in required.`;
+  }
+}
+
+async function denyMgr(id) {
+  await api(`/api/manager-requests/${encodeURIComponent(id)}/deny`, { method: 'POST' });
+  loadManagers();
+}
+
+async function endMgr(id) {
+  await api(`/api/manager-authorizations/${encodeURIComponent(id)}/end`, { method: 'POST' });
+  loadManagers();
+}
+
+async function refreshAll() {
+  await loadHeader();
+  if (currentTab === 'overview') await loadOverview();
+  if (currentTab === 'projects') await loadProjects();
+  if (currentTab === 'outposts') await loadOutposts();
+  if (currentTab === 'inbox') await loadInbox();
+  if (currentTab === 'managers') await loadManagers();
+}
+
+document.addEventListener('click', e => {
+  const btn = e.target.closest('button[data-action]');
+  if (!btn) return;
+  const id = btn.dataset.id || '';
+  if (btn.dataset.action === 'events') { $('ev-outpost').value = id; loadEvents(); }
+  if (btn.dataset.action === 'cancel-enrol') cancelEnrol(id);
+  if (btn.dataset.action === 'reply') replyMsg(id);
+  if (btn.dataset.action === 'deny-mgr') denyMgr(id);
+  if (btn.dataset.action === 'end-mgr') endMgr(id);
+});
+
+window.addEventListener('hashchange', () => showTab(savedTab(), false));
+showTab(savedTab(), false);
+setInterval(() => {
+  if (document.hidden) return;
+  const active = document.activeElement;
+  if (active && (active.tagName === 'INPUT' || active.tagName === 'TEXTAREA')) return;
+  refreshAll();
+}, 10000);
+</script>
+</body>
+</html>

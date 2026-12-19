@@ -151,7 +151,7 @@ fn worker_binding(
     let repo = brief.repository.as_ref()?;
     Some(WorkerBinding {
         project: known
-            .and_then(|k| k.issue.split('/').next())
+            .and_then(|k| k.issue.split(['#', '/']).next())
             .unwrap_or("default")
             .to_owned(),
         url: repo.url.clone(),

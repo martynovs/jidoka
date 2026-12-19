@@ -187,10 +187,15 @@ impl<S: Backing + 'static> Ui<S> {
                 }
             },
         ));
-        router.route(
-            "/api/openapi.json",
-            axum::routing::get(|| async { axum::Json(jidoka_api::document()) }),
-        )
+        router
+            .route(
+                "/",
+                axum::routing::get(|| async { axum::response::Html(include_str!("ui/web.html")) }),
+            )
+            .route(
+                "/api/openapi.json",
+                axum::routing::get(|| async { axum::Json(jidoka_api::document()) }),
+            )
     }
 }
 

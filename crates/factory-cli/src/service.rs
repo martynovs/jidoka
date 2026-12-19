@@ -187,6 +187,7 @@ fn parse_quotas<R: std::fmt::Debug>(
 }
 
 fn internal<R: std::fmt::Debug>(message: &str) -> Error<R> {
+    tracing::warn!(%message, "link internal error");
     Error::Unlisted {
         status: http::StatusCode::INTERNAL_SERVER_ERROR,
         body: message.to_owned().into(),

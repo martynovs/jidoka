@@ -120,6 +120,10 @@ fn sanitize_project(project: &str) -> String {
 fn protocol_for(url: &str) -> &'static str {
     if url.starts_with("file://") || Path::new(url).is_absolute() {
         "file"
+    } else if url.starts_with("https://") {
+        "https"
+    } else if url.starts_with("http://") {
+        "http"
     } else {
         "ssh"
     }
@@ -413,17 +417,25 @@ impl Mirrors {
             .into_iter()
             .filter(|tip| self.clone_has_commit(worktree, tip))
             .collect();
-        let tmp_bundle = self.project_dir(project).join("push.bundle");
-        self.stream_bundle(worktree, &known, &tmp_bundle)?;
+        if known.contains(&head) {
+            let _ = run_ok(self.hardened_git(Some(&mirror), "file", None).args([
+                "update-ref",
+                &full_ref,
+                &head,
+            ]))?;
+        } else {
+            let tmp_bundle = self.project_dir(project).join("push.bundle");
+            self.stream_bundle(worktree, &known, &tmp_bundle)?;
 
-        let imported = run_ok(
-            self.hardened_git(Some(&mirror), "file", None)
-                .args(["-c", "transfer.fsckObjects=true", "fetch", "--quiet"])
-                .arg(&tmp_bundle)
-                .arg(format!("+HEAD:{full_ref}")),
-        );
-        drop(std::fs::remove_file(&tmp_bundle));
-        let _ = imported?;
+            let imported = run_ok(
+                self.hardened_git(Some(&mirror), "file", None)
+                    .args(["-c", "transfer.fsckObjects=true", "fetch", "--quiet"])
+                    .arg(&tmp_bundle)
+                    .arg(format!("+HEAD:{full_ref}")),
+            );
+            drop(std::fs::remove_file(&tmp_bundle));
+            let _ = imported?;
+        }
 
         let pdir = self.project_dir(project);
         let lease = match &expected {
@@ -491,5 +503,19 @@ impl Mirrors {
             .join(format!(".jidoka-sync-{}.bundle", std::process::id()));
         self.export_bundle_to_clone(&mirror, worktree, &bundle)?;
         Ok(tips.len())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::protocol_for;
+
+    #[test]
+    fn protocol_for_matches_url_scheme() {
+        assert_eq!(protocol_for("file:///tmp/repo.git"), "file");
+        assert_eq!(protocol_for("/tmp/repo.git"), "file");
+        assert_eq!(protocol_for("https://github.com/org/repo.git"), "https");
+        assert_eq!(protocol_for("http://git.local/org/repo.git"), "http");
+        assert_eq!(protocol_for("git@github.com:org/repo.git"), "ssh");
     }
 }

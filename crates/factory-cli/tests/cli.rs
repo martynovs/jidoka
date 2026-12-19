@@ -302,3 +302,80 @@ async fn the_link_to_the_outposts_needs_the_seed_that_its_key_is_sealed_under() 
     );
     drop(std::fs::remove_dir_all(dir));
 }
+
+#[tokio::test]
+async fn admin_subcommands_adopt_a_project_and_mint_an_enrolment_code() {
+    use jidoka_factory_store::{Enrolments as _, Registry as _};
+    use jidoka_factory_store_sqlite::Sqlite;
+
+    let dir = dir("admin-subcommands");
+    let db = dir.join("factory.db");
+    let db_text = db.display().to_string();
+
+    let (added, add_out) = factory(&[
+        "--db",
+        &db_text,
+        "--secret-seed",
+        SEED,
+        "add-project",
+        "--id",
+        "demo",
+        "--forge",
+        "github",
+        "--url",
+        "https://api.github.com",
+        "--repo",
+        "acme/demo",
+        "--token",
+        "ghp_1234567890abcdef",
+    ])
+    .await;
+    added.unwrap();
+    assert!(add_out.contains("project demo configured (github acme/demo)"));
+
+    let store = Sqlite::open(&db).unwrap();
+    let projects = store.projects().unwrap();
+    let project = projects.iter().find(|row| row.id == "demo").unwrap();
+    assert_eq!(project.forge, "github");
+    assert_eq!(project.repo, "acme/demo");
+    assert_eq!(project.token_last_four, "cdef");
+    assert!(project.close_on_completion);
+    assert!(store.secret("project/demo/token").unwrap().is_some());
+
+    let (minted, enrol_out) = factory(&[
+        "--db",
+        &db_text,
+        "--secret-seed",
+        SEED,
+        "enrol-code",
+        "--owner",
+        "github:admin",
+    ])
+    .await;
+    minted.unwrap();
+    let code = enrol_out.trim();
+    assert!(code.len() >= 8, "expected enrolment code, got {code:?}");
+    assert_eq!(store.list_enrolments(None, 0).unwrap().len(), 1);
+
+    let (bad_forge, _) = factory(&[
+        "--db",
+        &db_text,
+        "--secret-seed",
+        SEED,
+        "add-project",
+        "--id",
+        "demo",
+        "--forge",
+        "bitbucket",
+        "--url",
+        "https://api.example.com",
+        "--repo",
+        "acme/demo",
+        "--token",
+        "tok_1234567890",
+    ])
+    .await;
+    assert!(bad_forge.unwrap_err().to_string().contains("bitbucket"));
+
+    drop(std::fs::remove_dir_all(dir));
+}

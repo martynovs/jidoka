@@ -158,7 +158,7 @@ impl Cli for FakeOrca {
                     }
                 }
             }))),
-            ["repo", "add", path, "--json"] => {
+            ["repo", "add", "--path", path, "--kind", "folder", "--json"] => {
                 state.registered_paths.push((*path).to_owned());
                 Ok(ok_json(&json!({"ok": true, "result": {"path": path}})))
             }

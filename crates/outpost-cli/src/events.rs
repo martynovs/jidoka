@@ -16,6 +16,36 @@ pub fn to_wire(event: &Event) -> Result<wire::Event, String> {
     let fields = body
         .as_object_mut()
         .ok_or_else(|| format!("Event {}: body is not an object", event.seq))?;
+    if matches!(
+        event.kind.as_str(),
+        "push_refused" | "sync_refused" | "forge_host_key_mismatch"
+    ) {
+        let worker = fields
+            .get("worker")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let reason = fields
+            .get("reason")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        return Ok(wire::Event {
+            seq: wire::Cursor(
+                i64::try_from(event.seq)
+                    .map_err(|error| format!("Event {}: {error}", event.seq))?,
+            ),
+            at: clock::to_rfc3339(event.at)?,
+            body: wire::EventBody::WorkerStatus(wire::WorkerStatus {
+                kind: "worker_status".to_owned(),
+                worker: wire::WorkerId(worker),
+                state: "waiting".to_owned(),
+                message: format!("{}: {reason}", event.kind)
+                    .chars()
+                    .take(240)
+                    .collect(),
+            }),
+        });
+    }
     fields.insert("kind".to_owned(), Value::String(event.kind.clone()));
     if let Some(command) = fields.get("command").and_then(Value::as_u64) {
         fields.insert("command".to_owned(), Value::String(command.to_string()));

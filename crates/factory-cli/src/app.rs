@@ -7,8 +7,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::{Context as _, Result};
-use clap::{Args, Parser};
-use jidoka_factory_store::{Dynamic, Pendings, Registry, SignIns};
+use clap::{Args, Parser, Subcommand};
+use jidoka_auth::Account;
+use jidoka_factory_store::{
+    Dynamic, Enrolments as _, Pendings, People as _, ProjectRow, Registry, SignIns, project_token,
+};
 use jidoka_secrets::Vault;
 use jidoka_transport::{ALPN, Config, SecretKey, bind};
 
@@ -24,6 +27,38 @@ pub struct Cli {
     /// What it serves, and to whom.
     #[command(flatten)]
     pub serve: Serve,
+    /// Optional one-shot administrative command (default: serve the Factory).
+    #[command(subcommand)]
+    pub command: Option<AdminCommand>,
+}
+
+/// One-shot administrative commands against the Factory's store.
+#[derive(Debug, Subcommand)]
+pub enum AdminCommand {
+    /// Adopt or update a Project with its sealed Forge token.
+    AddProject {
+        /// Project identifier.
+        #[arg(long)]
+        id: String,
+        /// Forge kind (`github`, `gitlab`, `forgejo`, `gitea`).
+        #[arg(long)]
+        forge: String,
+        /// Forge API base URL (for example `https://api.github.com`).
+        #[arg(long)]
+        url: String,
+        /// Repository `owner/name`.
+        #[arg(long)]
+        repo: String,
+        /// Forge access token (sealed with `JIDOKA_SECRET_SEED`).
+        #[arg(long, env = "JIDOKA_PROJECT_TOKEN", hide_env_values = true)]
+        token: jidoka_secrets::Secret,
+    },
+    /// Mint a one-time Outpost Enrolment code for an admin User (`forge:username`).
+    EnrolCode {
+        /// Owner account as `forge:username` (must match `--admin`).
+        #[arg(long)]
+        owner: String,
+    },
 }
 
 /// What the Factory serves, and to whom. Each setting is a flag or the environment variable of the same name, `JIDOKA_` and the flag in
@@ -104,7 +139,91 @@ pub async fn run_to(
     out: &mut (dyn Write + Send),
     shutdown: impl Future<Output = ()> + Send,
 ) -> Result<()> {
-    serve(cli.serve, out, shutdown).await
+    match cli.command {
+        None => serve(cli.serve, out, shutdown).await,
+        Some(AdminCommand::AddProject {
+            id,
+            forge,
+            url,
+            repo,
+            token,
+        }) => add_project(&cli.serve, &id, &forge, &url, &repo, &token, out).await,
+        Some(AdminCommand::EnrolCode { owner }) => mint_enrol_code(&cli.serve, &owner, out).await,
+    }
+}
+
+async fn add_project(
+    args: &Serve,
+    id: &str,
+    forge: &str,
+    url: &str,
+    repo: &str,
+    token: &jidoka_secrets::Secret,
+    out: &mut (dyn Write + Send),
+) -> Result<()> {
+    anyhow::ensure!(
+        !id.trim().is_empty() && !url.trim().is_empty() && !repo.trim().is_empty(),
+        "id, url, and repo must be non-empty"
+    );
+    anyhow::ensure!(
+        matches!(forge, "github" | "gitlab" | "forgejo" | "gitea"),
+        "{forge}: forge must be github, gitlab, forgejo, or gitea"
+    );
+    let store = open_store(args.db.as_ref(), args.postgres.as_ref()).await?;
+    let vault = vault_in(args, &store)
+        .await?
+        .context("add-project requires --secret-seed / JIDOKA_SECRET_SEED to seal the token")?;
+    let sealed = vault
+        .seal(&project_token(id), token)
+        .map_err(|e| anyhow::anyhow!("seal project token: {e}"))?;
+    let row = ProjectRow {
+        id: id.to_owned(),
+        forge: forge.to_owned(),
+        url: url.to_owned(),
+        repo: repo.to_owned(),
+        close_on_completion: true,
+        token_last_four: sealed.last_four.clone(),
+    };
+    let s = Arc::clone(&store);
+    tokio::task::spawn_blocking(move || s.set_project(&row, Some(&sealed))).await??;
+    writeln!(out, "project {id} configured ({forge} {repo})")?;
+    tokio::task::spawn_blocking(move || drop(store)).await?;
+    Ok(())
+}
+
+async fn mint_enrol_code(args: &Serve, owner: &str, out: &mut (dyn Write + Send)) -> Result<()> {
+    let (forge, username) = owner
+        .split_once(':')
+        .filter(|(f, u)| !f.is_empty() && !u.is_empty())
+        .with_context(|| format!("{owner}: owner must be forge:username"))?;
+    let admins = vec![(forge.to_owned(), username.to_owned())];
+    let account = Account {
+        forge: forge.to_owned(),
+        id: username.to_owned(),
+        username: username.to_owned(),
+    };
+    let store = open_store(args.db.as_ref(), args.postgres.as_ref()).await?;
+    let now = clock::now_ms();
+    let ttl_ms = i64::try_from(args.enrolment_ttl_secs)
+        .unwrap_or(900)
+        .saturating_mul(1000);
+    let (id, code, hash) = crate::enrolment::generate_code()
+        .map_err(|e| anyhow::anyhow!("generate enrolment code: {e}"))?;
+    let s = Arc::clone(&store);
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        let mut uid = None;
+        s.change_directory(&admins, now, "user_signed_in", &mut |dir| {
+            uid = Some(dir.forge_sign_in(&account, now)?);
+            Ok(())
+        })?;
+        let user = uid.context("owner sign-in returned no user id")?;
+        s.create_enrolment(&id, user, &hash, now, now.saturating_add(ttl_ms))?;
+        Ok(())
+    })
+    .await??;
+    writeln!(out, "{code}")?;
+    tokio::task::spawn_blocking(move || drop(store)).await?;
+    Ok(())
 }
 
 async fn serve(
