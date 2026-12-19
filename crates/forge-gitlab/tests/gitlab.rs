@@ -6,8 +6,11 @@
     reason = "the helpers of a test: a failed step is a failed test"
 )]
 
-use jidoka_forge::{Error, Forge, Repo};
-use jidoka_forge_conformance::{Model, ModelIssue, Reply, Request, Stub, conformance, file_reply};
+use jidoka_forge::{Error, Forge, MergeRequestState, Repo};
+use jidoka_forge_conformance::{
+    Model, ModelIssue, ModelMergeRequest, Reply, Request, Stub, conformance, file_reply,
+    percent_decode,
+};
 use jidoka_forge_gitlab::Gitlab;
 use serde_json::{Value, json};
 
@@ -30,6 +33,181 @@ fn missing() -> Reply {
     }
 }
 
+fn mr_json(mr: &ModelMergeRequest) -> Value {
+    let state = match mr.state {
+        MergeRequestState::Open => "opened",
+        MergeRequestState::Merged => "merged",
+        MergeRequestState::Closed => "closed",
+    };
+    json!({
+        "iid": mr.number,
+        "title": mr.title,
+        "description": mr.body,
+        "source_branch": mr.head_branch,
+        "target_branch": mr.base_branch,
+        "sha": mr.head_sha,
+        "draft": mr.draft,
+        "state": state,
+    })
+}
+
+fn handle_extra(model: &mut Model, request: &Request, path: &str, query: &str) -> Option<Reply> {
+    if request.method == "GET" && path == "/api/v4/projects/acme%2Fwidgets" {
+        return Some(Reply {
+            status: 200,
+            body: json!({
+                "default_branch": "main",
+                "merge_method": "merge",
+                "only_allow_merge_if_pipeline_succeeds": !model.required_checks.is_empty(),
+            }),
+        });
+    }
+    if let Some(rest) = path.strip_prefix("/api/v4/projects/acme%2Fwidgets/repository/commits/")
+        && let Some(sha) = rest.strip_suffix("/statuses")
+    {
+        let list: Vec<Value> = model
+            .checks
+            .get(sha)
+            .into_iter()
+            .flatten()
+            .enumerate()
+            .map(|(i, (name, st))| json!({"id": i + 1, "name": name, "status": st}))
+            .collect();
+        return Some(Reply {
+            status: 200,
+            body: Value::Array(list),
+        });
+    }
+    if let Some(rest) = path.strip_prefix("/api/v4/projects/acme%2Fwidgets/merge_requests") {
+        return Some(handle_mrs(model, request, rest, query));
+    }
+    None
+}
+
+fn handle_mrs(model: &mut Model, request: &Request, rest: &str, query: &str) -> Reply {
+    match (request.method.as_str(), rest) {
+        ("POST", "") => {
+            let title = request.body["title"].as_str().unwrap().to_owned();
+            let draft = title.starts_with("Draft:") || title.starts_with("WIP:");
+            let num = model.add_mr(ModelMergeRequest {
+                number: 0,
+                title,
+                body: request.body["description"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
+                head_branch: request.body["source_branch"].as_str().unwrap().to_owned(),
+                base_branch: request.body["target_branch"].as_str().unwrap().to_owned(),
+                head_sha: "abc1234".to_owned(),
+                draft,
+                state: MergeRequestState::Open,
+                comments: Vec::new(),
+            });
+            Reply {
+                status: 201,
+                body: mr_json(&model.merge_requests[&num]),
+            }
+        }
+        ("GET", "") => {
+            let branch = query
+                .split('&')
+                .find_map(|p| p.strip_prefix("source_branch="))
+                .map(percent_decode)
+                .unwrap_or_default();
+            let list: Vec<Value> = model
+                .merge_requests
+                .values()
+                .filter(|m| m.state == MergeRequestState::Open && m.head_branch == branch)
+                .map(mr_json)
+                .collect();
+            Reply {
+                status: 200,
+                body: Value::Array(list),
+            }
+        }
+        (method, rest) => handle_mr_item(model, request, method, rest),
+    }
+}
+
+fn handle_mr_item(model: &mut Model, request: &Request, method: &str, rest: &str) -> Reply {
+    let mut parts = rest.trim_start_matches('/').split('/');
+    let Some(num) = parts.next().and_then(|s| s.parse::<u64>().ok()) else {
+        return missing();
+    };
+    match (method, parts.next(), parts.next()) {
+        ("GET", None, None) => model
+            .merge_requests
+            .get(&num)
+            .map_or_else(missing, |m| Reply {
+                status: 200,
+                body: mr_json(m),
+            }),
+        ("PUT", None, None) => {
+            model.ready_mr(num);
+            model
+                .merge_requests
+                .get(&num)
+                .map_or_else(missing, |m| Reply {
+                    status: 200,
+                    body: mr_json(m),
+                })
+        }
+        ("PUT", Some("merge"), None) => {
+            let Some(mr) = model.merge_requests.get_mut(&num) else {
+                return missing();
+            };
+            if request.body["sha"].as_str() != Some(mr.head_sha.as_str()) {
+                return Reply {
+                    status: 409,
+                    body: json!({"message": "sha mismatch"}),
+                };
+            }
+            mr.state = MergeRequestState::Merged;
+            Reply {
+                status: 200,
+                body: mr_json(mr),
+            }
+        }
+        ("POST", Some("notes"), None) => {
+            let body = request.body["body"].as_str().unwrap_or_default();
+            let Some(id) = model.add_mr_comment(num, "jidoka-bot", body) else {
+                return missing();
+            };
+            Reply {
+                status: 201,
+                body: json!({"id": id}),
+            }
+        }
+        ("GET", Some("notes"), None) => {
+            let Some(mr) = model.merge_requests.get(&num) else {
+                return missing();
+            };
+            let list: Vec<Value> = mr
+                .comments
+                .iter()
+                .map(|(id, author, body)| {
+                    json!({"id": id, "author": {"username": author}, "body": body})
+                })
+                .collect();
+            Reply {
+                status: 200,
+                body: Value::Array(list),
+            }
+        }
+        ("PUT", Some("notes"), Some(cid)) => {
+            let Ok(id) = cid.parse::<u64>() else {
+                return missing();
+            };
+            model.update_mr_comment(id, request.body["body"].as_str().unwrap_or_default());
+            Reply {
+                status: 200,
+                body: json!({"id": id}),
+            }
+        }
+        _ => missing(),
+    }
+}
+
 fn api(model: &mut Model, request: &Request) -> Reply {
     if model.reject || request.headers.get("private-token").map(String::as_str) != Some("secret") {
         return Reply {
@@ -41,6 +219,9 @@ fn api(model: &mut Model, request: &Request) -> Reply {
     if let Some(file) = path.strip_prefix("/api/v4/projects/acme%2Fwidgets/repository/files/") {
         assert_eq!(query, "ref=HEAD");
         return file_reply(model, file);
+    }
+    if let Some(reply) = handle_extra(model, request, path, query) {
+        return reply;
     }
     let Some(rest) = path.strip_prefix(PROJECT) else {
         return missing();

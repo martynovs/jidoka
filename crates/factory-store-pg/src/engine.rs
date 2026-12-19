@@ -112,6 +112,16 @@ CREATE TABLE IF NOT EXISTS subscription_quotas (
     cooldown_until_ms BIGINT,
     reported_at_ms BIGINT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS forge_intents (
+    id TEXT PRIMARY KEY,
+    project TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    target TEXT NOT NULL,
+    visible_id TEXT NOT NULL,
+    body TEXT NOT NULL,
+    decided_at BIGINT NOT NULL,
+    completed_at BIGINT
+);
 CREATE TABLE IF NOT EXISTS pipelines (
     scope TEXT NOT NULL, name TEXT NOT NULL,
     PRIMARY KEY (scope, name)

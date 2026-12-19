@@ -1496,6 +1496,15 @@ macro_rules! failing_messages {
             ) -> Result<jidoka_factory_store::MessageId, jidoka_factory_store::Error> {
                 Err(storage())
             }
+            fn send_input(
+                &self,
+                _: &str,
+                _: jidoka_factory_store::Inbox,
+                _: &str,
+                _: i64,
+            ) -> Result<jidoka_factory_store::MessageId, jidoka_factory_store::Error> {
+                Err(storage())
+            }
             fn escalate(
                 &self,
                 _: jidoka_factory_store::MessageId,

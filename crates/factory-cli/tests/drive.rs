@@ -902,6 +902,15 @@ impl jidoka_factory_store::Messages for Panicking {
     ) -> Result<jidoka_factory_store::MessageId, StoreError> {
         panic!("send_notice")
     }
+    fn send_input(
+        &self,
+        _: &str,
+        _: jidoka_factory_store::Inbox,
+        _: &str,
+        _: i64,
+    ) -> Result<jidoka_factory_store::MessageId, StoreError> {
+        panic!("send_input")
+    }
     fn escalate(
         &self,
         _: jidoka_factory_store::MessageId,
@@ -1079,6 +1088,30 @@ impl jidoka_factory_store::Quotas for Panicking {
         >,
         jidoka_factory_store::Error,
     > {
+        panic!("panicking store")
+    }
+}
+
+impl jidoka_factory_store::Intents for Panicking {
+    fn record_intent(
+        &self,
+        _: &jidoka_factory_store::ForgeIntent,
+    ) -> Result<(), jidoka_factory_store::Error> {
+        panic!("panicking store")
+    }
+    fn intent_by_id(
+        &self,
+        _: &str,
+    ) -> Result<Option<jidoka_factory_store::ForgeIntent>, jidoka_factory_store::Error> {
+        panic!("panicking store")
+    }
+    fn pending_intents(
+        &self,
+        _: &str,
+    ) -> Result<Vec<jidoka_factory_store::ForgeIntent>, jidoka_factory_store::Error> {
+        panic!("panicking store")
+    }
+    fn complete_intent(&self, _: &str, _: i64) -> Result<(), jidoka_factory_store::Error> {
         panic!("panicking store")
     }
 }

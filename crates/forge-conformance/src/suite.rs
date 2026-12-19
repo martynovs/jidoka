@@ -1,7 +1,9 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use jidoka_forge::{Error, Forge, Repo};
+use jidoka_forge::{
+    CheckConclusion, Error, Forge, MergeMethod, MergeRequestState, Repo, strip_draft_prefix,
+};
 use serde_json::Value;
 
 /// An issue in the model.
@@ -21,6 +23,29 @@ pub struct ModelIssue {
     pub pull_request: bool,
 }
 
+/// A merge request in the stand-in Forge model.
+#[derive(Debug, Clone)]
+pub struct ModelMergeRequest {
+    /// Number / iid.
+    pub number: u64,
+    /// Title.
+    pub title: String,
+    /// Body / description.
+    pub body: String,
+    /// Source branch.
+    pub head_branch: String,
+    /// Target branch.
+    pub base_branch: String,
+    /// Head commit SHA.
+    pub head_sha: String,
+    /// Draft flag.
+    pub draft: bool,
+    /// State.
+    pub state: MergeRequestState,
+    /// Comments/notes on this merge request: `(id, author, body)`.
+    pub comments: Vec<(u64, String, String)>,
+}
+
 /// The repository the stand-in Forge holds.
 #[derive(Debug, Default)]
 pub struct Model {
@@ -34,6 +59,14 @@ pub struct Model {
     pub files: BTreeMap<String, String>,
     /// Whether the token is refused.
     pub reject: bool,
+    /// Merge requests by number.
+    pub merge_requests: BTreeMap<u64, ModelMergeRequest>,
+    /// Next comment id.
+    pub next_comment_id: u64,
+    /// Check runs by commit SHA: `(name, status_str)`.
+    pub checks: BTreeMap<String, Vec<(String, String)>>,
+    /// Required status checks on the default branch.
+    pub required_checks: Vec<String>,
 }
 
 impl Model {
@@ -42,6 +75,44 @@ impl Model {
         self.next += 1;
         self.issues.insert(self.next, issue);
         self.next
+    }
+
+    /// Add a merge request with the next number and return its number.
+    pub fn add_mr(&mut self, mut mr: ModelMergeRequest) -> u64 {
+        self.next += 1;
+        mr.number = self.next;
+        self.merge_requests.insert(mr.number, mr);
+        self.next
+    }
+
+    /// Add a comment to a merge request and return its comment id.
+    pub fn add_mr_comment(&mut self, number: u64, author: &str, body: &str) -> Option<u64> {
+        self.next_comment_id += 1;
+        let id = self.next_comment_id;
+        let mr = self.merge_requests.get_mut(&number)?;
+        mr.comments.push((id, author.to_owned(), body.to_owned()));
+        Some(id)
+    }
+
+    /// Update a comment body by comment id across all merge requests.
+    pub fn update_mr_comment(&mut self, comment_id: u64, body: &str) -> bool {
+        for mr in self.merge_requests.values_mut() {
+            if let Some(entry) = mr.comments.iter_mut().find(|(id, _, _)| *id == comment_id) {
+                body.clone_into(&mut entry.2);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Mark a merge request ready in the model.
+    pub fn ready_mr(&mut self, number: u64) -> bool {
+        let Some(mr) = self.merge_requests.get_mut(&number) else {
+            return false;
+        };
+        mr.draft = false;
+        mr.title = strip_draft_prefix(&mr.title).to_owned();
+        true
     }
 }
 
@@ -163,6 +234,7 @@ pub fn conformance(stub: &Stub, forge: &dyn Forge) {
     reads_the_open_issues_and_not_the_merge_requests(stub, forge, &repo);
     creates_comments_labels_and_closes(stub, forge, &repo);
     reads_a_file_and_not_a_file_that_is_not_there(stub, forge, &repo);
+    merge_request_lifecycle_rules_comments_and_checks(stub, forge, &repo);
     reports_what_went_wrong(stub, forge, &repo);
 }
 
@@ -242,6 +314,103 @@ fn creates_comments_labels_and_closes(stub: &Stub, forge: &dyn Forge, repo: &Rep
         vec![],
         "a closed issue is not listed"
     );
+}
+
+fn merge_request_lifecycle_rules_comments_and_checks(stub: &Stub, forge: &dyn Forge, repo: &Repo) {
+    assert_eq!(
+        forge.find_merge_request(repo, "ji/feat/1-demo").unwrap(),
+        None
+    );
+    let mr = forge
+        .open_merge_request(repo, "ji/feat/1-demo", "main", "Add demo", "Body", true)
+        .unwrap();
+    assert!(mr.draft);
+    assert_eq!(mr.state, MergeRequestState::Open);
+    assert_eq!(mr.head_branch, "ji/feat/1-demo");
+    assert_eq!(
+        forge
+            .find_merge_request(repo, "ji/feat/1-demo")
+            .unwrap()
+            .map(|m| m.number),
+        Some(mr.number)
+    );
+
+    forge.mark_ready(repo, mr.number).unwrap();
+    let ready = forge.merge_request(repo, mr.number).unwrap();
+    assert!(!ready.draft);
+
+    // Comments: post via comment_merge_request, list, update in place.
+    forge
+        .comment_merge_request(repo, mr.number, "status v1")
+        .unwrap();
+    let listed = forge.list_comments(repo, mr.number).unwrap();
+    assert_eq!(listed.len(), 1);
+    let comment_id = listed[0].id;
+    forge
+        .update_comment(repo, mr.number, comment_id, "status v2")
+        .unwrap();
+    assert_eq!(
+        forge.list_comments(repo, mr.number).unwrap()[0].body,
+        "status v2"
+    );
+
+    // Repo rules and check runs (exercising pass, fail, skipped, and pending conclusions).
+    {
+        let mut m = stub.model();
+        m.required_checks = vec!["ci".to_owned()];
+        m.checks.insert(
+            mr.head_sha.clone(),
+            vec![
+                ("ci".to_owned(), "success".to_owned()),
+                ("lint".to_owned(), "failure".to_owned()),
+                ("opt".to_owned(), "skipped".to_owned()),
+                ("slow".to_owned(), "pending".to_owned()),
+            ],
+        );
+        assert!(!m.update_mr_comment(999_999, "none"));
+        assert!(!m.ready_mr(999_999));
+    }
+    let rules = forge.repo_rules(repo).unwrap();
+    assert_eq!(rules.default_branch, "main");
+    assert_ne!(rules.allowed_merge_methods, []);
+    let checks = forge.check_runs(repo, &mr.head_sha).unwrap();
+    assert_eq!(checks.len(), 4);
+    assert_eq!(checks[0].conclusion, CheckConclusion::Pass);
+
+    // Expected head SHA mismatch is Conflict across all merge methods; matching SHA merges.
+    for method in [
+        MergeMethod::Merge,
+        MergeMethod::Squash,
+        MergeMethod::Rebase,
+        MergeMethod::FastForward,
+    ] {
+        assert!(matches!(
+            forge.merge(repo, mr.number, "wrong-sha", method),
+            Err(Error::Conflict(_))
+        ));
+    }
+    forge
+        .merge(repo, mr.number, &mr.head_sha, MergeMethod::Squash)
+        .unwrap();
+    assert_eq!(
+        forge.merge_request(repo, mr.number).unwrap().state,
+        MergeRequestState::Merged
+    );
+    // Missing MR and rejected token paths for MR/check endpoints.
+    assert!(matches!(
+        forge.merge_request(repo, 999_999),
+        Err(Error::NotFound(_))
+    ));
+    stub.model().reject = true;
+    assert!(matches!(
+        forge.find_merge_request(repo, "ji/feat/1-demo"),
+        Err(Error::Denied(_))
+    ));
+    assert!(matches!(
+        forge.check_runs(repo, &mr.head_sha),
+        Err(Error::Denied(_))
+    ));
+    stub.model().reject = false;
 }
 
 fn reports_what_went_wrong(stub: &Stub, forge: &dyn Forge, repo: &Repo) {

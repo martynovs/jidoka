@@ -216,6 +216,22 @@ impl Messages for Sqlite {
         )
     }
 
+    fn send_input(
+        &self,
+        project: &str,
+        inbox: Inbox,
+        body: &str,
+        at: i64,
+    ) -> Result<MessageId, Error> {
+        self.edit(
+            None,
+            at,
+            "message_sent",
+            |book| Ok(book.input(project, inbox, body)),
+            |id| serde_json::json!({"id": id.0, "kind": "input", "project": project}),
+        )
+    }
+
     fn escalate(&self, id: MessageId, body: &str, at: i64) -> Result<MessageId, Error> {
         self.edit(
             Some(id),

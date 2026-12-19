@@ -2,7 +2,10 @@ use std::collections::BTreeMap;
 use std::sync::{Mutex, PoisonError};
 
 use jidoka_forge::http::{Client, Conditional};
-use jidoka_forge::{Error, Forge, Issue, Repo};
+use jidoka_forge::{
+    CheckConclusion, CheckRun, Comment, Error, Forge, Issue, MergeMethod, MergeRequest,
+    MergeRequestState, Repo, RepoRules, map_merge_conflict, path_segments,
+};
 use serde_json::{Value, json};
 
 const PAGE: usize = 100;
@@ -243,11 +246,7 @@ impl Forge for Github {
         let what = format!("{}/{}: {file}", repo.owner, repo.name);
         match self.client.call(
             "GET",
-            &format!(
-                "{}/contents/{}",
-                path(repo),
-                jidoka_forge::path_segments(file)
-            ),
+            &format!("{}/contents/{}", path(repo), path_segments(file)),
             None,
         ) {
             Ok(answer) => jidoka_forge::file_of(&answer, &what),
@@ -255,4 +254,329 @@ impl Forge for Github {
             Err(error) => Err(error),
         }
     }
+
+    fn open_merge_request(
+        &self,
+        repo: &Repo,
+        head_branch: &str,
+        base_branch: &str,
+        title: &str,
+        body: &str,
+        draft: bool,
+    ) -> Result<MergeRequest, Error> {
+        let created = self
+            .client
+            .call(
+                "POST",
+                &format!("{}/pulls", path(repo)),
+                Some(&json!({
+                    "title": title,
+                    "body": body,
+                    "head": head_branch,
+                    "base": base_branch,
+                    "draft": draft,
+                })),
+            )
+            .map_err(map_merge_conflict)?;
+        mr_of(&created)
+    }
+
+    fn find_merge_request(
+        &self,
+        repo: &Repo,
+        head_branch: &str,
+    ) -> Result<Option<MergeRequest>, Error> {
+        let head_query = format!("{}:{head_branch}", repo.owner);
+        let listing = self.client.call(
+            "GET",
+            &format!(
+                "{}/pulls?state=open&head={}",
+                path(repo),
+                path_segments(&head_query)
+            ),
+            None,
+        )?;
+        let items = listing.as_array().ok_or_else(|| {
+            Error::Bad(format!("a list of pull requests was expected: {listing}"))
+        })?;
+        items.first().map(mr_of).transpose()
+    }
+
+    fn merge_request(&self, repo: &Repo, number: u64) -> Result<MergeRequest, Error> {
+        let value = self
+            .client
+            .call("GET", &format!("{}/pulls/{number}", path(repo)), None)?;
+        mr_of(&value)
+    }
+
+    fn mark_ready(&self, repo: &Repo, number: u64) -> Result<(), Error> {
+        let pr = self
+            .client
+            .call("GET", &format!("{}/pulls/{number}", path(repo)), None)?;
+        let node_id = pr
+            .get("node_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| Error::Bad(format!("pull request without node_id: {pr}")))?;
+        let query = "mutation($id: ID!) { markPullRequestReadyForReview(input: { pullRequestId: $id }) { pullRequest { isDraft } } }";
+        let resp = self.client.call(
+            "POST",
+            "/graphql",
+            Some(&json!({"query": query, "variables": {"id": node_id}})),
+        )?;
+        if resp
+            .get("errors")
+            .and_then(Value::as_array)
+            .is_some_and(|e| !e.is_empty())
+        {
+            return Err(Error::Bad(format!("mark_ready graphql error: {resp}")));
+        }
+        Ok(())
+    }
+
+    fn merge(
+        &self,
+        repo: &Repo,
+        number: u64,
+        expected_head_sha: &str,
+        method: MergeMethod,
+    ) -> Result<(), Error> {
+        let merge_method = match method {
+            MergeMethod::Merge => "merge",
+            MergeMethod::Squash => "squash",
+            MergeMethod::Rebase | MergeMethod::FastForward => "rebase",
+        };
+        self.client
+            .call(
+                "PUT",
+                &format!("{}/pulls/{number}/merge", path(repo)),
+                Some(&json!({
+                    "sha": expected_head_sha,
+                    "merge_method": merge_method,
+                })),
+            )
+            .map(drop)
+            .map_err(map_merge_conflict)
+    }
+
+    fn list_comments(&self, repo: &Repo, number: u64) -> Result<Vec<Comment>, Error> {
+        let listing = self.client.call(
+            "GET",
+            &format!("{}/issues/{number}/comments?per_page={PAGE}", path(repo)),
+            None,
+        )?;
+        let items = listing
+            .as_array()
+            .ok_or_else(|| Error::Bad(format!("a list of comments was expected: {listing}")))?;
+        items.iter().map(comment_of).collect()
+    }
+
+    fn update_comment(
+        &self,
+        repo: &Repo,
+        _number: u64,
+        comment_id: u64,
+        body: &str,
+    ) -> Result<(), Error> {
+        self.client
+            .call(
+                "PATCH",
+                &format!("{}/issues/comments/{comment_id}", path(repo)),
+                Some(&json!({"body": body})),
+            )
+            .map(drop)
+    }
+
+    fn repo_rules(&self, repo: &Repo) -> Result<RepoRules, Error> {
+        let info = self.client.call("GET", &path(repo), None)?;
+        let default_branch = info
+            .get("default_branch")
+            .and_then(Value::as_str)
+            .unwrap_or("main")
+            .to_owned();
+        let mut allowed = Vec::new();
+        if info
+            .get("allow_merge_commit")
+            .and_then(Value::as_bool)
+            .unwrap_or(true)
+        {
+            allowed.push(MergeMethod::Merge);
+        }
+        if info
+            .get("allow_squash_merge")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            allowed.push(MergeMethod::Squash);
+        }
+        if info
+            .get("allow_rebase_merge")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            allowed.push(MergeMethod::Rebase);
+        }
+        let prot_path = format!(
+            "{}/branches/{}/protection",
+            path(repo),
+            path_segments(&default_branch)
+        );
+        let protection = match self.client.call("GET", &prot_path, None) {
+            Ok(v) => Some(v),
+            Err(Error::NotFound(_)) => None,
+            Err(err) => return Err(err),
+        };
+        let required_checks = protection
+            .as_ref()
+            .and_then(|p| p.pointer("/required_status_checks/contexts"))
+            .and_then(Value::as_array)
+            .map_or_else(Vec::new, |arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect()
+            });
+        let require_up_to_date = protection
+            .as_ref()
+            .and_then(|p| p.pointer("/required_status_checks/strict"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let require_signed_commits = protection
+            .as_ref()
+            .and_then(|p| p.pointer("/required_signatures/enabled"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        Ok(RepoRules {
+            default_branch,
+            allowed_merge_methods: allowed,
+            required_checks,
+            require_up_to_date,
+            require_signed_commits,
+        })
+    }
+
+    fn check_runs(&self, repo: &Repo, head_sha: &str) -> Result<Vec<CheckRun>, Error> {
+        let resp = self.client.call(
+            "GET",
+            &format!(
+                "{}/commits/{head_sha}/check-runs?per_page={PAGE}",
+                path(repo)
+            ),
+            None,
+        )?;
+        let runs = resp
+            .get("check_runs")
+            .and_then(Value::as_array)
+            .ok_or_else(|| Error::Bad(format!("check_runs array expected: {resp}")))?;
+        runs.iter()
+            .enumerate()
+            .map(|(idx, item)| github_check_of(item, idx))
+            .collect()
+    }
+}
+
+fn mr_of(value: &Value) -> Result<MergeRequest, Error> {
+    let bad = |what: &str| Error::Bad(format!("a pull request without {what}: {value}"));
+    let number = value
+        .get("number")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| bad("a number"))?;
+    let title = value
+        .get("title")
+        .and_then(Value::as_str)
+        .ok_or_else(|| bad("a title"))?
+        .to_owned();
+    let body = value
+        .get("body")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let head_branch = value
+        .pointer("/head/ref")
+        .and_then(Value::as_str)
+        .ok_or_else(|| bad("head.ref"))?
+        .to_owned();
+    let head_sha = value
+        .pointer("/head/sha")
+        .and_then(Value::as_str)
+        .ok_or_else(|| bad("head.sha"))?
+        .to_owned();
+    let base_branch = value
+        .pointer("/base/ref")
+        .and_then(Value::as_str)
+        .ok_or_else(|| bad("base.ref"))?
+        .to_owned();
+    let draft = value.get("draft").and_then(Value::as_bool).unwrap_or(false);
+    let merged = value
+        .get("merged")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+        || value.get("merged_at").is_some_and(|v| !v.is_null());
+    let state = if merged {
+        MergeRequestState::Merged
+    } else if value.get("state").and_then(Value::as_str) == Some("open") {
+        MergeRequestState::Open
+    } else {
+        MergeRequestState::Closed
+    };
+    Ok(MergeRequest {
+        number,
+        title,
+        body,
+        head_branch,
+        base_branch,
+        head_sha,
+        draft,
+        state,
+    })
+}
+
+fn comment_of(value: &Value) -> Result<Comment, Error> {
+    let bad = |what: &str| Error::Bad(format!("a comment without {what}: {value}"));
+    Ok(Comment {
+        id: value
+            .get("id")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| bad("an id"))?,
+        author: value
+            .pointer("/user/login")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
+        body: value
+            .get("body")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
+    })
+}
+
+fn github_check_of(value: &Value, idx: usize) -> Result<CheckRun, Error> {
+    let name = value
+        .get("name")
+        .and_then(Value::as_str)
+        .ok_or_else(|| Error::Bad(format!("check run without name: {value}")))?
+        .to_owned();
+    let status = value
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let conclusion = if status == "completed" {
+        match value.get("conclusion").and_then(Value::as_str) {
+            Some("success") => CheckConclusion::Pass,
+            Some("action_required") => CheckConclusion::ActionRequired,
+            Some("neutral") => CheckConclusion::Neutral,
+            Some("skipped") => CheckConclusion::Skipped,
+            _ => CheckConclusion::Fail,
+        }
+    } else {
+        CheckConclusion::Pending
+    };
+    let completed_at_ms = value
+        .get("id")
+        .and_then(Value::as_i64)
+        .unwrap_or_else(|| i64::try_from(idx).unwrap_or(0));
+    Ok(CheckRun {
+        name,
+        conclusion,
+        completed_at_ms,
+    })
 }

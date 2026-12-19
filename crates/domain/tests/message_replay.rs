@@ -48,6 +48,7 @@ impl State<Replay> for Observed {
                         Kind::Notice => "notice",
                         Kind::Reply => "reply",
                         Kind::Alert => "alert",
+                        Kind::Input => "input",
                     };
                     let inbox = match message.inbox {
                         Inbox::Coordinator => "coord",

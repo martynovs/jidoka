@@ -1,3 +1,5 @@
+pub use jidoka_domain::merge::{CheckConclusion, CheckRun, MergeMethod, RepoRules};
+
 /// One repository: its owner (a user, an organization or a GitLab group path) and its name.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Repo {
@@ -22,6 +24,49 @@ pub struct Issue {
     pub open: bool,
 }
 
+/// Lifecycle state of a merge request on a Forge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MergeRequestState {
+    /// Open (draft or ready for review).
+    Open,
+    /// Merged into its base branch.
+    Merged,
+    /// Closed without merging.
+    Closed,
+}
+
+/// A merge request (pull request on GitHub/Forgejo) as the Forge shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MergeRequest {
+    /// Its number in the repository (GitLab's `iid`).
+    pub number: u64,
+    /// Its title.
+    pub title: String,
+    /// Its body text.
+    pub body: String,
+    /// Source branch name.
+    pub head_branch: String,
+    /// Target branch name.
+    pub base_branch: String,
+    /// Current head commit SHA.
+    pub head_sha: String,
+    /// Whether it is currently a draft / WIP merge request.
+    pub draft: bool,
+    /// Current lifecycle state.
+    pub state: MergeRequestState,
+}
+
+/// A comment on a Forge issue or merge request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Comment {
+    /// Comment id on the Forge (used for in-place Status comment updates and Input deduplication).
+    pub id: u64,
+    /// Author login / username.
+    pub author: String,
+    /// Comment body text.
+    pub body: String,
+}
+
 /// Why a call failed.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -34,6 +79,9 @@ pub enum Error {
     /// There is no such repository or issue.
     #[error("not found: {0}")]
     NotFound(String),
+    /// The merge or write conflicted with current Forge state (such as a head SHA mismatch or merge conflict).
+    #[error("conflict: {0}")]
+    Conflict(String),
     /// The Forge answered something this adapter cannot read, or with another failure.
     #[error("the Forge answered badly: {0}")]
     Bad(String),
@@ -76,6 +124,92 @@ pub trait Forge: Send + Sync {
     /// # Errors
     /// [`Error`] when the Forge cannot be reached or refuses, or answers with what is not a text file.
     fn read_file(&self, repo: &Repo, path: &str) -> Result<Option<String>, Error>;
+
+    /// Open a merge request from `head_branch` into `base_branch` (draft or ready).
+    ///
+    /// # Errors
+    /// [`Error`] when the Forge cannot be reached, refuses, or conflicts.
+    fn open_merge_request(
+        &self,
+        repo: &Repo,
+        head_branch: &str,
+        base_branch: &str,
+        title: &str,
+        body: &str,
+        draft: bool,
+    ) -> Result<MergeRequest, Error>;
+
+    /// Find the open merge request for `head_branch`, if one exists (used for ADR 0015 reconciliation).
+    ///
+    /// # Errors
+    /// [`Error`] when the Forge cannot be reached or refuses.
+    fn find_merge_request(
+        &self,
+        repo: &Repo,
+        head_branch: &str,
+    ) -> Result<Option<MergeRequest>, Error>;
+
+    /// Read a merge request by number.
+    ///
+    /// # Errors
+    /// [`Error`] when the Forge cannot be reached, refuses, or the merge request does not exist.
+    fn merge_request(&self, repo: &Repo, number: u64) -> Result<MergeRequest, Error>;
+
+    /// Mark a draft merge request ready for review.
+    ///
+    /// # Errors
+    /// [`Error`] when the Forge cannot be reached or refuses.
+    fn mark_ready(&self, repo: &Repo, number: u64) -> Result<(), Error>;
+
+    /// Merge a merge request using `method`, requiring its head commit to match `expected_head_sha`.
+    ///
+    /// # Errors
+    /// [`Error::Conflict`] on head SHA mismatch or merge conflict, or other [`Error`] on failure.
+    fn merge(
+        &self,
+        repo: &Repo,
+        number: u64,
+        expected_head_sha: &str,
+        method: MergeMethod,
+    ) -> Result<(), Error>;
+
+    /// Add a comment to a merge request (defaults to [`Self::comment`] on Forges where merge requests share issue comments).
+    ///
+    /// # Errors
+    /// [`Error`] when the Forge cannot be reached or refuses.
+    fn comment_merge_request(&self, repo: &Repo, number: u64, body: &str) -> Result<(), Error> {
+        self.comment(repo, number, body)
+    }
+
+    /// List comments on an issue or merge request in chronological order.
+    ///
+    /// # Errors
+    /// [`Error`] when the Forge cannot be reached or refuses.
+    fn list_comments(&self, repo: &Repo, number: u64) -> Result<Vec<Comment>, Error>;
+
+    /// Update an existing comment body in place (used for rewriting the Status comment).
+    ///
+    /// # Errors
+    /// [`Error`] when the Forge cannot be reached or refuses.
+    fn update_comment(
+        &self,
+        repo: &Repo,
+        number: u64,
+        comment_id: u64,
+        body: &str,
+    ) -> Result<(), Error>;
+
+    /// Read repository and default-branch protection rules (allowed merge methods, required checks, signed-commit and up-to-date rules).
+    ///
+    /// # Errors
+    /// [`Error`] when the Forge cannot be reached or refuses.
+    fn repo_rules(&self, repo: &Repo) -> Result<RepoRules, Error>;
+
+    /// List CI check runs reported for commit `head_sha`.
+    ///
+    /// # Errors
+    /// [`Error`] when the Forge cannot be reached or refuses.
+    fn check_runs(&self, repo: &Repo, head_sha: &str) -> Result<Vec<CheckRun>, Error>;
 }
 
 /// What an adapter does with an HTTP failure, the same on every Forge. A Forge that is overloaded or failing (429, 5xx) has not answered: it
@@ -85,6 +219,7 @@ pub fn from_status(status: u16, what: &str) -> Error {
     match status {
         401 | 403 => Error::Denied(what.to_owned()),
         404 => Error::NotFound(what.to_owned()),
+        409 => Error::Conflict(what.to_owned()),
         429 | 500..=599 => Error::Unreachable(format!("{what}: HTTP {status}")),
         other => Error::Bad(format!("{what}: HTTP {other}")),
     }
@@ -118,6 +253,43 @@ pub fn file_of(answer: &serde_json::Value, what: &str) -> Result<Option<String>,
     String::from_utf8(bytes)
         .map(Some)
         .map_err(|error| Error::Bad(format!("{what}: not text: {error}")))
+}
+
+/// Require `value` to be a JSON array, returning [`Error::Bad`] otherwise.
+///
+/// # Errors
+/// [`Error::Bad`] when `value` is not a JSON array.
+pub fn json_array<'a>(
+    value: &'a serde_json::Value,
+    what: &str,
+) -> Result<&'a [serde_json::Value], Error> {
+    value
+        .as_array()
+        .map(Vec::as_slice)
+        .ok_or_else(|| Error::Bad(format!("a list of {what} was expected: {value}")))
+}
+
+/// Convert HTTP 405/422 merge refusals from [`from_status`] into [`Error::Conflict`].
+#[must_use]
+pub fn map_merge_conflict(error: Error) -> Error {
+    match error {
+        Error::Bad(msg) if msg.contains("HTTP 405") || msg.contains("HTTP 422") => {
+            Error::Conflict(msg)
+        }
+        other => other,
+    }
+}
+
+/// Strip a leading `"Draft: "` or `"WIP: "` prefix (case-insensitive) from a merge request title.
+#[must_use]
+pub fn strip_draft_prefix(title: &str) -> &str {
+    let trimmed = title.trim_start();
+    for prefix in ["Draft:", "WIP:", "draft:", "wip:"] {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            return rest.trim_start();
+        }
+    }
+    trimmed
 }
 
 /// A path of a repository as one or more segments of a URL: each segment percent-encoded, the slashes kept.

@@ -54,5 +54,31 @@ fn a_status_that_may_pass_is_the_forge_out_of_reach_and_one_that_will_not_is_an_
     assert!(matches!(from_status(401, "f"), Error::Denied(_)));
     assert!(matches!(from_status(403, "f"), Error::Denied(_)));
     assert!(matches!(from_status(404, "f"), Error::NotFound(_)));
+    assert!(matches!(from_status(409, "f"), Error::Conflict(_)));
     assert!(matches!(from_status(418, "f"), Error::Bad(_)));
+    assert!(matches!(
+        jidoka_forge::map_merge_conflict(from_status(405, "m")),
+        Error::Conflict(_)
+    ));
+    assert!(matches!(
+        jidoka_forge::map_merge_conflict(from_status(422, "m")),
+        Error::Conflict(_)
+    ));
+    assert!(matches!(
+        jidoka_forge::map_merge_conflict(from_status(404, "m")),
+        Error::NotFound(_)
+    ));
+    assert_eq!(jidoka_forge::strip_draft_prefix("Draft: Hi"), "Hi");
+    assert_eq!(jidoka_forge::strip_draft_prefix("WIP: Hi"), "Hi");
+    assert_eq!(jidoka_forge::strip_draft_prefix("Plain"), "Plain");
+    assert_eq!(
+        jidoka_forge::json_array(&serde_json::json!([1]), "items")
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(matches!(
+        jidoka_forge::json_array(&serde_json::json!({}), "items"),
+        Err(Error::Bad(_))
+    ));
 }

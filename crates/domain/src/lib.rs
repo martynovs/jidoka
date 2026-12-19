@@ -8,6 +8,8 @@ pub mod command;
 pub mod cursor;
 pub mod failure;
 pub mod hosts;
+pub mod intent;
+pub mod merge;
 pub mod message;
 pub mod pipeline;
 pub mod silence;

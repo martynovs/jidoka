@@ -443,6 +443,7 @@ trait Engine:
     + Managers
     + Enrolments
     + crate::Quotas
+    + crate::Intents
 {
 }
 
@@ -458,6 +459,7 @@ impl<T> Engine for T where
         + Managers
         + Enrolments
         + crate::Quotas
+        + crate::Intents
 {
 }
 
@@ -476,6 +478,7 @@ impl Dynamic {
         + Managers
         + Enrolments
         + crate::Quotas
+        + crate::Intents
         + 'static,
     ) -> Self {
         Self(Box::new(engine))
@@ -685,6 +688,16 @@ impl Messages for Dynamic {
 
     fn send_notice(&self, project: &str, body: &str, at: i64) -> Result<MessageId, Error> {
         self.0.send_notice(project, body, at)
+    }
+
+    fn send_input(
+        &self,
+        project: &str,
+        inbox: Inbox,
+        body: &str,
+        at: i64,
+    ) -> Result<MessageId, Error> {
+        self.0.send_input(project, inbox, body, at)
     }
 
     fn escalate(&self, id: MessageId, body: &str, at: i64) -> Result<MessageId, Error> {
@@ -1003,5 +1016,23 @@ impl crate::Quotas for Dynamic {
         Error,
     > {
         self.0.quotas()
+    }
+}
+
+impl crate::Intents for Dynamic {
+    fn record_intent(&self, intent: &crate::ForgeIntent) -> Result<(), Error> {
+        self.0.record_intent(intent)
+    }
+
+    fn intent_by_id(&self, id: &str) -> Result<Option<crate::ForgeIntent>, Error> {
+        self.0.intent_by_id(id)
+    }
+
+    fn pending_intents(&self, project: &str) -> Result<Vec<crate::ForgeIntent>, Error> {
+        self.0.pending_intents(project)
+    }
+
+    fn complete_intent(&self, id: &str, completed_at: i64) -> Result<(), Error> {
+        self.0.complete_intent(id, completed_at)
     }
 }

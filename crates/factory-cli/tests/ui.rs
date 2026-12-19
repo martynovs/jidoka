@@ -518,6 +518,15 @@ impl jidoka_factory_store::Messages for Unwell {
     ) -> Result<jidoka_factory_store::MessageId, jidoka_factory_store::Error> {
         Err(sick())
     }
+    fn send_input(
+        &self,
+        _: &str,
+        _: jidoka_factory_store::Inbox,
+        _: &str,
+        _: i64,
+    ) -> Result<jidoka_factory_store::MessageId, jidoka_factory_store::Error> {
+        Err(sick())
+    }
     fn escalate(
         &self,
         _: jidoka_factory_store::MessageId,
@@ -766,6 +775,30 @@ impl jidoka_factory_store::Quotas for Unwell {
         jidoka_factory_store::Error,
     > {
         Err(jidoka_factory_store::Error::Storage("down".to_owned()))
+    }
+}
+
+impl jidoka_factory_store::Intents for Unwell {
+    fn record_intent(
+        &self,
+        _: &jidoka_factory_store::ForgeIntent,
+    ) -> Result<(), jidoka_factory_store::Error> {
+        Err(sick())
+    }
+    fn intent_by_id(
+        &self,
+        _: &str,
+    ) -> Result<Option<jidoka_factory_store::ForgeIntent>, jidoka_factory_store::Error> {
+        Err(sick())
+    }
+    fn pending_intents(
+        &self,
+        _: &str,
+    ) -> Result<Vec<jidoka_factory_store::ForgeIntent>, jidoka_factory_store::Error> {
+        Err(sick())
+    }
+    fn complete_intent(&self, _: &str, _: i64) -> Result<(), jidoka_factory_store::Error> {
+        Err(sick())
     }
 }
 

@@ -24,6 +24,8 @@ pub enum Kind {
     Reply,
     /// The Factory tells an Inbox about a Failure: it needs no answer, and it hides when the Failure is resolved, read or not.
     Alert,
+    /// A comment from a User with write Access on the Forge, delivered to the active Role's Inbox (or human/Coordinator Inboxes).
+    Input,
 }
 
 /// Where a Message is delivered.
@@ -258,6 +260,21 @@ impl Book {
         })
     }
 
+    /// An Input from a User with write Access on the Forge, delivered to `inbox`.
+    pub fn input(&mut self, project: &str, inbox: Inbox, body: &str) -> MessageId {
+        self.add(Message {
+            kind: Kind::Input,
+            project: Some(project.to_owned()),
+            inbox,
+            from: None,
+            refers: None,
+            failure: None,
+            hidden: false,
+            body: body.to_owned(),
+            state: State::Closed(None),
+        })
+    }
+
     /// An Alert of a Failure, delivered to an Inbox: nothing awaits a reply to it.
     pub fn alert(
         &mut self,
@@ -353,7 +370,7 @@ impl Book {
             Kind::DecisionRequest => (Some(id), self.escalation_of(id)),
             Kind::Escalation => (message.refers, Some(id)),
             Kind::Handoff => (None, None),
-            Kind::Notice | Kind::Reply | Kind::Alert => return Err(Refusal::NotOpen),
+            Kind::Notice | Kind::Reply | Kind::Alert | Kind::Input => return Err(Refusal::NotOpen),
         };
         // The Coordinator answers a request that it has not escalated and nothing else; a person answers what was passed to them, a Handoff and
         // an Escalation, and a request only after it was escalated.

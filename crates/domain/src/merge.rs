@@ -1,0 +1,659 @@
+//! Pure CI mode, Repair mode, and merge-gate rules ([work](../../../docs/work.md#moving-a-pipeline-forward)).
+
+use std::collections::BTreeMap;
+
+/// A Project's choice of where CI must pass before an issue's merge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CiMode {
+    /// The Forge's required checks must pass on the head before the merge.
+    Forge,
+    /// Evidence is the only gate before merge; the Forge's checks run on the default branch after merge.
+    Main,
+}
+
+impl CiMode {
+    /// Storage/config name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Forge => "forge",
+            Self::Main => "main",
+        }
+    }
+
+    /// Parse a CI mode name.
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "forge" => Some(Self::Forge),
+            "main" => Some(Self::Main),
+            _ => None,
+        }
+    }
+}
+
+/// In CI mode `main`, what follows a check that fails on the default branch after a merge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RepairMode {
+    /// Open a separate repair issue while other merges go on.
+    Issue,
+    /// Keep working on the same issue while other merges wait.
+    Block,
+    /// No separate issue; subsequent issues rebase onto the default branch and fix it themselves.
+    Rebase,
+}
+
+impl RepairMode {
+    /// Storage/config name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Issue => "issue",
+            Self::Block => "block",
+            Self::Rebase => "rebase",
+        }
+    }
+
+    /// Parse a Repair mode name.
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "issue" => Some(Self::Issue),
+            "block" => Some(Self::Block),
+            "rebase" => Some(Self::Rebase),
+            _ => None,
+        }
+    }
+}
+
+/// Merge method supported by a Forge repository.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum MergeMethod {
+    /// Standard merge commit.
+    Merge,
+    /// Squash and merge commit.
+    Squash,
+    /// Rebase commits onto base branch (unsigned).
+    Rebase,
+    /// Fast-forward merge (unsigned).
+    FastForward,
+}
+
+impl MergeMethod {
+    /// Storage/config name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Merge => "merge",
+            Self::Squash => "squash",
+            Self::Rebase => "rebase",
+            Self::FastForward => "fast-forward",
+        }
+    }
+
+    /// Parse a merge method name.
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "merge" => Some(Self::Merge),
+            "squash" => Some(Self::Squash),
+            "rebase" => Some(Self::Rebase),
+            "fast-forward" => Some(Self::FastForward),
+            _ => None,
+        }
+    }
+
+    /// Whether the Forge signs the resulting commit (Agents sign nothing; ADR 0016).
+    #[must_use]
+    pub const fn forge_signed(self) -> bool {
+        matches!(self, Self::Merge | Self::Squash)
+    }
+}
+
+/// Outcome of one Forge check run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CheckConclusion {
+    /// Passed.
+    Pass,
+    /// Failed.
+    Fail,
+    /// Still queued or in progress.
+    Pending,
+    /// Outside-contributor CI awaiting maintainer approval (`ACTION_REQUIRED`).
+    ActionRequired,
+    /// Neutral conclusion (not a pass).
+    Neutral,
+    /// Skipped conclusion (not a pass).
+    Skipped,
+}
+
+/// One CI check run reported by a Forge for a commit SHA.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckRun {
+    /// Check name.
+    pub name: String,
+    /// Conclusion of this run.
+    pub conclusion: CheckConclusion,
+    /// Epoch milliseconds when this run completed or was updated (used to pick the newest run per check name).
+    pub completed_at_ms: i64,
+}
+
+/// Repository and default-branch protection rules read from a Forge.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepoRules {
+    /// Default branch name (for example `"main"`).
+    pub default_branch: String,
+    /// Merge methods the repository allows.
+    pub allowed_merge_methods: Vec<MergeMethod>,
+    /// Required status check names on the default branch.
+    pub required_checks: Vec<String>,
+    /// Whether the branch must be up to date with the default branch before merging.
+    pub require_up_to_date: bool,
+    /// Whether the default branch requires signed commits.
+    pub require_signed_commits: bool,
+}
+
+/// Project-selected merge configuration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MergeConfig {
+    /// Chosen CI mode.
+    pub ci_mode: CiMode,
+    /// Chosen Repair mode (mandatory in `CiMode::Main`).
+    pub repair_mode: Option<RepairMode>,
+    /// Chosen merge method (mandatory; Factory never picks one on its own).
+    pub merge_method: Option<MergeMethod>,
+}
+
+/// Current state evaluated by [`evaluate`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MergeInput<'a> {
+    /// Project's merge configuration.
+    pub config: &'a MergeConfig,
+    /// Repository rules read from the Forge.
+    pub rules: &'a RepoRules,
+    /// Check runs reported for the merge request's head SHA.
+    pub checks: &'a [CheckRun],
+    /// Whether the branch is up to date with the default branch.
+    pub up_to_date: bool,
+    /// Number of open Input threads on the issue/merge request.
+    pub open_inputs: usize,
+}
+
+/// What the Factory must do for an issue at the merge Step.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MergeDecision {
+    /// Proceed to merge using `method`.
+    Ready {
+        /// The validated merge method.
+        method: MergeMethod,
+    },
+    /// Wait for required checks to finish (`pending` names).
+    WaitForChecks {
+        /// Required checks still pending, neutral, skipped, or missing.
+        pending: Vec<String>,
+    },
+    /// Wait for open Input threads from Users with write Access to be resolved.
+    WaitForInputs {
+        /// Count of open Input threads.
+        count: usize,
+    },
+    /// One or more checks are `ACTION_REQUIRED`: wait and send a Handoff to the human Inbox.
+    AwaitingApproval {
+        /// Check names awaiting maintainer approval.
+        checks: Vec<String>,
+    },
+    /// Send the issue back to development (failed checks or stale branch).
+    ReturnToDevelopment {
+        /// Why it must return (failed check names or stale-branch reason).
+        reasons: Vec<String>,
+    },
+    /// Wait on a mandatory human selection Handoff (merge method or Repair mode).
+    Handoff {
+        /// Explanation naming the choices for the human Inbox.
+        message: String,
+    },
+    /// The Forge's branch/repo rules do not fit the Project's settings (a Failure).
+    RulesMismatch {
+        /// Why the Forge rules conflict with the Project's settings.
+        reason: String,
+    },
+}
+
+/// Action to take in `CiMode::Main` when checks fail on the default branch after a merge.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RepairAction {
+    /// Open a separate repair issue while other merges continue.
+    OpenRepairIssue {
+        /// Failed check names on the default branch.
+        failed_checks: Vec<String>,
+    },
+    /// Block further merges and return the merged issue for repair.
+    BlockMerges {
+        /// Failed check names on the default branch.
+        failed_checks: Vec<String>,
+    },
+    /// Do not open an issue; subsequent issues rebase and fix the default branch.
+    RebaseNextIssues,
+}
+
+/// Judge only the newest run per check name (deduplicating reruns).
+#[must_use]
+pub fn newest_runs(checks: &[CheckRun]) -> BTreeMap<&str, &CheckRun> {
+    let mut newest: BTreeMap<&str, &CheckRun> = BTreeMap::new();
+    for run in checks {
+        newest
+            .entry(run.name.as_str())
+            .and_modify(|cur| {
+                if run.completed_at_ms >= cur.completed_at_ms {
+                    *cur = run;
+                }
+            })
+            .or_insert(run);
+    }
+    newest
+}
+
+/// Evaluate whether an issue at the merge Step may merge, must wait, must return to development, needs a Handoff, or has a rules Failure.
+#[must_use]
+pub fn evaluate(input: &MergeInput<'_>) -> MergeDecision {
+    let eligible_methods: Vec<MergeMethod> = input
+        .rules
+        .allowed_merge_methods
+        .iter()
+        .copied()
+        .filter(|m| !input.rules.require_signed_commits || m.forge_signed())
+        .collect();
+
+    if eligible_methods.is_empty() {
+        return MergeDecision::RulesMismatch {
+            reason: "repository allows no merge method compatible with its signed-commit rule"
+                .to_owned(),
+        };
+    }
+
+    let Some(method) = input.config.merge_method else {
+        let names = eligible_methods
+            .iter()
+            .map(|m| m.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        return MergeDecision::Handoff {
+            message: format!("select a merge method for this Project ({names})"),
+        };
+    };
+
+    if !eligible_methods.contains(&method) {
+        return MergeDecision::RulesMismatch {
+            reason: format!(
+                "selected merge method `{}` is not allowed by the Forge's repository rules",
+                method.as_str()
+            ),
+        };
+    }
+
+    match input.config.ci_mode {
+        CiMode::Forge if input.rules.required_checks.is_empty() => {
+            return MergeDecision::RulesMismatch {
+                reason:
+                    "CI mode `forge` requires at least one required check on the default branch"
+                        .to_owned(),
+            };
+        }
+        CiMode::Main if !input.rules.required_checks.is_empty() => {
+            return MergeDecision::RulesMismatch {
+                reason: "CI mode `main` requires no required checks on the default branch"
+                    .to_owned(),
+            };
+        }
+        CiMode::Main if input.config.repair_mode.is_none() => {
+            return MergeDecision::Handoff {
+                message: "select a Repair mode for CI mode `main` (issue, block, rebase)"
+                    .to_owned(),
+            };
+        }
+        _ => {}
+    }
+
+    if input.open_inputs > 0 {
+        return MergeDecision::WaitForInputs {
+            count: input.open_inputs,
+        };
+    }
+
+    if input.rules.require_up_to_date && !input.up_to_date {
+        return MergeDecision::ReturnToDevelopment {
+            reasons: vec!["branch is behind the default branch and must be rebased".to_owned()],
+        };
+    }
+
+    if input.config.ci_mode == CiMode::Forge {
+        return evaluate_forge_checks(&input.rules.required_checks, input.checks, method);
+    }
+
+    MergeDecision::Ready { method }
+}
+
+fn evaluate_forge_checks(
+    required: &[String],
+    checks: &[CheckRun],
+    method: MergeMethod,
+) -> MergeDecision {
+    let newest = newest_runs(checks);
+    let mut failed = Vec::new();
+    let mut approval = Vec::new();
+    let mut pending = Vec::new();
+
+    for name in required {
+        match newest.get(name.as_str()).map(|r| r.conclusion) {
+            Some(CheckConclusion::Pass) => {}
+            Some(CheckConclusion::Fail) => failed.push(name.clone()),
+            Some(CheckConclusion::ActionRequired) => approval.push(name.clone()),
+            Some(
+                CheckConclusion::Pending | CheckConclusion::Neutral | CheckConclusion::Skipped,
+            )
+            | None => pending.push(name.clone()),
+        }
+    }
+
+    if !approval.is_empty() {
+        return MergeDecision::AwaitingApproval { checks: approval };
+    }
+    if !failed.is_empty() {
+        return MergeDecision::ReturnToDevelopment { reasons: failed };
+    }
+    if !pending.is_empty() {
+        return MergeDecision::WaitForChecks { pending };
+    }
+    MergeDecision::Ready { method }
+}
+
+/// Determine what follows a failed default-branch check in `CiMode::Main`.
+#[must_use]
+pub fn repair_action(mode: RepairMode, failed_checks: Vec<String>) -> RepairAction {
+    match mode {
+        RepairMode::Issue => RepairAction::OpenRepairIssue { failed_checks },
+        RepairMode::Block => RepairAction::BlockMerges { failed_checks },
+        RepairMode::Rebase => RepairAction::RebaseNextIssues,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rules(required: &[&str], signed: bool) -> RepoRules {
+        RepoRules {
+            default_branch: "main".to_owned(),
+            allowed_merge_methods: vec![MergeMethod::Squash, MergeMethod::Rebase],
+            required_checks: required.iter().map(|s| (*s).to_owned()).collect(),
+            require_up_to_date: true,
+            require_signed_commits: signed,
+        }
+    }
+
+    #[test]
+    fn mode_and_method_names_round_trip() {
+        for m in [CiMode::Forge, CiMode::Main] {
+            assert_eq!(CiMode::from_name(m.as_str()), Some(m));
+        }
+        assert_eq!(CiMode::from_name("other"), None);
+        for r in [RepairMode::Issue, RepairMode::Block, RepairMode::Rebase] {
+            assert_eq!(RepairMode::from_name(r.as_str()), Some(r));
+        }
+        assert_eq!(RepairMode::from_name("other"), None);
+        for mm in [
+            MergeMethod::Merge,
+            MergeMethod::Squash,
+            MergeMethod::Rebase,
+            MergeMethod::FastForward,
+        ] {
+            assert_eq!(MergeMethod::from_name(mm.as_str()), Some(mm));
+        }
+        assert_eq!(MergeMethod::from_name("other"), None);
+    }
+
+    #[test]
+    fn enforces_handoffs_signed_commits_and_ci_mode_rules() {
+        let r = rules(&["ci"], true);
+        let unset = MergeConfig {
+            ci_mode: CiMode::Forge,
+            repair_mode: None,
+            merge_method: None,
+        };
+        assert!(matches!(
+            evaluate(&MergeInput {
+                config: &unset,
+                rules: &r,
+                checks: &[],
+                up_to_date: true,
+                open_inputs: 0,
+            }),
+            MergeDecision::Handoff { message } if message.contains("squash") && !message.contains("rebase")
+        ));
+
+        let bad_method = MergeConfig {
+            ci_mode: CiMode::Forge,
+            repair_mode: None,
+            merge_method: Some(MergeMethod::Rebase),
+        };
+        assert!(matches!(
+            evaluate(&MergeInput {
+                config: &bad_method,
+                rules: &r,
+                checks: &[],
+                up_to_date: true,
+                open_inputs: 0,
+            }),
+            MergeDecision::RulesMismatch { .. }
+        ));
+
+        let main_no_repair = MergeConfig {
+            ci_mode: CiMode::Main,
+            repair_mode: None,
+            merge_method: Some(MergeMethod::Squash),
+        };
+        let r_main = rules(&[], false);
+        assert!(matches!(
+            evaluate(&MergeInput {
+                config: &main_no_repair,
+                rules: &r_main,
+                checks: &[],
+                up_to_date: true,
+                open_inputs: 0,
+            }),
+            MergeDecision::Handoff { message } if message.contains("issue, block, rebase")
+        ));
+
+        // CI mode mismatch with required checks.
+        let forge_no_checks = MergeConfig {
+            ci_mode: CiMode::Forge,
+            repair_mode: None,
+            merge_method: Some(MergeMethod::Squash),
+        };
+        assert!(matches!(
+            evaluate(&MergeInput {
+                config: &forge_no_checks,
+                rules: &r_main,
+                checks: &[],
+                up_to_date: true,
+                open_inputs: 0,
+            }),
+            MergeDecision::RulesMismatch { .. }
+        ));
+        assert!(matches!(
+            evaluate(&MergeInput {
+                config: &main_no_repair,
+                rules: &r,
+                checks: &[],
+                up_to_date: true,
+                open_inputs: 0,
+            }),
+            MergeDecision::RulesMismatch { .. }
+        ));
+        // Signed commits with only unsigned methods allowed is a RulesMismatch.
+        let unsigned_only = RepoRules {
+            allowed_merge_methods: vec![MergeMethod::Rebase],
+            ..r
+        };
+        assert!(matches!(
+            evaluate(&MergeInput {
+                config: &forge_no_checks,
+                rules: &unsigned_only,
+                checks: &[],
+                up_to_date: true,
+                open_inputs: 0,
+            }),
+            MergeDecision::RulesMismatch { .. }
+        ));
+    }
+
+    #[test]
+    fn judges_newest_check_run_inputs_stale_branch_and_repair_modes() {
+        let r = rules(&["lint", "test"], false);
+        let cfg = MergeConfig {
+            ci_mode: CiMode::Forge,
+            repair_mode: None,
+            merge_method: Some(MergeMethod::Squash),
+        };
+        let checks = vec![
+            CheckRun {
+                name: "lint".to_owned(),
+                conclusion: CheckConclusion::Fail,
+                completed_at_ms: 100,
+            },
+            CheckRun {
+                name: "lint".to_owned(),
+                conclusion: CheckConclusion::Pass,
+                completed_at_ms: 200,
+            },
+            CheckRun {
+                name: "test".to_owned(),
+                conclusion: CheckConclusion::Pass,
+                completed_at_ms: 200,
+            },
+        ];
+
+        // Open Input thread withholds merge even when checks pass.
+        assert_eq!(
+            evaluate(&MergeInput {
+                config: &cfg,
+                rules: &r,
+                checks: &checks,
+                up_to_date: true,
+                open_inputs: 1,
+            }),
+            MergeDecision::WaitForInputs { count: 1 }
+        );
+        // Behind default branch returns to development.
+        assert!(matches!(
+            evaluate(&MergeInput {
+                config: &cfg,
+                rules: &r,
+                checks: &checks,
+                up_to_date: false,
+                open_inputs: 0,
+            }),
+            MergeDecision::ReturnToDevelopment { .. }
+        ));
+        // Newest run passing makes it Ready.
+        assert_eq!(
+            evaluate(&MergeInput {
+                config: &cfg,
+                rules: &r,
+                checks: &checks,
+                up_to_date: true,
+                open_inputs: 0,
+            }),
+            MergeDecision::Ready {
+                method: MergeMethod::Squash
+            }
+        );
+
+        // ACTION_REQUIRED awaits approval; Fail returns to dev; Neutral/Pending waits.
+        assert_forge_check_outcomes(&cfg, &r);
+    }
+
+    fn assert_forge_check_outcomes(cfg: &MergeConfig, r: &RepoRules) {
+        let action_req = vec![CheckRun {
+            name: "lint".to_owned(),
+            conclusion: CheckConclusion::ActionRequired,
+            completed_at_ms: 300,
+        }];
+        assert_eq!(
+            evaluate(&MergeInput {
+                config: cfg,
+                rules: r,
+                checks: &action_req,
+                up_to_date: true,
+                open_inputs: 0,
+            }),
+            MergeDecision::AwaitingApproval {
+                checks: vec!["lint".to_owned()]
+            }
+        );
+        let failed = vec![CheckRun {
+            name: "lint".to_owned(),
+            conclusion: CheckConclusion::Fail,
+            completed_at_ms: 300,
+        }];
+        assert_eq!(
+            evaluate(&MergeInput {
+                config: cfg,
+                rules: r,
+                checks: &failed,
+                up_to_date: true,
+                open_inputs: 0,
+            }),
+            MergeDecision::ReturnToDevelopment {
+                reasons: vec!["lint".to_owned()]
+            }
+        );
+        assert_eq!(
+            evaluate(&MergeInput {
+                config: cfg,
+                rules: r,
+                checks: &[],
+                up_to_date: true,
+                open_inputs: 0,
+            }),
+            MergeDecision::WaitForChecks {
+                pending: vec!["lint".to_owned(), "test".to_owned()]
+            }
+        );
+
+        // CI mode main with Repair mode ready immediately + repair_action dispatch.
+        let main_cfg = MergeConfig {
+            ci_mode: CiMode::Main,
+            repair_mode: Some(RepairMode::Issue),
+            merge_method: Some(MergeMethod::Squash),
+        };
+        assert_eq!(
+            evaluate(&MergeInput {
+                config: &main_cfg,
+                rules: &rules(&[], false),
+                checks: &[],
+                up_to_date: true,
+                open_inputs: 0,
+            }),
+            MergeDecision::Ready {
+                method: MergeMethod::Squash
+            }
+        );
+        assert_eq!(
+            repair_action(RepairMode::Issue, vec!["ci".to_owned()]),
+            RepairAction::OpenRepairIssue {
+                failed_checks: vec!["ci".to_owned()]
+            }
+        );
+        assert_eq!(
+            repair_action(RepairMode::Block, vec!["ci".to_owned()]),
+            RepairAction::BlockMerges {
+                failed_checks: vec!["ci".to_owned()]
+            }
+        );
+        assert_eq!(
+            repair_action(RepairMode::Rebase, vec!["ci".to_owned()]),
+            RepairAction::RebaseNextIssues
+        );
+    }
+}

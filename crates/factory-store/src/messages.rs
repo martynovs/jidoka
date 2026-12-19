@@ -31,6 +31,18 @@ pub trait Messages: Send + Sync {
     /// [`Error::Storage`] when the database fails.
     fn send_notice(&self, project: &str, body: &str, at: i64) -> Result<MessageId, Error>;
 
+    /// An Input from a User with write Access on the Forge, delivered to `inbox`.
+    ///
+    /// # Errors
+    /// [`Error::Storage`] when the database fails.
+    fn send_input(
+        &self,
+        project: &str,
+        inbox: Inbox,
+        body: &str,
+        at: i64,
+    ) -> Result<MessageId, Error>;
+
     /// The Coordinator passes a Decision request it cannot resolve to the human Inbox: the Escalation that attaches it.
     ///
     /// # Errors
@@ -121,16 +133,21 @@ pub struct Row {
     pub reply: Option<String>,
 }
 
+fn kind_name(kind: Kind) -> &'static str {
+    match kind {
+        Kind::DecisionRequest => "request",
+        Kind::Escalation => "escalation",
+        Kind::Handoff => "handoff",
+        Kind::Notice => "notice",
+        Kind::Reply => "reply",
+        Kind::Alert => "alert",
+        Kind::Input => "input",
+    }
+}
+
 impl From<&Message> for Row {
     fn from(message: &Message) -> Self {
-        let kind = match message.kind {
-            Kind::DecisionRequest => "request",
-            Kind::Escalation => "escalation",
-            Kind::Handoff => "handoff",
-            Kind::Notice => "notice",
-            Kind::Reply => "reply",
-            Kind::Alert => "alert",
-        };
+        let kind = kind_name(message.kind);
         let (inbox, inbox_issue, inbox_role) = match &message.inbox {
             Inbox::Coordinator => ("coordinator", None, None),
             Inbox::Human => ("human", None, None),
@@ -187,6 +204,7 @@ fn kind_of(name: &str) -> Result<Kind, String> {
         "notice" => Ok(Kind::Notice),
         "reply" => Ok(Kind::Reply),
         "alert" => Ok(Kind::Alert),
+        "input" => Ok(Kind::Input),
         other => Err(format!("a Message of kind {other:?}")),
     }
 }

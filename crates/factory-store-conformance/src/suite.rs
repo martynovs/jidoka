@@ -1,12 +1,13 @@
 use jidoka_domain::agent::AgentKind;
+use jidoka_domain::intent::{IntentKind, VisibleId};
 use jidoka_domain::pipeline::{
     Course, Next, Outcome, Pipeline, State as CourseState, Step, StepName,
 };
 use jidoka_domain::strategy::{Capability, QuotaReport, SubscriptionId};
 use jidoka_factory_store::{
-    AccessRefusal, Bound, Consent, Directory, Fleet, ForgeRow, HostRow, ManagerRequest, Managers,
-    Pendings, People, ProjectRow, Quotas, Registry, RoleCandidate, Sealed, SecretError, Settings,
-    SignIns,
+    AccessRefusal, Bound, Consent, Directory, Fleet, ForgeIntent, ForgeRow, HostRow, Intents,
+    ManagerRequest, Managers, Pendings, People, ProjectRow, Quotas, Registry, RoleCandidate,
+    Sealed, SecretError, Settings, SignIns,
 };
 use jidoka_factory_store::{
     Advance, CommandId, CourseRow, Error, Event, FailureId, FailureRefusal, Failures, Inbox, Issue,
@@ -57,7 +58,8 @@ pub fn conformance<
         + Registry
         + Fleet
         + Managers
-        + Quotas,
+        + Quotas
+        + Intents,
 >(
     make: impl Fn() -> S,
 ) {
@@ -109,6 +111,7 @@ pub fn conformance<
     the_rules_hold_on_a_directory_that_was_kept_and_a_refused_change_keeps_nothing(&make());
     the_first_reply_closes_a_message_and_an_escalation_goes_with_its_request(&make());
     quotas_and_capabilities_are_persisted_and_role_models_round_trip(&make());
+    forge_intents_and_input_messages_are_persisted(&make());
 }
 
 fn placing_records_the_command_and_its_event(store: &impl Store) {
@@ -2399,4 +2402,51 @@ fn quotas_and_capabilities_are_persisted_and_role_models_round_trip(store: &(imp
         .set_role_setting("global", "developer", &RoleSetting::default())
         .unwrap();
     assert_eq!(store.role_setting("global", "developer").unwrap(), None);
+}
+
+fn forge_intents_and_input_messages_are_persisted(store: &(impl Intents + Messages)) {
+    let intent = ForgeIntent {
+        id: "intent-1".to_owned(),
+        project: "widgets".to_owned(),
+        kind: IntentKind::Comment,
+        target: "42".to_owned(),
+        visible_id: VisibleId::from_u32(0x00A1_B2C3),
+        body: "Status update".to_owned(),
+        decided_at: 1_000,
+        completed_at: None,
+    };
+    store.record_intent(&intent).unwrap();
+    // Idempotent duplicate record does not fail or overwrite.
+    store.record_intent(&intent).unwrap();
+    assert_eq!(
+        store.intent_by_id("intent-1").unwrap(),
+        Some(intent.clone())
+    );
+    assert_eq!(store.pending_intents("widgets").unwrap(), vec![intent]);
+
+    store.complete_intent("intent-1", 2_000).unwrap();
+    assert_eq!(store.pending_intents("widgets").unwrap(), vec![]);
+    assert_eq!(
+        store
+            .intent_by_id("intent-1")
+            .unwrap()
+            .unwrap()
+            .completed_at,
+        Some(2_000)
+    );
+
+    let msg_id = store
+        .send_input(
+            "widgets",
+            Inbox::Agent {
+                issue: "widgets#42".to_owned(),
+                role: "developer".to_owned(),
+            },
+            "Please add a regression test.",
+            3_000,
+        )
+        .unwrap();
+    let msg = store.message(msg_id).unwrap().unwrap();
+    assert_eq!(msg.kind, Kind::Input);
+    assert_eq!(msg.body, "Please add a regression test.");
 }

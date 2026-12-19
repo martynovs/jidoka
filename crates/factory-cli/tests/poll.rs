@@ -439,6 +439,72 @@ impl jidoka_forge::Forge for Panicking {
     ) -> Result<Option<String>, jidoka_forge::Error> {
         panic!("read_file")
     }
+    fn open_merge_request(
+        &self,
+        _: &jidoka_forge::Repo,
+        _: &str,
+        _: &str,
+        _: &str,
+        _: &str,
+        _: bool,
+    ) -> Result<jidoka_forge::MergeRequest, jidoka_forge::Error> {
+        panic!("open_merge_request")
+    }
+    fn find_merge_request(
+        &self,
+        _: &jidoka_forge::Repo,
+        _: &str,
+    ) -> Result<Option<jidoka_forge::MergeRequest>, jidoka_forge::Error> {
+        panic!("find_merge_request")
+    }
+    fn merge_request(
+        &self,
+        _: &jidoka_forge::Repo,
+        _: u64,
+    ) -> Result<jidoka_forge::MergeRequest, jidoka_forge::Error> {
+        panic!("merge_request")
+    }
+    fn mark_ready(&self, _: &jidoka_forge::Repo, _: u64) -> Result<(), jidoka_forge::Error> {
+        panic!("mark_ready")
+    }
+    fn merge(
+        &self,
+        _: &jidoka_forge::Repo,
+        _: u64,
+        _: &str,
+        _: jidoka_forge::MergeMethod,
+    ) -> Result<(), jidoka_forge::Error> {
+        panic!("merge")
+    }
+    fn list_comments(
+        &self,
+        _: &jidoka_forge::Repo,
+        _: u64,
+    ) -> Result<Vec<jidoka_forge::Comment>, jidoka_forge::Error> {
+        panic!("list_comments")
+    }
+    fn update_comment(
+        &self,
+        _: &jidoka_forge::Repo,
+        _: u64,
+        _: u64,
+        _: &str,
+    ) -> Result<(), jidoka_forge::Error> {
+        panic!("update_comment")
+    }
+    fn repo_rules(
+        &self,
+        _: &jidoka_forge::Repo,
+    ) -> Result<jidoka_forge::RepoRules, jidoka_forge::Error> {
+        panic!("repo_rules")
+    }
+    fn check_runs(
+        &self,
+        _: &jidoka_forge::Repo,
+        _: &str,
+    ) -> Result<Vec<jidoka_forge::CheckRun>, jidoka_forge::Error> {
+        panic!("check_runs")
+    }
 }
 
 #[tokio::test]
@@ -1135,6 +1201,72 @@ impl jidoka_forge::Forge for Switch {
         _: &jidoka_forge::Repo,
         _: &str,
     ) -> Result<Option<String>, jidoka_forge::Error> {
+        unreachable!()
+    }
+    fn open_merge_request(
+        &self,
+        _: &jidoka_forge::Repo,
+        _: &str,
+        _: &str,
+        _: &str,
+        _: &str,
+        _: bool,
+    ) -> Result<jidoka_forge::MergeRequest, jidoka_forge::Error> {
+        unreachable!()
+    }
+    fn find_merge_request(
+        &self,
+        _: &jidoka_forge::Repo,
+        _: &str,
+    ) -> Result<Option<jidoka_forge::MergeRequest>, jidoka_forge::Error> {
+        unreachable!()
+    }
+    fn merge_request(
+        &self,
+        _: &jidoka_forge::Repo,
+        _: u64,
+    ) -> Result<jidoka_forge::MergeRequest, jidoka_forge::Error> {
+        unreachable!()
+    }
+    fn mark_ready(&self, _: &jidoka_forge::Repo, _: u64) -> Result<(), jidoka_forge::Error> {
+        unreachable!()
+    }
+    fn merge(
+        &self,
+        _: &jidoka_forge::Repo,
+        _: u64,
+        _: &str,
+        _: jidoka_forge::MergeMethod,
+    ) -> Result<(), jidoka_forge::Error> {
+        unreachable!()
+    }
+    fn list_comments(
+        &self,
+        _: &jidoka_forge::Repo,
+        _: u64,
+    ) -> Result<Vec<jidoka_forge::Comment>, jidoka_forge::Error> {
+        unreachable!()
+    }
+    fn update_comment(
+        &self,
+        _: &jidoka_forge::Repo,
+        _: u64,
+        _: u64,
+        _: &str,
+    ) -> Result<(), jidoka_forge::Error> {
+        unreachable!()
+    }
+    fn repo_rules(
+        &self,
+        _: &jidoka_forge::Repo,
+    ) -> Result<jidoka_forge::RepoRules, jidoka_forge::Error> {
+        unreachable!()
+    }
+    fn check_runs(
+        &self,
+        _: &jidoka_forge::Repo,
+        _: &str,
+    ) -> Result<Vec<jidoka_forge::CheckRun>, jidoka_forge::Error> {
         unreachable!()
     }
 }

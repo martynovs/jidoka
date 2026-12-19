@@ -6,8 +6,11 @@
     reason = "the helpers of a test: a failed step is a failed test"
 )]
 
-use jidoka_forge::{Error, Forge, Repo};
-use jidoka_forge_conformance::{Model, ModelIssue, Reply, Request, Stub, conformance, file_reply};
+use jidoka_forge::{Error, Forge, MergeRequestState, Repo};
+use jidoka_forge_conformance::{
+    Model, ModelIssue, ModelMergeRequest, Reply, Request, Stub, conformance, file_reply,
+    percent_decode,
+};
 use jidoka_forge_github::Github;
 use serde_json::{Value, json};
 
@@ -38,6 +41,188 @@ fn missing() -> Reply {
     }
 }
 
+fn mr_json(mr: &ModelMergeRequest) -> Value {
+    json!({
+        "number": mr.number,
+        "node_id": format!("PR_{}", mr.number),
+        "title": mr.title,
+        "body": mr.body,
+        "draft": mr.draft,
+        "merged": mr.state == MergeRequestState::Merged,
+        "state": if mr.state == MergeRequestState::Open { "open" } else { "closed" },
+        "head": {"ref": mr.head_branch, "sha": mr.head_sha},
+        "base": {"ref": mr.base_branch},
+    })
+}
+
+fn handle_extra(model: &mut Model, request: &Request, path: &str, query: &str) -> Option<Reply> {
+    if request.method == "POST" && path == "/graphql" {
+        let id = request
+            .body
+            .pointer("/variables/id")
+            .and_then(Value::as_str)?;
+        let num: u64 = id.strip_prefix("PR_")?.parse().ok()?;
+        model.ready_mr(num);
+        return Some(Reply {
+            status: 200,
+            body: json!({"data": {"markPullRequestReadyForReview": {"pullRequest": {"isDraft": false}}}}),
+        });
+    }
+    if request.method == "GET" && path == "/repos/acme/widgets" {
+        return Some(Reply {
+            status: 200,
+            body: json!({"default_branch": "main", "allow_merge_commit": true, "allow_squash_merge": true, "allow_rebase_merge": true}),
+        });
+    }
+    if request.method == "GET"
+        && path.starts_with("/repos/acme/widgets/branches/")
+        && path.ends_with("/protection")
+    {
+        return Some(Reply {
+            status: 200,
+            body: json!({"required_status_checks": {"strict": true, "contexts": model.required_checks}, "required_signatures": {"enabled": false}}),
+        });
+    }
+    if let Some(rest) = path.strip_prefix("/repos/acme/widgets/commits/")
+        && let Some(sha) = rest.strip_suffix("/check-runs")
+    {
+        let runs: Vec<Value> = model
+            .checks
+            .get(sha)
+            .into_iter()
+            .flatten()
+            .enumerate()
+            .map(|(i, (name, conc))| {
+                let status = if conc == "pending" {
+                    "in_progress"
+                } else {
+                    "completed"
+                };
+                json!({"id": i + 1, "name": name, "status": status, "conclusion": conc})
+            })
+            .collect();
+        return Some(Reply {
+            status: 200,
+            body: json!({"check_runs": runs}),
+        });
+    }
+    if let Some(cid) = path.strip_prefix("/repos/acme/widgets/issues/comments/")
+        && request.method == "PATCH"
+    {
+        let id: u64 = cid.parse().ok()?;
+        model.update_mr_comment(id, request.body["body"].as_str().unwrap_or_default());
+        return Some(Reply {
+            status: 200,
+            body: json!({"id": id}),
+        });
+    }
+    if let Some(rest) = path.strip_prefix("/repos/acme/widgets/pulls") {
+        return Some(handle_pulls(model, request, rest, query));
+    }
+    if request.method == "GET"
+        && let Some(rest) = path.strip_prefix(REPO)
+        && let Some(number) = number_of(rest)
+        && rest.trim_start_matches(&format!("/{number}")) == "/comments"
+        && let Some(mr) = model.merge_requests.get(&number)
+    {
+        let list: Vec<Value> = mr
+            .comments
+            .iter()
+            .map(|(id, author, body)| json!({"id": id, "user": {"login": author}, "body": body}))
+            .collect();
+        return Some(Reply {
+            status: 200,
+            body: Value::Array(list),
+        });
+    }
+    if request.method == "POST"
+        && let Some(rest) = path.strip_prefix(REPO)
+        && let Some(number) = number_of(rest)
+        && rest.trim_start_matches(&format!("/{number}")) == "/comments"
+        && model.merge_requests.contains_key(&number)
+    {
+        let body = request.body["body"].as_str().unwrap_or_default();
+        let id = model.add_mr_comment(number, "jidoka-bot", body)?;
+        return Some(Reply {
+            status: 201,
+            body: json!({"id": id}),
+        });
+    }
+    None
+}
+
+fn handle_pulls(model: &mut Model, request: &Request, rest: &str, query: &str) -> Reply {
+    match (request.method.as_str(), rest) {
+        ("POST", "") => {
+            let num = model.add_mr(ModelMergeRequest {
+                number: 0,
+                title: request.body["title"].as_str().unwrap().to_owned(),
+                body: request.body["body"].as_str().unwrap_or_default().to_owned(),
+                head_branch: request.body["head"].as_str().unwrap().to_owned(),
+                base_branch: request.body["base"].as_str().unwrap().to_owned(),
+                head_sha: "abc1234".to_owned(),
+                draft: request.body["draft"].as_bool().unwrap_or(false),
+                state: MergeRequestState::Open,
+                comments: Vec::new(),
+            });
+            Reply {
+                status: 201,
+                body: mr_json(&model.merge_requests[&num]),
+            }
+        }
+        ("GET", "") => {
+            let head = query
+                .split('&')
+                .find_map(|p| p.strip_prefix("head="))
+                .map(percent_decode)
+                .unwrap_or_default();
+            let branch = head.split_once(':').map_or(head.as_str(), |(_, b)| b);
+            let list: Vec<Value> = model
+                .merge_requests
+                .values()
+                .filter(|m| m.state == MergeRequestState::Open && m.head_branch == branch)
+                .map(mr_json)
+                .collect();
+            Reply {
+                status: 200,
+                body: Value::Array(list),
+            }
+        }
+        (method, rest) => {
+            let Some(num) = number_of(rest) else {
+                return missing();
+            };
+            let tail = rest.trim_start_matches(&format!("/{num}"));
+            match (method, tail) {
+                ("GET", "") => model
+                    .merge_requests
+                    .get(&num)
+                    .map_or_else(missing, |m| Reply {
+                        status: 200,
+                        body: mr_json(m),
+                    }),
+                ("PUT", "/merge") => {
+                    let Some(mr) = model.merge_requests.get_mut(&num) else {
+                        return missing();
+                    };
+                    if request.body["sha"].as_str() != Some(mr.head_sha.as_str()) {
+                        return Reply {
+                            status: 409,
+                            body: json!({"message": "head mismatch"}),
+                        };
+                    }
+                    mr.state = MergeRequestState::Merged;
+                    Reply {
+                        status: 200,
+                        body: json!({"merged": true}),
+                    }
+                }
+                _ => missing(),
+            }
+        }
+    }
+}
+
 fn api(model: &mut Model, request: &Request) -> Reply {
     if model.reject
         || request.headers.get("authorization").map(String::as_str) != Some("Bearer secret")
@@ -50,6 +235,9 @@ fn api(model: &mut Model, request: &Request) -> Reply {
     let (path, query) = request.path.split_once('?').unwrap_or((&request.path, ""));
     if let Some(file) = path.strip_prefix("/repos/acme/widgets/contents/") {
         return file_reply(model, file);
+    }
+    if let Some(reply) = handle_extra(model, request, path, query) {
+        return reply;
     }
     let Some(rest) = path.strip_prefix(REPO) else {
         return missing();
@@ -97,6 +285,9 @@ fn api(model: &mut Model, request: &Request) -> Reply {
             let Some(number) = number_of(rest) else {
                 return missing();
             };
+            if method == "GET" && rest.trim_start_matches(&format!("/{number}")) == "/comments" {
+                return missing();
+            }
             let Some(issue) = model.issues.get_mut(&number) else {
                 return missing();
             };

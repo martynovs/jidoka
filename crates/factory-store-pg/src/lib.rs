@@ -6,6 +6,7 @@ mod engine;
 mod enrolments;
 mod failures;
 mod fleet;
+mod intents;
 mod managers;
 mod messages;
 mod pendings;
