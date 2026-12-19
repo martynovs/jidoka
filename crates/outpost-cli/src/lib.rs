@@ -8,6 +8,7 @@ pub mod events;
 pub mod hosts;
 pub mod identity;
 pub mod mcp;
+pub mod mirror;
 pub mod otlp;
 pub mod sync;
 pub mod worktree;

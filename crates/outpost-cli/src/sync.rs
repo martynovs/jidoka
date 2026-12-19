@@ -19,7 +19,7 @@ use jidoka_protocol::types as wire;
 
 use crate::agent::{self, ADVERTISED, Launch};
 use crate::hosts::{Host, Probe};
-use crate::mcp::Tokens;
+use crate::mcp::{Tokens, WorkerBinding, WorkerGit};
 use crate::worktree::Worktrees;
 use crate::{clock, events};
 
@@ -121,6 +121,44 @@ fn cut(text: &str, longest: usize) -> &str {
     text.get(..end).unwrap_or_default()
 }
 
+fn check_mcp_clash(kind: AgentKind, directory: &std::path::Path) -> Result<(), Error> {
+    if kind == AgentKind::Codex
+        && let files = agent::codex_config_files(directory)
+        && let Some(file) = agent::defines_jidoka(&files)
+    {
+        return Err(Error::Driver(format!(
+            "{} defines the `jidoka` MCP server, which Codex would merge with the Outpost's: the Agent is not started",
+            file.display()
+        )));
+    }
+    if kind == AgentKind::Agy
+        && let Some(file) = agent::defines_agy_jidoka(directory)
+    {
+        return Err(Error::Driver(format!(
+            "{} defines the `jidoka` MCP server, which Antigravity would load alongside the Outpost's: the Agent is not started",
+            file.display()
+        )));
+    }
+    Ok(())
+}
+
+fn worker_binding(
+    brief: &wire::Brief,
+    known: Option<&Known>,
+    directory: &std::path::Path,
+) -> Option<WorkerBinding> {
+    let repo = brief.repository.as_ref()?;
+    Some(WorkerBinding {
+        project: known
+            .and_then(|k| k.issue.split('/').next())
+            .unwrap_or("default")
+            .to_owned(),
+        url: repo.url.clone(),
+        worktree: directory.to_path_buf(),
+        branch: repo.branch.clone(),
+    })
+}
+
 /// What an Agent is started with: the program and its environment, and the tools the Factory says its Role has, when the Outpost read them.
 struct Launched {
     argv: Vec<String>,
@@ -132,6 +170,8 @@ struct Launched {
     directory: PathBuf,
     /// Whether that directory is a Worktree, which an Agent that has run in leaves a conversation in.
     worktree: bool,
+    /// Upstream Forge binding for MCP `push` / `sync`, when the Brief named a repository.
+    binding: Option<WorkerBinding>,
 }
 
 /// What lives only as long as the process: claims already refused are not asked for again, and the driver's changes are read once.
@@ -165,6 +205,7 @@ pub struct Outpost<A, S, D> {
     local: Mutex<Local>,
     provided: Option<Provided>,
     worktrees: Option<Worktrees>,
+    git: Option<Arc<WorkerGit>>,
     close_after: i64,
 }
 
@@ -210,8 +251,16 @@ impl<A: Api, S: OutpostStore + 'static, D: Driver + 'static> Outpost<A, S, D> {
             local: Mutex::new(Local::default()),
             provided: None,
             worktrees: None,
+            git: None,
             close_after: CLOSE_AFTER,
         }
+    }
+
+    /// Wire the Outpost's Mirror git bindings so MCP `push`, `sync`, and auto-push on `done` operate on each Worker's Worktree.
+    #[must_use]
+    pub fn with_git(mut self, git: Arc<WorkerGit>) -> Self {
+        self.git = Some(git);
+        self
     }
 
     /// Advertise only these Agent kinds (for example, those whose binaries are provisioned on `PATH`).
@@ -410,6 +459,7 @@ impl<A: Api, S: OutpostStore + 'static, D: Driver + 'static> Outpost<A, S, D> {
         let argv = launched.argv;
         env.extend(launched.env);
         let worktree = launched.worktree.then(|| launched.directory.clone());
+        let binding = launched.binding;
         let open = Open {
             name: terminal_name(worker),
             argv,
@@ -451,6 +501,9 @@ impl<A: Api, S: OutpostStore + 'static, D: Driver + 'static> Outpost<A, S, D> {
             open.env
                 .insert("JIDOKA_BEARER_FILE".to_owned(), file.display().to_string());
         }
+        if let (Some(git), Some(binding)) = (&self.git, binding) {
+            git.bind(worker.clone(), binding);
+        }
         let opened = self.driver(move |driver| driver.open(&open)).await;
         if opened.is_err() {
             self.revoke(worker);
@@ -475,6 +528,7 @@ impl<A: Api, S: OutpostStore + 'static, D: Driver + 'static> Outpost<A, S, D> {
                 kind: None,
                 directory,
                 worktree,
+                binding: None,
             });
         }
         let Some(mcp) = &self.settings.mcp else {
@@ -492,23 +546,7 @@ impl<A: Api, S: OutpostStore + 'static, D: Driver + 'static> Outpost<A, S, D> {
         let kind = AgentKind::from_name(&brief.kind.0)
             .ok_or_else(|| Error::Driver(format!("this Outpost cannot run {}", brief.kind.0)))?;
         let (directory, worktree) = self.directory(worker, known, Some(&brief)).await?;
-        if kind == AgentKind::Codex
-            && let files = agent::codex_config_files(&directory)
-            && let Some(file) = agent::defines_jidoka(&files)
-        {
-            return Err(Error::Driver(format!(
-                "{} defines the `jidoka` MCP server, which Codex would merge with the Outpost's: the Agent is not started",
-                file.display()
-            )));
-        }
-        if kind == AgentKind::Agy
-            && let Some(file) = agent::defines_agy_jidoka(&directory)
-        {
-            return Err(Error::Driver(format!(
-                "{} defines the `jidoka` MCP server, which Antigravity would load alongside the Outpost's: the Agent is not started",
-                file.display()
-            )));
-        }
+        check_mcp_clash(kind, &directory)?;
         let file = self.brief_file(worker);
         std::fs::create_dir_all(&self.settings.work_dir).map_err(|error| {
             Error::Driver(format!("{}: {error}", self.settings.work_dir.display()))
@@ -556,6 +594,7 @@ impl<A: Api, S: OutpostStore + 'static, D: Driver + 'static> Outpost<A, S, D> {
                 worker: &worker.0,
             },
         );
+        let binding = worker_binding(&brief, known, &directory);
         Ok(Launched {
             argv,
             env,
@@ -563,6 +602,7 @@ impl<A: Api, S: OutpostStore + 'static, D: Driver + 'static> Outpost<A, S, D> {
             kind: Some(kind),
             directory,
             worktree,
+            binding,
         })
     }
 
@@ -1052,6 +1092,9 @@ impl<A: Api, S: OutpostStore + 'static, D: Driver + 'static> Outpost<A, S, D> {
 
     /// Revoke the bearers of a Worker whose Agent is over, and remove the file that held one.
     fn revoke(&self, worker: &WorkerId) {
+        if let Some(git) = &self.git {
+            git.unbind(worker);
+        }
         if let Some(mcp) = &self.settings.mcp {
             mcp.tokens.revoke(worker);
             drop(std::fs::remove_file(self.bearer_file(worker)));

@@ -108,7 +108,7 @@ fn the_first_request_of_a_project_places_its_coordinator_once_and_briefs_it() {
     let ordinary = brief::build(&*store, &NoFiles, &WorkerId("triage-p-1".to_owned()))
         .unwrap()
         .unwrap();
-    assert_eq!(ordinary.tools, ["done", "ask", "inbox"]);
+    assert_eq!(ordinary.tools, ["done", "ask", "inbox", "push", "sync"]);
 }
 
 /// A Project whose Agent asked three questions, its Coordinator, and the link as the Coordinator's Outpost sees it.
@@ -541,7 +541,10 @@ fn only_the_worker_of_the_reserved_issue_is_a_coordinator_whatever_a_role_is_cal
         coordinator::tools_of(&reserved),
         ["requests", "answer", "decide", "escalate", "notice"]
     );
-    assert_eq!(coordinator::tools_of(&step), ["done", "ask", "inbox"]);
+    assert_eq!(
+        coordinator::tools_of(&step),
+        ["done", "ask", "inbox", "push", "sync"]
+    );
     assert_eq!(coordinator::project_of_key(&reserved), Some("p"));
     assert_eq!(coordinator::project_of_key(&step), None);
     let other = Key {

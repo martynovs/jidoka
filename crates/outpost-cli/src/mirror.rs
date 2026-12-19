@@ -1,0 +1,495 @@
+//! Outpost-owned bare Mirrors, per-Project SSH Forge keys, pinned `known_hosts`, and bounded bundle `push`/`sync`
+//! ([ADR 0017](../../../docs/adr/0017-the-outpost-holds-the-forge-keys-and-pushes-for-its-agents.md)).
+
+use std::collections::BTreeMap;
+use std::io::{Read as _, Write as _};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex, PoisonError};
+
+/// Default maximum bundle size accepted on `push` (64 MiB).
+pub const DEFAULT_MAX_BUNDLE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Why a Mirror operation failed.
+#[derive(Debug, thiserror::Error)]
+pub enum MirrorError {
+    /// SSH host key did not match the Project's pinned `known_hosts`.
+    #[error("forge host key mismatch: {0}")]
+    HostKeyMismatch(String),
+    /// The bundle streamed from the Agent's Worktree exceeded the configured byte cap.
+    #[error("bundle exceeds maximum allowed size of {limit} bytes")]
+    BundleTooLarge {
+        /// Configured size bound, in bytes.
+        limit: u64,
+    },
+    /// Upstream branch moved since last fetch/push; the Agent must run `sync`.
+    #[error("push rejected by lease (run `sync` first): {0}")]
+    LeaseRejected(String),
+    /// Another git or I/O failure.
+    #[error("git: {0}")]
+    Git(String),
+}
+
+/// Build the exact `GIT_SSH_COMMAND` mandated by ADR 0017 for `key` and pinned `known_hosts`.
+#[must_use]
+pub fn ssh_command(key: &Path, known_hosts: &Path) -> String {
+    let q = |path: &Path| format!("'{}'", path.display().to_string().replace('\'', "'\\''"));
+    format!(
+        "ssh -i {} -F /dev/null -o IdentitiesOnly=yes -o BatchMode=yes -o UserKnownHostsFile={} -o GlobalKnownHostsFile=/dev/null -o StrictHostKeyChecking=yes",
+        q(key),
+        q(known_hosts),
+    )
+}
+
+/// Classify a failed upstream `git` stderr message into `HostKeyMismatch`, `LeaseRejected`, or `Git`.
+#[must_use]
+pub fn classify_git_error(stderr: &str) -> MirrorError {
+    let lower = stderr.to_lowercase();
+    if lower.contains("host key verification failed")
+        || lower.contains("remote host identification has changed")
+    {
+        return MirrorError::HostKeyMismatch(stderr.trim().to_owned());
+    }
+    if lower.contains("stale info")
+        || lower.contains("fetch first")
+        || lower.contains("non-fast-forward")
+        || lower.contains("[rejected]")
+    {
+        return MirrorError::LeaseRejected(stderr.trim().to_owned());
+    }
+    MirrorError::Git(stderr.trim().to_owned())
+}
+
+fn run_ok(cmd: &mut Command) -> Result<String, MirrorError> {
+    let out = cmd.output().map_err(|e| MirrorError::Git(e.to_string()))?;
+    if !out.status.success() {
+        return Err(MirrorError::Git(
+            String::from_utf8_lossy(&out.stderr).trim().to_owned(),
+        ));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+}
+
+fn run_upstream_ok(cmd: &mut Command) -> Result<String, MirrorError> {
+    let out = cmd.output().map_err(|e| MirrorError::Git(e.to_string()))?;
+    if !out.status.success() {
+        return Err(classify_git_error(&String::from_utf8_lossy(&out.stderr)));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+}
+
+/// Ensure a `0600` Ed25519 SSH Forge keypair exists under `project_dir`, returning `(private_key, public_key_text)`.
+///
+/// # Errors
+/// Returns [`MirrorError::Git`] if `ssh-keygen` or file I/O fails.
+pub fn ensure_ssh_key(project_dir: &Path) -> Result<(PathBuf, String), MirrorError> {
+    std::fs::create_dir_all(project_dir).map_err(|e| MirrorError::Git(e.to_string()))?;
+    let key = project_dir.join("id_ed25519");
+    let pub_key = project_dir.join("id_ed25519.pub");
+    if !key.exists() {
+        let _ = run_ok(
+            Command::new("ssh-keygen")
+                .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+                .arg(&key),
+        )?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| MirrorError::Git(e.to_string()))?;
+    }
+    let text = std::fs::read_to_string(&pub_key)
+        .map_err(|e| MirrorError::Git(format!("{}: {e}", pub_key.display())))?;
+    Ok((key, text.trim().to_owned()))
+}
+
+fn sanitize_project(project: &str) -> String {
+    project
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+fn protocol_for(url: &str) -> &'static str {
+    if url.starts_with("file://") || Path::new(url).is_absolute() {
+        "file"
+    } else {
+        "ssh"
+    }
+}
+
+fn ssh_for(project_dir: &Path, url: &str) -> Option<String> {
+    if protocol_for(url) != "ssh" {
+        return None;
+    }
+    Some(ssh_command(
+        &project_dir.join("id_ed25519"),
+        &project_dir.join("known_hosts"),
+    ))
+}
+
+/// Outpost-owned bare Mirrors and bundle transfer engine.
+pub struct Mirrors {
+    git: PathBuf,
+    root: PathBuf,
+    agent_user: Option<String>,
+    max_bundle_bytes: u64,
+    locks: Mutex<BTreeMap<String, Arc<Mutex<()>>>>,
+}
+
+impl Mirrors {
+    /// Create a Mirror manager storing bare Mirrors and keys under `root`.
+    #[must_use]
+    pub fn new(git: impl Into<PathBuf>, root: impl Into<PathBuf>) -> Self {
+        Self {
+            git: git.into(),
+            root: root.into(),
+            agent_user: None,
+            max_bundle_bytes: DEFAULT_MAX_BUNDLE_BYTES,
+            locks: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    /// Run Agent-side git commands via `sudo -n -u <user> -H`.
+    #[must_use]
+    pub fn with_agent_user(mut self, user: Option<String>) -> Self {
+        self.agent_user = user;
+        self
+    }
+
+    /// Set the maximum bundle size accepted from an Agent on `push`.
+    #[must_use]
+    pub const fn with_max_bundle_bytes(mut self, limit: u64) -> Self {
+        self.max_bundle_bytes = limit;
+        self
+    }
+
+    fn project_lock(&self, project: &str) -> Arc<Mutex<()>> {
+        let mut guard = self.locks.lock().unwrap_or_else(PoisonError::into_inner);
+        Arc::clone(
+            guard
+                .entry(project.to_owned())
+                .or_insert_with(|| Arc::new(Mutex::new(()))),
+        )
+    }
+
+    fn project_dir(&self, project: &str) -> PathBuf {
+        self.root.join(sanitize_project(project))
+    }
+
+    fn hardened_git(&self, dir: Option<&Path>, protocol: &str, ssh: Option<&str>) -> Command {
+        let mut cmd = Command::new(&self.git);
+        cmd.env_clear();
+        if let Some(path) = std::env::var_os("PATH") {
+            cmd.env("PATH", path);
+        }
+        cmd.env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_ALLOW_PROTOCOL", protocol);
+        if let Some(ssh_cmd) = ssh {
+            cmd.env("GIT_SSH_COMMAND", ssh_cmd);
+        }
+        cmd.args([
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "credential.helper=",
+        ]);
+        if let Some(repo) = dir {
+            cmd.arg("-C").arg(repo);
+        }
+        cmd
+    }
+
+    fn agent_git(&self, worktree: &Path) -> Command {
+        let mut cmd = match &self.agent_user {
+            Some(user) => {
+                let mut sudo = Command::new("sudo");
+                sudo.args(["-n", "-u", user, "-H", "--"]).arg(&self.git);
+                sudo
+            }
+            None => Command::new(&self.git),
+        };
+        cmd.arg("-C").arg(worktree);
+        cmd
+    }
+
+    fn ensure_mirror(&self, project: &str, url: &str) -> Result<PathBuf, MirrorError> {
+        let pdir = self.project_dir(project);
+        std::fs::create_dir_all(&pdir).map_err(|e| MirrorError::Git(e.to_string()))?;
+        let mirror = pdir.join("mirror.git");
+        let proto = protocol_for(url);
+        let ssh = ssh_for(&pdir, url);
+        if !mirror.exists() {
+            let _ = run_upstream_ok(
+                self.hardened_git(None, proto, ssh.as_deref())
+                    .args(["clone", "--bare", "--quiet", url])
+                    .arg(&mirror),
+            )?;
+        }
+        Ok(mirror)
+    }
+
+    fn mirror_ref(&self, mirror: &Path, full_ref: &str) -> Option<String> {
+        run_ok(self.hardened_git(Some(mirror), "file", None).args([
+            "rev-parse",
+            "--verify",
+            full_ref,
+        ]))
+        .ok()
+        .filter(|tip| !tip.is_empty())
+    }
+
+    fn mirror_tips(&self, mirror: &Path) -> Vec<String> {
+        run_ok(self.hardened_git(Some(mirror), "file", None).args([
+            "for-each-ref",
+            "--format=%(objectname)",
+            "refs/heads/",
+        ]))
+        .map(|text| {
+            text.lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+    }
+
+    fn clone_has_commit(&self, worktree: &Path, oid: &str) -> bool {
+        self.agent_git(worktree)
+            .args(["cat-file", "-e", &format!("{oid}^{{commit}}")])
+            .output()
+            .is_ok_and(|out| out.status.success())
+    }
+
+    fn stream_bundle(
+        &self,
+        worktree: &Path,
+        exclude_tips: &[String],
+        dest: &Path,
+    ) -> Result<(), MirrorError> {
+        let mut cmd = self.agent_git(worktree);
+        cmd.args(["bundle", "create", "-", "HEAD"]);
+        for tip in exclude_tips {
+            cmd.arg(format!("^{tip}"));
+        }
+        let mut child = cmd
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| MirrorError::Git(e.to_string()))?;
+        let mut buf = Vec::new();
+        if let Some(stdout) = child.stdout.take() {
+            stdout
+                .take(self.max_bundle_bytes.saturating_add(1))
+                .read_to_end(&mut buf)
+                .map_err(|e| MirrorError::Git(e.to_string()))?;
+        }
+        if u64::try_from(buf.len()).unwrap_or(u64::MAX) > self.max_bundle_bytes {
+            drop(child.kill());
+            drop(child.wait());
+            return Err(MirrorError::BundleTooLarge {
+                limit: self.max_bundle_bytes,
+            });
+        }
+        let out = child
+            .wait_with_output()
+            .map_err(|e| MirrorError::Git(e.to_string()))?;
+        if !out.status.success() {
+            return Err(MirrorError::Git(
+                String::from_utf8_lossy(&out.stderr).trim().to_owned(),
+            ));
+        }
+        let mut file = std::fs::File::create(dest).map_err(|e| MirrorError::Git(e.to_string()))?;
+        file.write_all(&buf)
+            .map_err(|e| MirrorError::Git(e.to_string()))
+    }
+
+    fn export_bundle_to_clone(
+        &self,
+        mirror: &Path,
+        worktree: &Path,
+        bundle: &Path,
+    ) -> Result<(), MirrorError> {
+        let bundled = run_ok(
+            self.hardened_git(Some(mirror), "file", None)
+                .args(["bundle", "create"])
+                .arg(bundle)
+                .arg("--branches"),
+        );
+        if let Err(err) = bundled {
+            drop(std::fs::remove_file(bundle));
+            return Err(err);
+        }
+        let imported = run_ok(
+            self.agent_git(worktree)
+                .args(["fetch", "--quiet"])
+                .arg(bundle)
+                .arg("+refs/heads/*:refs/forge/*"),
+        );
+        drop(std::fs::remove_file(bundle));
+        let _ = imported?;
+        Ok(())
+    }
+
+    /// Create a remote-less Agent Clone at `clone_dir` from the Mirror's bundle, checking out `branch` (or the default branch).
+    ///
+    /// # Errors
+    /// Returns [`MirrorError`] if Mirror fetch, bundle export, or Clone import fails.
+    pub fn bootstrap_clone(
+        &self,
+        project: &str,
+        url: &str,
+        clone_dir: &Path,
+        branch: &str,
+    ) -> Result<(), MirrorError> {
+        let lock = self.project_lock(project);
+        let _guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let mirror = self.ensure_mirror(project, url)?;
+        std::fs::create_dir_all(clone_dir).map_err(|e| MirrorError::Git(e.to_string()))?;
+        let _ = run_ok(self.agent_git(clone_dir).args(["init", "--quiet"]))?;
+        let bundle = clone_dir.join(".git").join("jidoka-bootstrap.bundle");
+        self.export_bundle_to_clone(&mirror, clone_dir, &bundle)?;
+        let target = format!("refs/forge/{branch}");
+        let start = if self.clone_has_commit(clone_dir, &target) {
+            target
+        } else {
+            let head_ref = run_ok(self.hardened_git(Some(&mirror), "file", None).args([
+                "symbolic-ref",
+                "--short",
+                "HEAD",
+            ]))
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "main".to_owned());
+            format!("refs/forge/{head_ref}")
+        };
+        let _ = run_ok(
+            self.agent_git(clone_dir)
+                .args(["checkout", "--quiet", "-B", branch, &start]),
+        )?;
+        Ok(())
+    }
+
+    /// Bundle `HEAD` from `worktree`, verify and import into the bare Mirror with `transfer.fsckObjects=true`,
+    /// and push ONLY `refs/heads/<branch>` upstream with `--force-with-lease`. Returns the pushed commit OID.
+    ///
+    /// # Errors
+    /// Returns [`MirrorError::BundleTooLarge`], [`MirrorError::LeaseRejected`], [`MirrorError::HostKeyMismatch`], or [`MirrorError::Git`].
+    pub fn push(
+        &self,
+        project: &str,
+        url: &str,
+        worktree: &Path,
+        branch: &str,
+    ) -> Result<String, MirrorError> {
+        let lock = self.project_lock(project);
+        let _guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let mirror = self.ensure_mirror(project, url)?;
+        let full_ref = format!("refs/heads/{branch}");
+        let expected = self.mirror_ref(&mirror, &full_ref);
+
+        let head = run_ok(
+            self.agent_git(worktree)
+                .args(["rev-parse", "--verify", "HEAD"]),
+        )?;
+        if expected.as_deref() == Some(head.as_str()) {
+            return Ok(head);
+        }
+
+        let known: Vec<String> = self
+            .mirror_tips(&mirror)
+            .into_iter()
+            .filter(|tip| self.clone_has_commit(worktree, tip))
+            .collect();
+        let tmp_bundle = self.project_dir(project).join("push.bundle");
+        self.stream_bundle(worktree, &known, &tmp_bundle)?;
+
+        let imported = run_ok(
+            self.hardened_git(Some(&mirror), "file", None)
+                .args(["-c", "transfer.fsckObjects=true", "fetch", "--quiet"])
+                .arg(&tmp_bundle)
+                .arg(format!("+HEAD:{full_ref}")),
+        );
+        drop(std::fs::remove_file(&tmp_bundle));
+        let _ = imported?;
+
+        let pdir = self.project_dir(project);
+        let lease = match &expected {
+            Some(tip) => format!("--force-with-lease={full_ref}:{tip}"),
+            None => format!("--force-with-lease={full_ref}:"),
+        };
+        let pushed = run_upstream_ok(
+            self.hardened_git(
+                Some(&mirror),
+                protocol_for(url),
+                ssh_for(&pdir, url).as_deref(),
+            )
+            .args(["push", "--quiet", &lease, "origin", &full_ref]),
+        );
+        if let Err(err) = pushed {
+            if let Some(tip) = &expected {
+                drop(
+                    self.hardened_git(Some(&mirror), "file", None)
+                        .args(["update-ref", &full_ref, tip])
+                        .output(),
+                );
+            } else {
+                drop(
+                    self.hardened_git(Some(&mirror), "file", None)
+                        .args(["update-ref", "-d", &full_ref])
+                        .output(),
+                );
+            }
+            return Err(err);
+        }
+        Ok(head)
+    }
+
+    /// Fetch the Forge into the bare Mirror and import any commits missing from `worktree` under `refs/forge/*`.
+    /// Returns the number of branches present in the Mirror that were synced (0 if already up to date).
+    ///
+    /// # Errors
+    /// Returns [`MirrorError::HostKeyMismatch`] or [`MirrorError::Git`].
+    pub fn sync(&self, project: &str, url: &str, worktree: &Path) -> Result<usize, MirrorError> {
+        let lock = self.project_lock(project);
+        let _guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let mirror = self.ensure_mirror(project, url)?;
+        let pdir = self.project_dir(project);
+        let _ = run_upstream_ok(
+            self.hardened_git(
+                Some(&mirror),
+                protocol_for(url),
+                ssh_for(&pdir, url).as_deref(),
+            )
+            .args([
+                "fetch",
+                "--prune",
+                "--quiet",
+                "origin",
+                "+refs/heads/*:refs/heads/*",
+            ]),
+        )?;
+        let tips = self.mirror_tips(&mirror);
+        if tips.is_empty() || tips.iter().all(|tip| self.clone_has_commit(worktree, tip)) {
+            return Ok(0);
+        }
+        let bundle = worktree
+            .parent()
+            .unwrap_or(worktree)
+            .join(format!(".jidoka-sync-{}.bundle", std::process::id()));
+        self.export_bundle_to_clone(&mirror, worktree, &bundle)?;
+        Ok(tips.len())
+    }
+}

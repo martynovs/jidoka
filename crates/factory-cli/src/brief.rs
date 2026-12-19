@@ -81,7 +81,7 @@ pub fn build<S: Store + Registry + Fleet>(
         && let Some((url, branch)) = issue_place(store, &key.issue)?
     {
         sections.push(format!(
-            "## The issue\n\nThe issue is at {url}. Read it there, with your own access to the Forge: it says what is asked.\n\n## Where the work is kept\n\nYour Worktree is on a branch of its own. The branch of this issue on the Forge is `{branch}`: what an earlier Worker pushed is there (`git fetch`), and what the next Worker is to start from you push with `git push origin HEAD:{branch}`.\n"
+            "## The issue\n\nThe issue is at {url}. Read it there, with your own access to the Forge: it says what is asked.\n\n## Where the work is kept\n\nYour Worktree is on a branch of its own with no git remote. The branch of this issue on the Forge is `{branch}`: call the `sync` tool to fetch upstream commits into `refs/forge/{branch}`, and call the `push` tool to publish your branch to the Forge.\n"
         ));
         if drive::replaces(&key.issue, &key.role, worker) {
             let worktree = if fresh(store, &key, worker)? {
@@ -90,7 +90,7 @@ pub fn build<S: Store + Registry + Fleet>(
                 "It was replaced by hand: you may work in the Worktree it used, with its conversation and its Leftovers (what it did not commit and push), or, on another Host, in one without them."
             };
             sections.push(format!(
-                "## You replace an earlier Worker\n\nYou take the place of an earlier {role} Worker on this issue. Only what it pushed to `{branch}` is sure to reach you. {worktree} Start from the branch as pushed (`git fetch`, `git log origin/{branch}`) and from the issue.\n",
+                "## You replace an earlier Worker\n\nYou take the place of an earlier {role} Worker on this issue. Only what it pushed to `{branch}` is sure to reach you. {worktree} Start from the branch as pushed (call `sync`, then inspect `git log refs/forge/{branch}`) and from the issue.\n",
                 role = key.role,
             ));
         }

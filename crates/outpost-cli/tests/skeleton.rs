@@ -1690,7 +1690,8 @@ async fn serving_without_a_program() -> (
                 tokens: Arc::clone(&tokens),
                 url: url.clone(),
                 tools: [
-                    "done", "ask", "inbox", "requests", "answer", "decide", "escalate", "notice",
+                    "done", "ask", "inbox", "push", "sync", "requests", "answer", "decide",
+                    "escalate", "notice",
                 ]
                 .map(str::to_owned)
                 .to_vec(),
@@ -1715,7 +1716,10 @@ async fn a_question_places_the_projects_coordinator_which_answers_it_with_tools_
 
     let (world, outpost, url, server) = serving_without_a_program().await;
     let dev = bearer_of(&world, "dev-p-1");
-    assert_eq!(tool_names(&url, &dev).await, ["done", "ask", "inbox"]);
+    assert_eq!(
+        tool_names(&url, &dev).await,
+        ["done", "ask", "inbox", "push", "sync"]
+    );
 
     // The Agent asks; the Factory sends the Decision request and places the Coordinator; the Outpost starts its Agent.
     let asked = tool(

@@ -64,6 +64,6 @@ pub fn tools_of(coordinator: bool) -> &'static [&'static str] {
     if coordinator {
         &["requests", "answer", "decide", "escalate", "notice"]
     } else {
-        &["done", "ask", "inbox"]
+        &["done", "ask", "inbox", "push", "sync"]
     }
 }

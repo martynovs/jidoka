@@ -6,6 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::future::Future;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -20,6 +21,7 @@ use jidoka_outpost_store::OutpostStore;
 use serde_json::{Value, json};
 
 use crate::clock;
+use crate::mirror::{MirrorError, Mirrors};
 
 /// What a bearer lets its Agent do.
 #[derive(Debug, Clone)]
@@ -149,10 +151,65 @@ fn no_coordination<'a>() -> Told<'a> {
     })
 }
 
+/// Active Worktree and upstream Forge binding of a running Worker for bundle `push` and `sync`.
+#[derive(Debug, Clone)]
+pub struct WorkerBinding {
+    /// Project name (scopes the Outpost's bare Mirror and Forge key).
+    pub project: String,
+    /// Upstream repository URL.
+    pub url: String,
+    /// Agent's Worktree directory.
+    pub worktree: PathBuf,
+    /// Issue branch this Worker is permitted to push.
+    pub branch: String,
+}
+
+/// Shared Mirror and active Worker git bindings used by MCP `push`, `sync`, and auto-push on `done`.
+pub struct WorkerGit {
+    mirrors: Arc<Mirrors>,
+    bindings: Mutex<BTreeMap<WorkerId, WorkerBinding>>,
+}
+
+impl WorkerGit {
+    /// Create a registry backed by `mirrors`.
+    #[must_use]
+    pub fn new(mirrors: Arc<Mirrors>) -> Self {
+        Self {
+            mirrors,
+            bindings: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    /// Register `worker`'s Worktree and issue branch.
+    pub fn bind(&self, worker: WorkerId, binding: WorkerBinding) {
+        self.bindings
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(worker, binding);
+    }
+
+    /// Remove `worker`'s binding when its Run ends.
+    pub fn unbind(&self, worker: &WorkerId) {
+        self.bindings
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(worker);
+    }
+
+    fn binding(&self, worker: &WorkerId) -> Option<WorkerBinding> {
+        self.bindings
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(worker)
+            .cloned()
+    }
+}
+
 struct Shared<S> {
     tokens: Arc<Tokens>,
     store: Arc<S>,
     replies: Arc<dyn Replies>,
+    git: Option<Arc<WorkerGit>>,
 }
 
 impl<S> Clone for Shared<S> {
@@ -161,6 +218,7 @@ impl<S> Clone for Shared<S> {
             tokens: Arc::clone(&self.tokens),
             store: Arc::clone(&self.store),
             replies: Arc::clone(&self.replies),
+            git: self.git.as_ref().map(Arc::clone),
         }
     }
 }
@@ -177,6 +235,24 @@ pub fn router<S: OutpostStore + 'static>(
             tokens,
             store,
             replies,
+            git: None,
+        })
+}
+
+/// [`router`] with Outpost Mirror `push` / `sync` and auto-push on `done`.
+pub fn router_with_git<S: OutpostStore + 'static>(
+    tokens: Arc<Tokens>,
+    store: Arc<S>,
+    replies: Arc<dyn Replies>,
+    git: Arc<WorkerGit>,
+) -> Router {
+    Router::new()
+        .route("/mcp", post(rpc::<S>))
+        .with_state(Shared {
+            tokens,
+            store,
+            replies,
+            git: Some(git),
         })
 }
 
@@ -291,7 +367,25 @@ fn tool_list(granted: &BTreeSet<String>) -> Vec<Value> {
             },
         }));
     }
+    add_git_tools(granted, &mut tools);
     tools
+}
+
+fn add_git_tools(granted: &BTreeSet<String>, tools: &mut Vec<Value>) {
+    if granted.contains("push") {
+        tools.push(json!({
+            "name": "push",
+            "description": "Bundle and push this Worker's issue branch to the Forge through the Outpost's Mirror.",
+            "inputSchema": {"type": "object", "properties": {}},
+        }));
+    }
+    if granted.contains("sync") {
+        tools.push(json!({
+            "name": "sync",
+            "description": "Fetch upstream commits from the Forge into the Outpost's Mirror and import them into `refs/forge/`.",
+            "inputSchema": {"type": "object", "properties": {}},
+        }));
+    }
 }
 
 async fn rpc<S: OutpostStore + 'static>(
@@ -357,6 +451,9 @@ async fn call<S: OutpostStore + 'static>(
     if name == "inbox" {
         return read_inbox(shared, grant, id, params).await;
     }
+    if matches!(name, "push" | "sync") {
+        return git_tool(shared, grant, id, name).await;
+    }
     if matches!(
         name,
         "requests" | "answer" | "decide" | "escalate" | "notice"
@@ -383,6 +480,16 @@ async fn call<S: OutpostStore + 'static>(
     if text.len() > longest {
         return failure(id, -32602, &format!("{said} is at most {longest} bytes"));
     }
+    if name == "done"
+        && let Some(git) = &shared.git
+        && let Some(binding) = git.binding(&grant.worker)
+        && let Err(message) = run_push(shared, &grant.worker, git, binding).await
+    {
+        return reply(
+            id,
+            json!({"content": [{"type": "text", "text": message}], "isError": true}),
+        );
+    }
     let body = json!({"worker": grant.worker.0, field: text}).to_string();
     let store = Arc::clone(&shared.store);
     let recorded =
@@ -395,6 +502,118 @@ async fn call<S: OutpostStore + 'static>(
         _ => reply(
             id,
             json!({"content": [{"type": "text", "text": "not recorded"}], "isError": true}),
+        ),
+    }
+}
+
+async fn record_git_refusal<S: OutpostStore + 'static>(
+    shared: &Shared<S>,
+    worker: &WorkerId,
+    project: &str,
+    tool: &str,
+    error: &MirrorError,
+) {
+    let (kind, body) = match error {
+        MirrorError::HostKeyMismatch(reason) => (
+            "forge_host_key_mismatch",
+            json!({"worker": worker.0, "project": project, "reason": reason}).to_string(),
+        ),
+        other => (
+            if tool == "sync" {
+                "sync_refused"
+            } else {
+                "push_refused"
+            },
+            json!({"worker": worker.0, "project": project, "reason": other.to_string()})
+                .to_string(),
+        ),
+    };
+    let store = Arc::clone(&shared.store);
+    drop(
+        tokio::task::spawn_blocking(move || store.record_event(kind, &body, clock::now_ms())).await,
+    );
+}
+
+async fn run_push<S: OutpostStore + 'static>(
+    shared: &Shared<S>,
+    worker: &WorkerId,
+    git: &Arc<WorkerGit>,
+    binding: WorkerBinding,
+) -> Result<String, String> {
+    let mirrors = Arc::clone(&git.mirrors);
+    let project = binding.project.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        mirrors.push(
+            &binding.project,
+            &binding.url,
+            &binding.worktree,
+            &binding.branch,
+        )
+    })
+    .await
+    .map_err(|e| format!("push did not finish: {e}"))?;
+    match result {
+        Ok(head) => Ok(head),
+        Err(error) => {
+            record_git_refusal(shared, worker, &project, "push", &error).await;
+            Err(error.to_string())
+        }
+    }
+}
+
+async fn git_tool<S: OutpostStore + 'static>(
+    shared: &Shared<S>,
+    grant: &Grant,
+    id: &Value,
+    name: &str,
+) -> Response {
+    let Some(git) = &shared.git else {
+        return reply(
+            id,
+            json!({"content": [{"type": "text", "text": "this Outpost has no Mirror configured"}], "isError": true}),
+        );
+    };
+    let Some(binding) = git.binding(&grant.worker) else {
+        let refusal = MirrorError::Git("no active Worktree binding for this Worker".to_owned());
+        record_git_refusal(shared, &grant.worker, "", name, &refusal).await;
+        return reply(
+            id,
+            json!({"content": [{"type": "text", "text": refusal.to_string()}], "isError": true}),
+        );
+    };
+    if name == "push" {
+        return match run_push(shared, &grant.worker, git, binding).await {
+            Ok(head) => reply(
+                id,
+                json!({"content": [{"type": "text", "text": format!("pushed {head}")}], "isError": false}),
+            ),
+            Err(message) => reply(
+                id,
+                json!({"content": [{"type": "text", "text": message}], "isError": true}),
+            ),
+        };
+    }
+    let mirrors = Arc::clone(&git.mirrors);
+    let project = binding.project.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        mirrors.sync(&binding.project, &binding.url, &binding.worktree)
+    })
+    .await;
+    match result {
+        Ok(Ok(count)) => reply(
+            id,
+            json!({"content": [{"type": "text", "text": format!("synced {count} ref(s) into refs/forge/")}], "isError": false}),
+        ),
+        Ok(Err(error)) => {
+            record_git_refusal(shared, &grant.worker, &project, "sync", &error).await;
+            reply(
+                id,
+                json!({"content": [{"type": "text", "text": error.to_string()}], "isError": true}),
+            )
+        }
+        Err(error) => reply(
+            id,
+            json!({"content": [{"type": "text", "text": format!("sync did not finish: {error}")}], "isError": true}),
         ),
     }
 }

@@ -19,7 +19,8 @@ use jidoka_transport::{ALPN, Config, Endpoint, address, bind, client};
 
 use crate::engine;
 use crate::hosts::{DiskFree, Host};
-use crate::mcp::{self, Tokens};
+use crate::mcp::{self, Tokens, WorkerGit};
+use crate::mirror::{DEFAULT_MAX_BUNDLE_BYTES, Mirrors};
 use crate::otlp;
 use crate::sync::{Mcp, Outpost, Settings};
 
@@ -113,6 +114,16 @@ pub struct Run {
     /// The program that makes the checkouts of the repositories the Factory names (`git`, with this Outpost's own credentials).
     #[arg(long, env = "JIDOKA_OUTPOST_GIT", default_value = "git")]
     pub git: PathBuf,
+    /// Optional OS user that owns Agent Worktrees; when set, Agent-side git commands run via `sudo -n -u <user> -H`.
+    #[arg(long, env = "JIDOKA_OUTPOST_AGENT_USER")]
+    pub agent_user: Option<String>,
+    /// Maximum bundle size in bytes accepted from an Agent on `push`.
+    #[arg(
+        long,
+        env = "JIDOKA_OUTPOST_MAX_BUNDLE_BYTES",
+        default_value_t = DEFAULT_MAX_BUNDLE_BYTES
+    )]
+    pub max_bundle_bytes: u64,
     /// Supported terminal drivers in preference order (`orca`, `hc`; repeatable or comma separated).
     #[arg(
         long,
@@ -363,9 +374,16 @@ async fn run_prepared<D: Driver + 'static>(
         .work_dir
         .canonicalize()
         .with_context(|| args.work_dir.display().to_string())?;
+    let mirrors = Arc::new(
+        Mirrors::new(&args.git, work_dir.join("mirrors"))
+            .with_agent_user(args.agent_user.clone())
+            .with_max_bundle_bytes(args.max_bundle_bytes),
+    );
+    let worker_git = Arc::new(WorkerGit::new(mirrors));
     let (mcp, endpoint_task) = match &args.mcp_bind {
         Some(address) => {
-            let (mcp, task) = serve_mcp(address, &store, link.clone(), out).await?;
+            let (mcp, task) =
+                serve_mcp(address, &store, link.clone(), Arc::clone(&worker_git), out).await?;
             (Some(mcp), Some(task))
         }
         None => (None, None),
@@ -386,6 +404,7 @@ async fn run_prepared<D: Driver + 'static>(
     );
     outpost = outpost
         .with_agents(crate::agent::provisioned_agents())
+        .with_git(worker_git)
         .with_worktrees(crate::worktree::Worktrees::new(args.git));
     if !args.host.is_empty() {
         let least = args.min_free_mb.saturating_mul(1024 * 1024);
@@ -431,6 +450,7 @@ async fn serve_mcp(
     address: &str,
     store: &Arc<Dynamic>,
     link: impl Api + 'static,
+    git: Arc<WorkerGit>,
     out: &mut (dyn Write + Send),
 ) -> Result<(Mcp, tokio::task::JoinHandle<()>)> {
     // An Agent keeps the URL it was started with, and runs on through an Outpost restart: a port chosen anew would leave it with a dead one.
@@ -445,10 +465,11 @@ async fn serve_mcp(
         .with_context(|| format!("the MCP address {address}"))?;
     let url = format!("http://{}/mcp", listener.local_addr()?);
     writeln!(out, "mcp address {url}")?;
-    let router = mcp::router(
+    let router = mcp::router_with_git(
         Arc::clone(&tokens),
         Arc::clone(store),
         Arc::new(mcp::OverLink(link)),
+        git,
     )
     .merge(otlp::router(Arc::clone(&tokens), Arc::clone(store)));
     let task = tokio::spawn(async move { drop(axum::serve(listener, router).await) });
@@ -457,7 +478,7 @@ async fn serve_mcp(
             tokens,
             url,
             tools: [
-                "done", "ask", "inbox", "requests", "answer", "escalate", "notice",
+                "done", "ask", "inbox", "push", "sync", "requests", "answer", "escalate", "notice",
             ]
             .map(str::to_owned)
             .to_vec(),
