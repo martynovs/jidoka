@@ -13,8 +13,8 @@ use jidoka_factory_store::{
 use jidoka_protocol::client::Error;
 use jidoka_protocol::client::jidoka_link::{
     Api, advertise, answer_request, ask_for_manager, claim, decide_step, enrol, escalate_request,
-    manager_reply, read_brief, read_commands, read_held, read_replies, read_requests,
-    read_superseded, report_events, send_notice, take_manager_token,
+    manager_decide, manager_inbox, manager_reply, read_brief, read_commands, read_held,
+    read_replies, read_requests, read_superseded, report_events, send_notice, take_manager_token,
 };
 use jidoka_protocol::irpc::jidoka_link::{Protocol, handler};
 use jidoka_protocol::types as wire;
@@ -695,6 +695,95 @@ impl<S: Store + Messages + Fleet + Registry + Managers + People + Enrolments + Q
             Err(managers::Refusal::Token) => Err(Error::Refused(manager_reply::Refusal::Status403)),
             Err(managers::Refusal::Message) => {
                 Err(Error::Refused(manager_reply::Refusal::Status409))
+            }
+        }
+    }
+
+    async fn manager_inbox(
+        &self,
+        request: manager_inbox::Request,
+    ) -> Result<manager_inbox::Answer, manager_inbox::Error> {
+        let (outpost, admins) = (self.outpost.clone(), Arc::clone(&self.admins));
+        let ask = request.body;
+        let after = match ask.after {
+            Some(c) => u64::try_from(c.0)
+                .ok()
+                .ok_or(Error::Refused(manager_inbox::Refusal::Status409))?,
+            None => 0,
+        };
+        let open = ask.open.unwrap_or(true);
+        let found = self
+            .call(move |store| {
+                managers::inbox(
+                    store,
+                    &admins,
+                    &outpost,
+                    &ask.token,
+                    &ask.project,
+                    after,
+                    open,
+                    clock::now_ms(),
+                )
+            })
+            .await
+            .map_err(|message| internal(&message))?;
+        match found {
+            Ok(messages) => Ok(wire::ManagerInboxPage {
+                messages: messages
+                    .into_iter()
+                    .map(|(id, m)| {
+                        let row = jidoka_factory_store::Row::from(&m);
+                        Ok(wire::ManagerInboxMessage {
+                            id: number(id.0)?,
+                            kind: row.kind,
+                            body: row.body,
+                            answered: matches!(m.state, jidoka_domain::message::State::Closed(_)),
+                        })
+                    })
+                    .collect::<Result<Vec<_>, manager_inbox::Error>>()?,
+            }),
+            Err(managers::Refusal::Token) => Err(Error::Refused(manager_inbox::Refusal::Status403)),
+            Err(managers::Refusal::Message) => {
+                Err(Error::Refused(manager_inbox::Refusal::Status409))
+            }
+        }
+    }
+
+    async fn manager_decide(
+        &self,
+        request: manager_decide::Request,
+    ) -> Result<manager_decide::Answer, manager_decide::Error> {
+        let id = MessageId(cursor(Some(&request.message), "message")?);
+        let (outpost, admins) = (self.outpost.clone(), Arc::clone(&self.admins));
+        let decides = request.body;
+        let said = self
+            .call(move |store| {
+                managers::decide(
+                    store,
+                    &admins,
+                    &outpost,
+                    &decides.token,
+                    id,
+                    decides.run,
+                    clock::now_ms(),
+                )
+            })
+            .await
+            .map_err(|message| internal(&message))?;
+        match said {
+            Ok(replied) => Ok(wire::RequestAnswered {
+                closed: replied
+                    .closed
+                    .iter()
+                    .map(|id| number(id.0))
+                    .collect::<Result<_, _>>()?,
+                delivered: replied.delivered.map(|id| number(id.0)).transpose()?,
+            }),
+            Err(managers::Refusal::Token) => {
+                Err(Error::Refused(manager_decide::Refusal::Status403))
+            }
+            Err(managers::Refusal::Message) => {
+                Err(Error::Refused(manager_decide::Refusal::Status409))
             }
         }
     }

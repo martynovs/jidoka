@@ -16,6 +16,9 @@
   .pill { font-size: 12px; padding: 2px 8px; border-radius: 999px; background: #1f2533; color: var(--muted); }
   .pill.ok { background: rgba(52,211,153,0.15); color: var(--ok); }
   .pill.err { background: rgba(248,113,113,0.15); color: var(--err); }
+  .pill.warn { background: rgba(251,191,36,0.15); color: var(--warn); }
+  tr.highlight { background: rgba(91,156,246,0.12); }
+  .banner { padding: 8px 12px; border-radius: 6px; margin-bottom: 10px; font-size: 13px; background: #1f2533; }
   nav { display: flex; gap: 8px; padding: 12px 24px; border-bottom: 1px solid var(--border); background: var(--panel); flex-wrap: wrap; }
   nav button { background: transparent; border: 1px solid var(--border); color: var(--muted); padding: 6px 14px; border-radius: 6px; cursor: pointer; font-size: 13px; }
   nav button.active { background: var(--accent); border-color: var(--accent); color: #0b0e14; font-weight: 600; }
@@ -46,6 +49,12 @@
   <div class="row">
     <span id="user-badge" class="muted"></span>
     <span id="signin-links" class="row"></span>
+    <span id="passkey-signin" class="row hidden">
+      <input id="pk-forge" placeholder="forge (e.g. github.com)" style="width:150px" />
+      <input id="pk-user" placeholder="username" style="width:110px" />
+      <button class="btn sec" onclick="signInPasskey()">Passkey Sign in</button>
+    </span>
+    <button id="reg-passkey-btn" class="btn sec hidden" onclick="registerPasskey()">Register Passkey</button>
     <button id="signout-btn" class="btn sec hidden" onclick="signOut()">Sign out</button>
     <a href="/api/openapi.json" target="_blank" class="muted">OpenAPI</a>
   </div>
@@ -56,9 +65,11 @@
   <button data-tab="outposts" onclick="showTab('outposts')">Outposts &amp; Enrolments</button>
   <button data-tab="inbox" onclick="showTab('inbox')">Inbox &amp; Failures</button>
   <button data-tab="managers" onclick="showTab('managers')">Managers</button>
+  <button data-tab="settings" onclick="showTab('settings')">Settings &amp; Pipelines</button>
   <button class="btn sec" style="margin-left:auto" onclick="refreshAll()">Refresh</button>
 </nav>
 <main>
+  <div id="global-status" class="banner hidden"></div>
   <section id="tab-overview">
     <div class="card">
       <h2>Live Status</h2>
@@ -123,6 +134,10 @@
           <option value="human">human</option>
           <option value="coordinator">coordinator</option>
         </select>
+        <select id="in-open" onchange="loadInbox()">
+          <option value="true">Open only</option>
+          <option value="false">All messages</option>
+        </select>
         <button class="btn sec" onclick="loadInbox()">Load</button>
       </div>
       <div id="failures-box" style="margin-bottom:14px"></div>
@@ -132,6 +147,7 @@
   </section>
 
   <section id="tab-managers" class="hidden">
+    <div id="mgr-status" class="muted" style="margin-bottom:10px"></div>
     <div class="card">
       <h2>Pending Manager Requests</h2>
       <div id="mgr-req-list" class="muted">Sign in to view Manager requests.</div>
@@ -139,6 +155,21 @@
     <div class="card">
       <h2>Active Manager Authorizations</h2>
       <div id="mgr-auth-list" class="muted">Sign in to view Manager authorizations.</div>
+    </div>
+  </section>
+
+  <section id="tab-settings" class="hidden">
+    <div class="card">
+      <h2>Factory Settings</h2>
+      <div id="settings-box" class="muted">Sign in to view Factory settings.</div>
+    </div>
+    <div class="card">
+      <h2>Project Pipelines</h2>
+      <div class="row" style="margin-bottom:10px">
+        <select id="pipe-project" onchange="loadSettings()" style="min-width:180px"></select>
+        <button class="btn sec" onclick="loadSettings()">Reload</button>
+      </div>
+      <div id="pipelines-box" class="muted">Select a Project to view Pipelines.</div>
     </div>
   </section>
 </main>
@@ -159,16 +190,140 @@ async function api(path, opts = {}) {
   return { ok: res.ok, status: res.status, data };
 }
 
-const TABS = ['overview', 'projects', 'outposts', 'inbox', 'managers'];
+const TABS = ['overview', 'projects', 'outposts', 'inbox', 'managers', 'settings'];
+
+function hashTabAndParam() {
+  const raw = location.hash.replace(/^#/, '');
+  const [tab, qs] = raw.split('?');
+  const params = new URLSearchParams(qs || '');
+  return { tab, request: params.get('request') || '' };
+}
 
 function savedTab() {
-  const h = location.hash.replace(/^#/, '');
-  if (TABS.includes(h)) return h;
+  const { tab } = hashTabAndParam();
+  if (TABS.includes(tab)) return tab;
   try {
     const s = localStorage.getItem('jidoka.tab');
     if (TABS.includes(s)) return s;
   } catch {}
   return 'overview';
+}
+
+function showBanner(msg) {
+  const el = $('global-status');
+  el.textContent = msg;
+  el.classList.toggle('hidden', !msg);
+}
+
+function b64uToBuf(s) {
+  const pad = '='.repeat((4 - (s.length % 4)) % 4);
+  const bin = atob(s.replace(/-/g, '+').replace(/_/g, '/') + pad);
+  return Uint8Array.from(bin, c => c.charCodeAt(0));
+}
+
+function bufToB64u(buf) {
+  const bytes = new Uint8Array(buf);
+  let bin = '';
+  for (const b of bytes) bin += String.fromCharCode(b);
+  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+function toCreationOptions(raw) {
+  const pk = raw.publicKey || raw;
+  if (window.PublicKeyCredential && PublicKeyCredential.parseCreationOptionsFromJSON) {
+    return PublicKeyCredential.parseCreationOptionsFromJSON(pk);
+  }
+  return {
+    ...pk,
+    challenge: b64uToBuf(pk.challenge),
+    user: { ...pk.user, id: b64uToBuf(pk.user.id) },
+    excludeCredentials: (pk.excludeCredentials || []).map(c => ({ ...c, id: b64uToBuf(c.id) })),
+  };
+}
+
+function toRequestOptions(raw) {
+  const pk = raw.publicKey || raw;
+  if (window.PublicKeyCredential && PublicKeyCredential.parseRequestOptionsFromJSON) {
+    return PublicKeyCredential.parseRequestOptionsFromJSON(pk);
+  }
+  return {
+    ...pk,
+    challenge: b64uToBuf(pk.challenge),
+    allowCredentials: (pk.allowCredentials || []).map(c => ({ ...c, id: b64uToBuf(c.id) })),
+  };
+}
+
+function credToJson(cred) {
+  if (typeof cred.toJSON === 'function') return cred.toJSON();
+  const resp = cred.response;
+  const out = {
+    id: cred.id,
+    rawId: bufToB64u(cred.rawId),
+    type: cred.type,
+    response: { clientDataJSON: bufToB64u(resp.clientDataJSON) },
+    clientExtensionResults: typeof cred.getClientExtensionResults === 'function' ? cred.getClientExtensionResults() : {},
+  };
+  if (resp.attestationObject) out.response.attestationObject = bufToB64u(resp.attestationObject);
+  if (resp.authenticatorData) out.response.authenticatorData = bufToB64u(resp.authenticatorData);
+  if (resp.signature) out.response.signature = bufToB64u(resp.signature);
+  if (resp.userHandle) out.response.userHandle = bufToB64u(resp.userHandle);
+  if (typeof resp.getTransports === 'function') out.response.transports = resp.getTransports();
+  return out;
+}
+
+async function registerPasskey() {
+  if (!navigator.credentials) { showBanner('WebAuthn passkeys are not supported in this browser.'); return; }
+  showBanner('Starting passkey registration...');
+  const start = await api('/api/passkeys/register/start', { method: 'POST' });
+  if (!start.ok || !start.data) { showBanner(`Passkey start failed: ${errText(start)}`); return; }
+  try {
+    const cred = await navigator.credentials.create({ publicKey: toCreationOptions(start.data) });
+    const fin = await api('/api/passkeys/register/finish', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(credToJson(cred))
+    });
+    showBanner(fin.ok ? 'Passkey registered.' : `Passkey registration failed: ${errText(fin)}`);
+  } catch (e) {
+    showBanner(`Passkey cancelled: ${e.message || e}`);
+  }
+}
+
+async function signInPasskey() {
+  if (!navigator.credentials) { showBanner('WebAuthn passkeys are not supported in this browser.'); return; }
+  const forge = $('pk-forge').value.trim();
+  const username = $('pk-user').value.trim();
+  if (!forge || !username) { showBanner('Enter forge and username for passkey sign-in.'); return; }
+  showBanner('Waiting for passkey tap...');
+  const start = await api('/api/passkeys/sign-in/start', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ forge, username })
+  });
+  if (!start.ok || !start.data) { showBanner(`Passkey sign-in failed: ${errText(start)}`); return; }
+  try {
+    const cred = await navigator.credentials.get({ publicKey: toRequestOptions(start.data) });
+    const fin = await api('/api/passkeys/sign-in/finish', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(credToJson(cred))
+    });
+    showBanner(fin.ok ? 'Signed in with passkey.' : `Passkey verification failed: ${errText(fin)}`);
+    if (fin.ok) await refreshAll();
+  } catch (e) {
+    showBanner(`Passkey cancelled: ${e.message || e}`);
+  }
+}
+
+async function approveMgr(id) {
+  if (!navigator.credentials) { $('mgr-status').textContent = 'WebAuthn passkeys are not supported in this browser.'; return; }
+  $('mgr-status').textContent = `Tap your passkey to approve Manager request ${id}...`;
+  const start = await api(`/api/manager-requests/${encodeURIComponent(id)}/approve/start`, { method: 'POST' });
+  if (!start.ok || !start.data) { $('mgr-status').textContent = `Approve start failed: ${errText(start)}`; return; }
+  try {
+    const cred = await navigator.credentials.get({ publicKey: toRequestOptions(start.data) });
+    const fin = await api(`/api/manager-requests/${encodeURIComponent(id)}/approve/finish`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(credToJson(cred))
+    });
+    $('mgr-status').textContent = fin.ok ? `Approved Manager request ${id}.` : `Approval failed: ${errText(fin)}`;
+    if (fin.ok) await loadManagers();
+  } catch (e) {
+    $('mgr-status').textContent = `Passkey cancelled: ${e.message || e}`;
+  }
 }
 
 function showTab(name, pushHash = true) {
@@ -190,16 +345,21 @@ async function loadHeader() {
   const m = await api('/api/me');
   if (m.ok && m.data) {
     me = m.data;
-    $('user-badge').textContent = (me.username || ('User #' + me.id)) + (me.admin ? ' (admin)' : '');
+    $('user-badge').textContent = (me.username || ('User #' + me.id)) + (me.factoryAdmin ? ' (Factory admin)' : '');
     $('signout-btn').classList.remove('hidden');
+    $('reg-passkey-btn').classList.remove('hidden');
+    $('passkey-signin').classList.add('hidden');
     $('signin-links').innerHTML = '';
   } else {
     me = null;
     $('user-badge').textContent = 'Not signed in';
     $('signout-btn').classList.add('hidden');
+    $('reg-passkey-btn').classList.add('hidden');
+    $('passkey-signin').classList.remove('hidden');
     const f = await api('/api/forges');
     const forges = f.ok ? items(f.data, 'forges') : [];
     if (forges.length) {
+      if (!$('pk-forge').value) $('pk-forge').value = forges[0].name;
       $('signin-links').innerHTML = forges.map(x => `<a class="btn sec" href="/api/sign-in/${encodeURIComponent(x.name)}/start">Sign in with ${esc(x.name)}</a>`).join('');
     }
   }
@@ -275,7 +435,9 @@ async function loadProjects() {
   const r = await api('/api/projects');
   if (!r.ok) { $('projects-list').textContent = `HTTP ${r.status}: sign in required.`; return; }
   const rows = items(r.data, 'projects');
-  syncSelect('in-project', rows.map(p => p.id));
+  const ids = rows.map(p => p.id);
+  syncSelect('in-project', ids);
+  syncSelect('pipe-project', ids);
   $('projects-list').innerHTML = rows.length
     ? '<table><tr><th>ID</th><th>Forge</th><th>Repo</th><th>URL</th><th>Token</th></tr>' + rows.map(p =>
         `<tr><td><strong>${esc(p.id)}</strong></td><td>${esc(p.forge)}</td><td><code>${esc(p.repo)}</code></td><td>${esc(p.url)}</td><td><code>***${esc(p.tokenLastFour || '')}</code></td></tr>`).join('') + '</table>'
@@ -354,10 +516,11 @@ async function loadInbox() {
   if (!$('in-project').value) await loadProjects();
   const project = $('in-project').value.trim();
   const inbox = $('in-inbox').value;
+  const openOnly = $('in-open').value === 'true';
   if (!project) { $('messages-box').textContent = 'No Projects adopted yet.'; return; }
   const [f, m] = await Promise.all([
     api(`/api/projects/${encodeURIComponent(project)}/failures`),
-    api(`/api/projects/${encodeURIComponent(project)}/inboxes/${encodeURIComponent(inbox)}/messages`)
+    api(`/api/projects/${encodeURIComponent(project)}/inboxes/${encodeURIComponent(inbox)}/messages?open=${openOnly}`)
   ]);
   const fails = f.ok ? items(f.data, 'failures') : [];
   $('failures-box').innerHTML = fails.length
@@ -367,14 +530,29 @@ async function loadInbox() {
   if (m.ok && m.data) {
     const msgs = items(m.data, 'messages');
     $('messages-box').innerHTML = msgs.length
-      ? '<table><tr><th>ID</th><th>Kind</th><th>Status</th><th>Body</th><th>Reply</th></tr>' + msgs.map(msg => {
-          const status = msg.answered ? '<span class="pill ok">answered</span>' : '<span class="pill">open</span>';
-          return `<tr><td>${esc(msg.id)}</td><td><code>${esc(msg.kind)}</code></td><td>${status}</td><td><div class="msg-body">${esc(msg.body)}</div></td><td><div class="reply-row"><input id="rep-${esc(msg.id)}" placeholder="reply..." /><button class="btn sec" data-action="reply" data-id="${esc(msg.id)}">Send</button></div></td></tr>`;
+      ? '<table><tr><th>ID</th><th>Kind</th><th>Status</th><th>Body</th><th>Action</th></tr>' + msgs.map(msg => {
+          const isOpen = msg.open !== false;
+          const status = isOpen ? '<span class="pill warn">open</span>' : '<span class="pill ok">answered</span>';
+          const decideBtns = isOpen && (msg.kind === 'request' || msg.kind === 'escalation')
+            ? `<button class="btn" data-action="decide-run" data-id="${esc(msg.id)}">Run</button><button class="btn sec" data-action="decide-skip" data-id="${esc(msg.id)}">Skip</button>`
+            : '';
+          const actionCell = isOpen
+            ? `<div class="reply-row"><input id="rep-${esc(msg.id)}" placeholder="reply..." /><button class="btn sec" data-action="reply" data-id="${esc(msg.id)}">Send</button>${decideBtns}</div>`
+            : `<span class="muted">${esc(msg.reply || 'Answered')}</span>`;
+          return `<tr><td>${esc(msg.id)}</td><td><code>${esc(msg.kind)}</code></td><td>${status}</td><td><div class="msg-body">${esc(msg.body)}</div></td><td>${actionCell}</td></tr>`;
         }).join('') + '</table>'
       : '<span class="muted">Inbox is empty.</span>';
   } else {
-    $('messages-box').textContent = `HTTP ${m.status}: sign in required.`;
+    $('messages-box').textContent = `HTTP ${m.status}: ${errText(m)}`;
   }
+}
+
+async function decideMsg(id, run) {
+  const r = await api(`/api/messages/${encodeURIComponent(id)}/decide`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ run })
+  });
+  $('inbox-status').textContent = r.ok ? `Recorded ${run ? 'run' : 'skip'} decision for #${id}.` : `Decision failed: ${errText(r)}`;
+  if (r.ok) loadInbox();
 }
 
 async function replyMsg(id) {
@@ -389,15 +567,18 @@ async function replyMsg(id) {
 }
 
 async function loadManagers() {
+  const targetReq = hashTabAndParam().request;
   const [req, auth] = await Promise.all([api('/api/manager-requests'), api('/api/manager-authorizations')]);
   if (req.ok) {
     const rows = items(req.data, 'requests');
     $('mgr-req-list').innerHTML = rows.length
-      ? '<table><tr><th>ID</th><th>Outpost</th><th>Projects</th><th>Minutes</th><th></th></tr>' + rows.map(r =>
-          `<tr><td><code>${esc(r.id)}</code></td><td><code>${esc(r.outpost || '')}</code></td><td>${esc(fmtVal(r.projects))}</td><td>${esc(r.minutes)}</td><td><button class="btn danger" data-action="deny-mgr" data-id="${esc(r.id)}">Deny</button></td></tr>`).join('') + '</table>'
+      ? '<table><tr><th>ID</th><th>Outpost</th><th>Projects</th><th>Minutes</th><th>Actions</th></tr>' + rows.map(r => {
+          const hi = targetReq && r.id === targetReq ? ' class="highlight"' : '';
+          return `<tr${hi}><td><code>${esc(r.id)}</code></td><td><code>${esc(r.outpost || '')}</code></td><td>${esc(fmtVal(r.projects))}</td><td>${esc(r.minutes)}</td><td class="row"><button class="btn" data-action="approve-mgr" data-id="${esc(r.id)}">Approve (Passkey)</button><button class="btn danger" data-action="deny-mgr" data-id="${esc(r.id)}">Deny</button></td></tr>`;
+        }).join('') + '</table>'
       : '<span class="muted">No pending Manager requests.</span>';
   } else {
-    $('mgr-req-list').textContent = `HTTP ${req.status}: sign in required.`;
+    $('mgr-req-list').textContent = `HTTP ${req.status}: ${errText(req)}`;
   }
   if (auth.ok) {
     const rows = items(auth.data, 'authorizations');
@@ -406,18 +587,46 @@ async function loadManagers() {
           `<tr><td><code>${esc(a.id)}</code></td><td><code>${esc(a.outpost || '')}</code></td><td>${esc(fmtVal(a.projects))}</td><td class="muted">${esc(fmtTime(a.until))}</td><td><button class="btn danger" data-action="end-mgr" data-id="${esc(a.id)}">End</button></td></tr>`).join('') + '</table>'
       : '<span class="muted">No active Manager authorizations.</span>';
   } else {
-    $('mgr-auth-list').textContent = `HTTP ${auth.status}: sign in required.`;
+    $('mgr-auth-list').textContent = `HTTP ${auth.status}: ${errText(auth)}`;
+  }
+}
+
+async function loadSettings() {
+  const s = await api('/api/settings');
+  if (s.ok && s.data && typeof s.data === 'object') {
+    const entries = Object.entries(s.data);
+    $('settings-box').innerHTML = entries.length
+      ? '<table><tr><th>Setting</th><th>Value</th></tr>' + entries.map(([k, v]) =>
+          `<tr><td><code>${esc(k)}</code></td><td>${esc(fmtVal(v))}</td></tr>`).join('') + '</table>'
+      : '<span class="muted">Default settings in use.</span>';
+  } else {
+    $('settings-box').textContent = `HTTP ${s.status}: ${errText(s)}`;
+  }
+  if (!$('pipe-project').value) await loadProjects();
+  const project = $('pipe-project').value.trim();
+  if (!project) { $('pipelines-box').textContent = 'No Projects adopted yet.'; return; }
+  const p = await api(`/api/projects/${encodeURIComponent(project)}/pipelines`);
+  if (p.ok) {
+    const pipes = items(p.data, 'names');
+    $('pipelines-box').innerHTML = pipes.length
+      ? '<table><tr><th>Pipeline</th></tr>' + pipes.map(pl =>
+          `<tr><td><strong>${esc(pl)}</strong></td></tr>`).join('') + '</table>'
+      : '<span class="muted">Using repository .jidoka/pipelines.toml defaults.</span>';
+  } else {
+    $('pipelines-box').textContent = `HTTP ${p.status}: ${errText(p)}`;
   }
 }
 
 async function denyMgr(id) {
-  await api(`/api/manager-requests/${encodeURIComponent(id)}/deny`, { method: 'POST' });
-  loadManagers();
+  const r = await api(`/api/manager-requests/${encodeURIComponent(id)}/deny`, { method: 'POST' });
+  $('mgr-status').textContent = r.ok ? `Denied Manager request ${id}.` : `Deny failed: ${errText(r)}`;
+  if (r.ok) loadManagers();
 }
 
 async function endMgr(id) {
-  await api(`/api/manager-authorizations/${encodeURIComponent(id)}/end`, { method: 'POST' });
-  loadManagers();
+  const r = await api(`/api/manager-authorizations/${encodeURIComponent(id)}/end`, { method: 'POST' });
+  $('mgr-status').textContent = r.ok ? `Ended Manager authorization ${id}.` : `End failed: ${errText(r)}`;
+  if (r.ok) loadManagers();
 }
 
 async function refreshAll() {
@@ -427,6 +636,7 @@ async function refreshAll() {
   if (currentTab === 'outposts') await loadOutposts();
   if (currentTab === 'inbox') await loadInbox();
   if (currentTab === 'managers') await loadManagers();
+  if (currentTab === 'settings') await loadSettings();
 }
 
 document.addEventListener('click', e => {
@@ -436,6 +646,9 @@ document.addEventListener('click', e => {
   if (btn.dataset.action === 'events') { $('ev-outpost').value = id; loadEvents(); }
   if (btn.dataset.action === 'cancel-enrol') cancelEnrol(id);
   if (btn.dataset.action === 'reply') replyMsg(id);
+  if (btn.dataset.action === 'decide-run') decideMsg(id, true);
+  if (btn.dataset.action === 'decide-skip') decideMsg(id, false);
+  if (btn.dataset.action === 'approve-mgr') approveMgr(id);
   if (btn.dataset.action === 'deny-mgr') denyMgr(id);
   if (btn.dataset.action === 'end-mgr') endMgr(id);
 });

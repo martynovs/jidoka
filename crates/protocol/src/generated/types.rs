@@ -1007,6 +1007,66 @@ impl ManagerSays {
         r#"What the Manager says, with the token that authorizes it."#;
 }
 
+/// A page of Messages from a Project's human Inbox.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ManagerInboxPage {
+    #[serde(rename = "messages")]
+    pub messages: Vec<ManagerInboxMessage>,
+}
+
+impl ManagerInboxPage {
+    pub const DESCRIPTION: &'static str = r#"A page of Messages from a Project's human Inbox."#;
+}
+
+/// One Message in a Project's human Inbox, as shown to an authorized Manager.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ManagerInboxMessage {
+    #[serde(rename = "id")]
+    pub id: Cursor,
+    #[serde(rename = "kind")]
+    pub kind: String,
+    #[serde(rename = "body")]
+    pub body: String,
+    #[serde(rename = "answered")]
+    pub answered: bool,
+}
+
+impl ManagerInboxMessage {
+    pub const DESCRIPTION: &'static str =
+        r#"One Message in a Project's human Inbox, as shown to an authorized Manager."#;
+}
+
+/// What the Manager asks to read from a Project's human Inbox, with its authorizing token.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ManagerInboxAsk {
+    #[serde(rename = "token")]
+    pub token: String,
+    #[serde(rename = "project")]
+    pub project: String,
+    #[serde(rename = "after", default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<Cursor>,
+    #[serde(rename = "open", default, skip_serializing_if = "Option::is_none")]
+    pub open: Option<bool>,
+}
+
+impl ManagerInboxAsk {
+    pub const DESCRIPTION: &'static str = r#"What the Manager asks to read from a Project's human Inbox, with its authorizing token."#;
+}
+
+/// A Manager's decision on whether an optional Step runs, with its authorizing token.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ManagerDecides {
+    #[serde(rename = "token")]
+    pub token: String,
+    #[serde(rename = "run")]
+    pub run: bool,
+}
+
+impl ManagerDecides {
+    pub const DESCRIPTION: &'static str =
+        r#"A Manager's decision on whether an optional Step runs, with its authorizing token."#;
+}
+
 /// The Outpost's endpoint id was registered under the code's owner.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EnrolAnswer {

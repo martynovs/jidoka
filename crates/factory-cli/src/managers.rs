@@ -1,12 +1,12 @@
 //! What an Outpost does for the Manager of its owner ([ADR 0012](../../../docs/adr/0012-people-authenticate-with-passkeys-and-the-factory-approves-each-manager.md)):
 //! it asks for an authorization, takes the token when the owner has approved it on the consent page, and relays each call of the Manager with
-//! that token. The Factory checks the token on every call, that the Message is of a Project it names, and that the owner who approved has
-//! write Access to it: a Manager has exactly the Access of its User. What it did is an Event that names the request and the User.
+//! that token. The Factory checks the token on every call, that the Message or Project is one it names, and that the owner who approved has
+//! read Access (for the Inbox) or write Access (for replies and decisions): a Manager has exactly the Access of its User. What it did is an Event that names the request and the User.
 
 use jidoka_auth::ProjectId;
 use jidoka_factory_store::{
-    Admins, Consent, Error, ManagerRequest, Managers, MessageId, Messages, People, Replied,
-    Replier, Store,
+    Admins, Consent, Error, Inbox, ManagerRequest, Managers, Message, MessageId, Messages, People,
+    Replied, Replier, Store,
 };
 
 use crate::cookie;
@@ -151,6 +151,84 @@ pub fn reply<S: Store + Messages + Managers + People>(
     let acted = serde_json::json!({
         "request": manager.request, "outpost": manager.outpost, "user": manager.user.0,
         "action": "reply", "message": message.0,
+    });
+    store.record_change("manager_acted", &acted.to_string(), now)?;
+    Ok(Ok(replied))
+}
+
+/// The Manager reads the human Inbox of a Project it may act on, with the Access of the User that approved it.
+///
+/// # Errors
+/// [`Error`] when the store fails.
+pub fn inbox<S: Store + Messages + Managers + People>(
+    store: &S,
+    admins: &Admins,
+    outpost: &str,
+    token: &str,
+    project: &str,
+    after: u64,
+    open: bool,
+    now: i64,
+) -> Result<Result<Vec<(MessageId, Message)>, Refusal>, Error> {
+    let Some(manager) = store.manager_of(&cookie::id_of(token).0, outpost, now)? else {
+        return Ok(Err(Refusal::Token));
+    };
+    if !manager.projects.iter().any(|p| p == project) {
+        return Ok(Err(Refusal::Message));
+    }
+    let directory = store.directory(admins)?;
+    if !directory.may_read(manager.user, &ProjectId(project.to_owned())) {
+        return Ok(Err(Refusal::Message));
+    }
+    let messages = store.inbox(Some(project), &Inbox::Human, open, MessageId(after), 100)?;
+    Ok(Ok(messages))
+}
+
+/// The Manager decides an optional-Step Message of a Project it may act on, with the Access of the User that approved it.
+///
+/// # Errors
+/// [`Error`] when the store fails.
+pub fn decide<S: Store + Messages + Managers + People>(
+    store: &S,
+    admins: &Admins,
+    outpost: &str,
+    token: &str,
+    message: MessageId,
+    run: bool,
+    now: i64,
+) -> Result<Result<Replied, Refusal>, Error> {
+    let Some(manager) = store.manager_of(&cookie::id_of(token).0, outpost, now)? else {
+        return Ok(Err(Refusal::Token));
+    };
+    let Some(found) = store.message(message)? else {
+        return Ok(Err(Refusal::Message));
+    };
+    let Some(project) = found
+        .project
+        .filter(|project| manager.projects.contains(project))
+    else {
+        return Ok(Err(Refusal::Message));
+    };
+    let directory = store.directory(admins)?;
+    if !directory.may_answer(manager.user, &ProjectId(project)) {
+        return Ok(Err(Refusal::Message));
+    }
+    let request_id = found.refers.unwrap_or(message);
+    let replied = match crate::decisions::decide(
+        store,
+        request_id,
+        run,
+        Replier::Person,
+        Some(manager.user),
+        now,
+    ) {
+        Ok(replied) => replied,
+        Err(Error::Message(_)) => return Ok(Err(Refusal::Message)),
+        Err(other) => return Err(other),
+    };
+    let acted = serde_json::json!({
+        "request": manager.request, "outpost": manager.outpost, "user": manager.user.0,
+        "action": "decide", "message": message.0, "run": run,
     });
     store.record_change("manager_acted", &acted.to_string(), now)?;
     Ok(Ok(replied))

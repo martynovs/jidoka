@@ -268,6 +268,12 @@ pub mod jidoka_link {
         #[rpc(tx = oneshot::Sender<Reply<api::escalate_request::Answer, api::escalate_request::Refusal>>)]
         #[wrap(EscalateRequest)]
         EscalateRequest(Wire<api::escalate_request::Request>, String),
+        #[rpc(tx = oneshot::Sender<Reply<api::manager_decide::Answer, api::manager_decide::Refusal>>)]
+        #[wrap(ManagerDecide)]
+        ManagerDecide(Wire<api::manager_decide::Request>, String),
+        #[rpc(tx = oneshot::Sender<Reply<api::manager_inbox::Answer, api::manager_inbox::Refusal>>)]
+        #[wrap(ManagerInbox)]
+        ManagerInbox(Wire<api::manager_inbox::Request>, String),
         #[rpc(tx = oneshot::Sender<Reply<api::manager_reply::Answer, api::manager_reply::Refusal>>)]
         #[wrap(ManagerReply)]
         ManagerReply(Wire<api::manager_reply::Request>, String),
@@ -406,6 +412,36 @@ pub mod jidoka_link {
                         Wire(request),
                         "escalate_request".to_owned(),
                     ))
+                    .await
+                    .map_err(|error| Error::Transport(TransportError::new(error)))?;
+                reply.into()
+            }
+        }
+
+        fn manager_decide(
+            &self,
+            request: api::manager_decide::Request,
+        ) -> impl Future<Output = Result<api::manager_decide::Answer, api::manager_decide::Error>> + Send
+        {
+            let client = self.0.clone();
+            async move {
+                let reply: Reply<_, _> = client
+                    .rpc(ManagerDecide(Wire(request), "manager_decide".to_owned()))
+                    .await
+                    .map_err(|error| Error::Transport(TransportError::new(error)))?;
+                reply.into()
+            }
+        }
+
+        fn manager_inbox(
+            &self,
+            request: api::manager_inbox::Request,
+        ) -> impl Future<Output = Result<api::manager_inbox::Answer, api::manager_inbox::Error>> + Send
+        {
+            let client = self.0.clone();
+            async move {
+                let reply: Reply<_, _> = client
+                    .rpc(ManagerInbox(Wire(request), "manager_inbox".to_owned()))
                     .await
                     .map_err(|error| Error::Transport(TransportError::new(error)))?;
                 reply.into()
@@ -685,6 +721,40 @@ pub mod jidoka_link {
                             return;
                         }
                         tx.send(Reply::from(api.escalate_request(request).await))
+                            .await
+                            .ok();
+                    });
+                }
+                Message::ManagerDecide(WithChannels { inner, tx, .. }) => {
+                    let ManagerDecide(Wire(request), operation) = inner;
+                    tokio::spawn(async move {
+                        if operation != "manager_decide" {
+                            tx.send(Reply::Failed(Failure::Request(wrong_contract(
+                                &operation,
+                                "manager_decide",
+                            ))))
+                            .await
+                            .ok();
+                            return;
+                        }
+                        tx.send(Reply::from(api.manager_decide(request).await))
+                            .await
+                            .ok();
+                    });
+                }
+                Message::ManagerInbox(WithChannels { inner, tx, .. }) => {
+                    let ManagerInbox(Wire(request), operation) = inner;
+                    tokio::spawn(async move {
+                        if operation != "manager_inbox" {
+                            tx.send(Reply::Failed(Failure::Request(wrong_contract(
+                                &operation,
+                                "manager_inbox",
+                            ))))
+                            .await
+                            .ok();
+                            return;
+                        }
+                        tx.send(Reply::from(api.manager_inbox(request).await))
                             .await
                             .ok();
                     });

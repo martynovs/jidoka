@@ -21,6 +21,7 @@ use crate::engine;
 use crate::hosts::{DiskFree, Host};
 use crate::mcp::{self, Tokens, WorkerGit};
 use crate::mirror::{DEFAULT_MAX_BUNDLE_BYTES, Mirrors};
+use crate::oauth;
 use crate::otlp;
 use crate::quota::{CapabilitySpec, QuotaProbeSpec};
 use crate::sync::{Mcp, Outpost, Settings};
@@ -134,6 +135,9 @@ pub struct Run {
         default_values_t = [DriverKind::Orca, DriverKind::Hc]
     )]
     pub drivers: Vec<DriverKind>,
+    /// Origin of the Factory Web UI for Manager OAuth consent links (e.g. `https://fac.pve.local`).
+    #[arg(long, env = "JIDOKA_OUTPOST_FACTORY_ORIGIN")]
+    pub factory_origin: Option<String>,
     /// One-time enrolment code minted in the Factory UI to register this Outpost on first start.
     #[arg(long, env = "JIDOKA_OUTPOST_ENROL", hide_env_values = true)]
     pub enrol: Option<jidoka_secrets::Secret>,
@@ -389,8 +393,15 @@ async fn run_prepared<D: Driver + 'static>(
     let worker_git = Arc::new(WorkerGit::new(mirrors));
     let (mcp, endpoint_task) = match &args.mcp_bind {
         Some(address) => {
-            let (mcp, task) =
-                serve_mcp(address, &store, link.clone(), Arc::clone(&worker_git), out).await?;
+            let (mcp, task) = serve_mcp(
+                address,
+                &store,
+                link.clone(),
+                Arc::clone(&worker_git),
+                args.factory_origin.as_deref(),
+                out,
+            )
+            .await?;
             (Some(mcp), Some(task))
         }
         None => (None, None),
@@ -457,8 +468,9 @@ pub async fn redeem_enrolment<A: Api>(link: &A, code: &str) -> Result<()> {
 async fn serve_mcp(
     address: &str,
     store: &Arc<Dynamic>,
-    link: impl Api + 'static,
+    link: impl Api + Clone + 'static,
     git: Arc<WorkerGit>,
+    factory_origin: Option<&str>,
     out: &mut (dyn Write + Send),
 ) -> Result<(Mcp, tokio::task::JoinHandle<()>)> {
     // An Agent keeps the URL it was started with, and runs on through an Outpost restart: a port chosen anew would leave it with a dead one.
@@ -471,15 +483,24 @@ async fn serve_mcp(
     let listener = tokio::net::TcpListener::bind(address)
         .await
         .with_context(|| format!("the MCP address {address}"))?;
-    let url = format!("http://{}/mcp", listener.local_addr()?);
+    let local = listener.local_addr()?;
+    let issuer = format!("http://{local}");
+    let url = format!("{issuer}/mcp");
     writeln!(out, "mcp address {url}")?;
-    let router = mcp::router_with_git(
+    let mut router = mcp::router_with_git(
         Arc::clone(&tokens),
         Arc::clone(store),
-        Arc::new(mcp::OverLink(link)),
+        Arc::new(mcp::OverLink(link.clone())),
         git,
     )
     .merge(otlp::router(Arc::clone(&tokens), Arc::clone(store)));
+    if let Some(consent_origin) = factory_origin.filter(|s| !s.is_empty()) {
+        router = router.merge(oauth::router(
+            &issuer,
+            consent_origin,
+            Arc::new(oauth::OverLink(link)),
+        ));
+    }
     let task = tokio::spawn(async move { drop(axum::serve(listener, router).await) });
     Ok((
         Mcp {

@@ -269,6 +269,8 @@ async fn an_outpost_serves_its_mcp_endpoint_and_a_bad_address_stops_it() {
                     "--once",
                     "--mcp-bind",
                     &format!("127.0.0.1:{}", free_tcp_port()),
+                    "--factory-origin",
+                    "https://fac.example",
                 ],
             ),
             std::future::pending(),

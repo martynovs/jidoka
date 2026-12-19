@@ -6,8 +6,8 @@ use jidoka_outpost_cli::app::redeem_enrolment;
 use jidoka_protocol::client::Error as LinkError;
 use jidoka_protocol::client::jidoka_link::{
     Api, advertise, answer_request, ask_for_manager, claim, decide_step, enrol, escalate_request,
-    manager_reply, read_brief, read_commands, read_held, read_replies, read_requests,
-    read_superseded, report_events, send_notice, take_manager_token,
+    manager_decide, manager_inbox, manager_reply, read_brief, read_commands, read_held,
+    read_replies, read_requests, read_superseded, report_events, send_notice, take_manager_token,
 };
 use jidoka_protocol::types as wire;
 
@@ -124,6 +124,18 @@ impl Api for StubLink {
         &self,
         _: manager_reply::Request,
     ) -> impl Future<Output = Result<manager_reply::Answer, manager_reply::Error>> + Send {
+        ready(Err(LinkError::Request("unused".to_owned())))
+    }
+    fn manager_inbox(
+        &self,
+        _: manager_inbox::Request,
+    ) -> impl Future<Output = Result<manager_inbox::Answer, manager_inbox::Error>> + Send {
+        ready(Err(LinkError::Request("unused".to_owned())))
+    }
+    fn manager_decide(
+        &self,
+        _: manager_decide::Request,
+    ) -> impl Future<Output = Result<manager_decide::Answer, manager_decide::Error>> + Send {
         ready(Err(LinkError::Request("unused".to_owned())))
     }
 }

@@ -556,6 +556,43 @@ model ManagerRefused {
 @post
 op managerReply(@path message: Cursor, @body says: ManagerSays): RequestAnswered | ManagerRefused | RequestRefused;
 
+/** What the Manager asks to read from a Project's human Inbox, with its authorizing token. */
+model ManagerInboxAsk {
+  token: string;
+  project: string;
+  after?: Cursor;
+  open?: boolean;
+}
+
+/** One Message in a Project's human Inbox, as shown to an authorized Manager. */
+model ManagerInboxMessage {
+  id: Cursor;
+  kind: string;
+  body: string;
+  answered: boolean;
+}
+
+/** A page of Messages from a Project's human Inbox. */
+model ManagerInboxPage {
+  messages: ManagerInboxMessage[];
+}
+
+/** The Manager reads the human Inbox of a Project it may act on, with the Access of the owner that approved it. */
+@route("/manager/inbox")
+@post
+op managerInbox(@body ask: ManagerInboxAsk): ManagerInboxPage | ManagerRefused | RequestRefused;
+
+/** A Manager's decision on whether an optional Step runs, with its authorizing token. */
+model ManagerDecides {
+  token: string;
+  run: boolean;
+}
+
+/** The Manager decides an optional-Step Message of one of the Projects it may act on. */
+@route("/manager/messages/{message}/decide")
+@post
+op managerDecide(@path message: Cursor, @body decides: ManagerDecides): RequestAnswered | ManagerRefused | RequestRefused;
+
 /** A one-time enrolment code an unregistered Outpost presents to register its endpoint id under the code's owner. */
 model EnrolRequest {
   code: string;
