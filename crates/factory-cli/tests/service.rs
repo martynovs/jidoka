@@ -939,6 +939,7 @@ fn reply_of(
         body: wire::ManagerSays {
             token: token.to_owned(),
             body: "yes".to_owned(),
+            head_sha: None,
         },
     }
 }
@@ -1488,6 +1489,15 @@ macro_rules! failing_messages {
             ) -> Result<jidoka_factory_store::MessageId, jidoka_factory_store::Error> {
                 Err(storage())
             }
+            fn send_handoff_for_head(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+                _: i64,
+            ) -> Result<jidoka_factory_store::MessageId, jidoka_factory_store::Error> {
+                Err(storage())
+            }
             fn send_notice(
                 &self,
                 _: &str,
@@ -1513,6 +1523,15 @@ macro_rules! failing_messages {
             ) -> Result<jidoka_factory_store::MessageId, jidoka_factory_store::Error> {
                 Err(storage())
             }
+            fn follow_up(
+                &self,
+                _: jidoka_factory_store::MessageId,
+                _: Option<jidoka_auth::UserId>,
+                _: &str,
+                _: i64,
+            ) -> Result<(), jidoka_factory_store::Error> {
+                Err(storage())
+            }
             fn reply(
                 &self,
                 _: jidoka_factory_store::MessageId,
@@ -1521,6 +1540,23 @@ macro_rules! failing_messages {
                 _: &str,
                 _: i64,
             ) -> Result<jidoka_factory_store::Replied, jidoka_factory_store::Error> {
+                Err(storage())
+            }
+            fn reply_for_head(
+                &self,
+                _: jidoka_factory_store::MessageId,
+                _: jidoka_factory_store::Replier,
+                _: Option<jidoka_auth::UserId>,
+                _: Option<&str>,
+                _: &str,
+                _: i64,
+            ) -> Result<jidoka_factory_store::Replied, jidoka_factory_store::Error> {
+                Err(storage())
+            }
+            fn message_extras(
+                &self,
+                _: jidoka_factory_store::MessageId,
+            ) -> Result<jidoka_factory_store::MessageExtras, jidoka_factory_store::Error> {
                 Err(storage())
             }
             fn decide(

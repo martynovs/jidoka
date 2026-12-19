@@ -1004,11 +1004,16 @@ pub struct ManagerSays {
     pub token: String,
     #[serde(rename = "body")]
     pub body: String,
+    /// Branch head commit SHA to enforce head-bound decisions on Handoffs.
+    #[serde(rename = "headSha", default, skip_serializing_if = "Option::is_none")]
+    pub head_sha: Option<String>,
 }
 
 impl ManagerSays {
     pub const DESCRIPTION: &'static str =
         r#"What the Manager says, with the token that authorizes it."#;
+    pub const HEAD_SHA_DESCRIPTION: &'static str =
+        r#"Branch head commit SHA to enforce head-bound decisions on Handoffs."#;
 }
 
 /// A page of Messages from a Project's human Inbox.
@@ -1033,6 +1038,10 @@ pub struct ManagerInboxMessage {
     pub body: String,
     #[serde(rename = "answered")]
     pub answered: bool,
+    #[serde(rename = "headSha", default, skip_serializing_if = "Option::is_none")]
+    pub head_sha: Option<String>,
+    #[serde(rename = "followUps", default, skip_serializing_if = "Option::is_none")]
+    pub follow_ups: Option<Vec<String>>,
 }
 
 impl ManagerInboxMessage {

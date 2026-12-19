@@ -107,6 +107,15 @@ model MessageView {
 
   /** The reply. */
   reply?: string;
+
+  /** The branch head commit SHA a Handoff is bound to, if any. */
+  headSha?: string;
+
+  /** Non-closing steering follow-up replies recorded on an Escalation or Handoff. */
+  followUps?: string[];
+
+  /** Whether the issue's Course has already completed since the Message was created. */
+  stale?: boolean;
 }
 
 /** A Failure as the Factory shows it. */
@@ -135,6 +144,19 @@ model FailureView {
 /** What a person says in reply to a Message. */
 model Reply {
   body: string;
+
+  /** Branch head commit SHA to enforce head-bound decisions on Handoffs. */
+  headSha?: string;
+}
+
+/** What a person says in a non-closing follow-up reply on an Escalation or Handoff. */
+model FollowUp {
+  body: string;
+}
+
+/** A non-closing follow-up reply recorded on an Escalation or Handoff. */
+model FollowUpRecorded {
+  id: Seq;
 }
 
 /** The Messages a reply closed, and the Reply it delivered to an Agent. */
@@ -202,6 +224,11 @@ op listFailures(
 @route("/api/messages/{id}/reply")
 @post
 op replyToMessage(@path id: Seq, @body reply: Reply): Replied | NotSignedIn | Forbidden | MessageNotFound | MessageRefused;
+
+/** A person sends a non-closing follow-up reply on an open Escalation or Handoff to steer without closing it. For a User with write Access to the Message's Project. */
+@route("/api/messages/{id}/follow-up")
+@post
+op followUpMessage(@path id: Seq, @body followUp: FollowUp): FollowUpRecorded | NotSignedIn | Forbidden | MessageNotFound | MessageRefused;
 
 /** Whether the optional Step that a Message asks about runs. */
 model StepDecision {

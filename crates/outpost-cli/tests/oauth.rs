@@ -514,6 +514,15 @@ async fn manager_mcp_tools_read_reply_and_decide_with_audit_events() {
     let (_, rep_res, _) = call_mcp(json!({"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "manager_reply", "arguments": {"message": ask_msg.0, "body": "Proceed with PKCE"}}}), bearer.clone()).await;
     assert_eq!(rep_res["result"]["isError"], false, "{rep_res}");
 
+    // Head-bound Handoff requires matching headSha from manager_reply.
+    let head_msg = store
+        .send_handoff_for_head("jidoka", "cafe1234", "Merge?", now)
+        .unwrap();
+    let (_, stale_rep, _) = call_mcp(json!({"jsonrpc": "2.0", "id": 61, "method": "tools/call", "params": {"name": "manager_reply", "arguments": {"message": head_msg.0, "body": "approve", "headSha": "wrong"}}}), bearer.clone()).await;
+    assert_eq!(stale_rep["result"]["isError"], true, "{stale_rep}");
+    let (_, ok_rep, _) = call_mcp(json!({"jsonrpc": "2.0", "id": 62, "method": "tools/call", "params": {"name": "manager_reply", "arguments": {"message": head_msg.0, "body": "approve", "headSha": "cafe1234"}}}), bearer.clone()).await;
+    assert_eq!(ok_rep["result"]["isError"], false, "{ok_rep}");
+
     let (_, dec_res, _) = call_mcp(json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "manager_decide", "arguments": {"message": ask_msg.0, "run": true}}}), bearer.clone()).await;
     assert_eq!(dec_res["result"]["isError"], true, "{dec_res}");
 
@@ -791,6 +800,7 @@ async fn manager_mcp_surfaces_link_errors_cleanly() {
             &self,
             _: &str,
             _: u64,
+            _: Option<&str>,
             _: &str,
         ) -> Pin<Box<dyn Future<Output = Result<wire::RequestAnswered, ManagerErr>> + Send + '_>>
         {

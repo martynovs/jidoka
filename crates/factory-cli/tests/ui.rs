@@ -525,6 +525,15 @@ impl jidoka_factory_store::Messages for Unwell {
     ) -> Result<jidoka_factory_store::MessageId, jidoka_factory_store::Error> {
         Err(sick())
     }
+    fn send_handoff_for_head(
+        &self,
+        _: &str,
+        _: &str,
+        _: &str,
+        _: i64,
+    ) -> Result<jidoka_factory_store::MessageId, jidoka_factory_store::Error> {
+        Err(sick())
+    }
     fn send_notice(
         &self,
         _: &str,
@@ -548,6 +557,32 @@ impl jidoka_factory_store::Messages for Unwell {
         _: &str,
         _: i64,
     ) -> Result<jidoka_factory_store::MessageId, jidoka_factory_store::Error> {
+        Err(sick())
+    }
+    fn follow_up(
+        &self,
+        _: jidoka_factory_store::MessageId,
+        _: Option<jidoka_auth::UserId>,
+        _: &str,
+        _: i64,
+    ) -> Result<(), jidoka_factory_store::Error> {
+        Err(sick())
+    }
+    fn reply_for_head(
+        &self,
+        _: jidoka_factory_store::MessageId,
+        _: jidoka_factory_store::Replier,
+        _: Option<jidoka_auth::UserId>,
+        _: Option<&str>,
+        _: &str,
+        _: i64,
+    ) -> Result<jidoka_factory_store::Replied, jidoka_factory_store::Error> {
+        Err(sick())
+    }
+    fn message_extras(
+        &self,
+        _: jidoka_factory_store::MessageId,
+    ) -> Result<jidoka_factory_store::MessageExtras, jidoka_factory_store::Error> {
         Err(sick())
     }
     fn reply(

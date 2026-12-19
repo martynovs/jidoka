@@ -85,6 +85,7 @@ pub trait ManagerLink: Send + Sync {
         &self,
         token: &str,
         message: u64,
+        head_sha: Option<&str>,
         body: &str,
     ) -> Pin<Box<dyn Future<Output = Result<wire::RequestAnswered, ManagerErr>> + Send + '_>>;
 
@@ -187,15 +188,24 @@ impl<A: Api + Send + Sync> ManagerLink for OverLink<A> {
         &self,
         token: &str,
         message: u64,
+        head_sha: Option<&str>,
         body: &str,
     ) -> Pin<Box<dyn Future<Output = Result<wire::RequestAnswered, ManagerErr>> + Send + '_>> {
-        let (token, body) = (token.to_owned(), body.to_owned());
+        let (token, body, head_sha) = (
+            token.to_owned(),
+            body.to_owned(),
+            head_sha.map(str::to_owned),
+        );
         Box::pin(async move {
             match self
                 .0
                 .manager_reply(manager_reply::Request {
                     message: message.to_string(),
-                    body: wire::ManagerSays { token, body },
+                    body: wire::ManagerSays {
+                        token,
+                        body,
+                        head_sha,
+                    },
                 })
                 .await
             {
@@ -750,7 +760,8 @@ fn manager_tools() -> Value {
                     "type": "object",
                     "properties": {
                         "message": {"type": "integer", "minimum": 1},
-                        "body": {"type": "string"}
+                        "body": {"type": "string"},
+                        "headSha": {"type": "string"}
                     },
                     "required": ["message", "body"]
                 }
@@ -844,7 +855,8 @@ async fn call_manager_tool(
             else {
                 return mcp_err(id, -32602, "body is required");
             };
-            match st.link.reply(token, message, body).await {
+            let head_sha = args.and_then(|a| a.get("headSha")).and_then(Value::as_str);
+            match st.link.reply(token, message, head_sha, body).await {
                 Ok(ans) => mcp_ok(
                     id,
                     &json!({"content": [{"type": "text", "text": format!("replied (closed {} message(s))", ans.closed.len())}], "isError": false}),

@@ -259,6 +259,18 @@ pub struct MessageView {
     #[schema(value_type = String, required = false)]
     #[serde(rename = "reply", default, skip_serializing_if = "Option::is_none")]
     pub reply: Option<String>,
+    /// The branch head commit SHA a Handoff is bound to, if any.
+    #[schema(value_type = String, required = false)]
+    #[serde(rename = "headSha", default, skip_serializing_if = "Option::is_none")]
+    pub head_sha: Option<String>,
+    /// Non-closing steering follow-up replies recorded on an Escalation or Handoff.
+    #[schema(value_type = Vec<String>, required = false)]
+    #[serde(rename = "followUps", default, skip_serializing_if = "Option::is_none")]
+    pub follow_ups: Option<Vec<String>>,
+    /// Whether the issue's Course has already completed since the Message was created.
+    #[schema(value_type = bool, required = false)]
+    #[serde(rename = "stale", default, skip_serializing_if = "Option::is_none")]
+    pub stale: Option<bool>,
 }
 
 impl MessageView {
@@ -274,6 +286,12 @@ impl MessageView {
     pub const REPLIED_BY_DESCRIPTION: &'static str =
         r#"Who replied, `coordinator` or `person`, once someone did."#;
     pub const REPLY_DESCRIPTION: &'static str = r#"The reply."#;
+    pub const HEAD_SHA_DESCRIPTION: &'static str =
+        r#"The branch head commit SHA a Handoff is bound to, if any."#;
+    pub const FOLLOW_UPS_DESCRIPTION: &'static str =
+        r#"Non-closing steering follow-up replies recorded on an Escalation or Handoff."#;
+    pub const STALE_DESCRIPTION: &'static str =
+        r#"Whether the issue's Course has already completed since the Message was created."#;
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
@@ -400,10 +418,28 @@ pub struct Anon17 {
 pub struct Reply {
     #[serde(rename = "body")]
     pub body: String,
+    /// Branch head commit SHA to enforce head-bound decisions on Handoffs.
+    #[schema(value_type = String, required = false)]
+    #[serde(rename = "headSha", default, skip_serializing_if = "Option::is_none")]
+    pub head_sha: Option<String>,
 }
 
 impl Reply {
     pub const DESCRIPTION: &'static str = r#"What a person says in reply to a Message."#;
+    pub const HEAD_SHA_DESCRIPTION: &'static str =
+        r#"Branch head commit SHA to enforce head-bound decisions on Handoffs."#;
+}
+
+/// A non-closing follow-up reply recorded on an Escalation or Handoff.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct FollowUpRecorded {
+    #[serde(rename = "id")]
+    pub id: Seq,
+}
+
+impl FollowUpRecorded {
+    pub const DESCRIPTION: &'static str =
+        r#"A non-closing follow-up reply recorded on an Escalation or Handoff."#;
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
@@ -426,6 +462,42 @@ pub struct Anon20 {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct Anon21 {
+    #[serde(rename = "message")]
+    pub message: String,
+}
+
+/// What a person says in a non-closing follow-up reply on an Escalation or Handoff.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct FollowUp {
+    #[serde(rename = "body")]
+    pub body: String,
+}
+
+impl FollowUp {
+    pub const DESCRIPTION: &'static str =
+        r#"What a person says in a non-closing follow-up reply on an Escalation or Handoff."#;
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Anon22 {
+    #[serde(rename = "message")]
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Anon23 {
+    #[serde(rename = "message")]
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Anon24 {
+    #[serde(rename = "message")]
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Anon25 {
     #[serde(rename = "message")]
     pub message: String,
 }
@@ -461,25 +533,25 @@ impl ForgeView {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
-pub struct Anon22 {
+pub struct Anon26 {
     #[serde(rename = "message")]
     pub message: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
-pub struct Anon23 {
+pub struct Anon27 {
     #[serde(rename = "message")]
     pub message: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
-pub struct Anon24 {
+pub struct Anon28 {
     #[serde(rename = "message")]
     pub message: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
-pub struct Anon25 {
+pub struct Anon29 {
     #[serde(rename = "message")]
     pub message: String,
 }
@@ -510,13 +582,13 @@ impl Me {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
-pub struct Anon26 {
+pub struct Anon30 {
     #[serde(rename = "message")]
     pub message: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
-pub struct Anon27 {
+pub struct Anon31 {
     #[serde(rename = "publicKey")]
     pub public_key: PasskeyCreationOptions,
 }
@@ -745,25 +817,25 @@ impl PasskeyRegistrationExtensions {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
-pub struct Anon28 {
+pub struct Anon32 {
     #[serde(rename = "message")]
     pub message: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
-pub struct Anon29 {
+pub struct Anon33 {
     #[serde(rename = "message")]
     pub message: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
-pub struct Anon30 {
+pub struct Anon34 {
     #[serde(rename = "message")]
     pub message: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
-pub struct Anon31 {
+pub struct Anon35 {
     #[serde(rename = "message")]
     pub message: String,
 }
@@ -866,7 +938,7 @@ impl PasskeyCredProps {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
-pub struct Anon32 {
+pub struct Anon36 {
     #[serde(rename = "publicKey")]
     pub public_key: PasskeyRequestOptions,
     /// `conditional`, if the sign-in is offered in a form.
@@ -875,7 +947,7 @@ pub struct Anon32 {
     pub mediation: Option<String>,
 }
 
-impl Anon32 {
+impl Anon36 {
     pub const MEDIATION_DESCRIPTION: &'static str =
         r#"`conditional`, if the sign-in is offered in a form."#;
 }
@@ -960,7 +1032,7 @@ impl PasskeyHmacInput {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
-pub struct Anon33 {
+pub struct Anon37 {
     #[serde(rename = "message")]
     pub message: String,
 }
@@ -984,7 +1056,7 @@ impl PasskeyAccount {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
-pub struct Anon34 {
+pub struct Anon38 {
     #[serde(rename = "message")]
     pub message: String,
 }
@@ -1105,31 +1177,31 @@ impl RoleView {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
-pub struct Anon35 {
-    #[serde(rename = "message")]
-    pub message: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
-pub struct Anon36 {
-    #[serde(rename = "message")]
-    pub message: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
-pub struct Anon37 {
-    #[serde(rename = "message")]
-    pub message: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
-pub struct Anon38 {
-    #[serde(rename = "message")]
-    pub message: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct Anon39 {
+    #[serde(rename = "message")]
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Anon40 {
+    #[serde(rename = "message")]
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Anon41 {
+    #[serde(rename = "message")]
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Anon42 {
+    #[serde(rename = "message")]
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Anon43 {
     #[serde(rename = "message")]
     pub message: String,
 }
@@ -1147,13 +1219,13 @@ impl PipelineNames {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
-pub struct Anon40 {
+pub struct Anon44 {
     #[serde(rename = "message")]
     pub message: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
-pub struct Anon41 {
+pub struct Anon45 {
     #[serde(rename = "message")]
     pub message: String,
 }
@@ -1215,30 +1287,6 @@ impl PipelineRoute {
         r#"The outcome a Worker marks the Step done with."#;
     pub const NEXT_DESCRIPTION: &'static str =
         r#"The Step it goes on to, which may be an earlier one; none ends the Pipeline."#;
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
-pub struct Anon42 {
-    #[serde(rename = "message")]
-    pub message: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
-pub struct Anon43 {
-    #[serde(rename = "message")]
-    pub message: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
-pub struct Anon44 {
-    #[serde(rename = "message")]
-    pub message: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
-pub struct Anon45 {
-    #[serde(rename = "message")]
-    pub message: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
@@ -1367,6 +1415,30 @@ pub struct Anon66 {
     pub message: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Anon67 {
+    #[serde(rename = "message")]
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Anon68 {
+    #[serde(rename = "message")]
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Anon69 {
+    #[serde(rename = "message")]
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Anon70 {
+    #[serde(rename = "message")]
+    pub message: String,
+}
+
 /// The Projects the Factory tracks.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct ProjectList {
@@ -1414,30 +1486,6 @@ impl ProjectView {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
-pub struct Anon67 {
-    #[serde(rename = "message")]
-    pub message: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
-pub struct Anon68 {
-    #[serde(rename = "message")]
-    pub message: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
-pub struct Anon69 {
-    #[serde(rename = "message")]
-    pub message: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
-pub struct Anon70 {
-    #[serde(rename = "message")]
-    pub message: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct Anon71 {
     #[serde(rename = "message")]
     pub message: String,
@@ -1457,6 +1505,30 @@ pub struct Anon73 {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct Anon74 {
+    #[serde(rename = "message")]
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Anon75 {
+    #[serde(rename = "message")]
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Anon76 {
+    #[serde(rename = "message")]
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Anon77 {
+    #[serde(rename = "message")]
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Anon78 {
     #[serde(rename = "message")]
     pub message: String,
 }
@@ -1499,19 +1571,19 @@ impl ProjectSetting {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
-pub struct Anon75 {
+pub struct Anon79 {
     #[serde(rename = "message")]
     pub message: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
-pub struct Anon76 {
+pub struct Anon80 {
     #[serde(rename = "message")]
     pub message: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
-pub struct Anon77 {
+pub struct Anon81 {
     #[serde(rename = "message")]
     pub message: String,
 }
@@ -1575,30 +1647,6 @@ impl SignInForgeView {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
-pub struct Anon78 {
-    #[serde(rename = "message")]
-    pub message: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
-pub struct Anon79 {
-    #[serde(rename = "message")]
-    pub message: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
-pub struct Anon80 {
-    #[serde(rename = "message")]
-    pub message: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
-pub struct Anon81 {
-    #[serde(rename = "message")]
-    pub message: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct Anon82 {
     #[serde(rename = "message")]
     pub message: String,
@@ -1618,6 +1666,30 @@ pub struct Anon84 {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct Anon85 {
+    #[serde(rename = "message")]
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Anon86 {
+    #[serde(rename = "message")]
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Anon87 {
+    #[serde(rename = "message")]
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Anon88 {
+    #[serde(rename = "message")]
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Anon89 {
     #[serde(rename = "message")]
     pub message: String,
 }
@@ -1672,19 +1744,19 @@ impl SignInForgeSetting {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
-pub struct Anon86 {
+pub struct Anon90 {
     #[serde(rename = "message")]
     pub message: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
-pub struct Anon87 {
+pub struct Anon91 {
     #[serde(rename = "message")]
     pub message: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
-pub struct Anon88 {
+pub struct Anon92 {
     #[serde(rename = "message")]
     pub message: String,
 }
@@ -1704,31 +1776,31 @@ impl FactorySettings {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
-pub struct Anon89 {
-    #[serde(rename = "message")]
-    pub message: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
-pub struct Anon90 {
-    #[serde(rename = "message")]
-    pub message: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
-pub struct Anon91 {
-    #[serde(rename = "message")]
-    pub message: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
-pub struct Anon92 {
-    #[serde(rename = "message")]
-    pub message: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct Anon93 {
+    #[serde(rename = "message")]
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Anon94 {
+    #[serde(rename = "message")]
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Anon95 {
+    #[serde(rename = "message")]
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Anon96 {
+    #[serde(rename = "message")]
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Anon97 {
     #[serde(rename = "message")]
     pub message: String,
 }
@@ -1748,19 +1820,19 @@ impl WorkerReplaced {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
-pub struct Anon94 {
+pub struct Anon98 {
     #[serde(rename = "message")]
     pub message: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
-pub struct Anon95 {
+pub struct Anon99 {
     #[serde(rename = "message")]
     pub message: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
-pub struct Anon96 {
+pub struct Anon100 {
     #[serde(rename = "message")]
     pub message: String,
 }
@@ -1793,13 +1865,13 @@ impl ManagerRequestView {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
-pub struct Anon97 {
+pub struct Anon101 {
     #[serde(rename = "message")]
     pub message: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
-pub struct Anon98 {
+pub struct Anon102 {
     #[serde(rename = "publicKey")]
     pub public_key: PasskeyRequestOptions,
     /// `conditional`, if the sign-in is offered in a form.
@@ -1808,33 +1880,9 @@ pub struct Anon98 {
     pub mediation: Option<String>,
 }
 
-impl Anon98 {
+impl Anon102 {
     pub const MEDIATION_DESCRIPTION: &'static str =
         r#"`conditional`, if the sign-in is offered in a form."#;
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
-pub struct Anon99 {
-    #[serde(rename = "message")]
-    pub message: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
-pub struct Anon100 {
-    #[serde(rename = "message")]
-    pub message: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
-pub struct Anon101 {
-    #[serde(rename = "message")]
-    pub message: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
-pub struct Anon102 {
-    #[serde(rename = "message")]
-    pub message: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
@@ -1861,28 +1909,6 @@ pub struct Anon106 {
     pub message: String,
 }
 
-/// An authorization of a Manager that the owner approved and that has neither run out nor been ended.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
-pub struct ManagerAuthorizationView {
-    #[serde(rename = "id")]
-    pub id: String,
-    #[serde(rename = "outpost")]
-    pub outpost: OutpostId,
-    /// The Projects the Manager may act on.
-    #[serde(rename = "projects")]
-    pub projects: Vec<String>,
-    /// When it runs out, in milliseconds since the epoch.
-    #[serde(rename = "until")]
-    pub until: Seq,
-}
-
-impl ManagerAuthorizationView {
-    pub const DESCRIPTION: &'static str = r#"An authorization of a Manager that the owner approved and that has neither run out nor been ended."#;
-    pub const PROJECTS_DESCRIPTION: &'static str = r#"The Projects the Manager may act on."#;
-    pub const UNTIL_DESCRIPTION: &'static str =
-        r#"When it runs out, in milliseconds since the epoch."#;
-}
-
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct Anon107 {
     #[serde(rename = "message")]
@@ -1905,6 +1931,28 @@ pub struct Anon109 {
 pub struct Anon110 {
     #[serde(rename = "message")]
     pub message: String,
+}
+
+/// An authorization of a Manager that the owner approved and that has neither run out nor been ended.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct ManagerAuthorizationView {
+    #[serde(rename = "id")]
+    pub id: String,
+    #[serde(rename = "outpost")]
+    pub outpost: OutpostId,
+    /// The Projects the Manager may act on.
+    #[serde(rename = "projects")]
+    pub projects: Vec<String>,
+    /// When it runs out, in milliseconds since the epoch.
+    #[serde(rename = "until")]
+    pub until: Seq,
+}
+
+impl ManagerAuthorizationView {
+    pub const DESCRIPTION: &'static str = r#"An authorization of a Manager that the owner approved and that has neither run out nor been ended."#;
+    pub const PROJECTS_DESCRIPTION: &'static str = r#"The Projects the Manager may act on."#;
+    pub const UNTIL_DESCRIPTION: &'static str =
+        r#"When it runs out, in milliseconds since the epoch."#;
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
@@ -1951,6 +1999,30 @@ pub struct Anon117 {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct Anon118 {
+    #[serde(rename = "message")]
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Anon119 {
+    #[serde(rename = "message")]
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Anon120 {
+    #[serde(rename = "message")]
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Anon121 {
+    #[serde(rename = "message")]
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Anon122 {
     #[serde(rename = "id")]
     pub id: String,
     #[serde(rename = "code")]
@@ -1960,7 +2032,7 @@ pub struct Anon118 {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
-pub struct Anon119 {
+pub struct Anon123 {
     #[serde(rename = "message")]
     pub message: String,
 }
@@ -2001,19 +2073,19 @@ impl EnrolmentView {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
-pub struct Anon120 {
+pub struct Anon124 {
     #[serde(rename = "message")]
     pub message: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
-pub struct Anon121 {
+pub struct Anon125 {
     #[serde(rename = "message")]
     pub message: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
-pub struct Anon122 {
+pub struct Anon126 {
     #[serde(rename = "message")]
     pub message: String,
 }

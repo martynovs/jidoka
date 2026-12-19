@@ -546,6 +546,8 @@ op takeManagerToken(@path id: string): ManagerToken | ManagerTokenRefused;
 model ManagerSays {
   token: string;
   body: string;
+  /** Branch head commit SHA to enforce head-bound decisions on Handoffs. */
+  headSha?: string;
 }
 
 /** The token is none the Factory knows for this Outpost, or it has run out. */
@@ -573,6 +575,8 @@ model ManagerInboxMessage {
   kind: string;
   body: string;
   answered: boolean;
+  headSha?: string;
+  followUps?: string[];
 }
 
 /** A page of Messages from a Project's human Inbox. */

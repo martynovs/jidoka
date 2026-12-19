@@ -5,6 +5,15 @@ use jidoka_auth::UserId;
 
 use crate::{Error, FailureId, Inbox, Kind, Message, MessageId, Replied, Replier, Sender, State};
 
+/// Persisted head-commit binding and non-closing follow-up replies of a Message.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MessageExtras {
+    /// The branch head commit SHA a Handoff is bound to, if any.
+    pub head: Option<String>,
+    /// Non-closing steering follow-up replies recorded on an Escalation or Handoff.
+    pub follow_ups: Vec<String>,
+}
+
 /// The Messages of the Projects.
 pub trait Messages: Send + Sync {
     /// A Decision request, delivered to the Project's Coordinator.
@@ -24,6 +33,18 @@ pub trait Messages: Send + Sync {
     /// # Errors
     /// [`Error::Storage`] when the database fails.
     fn send_handoff(&self, project: &str, body: &str, at: i64) -> Result<MessageId, Error>;
+
+    /// A Handoff bound to a specific branch head commit SHA, delivered to the Project's human Inbox.
+    ///
+    /// # Errors
+    /// [`Error::Storage`] when the database fails.
+    fn send_handoff_for_head(
+        &self,
+        project: &str,
+        head: &str,
+        body: &str,
+        at: i64,
+    ) -> Result<MessageId, Error>;
 
     /// A Notice, delivered to the Project's human Inbox: it needs no reply.
     ///
@@ -49,6 +70,18 @@ pub trait Messages: Send + Sync {
     /// [`Error::Message`] when the rules refuse, [`Error::Storage`] when the database fails.
     fn escalate(&self, id: MessageId, body: &str, at: i64) -> Result<MessageId, Error>;
 
+    /// Record a non-closing follow-up reply on an open Escalation or Handoff.
+    ///
+    /// # Errors
+    /// [`Error::Message`] when the rules refuse (`NotFollowUpable`, `NotOpen`, `NoSuchMessage`), [`Error::Storage`] when the database fails.
+    fn follow_up(
+        &self,
+        id: MessageId,
+        user: Option<UserId>,
+        body: &str,
+        at: i64,
+    ) -> Result<(), Error>;
+
     /// Reply to a Message: the first reply closes it, and what goes with it. The Event says which User replied, when a person did.
     ///
     /// # Errors
@@ -58,6 +91,20 @@ pub trait Messages: Send + Sync {
         id: MessageId,
         by: Replier,
         user: Option<UserId>,
+        body: &str,
+        at: i64,
+    ) -> Result<Replied, Error>;
+
+    /// Reply to and close a Message, enforcing head-commit binding when the Message is bound to a head SHA.
+    ///
+    /// # Errors
+    /// [`Error::Message`] when the rules refuse (including `StaleHead`), [`Error::Storage`] when the database fails.
+    fn reply_for_head(
+        &self,
+        id: MessageId,
+        by: Replier,
+        user: Option<UserId>,
+        current_head: Option<&str>,
         body: &str,
         at: i64,
     ) -> Result<Replied, Error>;
@@ -82,6 +129,12 @@ pub trait Messages: Send + Sync {
     /// # Errors
     /// [`Error::Storage`] when the database fails.
     fn message(&self, id: MessageId) -> Result<Option<Message>, Error>;
+
+    /// Persisted head-commit binding and follow-up replies for a Message.
+    ///
+    /// # Errors
+    /// [`Error::Storage`] when the database fails.
+    fn message_extras(&self, id: MessageId) -> Result<MessageExtras, Error>;
 
     /// The Messages of an Inbox of a Project (none for an Outpost's) after a number, in order, up to `limit`: those that await a reply only, or
     /// all of them. An Alert that is hidden is not in an Inbox.

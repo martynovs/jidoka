@@ -894,6 +894,15 @@ impl jidoka_factory_store::Messages for Panicking {
     ) -> Result<jidoka_factory_store::MessageId, StoreError> {
         panic!("send_handoff")
     }
+    fn send_handoff_for_head(
+        &self,
+        _: &str,
+        _: &str,
+        _: &str,
+        _: i64,
+    ) -> Result<jidoka_factory_store::MessageId, StoreError> {
+        panic!("send_handoff_for_head")
+    }
     fn send_notice(
         &self,
         _: &str,
@@ -918,6 +927,32 @@ impl jidoka_factory_store::Messages for Panicking {
         _: i64,
     ) -> Result<jidoka_factory_store::MessageId, StoreError> {
         panic!("escalate")
+    }
+    fn follow_up(
+        &self,
+        _: jidoka_factory_store::MessageId,
+        _: Option<jidoka_auth::UserId>,
+        _: &str,
+        _: i64,
+    ) -> Result<(), StoreError> {
+        panic!("follow_up")
+    }
+    fn reply_for_head(
+        &self,
+        _: jidoka_factory_store::MessageId,
+        _: jidoka_factory_store::Replier,
+        _: Option<jidoka_auth::UserId>,
+        _: Option<&str>,
+        _: &str,
+        _: i64,
+    ) -> Result<jidoka_factory_store::Replied, StoreError> {
+        panic!("reply_for_head")
+    }
+    fn message_extras(
+        &self,
+        _: jidoka_factory_store::MessageId,
+    ) -> Result<jidoka_factory_store::MessageExtras, StoreError> {
+        panic!("message_extras")
     }
     fn reply(
         &self,

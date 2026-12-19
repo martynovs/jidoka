@@ -532,14 +532,23 @@ async function loadInbox() {
     $('messages-box').innerHTML = msgs.length
       ? '<table><tr><th>ID</th><th>Kind</th><th>Status</th><th>Body</th><th>Action</th></tr>' + msgs.map(msg => {
           const isOpen = msg.open !== false;
-          const status = isOpen ? '<span class="pill warn">open</span>' : '<span class="pill ok">answered</span>';
+          const status = (isOpen ? '<span class="pill warn">open</span>' : '<span class="pill ok">answered</span>')
+            + (msg.stale ? ' <span class="pill err">stale</span>' : '')
+            + (msg.headSha ? ` <span class="muted"><code>${esc(msg.headSha.slice(0, 8))}</code></span>` : '');
+          const followUpsHtml = Array.isArray(msg.followUps) && msg.followUps.length
+            ? '<div class="muted" style="margin-top:6px;font-size:12px">' + msg.followUps.map(f => `<div>↳ ${esc(f)}</div>`).join('') + '</div>'
+            : '';
+          const followBtn = isOpen && (msg.kind === 'escalation' || msg.kind === 'handoff')
+            ? `<button class="btn sec" data-action="follow-up" data-id="${esc(msg.id)}">Follow up</button>`
+            : '';
           const decideBtns = isOpen && (msg.kind === 'request' || msg.kind === 'escalation')
             ? `<button class="btn" data-action="decide-run" data-id="${esc(msg.id)}">Run</button><button class="btn sec" data-action="decide-skip" data-id="${esc(msg.id)}">Skip</button>`
             : '';
+          const headAttr = msg.headSha ? ` data-head="${esc(msg.headSha)}"` : '';
           const actionCell = isOpen
-            ? `<div class="reply-row"><input id="rep-${esc(msg.id)}" placeholder="reply..." /><button class="btn sec" data-action="reply" data-id="${esc(msg.id)}">Send</button>${decideBtns}</div>`
+            ? `<div class="reply-row"><input id="rep-${esc(msg.id)}" placeholder="reply or follow-up..." /><button class="btn sec" data-action="reply" data-id="${esc(msg.id)}"${headAttr}>Send</button>${followBtn}${decideBtns}</div>`
             : `<span class="muted">${esc(msg.reply || 'Answered')}</span>`;
-          return `<tr><td>${esc(msg.id)}</td><td><code>${esc(msg.kind)}</code></td><td>${status}</td><td><div class="msg-body">${esc(msg.body)}</div></td><td>${actionCell}</td></tr>`;
+          return `<tr><td>${esc(msg.id)}</td><td><code>${esc(msg.kind)}</code></td><td>${status}</td><td><div class="msg-body">${esc(msg.body)}</div>${followUpsHtml}</td><td>${actionCell}</td></tr>`;
         }).join('') + '</table>'
       : '<span class="muted">Inbox is empty.</span>';
   } else {
@@ -555,14 +564,26 @@ async function decideMsg(id, run) {
   if (r.ok) loadInbox();
 }
 
-async function replyMsg(id) {
+async function replyMsg(id, headSha) {
   const input = $('rep-' + id);
   const body = input ? input.value.trim() : '';
   if (!body) return;
+  const payload = headSha ? { body, headSha } : { body };
   const r = await api(`/api/messages/${encodeURIComponent(id)}/reply`, {
-    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ body })
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload)
   });
   $('inbox-status').textContent = r.ok ? `Sent reply to message #${id}.` : `Reply failed: ${errText(r)}`;
+  if (r.ok) loadInbox();
+}
+
+async function followUpMsg(id) {
+  const input = $('rep-' + id);
+  const body = input ? input.value.trim() : '';
+  if (!body) return;
+  const r = await api(`/api/messages/${encodeURIComponent(id)}/follow-up`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ body })
+  });
+  $('inbox-status').textContent = r.ok ? `Recorded follow-up on message #${id}.` : `Follow-up failed: ${errText(r)}`;
   if (r.ok) loadInbox();
 }
 
@@ -645,7 +666,8 @@ document.addEventListener('click', e => {
   const id = btn.dataset.id || '';
   if (btn.dataset.action === 'events') { $('ev-outpost').value = id; loadEvents(); }
   if (btn.dataset.action === 'cancel-enrol') cancelEnrol(id);
-  if (btn.dataset.action === 'reply') replyMsg(id);
+  if (btn.dataset.action === 'reply') replyMsg(id, btn.dataset.head || '');
+  if (btn.dataset.action === 'follow-up') followUpMsg(id);
   if (btn.dataset.action === 'decide-run') decideMsg(id, true);
   if (btn.dataset.action === 'decide-skip') decideMsg(id, false);
   if (btn.dataset.action === 'approve-mgr') approveMgr(id);

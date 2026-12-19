@@ -34,7 +34,8 @@ CREATE TABLE IF NOT EXISTS messages (
     inbox TEXT NOT NULL, inbox_issue TEXT, inbox_role TEXT,
     sender TEXT, sender_issue TEXT, sender_role TEXT,
     refers INTEGER, failure INTEGER, hidden INTEGER NOT NULL,
-    body TEXT NOT NULL, open INTEGER NOT NULL, replier TEXT, reply TEXT
+    body TEXT NOT NULL, open INTEGER NOT NULL, replier TEXT, reply TEXT,
+    head TEXT, follow_ups TEXT
 );
 CREATE TABLE IF NOT EXISTS people (
     id INTEGER PRIMARY KEY, forge TEXT NOT NULL, account_id TEXT NOT NULL, username TEXT NOT NULL, factory_admin INTEGER NOT NULL
@@ -215,17 +216,25 @@ pub struct Sqlite {
     connection: Mutex<Connection>,
 }
 
-fn ensure_role_read_only_column(connection: &Connection) -> Result<(), Error> {
+fn ensure_column(
+    connection: &Connection,
+    table: &str,
+    column: &str,
+    sql_type: &str,
+) -> Result<(), Error> {
     let mut stmt = connection
-        .prepare("PRAGMA table_info(role_settings)")
+        .prepare(&format!("PRAGMA table_info({table})"))
         .map_err(storage)?;
     let has_col = stmt
         .query_map([], |row| row.get::<_, String>(1))
         .map_err(storage)?
-        .any(|name| name.as_deref() == Ok("read_only"));
+        .any(|name| name.as_deref() == Ok(column));
     if !has_col {
         connection
-            .execute("ALTER TABLE role_settings ADD COLUMN read_only INTEGER", [])
+            .execute(
+                &format!("ALTER TABLE {table} ADD COLUMN {column} {sql_type}"),
+                [],
+            )
             .map_err(storage)?;
     }
     Ok(())
@@ -254,7 +263,9 @@ impl Sqlite {
             .execute_batch("PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;")
             .map_err(storage)?;
         connection.execute_batch(SCHEMA).map_err(storage)?;
-        ensure_role_read_only_column(&connection)?;
+        ensure_column(&connection, "role_settings", "read_only", "INTEGER")?;
+        ensure_column(&connection, "messages", "head", "TEXT")?;
+        ensure_column(&connection, "messages", "follow_ups", "TEXT")?;
         Ok(Self {
             connection: Mutex::new(connection),
         })

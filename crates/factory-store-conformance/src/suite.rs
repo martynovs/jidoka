@@ -1281,6 +1281,74 @@ fn the_first_reply_closes_a_message_and_an_escalation_goes_with_its_request(
         .reply(machine, Replier::Coordinator, None, "run", 18)
         .unwrap();
     assert_eq!((replied.closed, replied.delivered), (vec![machine], None));
+    follow_ups_and_head_bound_handoffs_persist(store);
+}
+
+fn follow_ups_and_head_bound_handoffs_persist(store: &(impl Store + Messages)) {
+    // Follow-up replies steer open Handoffs and Escalations without closing; head-bound Handoffs enforce head SHA.
+    let head_handoff = store
+        .send_handoff_for_head("p", "abc1234", "Ready to merge?", 19)
+        .unwrap();
+    assert_eq!(
+        store.message_extras(head_handoff).unwrap().head.as_deref(),
+        Some("abc1234")
+    );
+    store
+        .follow_up(head_handoff, None, "Please double-check migrations", 20)
+        .unwrap();
+    assert_eq!(
+        store.message_extras(head_handoff).unwrap().follow_ups,
+        vec!["Please double-check migrations"]
+    );
+    assert!(matches!(
+        store.message(head_handoff).unwrap().unwrap().state,
+        jidoka_factory_store::State::Open
+    ));
+    // Non-follow-upable request is refused; its Escalation accepts follow-ups without closing.
+    let req2 = store
+        .send_request("p", Sender::Machine, "check?", 21)
+        .unwrap();
+    assert!(matches!(
+        store.follow_up(req2, None, "steer", 22),
+        Err(Error::Message(MessageRefusal::NotFollowUpable))
+    ));
+    let esc2 = store.escalate(req2, "escalated", 22).unwrap();
+    store.follow_up(esc2, None, "clarify scope", 22).unwrap();
+    assert_eq!(
+        store.message_extras(esc2).unwrap().follow_ups,
+        vec!["clarify scope"]
+    );
+    // Stale or missing head SHA is refused with StaleHead; matching head SHA closes the Handoff.
+    assert!(matches!(
+        store.reply_for_head(
+            head_handoff,
+            Replier::Person,
+            None,
+            Some("def5678"),
+            "ok",
+            23
+        ),
+        Err(Error::Message(MessageRefusal::StaleHead))
+    ));
+    assert!(matches!(
+        store.reply_for_head(head_handoff, Replier::Person, None, None, "ok", 24),
+        Err(Error::Message(MessageRefusal::StaleHead))
+    ));
+    let closed = store
+        .reply_for_head(
+            head_handoff,
+            Replier::Person,
+            None,
+            Some("abc1234"),
+            "approved",
+            25,
+        )
+        .unwrap();
+    assert_eq!(closed.closed, vec![head_handoff]);
+    assert!(matches!(
+        store.follow_up(head_handoff, None, "late", 26),
+        Err(Error::Message(MessageRefusal::NotOpen))
+    ));
 }
 
 fn a_failure_is_one_record_whose_alerts_hide_when_it_is_resolved(

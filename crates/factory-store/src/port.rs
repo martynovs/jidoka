@@ -688,6 +688,16 @@ impl Messages for Dynamic {
         self.0.send_handoff(project, body, at)
     }
 
+    fn send_handoff_for_head(
+        &self,
+        project: &str,
+        head: &str,
+        body: &str,
+        at: i64,
+    ) -> Result<MessageId, Error> {
+        self.0.send_handoff_for_head(project, head, body, at)
+    }
+
     fn send_notice(&self, project: &str, body: &str, at: i64) -> Result<MessageId, Error> {
         self.0.send_notice(project, body, at)
     }
@@ -706,6 +716,16 @@ impl Messages for Dynamic {
         self.0.escalate(id, body, at)
     }
 
+    fn follow_up(
+        &self,
+        id: MessageId,
+        user: Option<jidoka_auth::UserId>,
+        body: &str,
+        at: i64,
+    ) -> Result<(), Error> {
+        self.0.follow_up(id, user, body, at)
+    }
+
     fn reply(
         &self,
         id: MessageId,
@@ -715,6 +735,18 @@ impl Messages for Dynamic {
         at: i64,
     ) -> Result<Replied, Error> {
         self.0.reply(id, by, user, body, at)
+    }
+
+    fn reply_for_head(
+        &self,
+        id: MessageId,
+        by: Replier,
+        user: Option<jidoka_auth::UserId>,
+        current_head: Option<&str>,
+        body: &str,
+        at: i64,
+    ) -> Result<Replied, Error> {
+        self.0.reply_for_head(id, by, user, current_head, body, at)
     }
 
     fn decide(
@@ -731,6 +763,10 @@ impl Messages for Dynamic {
 
     fn message(&self, id: MessageId) -> Result<Option<Message>, Error> {
         self.0.message(id)
+    }
+
+    fn message_extras(&self, id: MessageId) -> Result<crate::MessageExtras, Error> {
+        self.0.message_extras(id)
     }
 
     fn inbox(

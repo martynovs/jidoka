@@ -1089,3 +1089,240 @@ async fn the_thresholds_after_the_fault_of_a_host_are_set_with_a_role_and_never_
         (200, json!({"fastAfter": 3, "slowAfter": 9}))
     );
 }
+
+#[tokio::test]
+async fn follow_up_replies_steer_without_closing_and_head_bound_decisions_refuse_stale_clicks() {
+    let served = serve().await;
+    let handoff = served
+        .store
+        .send_handoff_for_head("widgets", "deadbeef", "Approve merge?", 10)
+        .unwrap();
+
+    // Follow-up steers without closing the Handoff.
+    let (status, body) = call(
+        &served.base,
+        "POST",
+        &format!("/api/messages/{}/follow-up", handoff.0),
+        Some(DAN),
+        Some(json!({"body": "Did you check the migration?"})),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["id"], handoff.0);
+
+    // Inbox listing returns headSha and persisted followUps, and message stays open.
+    let (status, msgs) = get(
+        &served,
+        "/api/projects/widgets/inboxes/human/messages?open=true",
+        Some(DAN),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let arr = msgs.as_array().unwrap();
+    let row = arr.iter().find(|m| m["id"] == handoff.0).unwrap();
+    assert_eq!(row["open"], true);
+    assert_eq!(row["headSha"], "deadbeef");
+    assert_eq!(row["followUps"], json!(["Did you check the migration?"]));
+
+    // Stale head click is refused with 409 Conflict, leaving Handoff open.
+    let (status, _) = call(
+        &served.base,
+        "POST",
+        &format!("/api/messages/{}/reply", handoff.0),
+        Some(DAN),
+        Some(json!({"body": "approve", "headSha": "oldcommit"})),
+    )
+    .await;
+    assert_eq!(status, 409);
+
+    // Matching head closes the Handoff cleanly.
+    let (status, closed) = call(
+        &served.base,
+        "POST",
+        &format!("/api/messages/{}/reply", handoff.0),
+        Some(DAN),
+        Some(json!({"body": "approve", "headSha": "deadbeef"})),
+    )
+    .await;
+    assert_eq!(status, 200, "{closed}");
+    assert_eq!(closed["closed"], json!([handoff.0]));
+
+    // Follow-up on closed Handoff returns 409 Conflict.
+    let (status, _) = call(
+        &served.base,
+        "POST",
+        &format!("/api/messages/{}/follow-up", handoff.0),
+        Some(DAN),
+        Some(json!({"body": "too late"})),
+    )
+    .await;
+    assert_eq!(status, 409);
+}
+
+#[tokio::test]
+async fn follow_up_validates_auth_body_and_escalation() {
+    let served = serve().await;
+    let handoff = served
+        .store
+        .send_handoff("widgets", "Approve?", 10)
+        .unwrap();
+    assert_eq!(
+        call(
+            &served.base,
+            "POST",
+            &format!("/api/messages/{}/follow-up", handoff.0),
+            Some(DAN),
+            Some(json!({"body": "   "})),
+        )
+        .await
+        .0,
+        400
+    );
+    assert_eq!(
+        call(
+            &served.base,
+            "POST",
+            &format!("/api/messages/{}/reply", handoff.0),
+            Some(DAN),
+            Some(json!({"body": ""})),
+        )
+        .await
+        .0,
+        400
+    );
+    assert_eq!(
+        call(
+            &served.base,
+            "POST",
+            &format!("/api/messages/{}/follow-up", handoff.0),
+            None,
+            Some(json!({"body": "hi"})),
+        )
+        .await
+        .0,
+        401
+    );
+    assert_eq!(
+        call(
+            &served.base,
+            "POST",
+            &format!("/api/messages/{}/follow-up", handoff.0),
+            Some(EVE),
+            Some(json!({"body": "hi"})),
+        )
+        .await
+        .0,
+        403
+    );
+    assert_eq!(
+        call(
+            &served.base,
+            "POST",
+            "/api/messages/9999/follow-up",
+            Some(DAN),
+            Some(json!({"body": "hi"})),
+        )
+        .await
+        .0,
+        404
+    );
+
+    // Follow-up on a DecisionRequest returns 409 NotFollowUpable; on its Escalation returns 200.
+    let req = served
+        .store
+        .send_request("widgets", Sender::Machine, "ask?", 12)
+        .unwrap();
+    assert_eq!(
+        call(
+            &served.base,
+            "POST",
+            &format!("/api/messages/{}/follow-up", req.0),
+            Some(DAN),
+            Some(json!({"body": "steer"})),
+        )
+        .await
+        .0,
+        409
+    );
+    let esc = served.store.escalate(req, "need human", 13).unwrap();
+    assert_eq!(
+        call(
+            &served.base,
+            "POST",
+            &format!("/api/messages/{}/follow-up", esc.0),
+            Some(DAN),
+            Some(json!({"body": "steer escalation"})),
+        )
+        .await
+        .0,
+        200
+    );
+}
+
+#[tokio::test]
+async fn completed_course_escalation_is_flagged_stale() {
+    let served = serve().await;
+    served
+        .store
+        .adopt_issue(
+            &jidoka_factory_store::Issue {
+                project: "widgets".into(),
+                number: 77,
+                title: "t".into(),
+            },
+            "triage",
+            jidoka_factory_store::WorkerId("triage-widgets-77".into()),
+            15,
+        )
+        .unwrap();
+    served
+        .store
+        .advance(
+            "o1",
+            1,
+            Some(&jidoka_factory_store::Advance {
+                issue: "widgets#77".into(),
+                course: jidoka_factory_store::CourseRow {
+                    pipeline: "dev".into(),
+                    definition: jidoka_factory_cli::pipelines::parse(
+                        "[[steps]]\nname = \"work\"\nrole = \"developer\"\nends = [\"done\"]\n",
+                    )
+                    .unwrap(),
+                    state: jidoka_domain::pipeline::State::Completed,
+                    visits: vec![],
+                },
+                next: None,
+                close: true,
+                decision: None,
+            }),
+            16,
+        )
+        .unwrap();
+    let req = served
+        .store
+        .send_request(
+            "widgets",
+            Sender::Agent {
+                issue: "widgets#77".into(),
+                role: "developer".into(),
+            },
+            "need help",
+            17,
+        )
+        .unwrap();
+    let esc = served.store.escalate(req, "please decide", 18).unwrap();
+    let (status, msgs) = get(
+        &served,
+        "/api/projects/widgets/inboxes/human/messages?open=true",
+        Some(DAN),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let esc_row = msgs
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == esc.0)
+        .unwrap();
+    assert_eq!(esc_row["stale"], true);
+}

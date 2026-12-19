@@ -160,12 +160,35 @@ impl Book {
     /// The Book as it was stored: the Messages and the number the next one gets.
     #[must_use]
     pub fn restore(messages: BTreeMap<MessageId, Message>, next: MessageId) -> Self {
+        Self::restore_with_state(messages, BTreeMap::new(), BTreeMap::new(), next)
+    }
+
+    /// Restore a Book together with persisted head bindings and follow-up replies.
+    #[must_use]
+    pub fn restore_with_state(
+        messages: BTreeMap<MessageId, Message>,
+        heads: BTreeMap<MessageId, String>,
+        follow_ups: BTreeMap<MessageId, Vec<String>>,
+        next: MessageId,
+    ) -> Self {
         Self {
             messages,
-            follow_ups: BTreeMap::new(),
-            heads: BTreeMap::new(),
+            follow_ups,
+            heads,
             next: next.0,
         }
+    }
+
+    /// All head commit bindings held by the Book.
+    #[must_use]
+    pub const fn heads(&self) -> &BTreeMap<MessageId, String> {
+        &self.heads
+    }
+
+    /// All follow-up replies held by the Book.
+    #[must_use]
+    pub const fn all_follow_ups(&self) -> &BTreeMap<MessageId, Vec<String>> {
+        &self.follow_ups
     }
 
     /// Every Message.

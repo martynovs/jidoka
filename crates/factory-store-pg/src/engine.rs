@@ -33,8 +33,11 @@ CREATE TABLE IF NOT EXISTS messages (
     inbox TEXT NOT NULL, inbox_issue TEXT, inbox_role TEXT,
     sender TEXT, sender_issue TEXT, sender_role TEXT,
     refers BIGINT, failure BIGINT, hidden BOOLEAN NOT NULL,
-    body TEXT NOT NULL, open BOOLEAN NOT NULL, replier TEXT, reply TEXT
+    body TEXT NOT NULL, open BOOLEAN NOT NULL, replier TEXT, reply TEXT,
+    head TEXT, follow_ups TEXT
 );
+ALTER TABLE messages ADD COLUMN IF NOT EXISTS head TEXT;
+ALTER TABLE messages ADD COLUMN IF NOT EXISTS follow_ups TEXT;
 CREATE TABLE IF NOT EXISTS people (
     id BIGINT PRIMARY KEY, forge TEXT NOT NULL, account_id TEXT NOT NULL, username TEXT NOT NULL, factory_admin BOOLEAN NOT NULL
 );

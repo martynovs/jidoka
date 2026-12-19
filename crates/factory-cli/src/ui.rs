@@ -395,7 +395,12 @@ fn forbidden(what: &str) -> Refused {
     refuse(StatusCode::FORBIDDEN, what)
 }
 
-fn message_view(id: MessageId, message: &Message) -> Result<wire::MessageView, Refused> {
+fn message_view(
+    id: MessageId,
+    message: &Message,
+    extras: jidoka_factory_store::MessageExtras,
+    stale: bool,
+) -> Result<wire::MessageView, Refused> {
     let row = jidoka_factory_store::Row::from(message);
     Ok(wire::MessageView {
         id: number(id.0)?,
@@ -407,7 +412,41 @@ fn message_view(id: MessageId, message: &Message) -> Result<wire::MessageView, R
         open: row.open,
         replied_by: row.by,
         reply: row.reply,
+        head_sha: extras.head,
+        follow_ups: (!extras.follow_ups.is_empty()).then_some(extras.follow_ups),
+        stale: stale.then_some(true),
     })
+}
+
+fn is_message_stale<S: Backing>(
+    store: &S,
+    message: &Message,
+) -> Result<bool, jidoka_factory_store::Error> {
+    if !matches!(message.state, jidoka_factory_store::State::Open) {
+        return Ok(false);
+    }
+    let issue_of = |from: Option<&jidoka_factory_store::Sender>| match from {
+        Some(
+            jidoka_factory_store::Sender::Agent { issue, .. }
+            | jidoka_factory_store::Sender::Step { issue, .. },
+        ) => Some(issue.clone()),
+        _ => None,
+    };
+    let issue = match issue_of(message.from.as_ref()) {
+        Some(issue) => Some(issue),
+        None => match message.refers {
+            Some(refers) => store
+                .message(refers)?
+                .and_then(|target| issue_of(target.from.as_ref())),
+            None => None,
+        },
+    };
+    let Some(issue) = issue else {
+        return Ok(false);
+    };
+    Ok(store
+        .course(&issue)?
+        .is_some_and(|c| matches!(c.state, jidoka_domain::pipeline::State::Completed)))
 }
 
 fn failure_view(id: FailureId, fault: &Failure) -> Result<wire::FailureView, Refused> {
@@ -464,12 +503,19 @@ impl<S: Backing + 'static> jidoka_api::ListInbox for Ui<S> {
                 let open = flag(input.open.as_ref(), "open", false)?;
                 let project = input.project;
                 let found = blocking(&store, move |store| {
-                    store.inbox(Some(&project), &inbox, open, MessageId(after), PAGE)
+                    let rows = store.inbox(Some(&project), &inbox, open, MessageId(after), PAGE)?;
+                    rows.into_iter()
+                        .map(|(id, message)| {
+                            let extras = store.message_extras(id)?;
+                            let stale = is_message_stale(store, &message)?;
+                            Ok((id, message, extras, stale))
+                        })
+                        .collect::<Result<Vec<_>, jidoka_factory_store::Error>>()
                 })
                 .await?;
                 found
-                    .iter()
-                    .map(|(id, message)| message_view(*id, message))
+                    .into_iter()
+                    .map(|(id, message, extras, stale)| message_view(id, &message, extras, stale))
                     .collect()
             }
         }))
@@ -505,7 +551,14 @@ impl<S: Backing + 'static> jidoka_api::ListOutpostInbox for Ui<S> {
                     .await?;
                     found
                         .iter()
-                        .map(|(id, message)| message_view(*id, message))
+                        .map(|(id, message)| {
+                            message_view(
+                                *id,
+                                message,
+                                jidoka_factory_store::MessageExtras::default(),
+                                false,
+                            )
+                        })
                         .collect()
                 }
             },
@@ -607,8 +660,22 @@ impl<S: Backing + 'static> jidoka_api::ReplyToMessage for Ui<S> {
                     ));
                 }
                 let said = input.body.body;
+                if said.trim().is_empty() {
+                    return Err(refuse(
+                        StatusCode::BAD_REQUEST,
+                        "reply body must not be empty",
+                    ));
+                }
+                let head_sha = input.body.head_sha;
                 let replied = kept(&store, move |store| {
-                    store.reply(id, Replier::Person, Some(user), &said, clock::now_ms())
+                    store.reply_for_head(
+                        id,
+                        Replier::Person,
+                        Some(user),
+                        head_sha.as_deref(),
+                        &said,
+                        clock::now_ms(),
+                    )
                 })
                 .await?;
                 match replied {
@@ -632,6 +699,48 @@ impl<S: Backing + 'static> jidoka_api::ReplyToMessage for Ui<S> {
                 }
             }
         }))
+    }
+}
+
+impl<S: Backing + 'static> jidoka_api::FollowUpMessage for Ui<S> {
+    fn follow_up_message_handler(&self) -> Option<jidoka_api::follow_up_message::Call> {
+        let (store, callers, admins) = (
+            Arc::clone(&self.store),
+            Arc::clone(&self.callers),
+            Arc::clone(&self.admins),
+        );
+        Some(jidoka_api::follow_up_message::call(
+            move |request, input| {
+                let (store, callers, admins) = (
+                    Arc::clone(&store),
+                    Arc::clone(&callers),
+                    Arc::clone(&admins),
+                );
+                async move {
+                    let id = MessageId(cursor(Some(&input.id), "id")?);
+                    let (user, _) = answerer(&store, &callers, &admins, &request, id).await?;
+                    let said = input.body.body;
+                    if said.trim().is_empty() {
+                        return Err(refuse(
+                            StatusCode::BAD_REQUEST,
+                            "follow-up body must not be empty",
+                        ));
+                    }
+                    let recorded = kept(&store, move |store| {
+                        store.follow_up(id, Some(user), &said, clock::now_ms())
+                    })
+                    .await?;
+                    match recorded {
+                        Ok(()) => Ok(wire::FollowUpRecorded { id: number(id.0)? }),
+                        Err(jidoka_factory_store::Error::Message(refusal)) => Err(refuse(
+                            StatusCode::CONFLICT,
+                            &format!("cannot record follow-up: {refusal:?}"),
+                        )),
+                        Err(error) => Err(failure(&error.to_string())),
+                    }
+                }
+            },
+        ))
     }
 }
 

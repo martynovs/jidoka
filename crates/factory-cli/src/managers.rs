@@ -123,6 +123,7 @@ pub fn reply<S: Store + Messages + Managers + People>(
     outpost: &str,
     token: &str,
     message: MessageId,
+    head_sha: Option<&str>,
     body: &str,
     now: i64,
 ) -> Result<Result<Replied, Refusal>, Error> {
@@ -143,7 +144,14 @@ pub fn reply<S: Store + Messages + Managers + People>(
     {
         return Ok(Err(Refusal::Message));
     }
-    let replied = match store.reply(message, Replier::Person, Some(manager.user), body, now) {
+    let replied = match store.reply_for_head(
+        message,
+        Replier::Person,
+        Some(manager.user),
+        head_sha,
+        body,
+        now,
+    ) {
         Ok(replied) => replied,
         Err(Error::Message(_)) => return Ok(Err(Refusal::Message)),
         Err(other) => return Err(other),

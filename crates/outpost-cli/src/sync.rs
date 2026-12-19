@@ -845,6 +845,7 @@ impl<A: Api, S: OutpostStore + 'static, D: Driver + 'static> Outpost<A, S, D> {
                 body: wire::ManagerSays {
                     token: token.to_owned(),
                     body: body.to_owned(),
+                    head_sha: None,
                 },
             })
             .await

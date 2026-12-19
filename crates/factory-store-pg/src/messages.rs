@@ -5,7 +5,8 @@ use std::collections::BTreeMap;
 
 use jidoka_domain::message::{Book, Refusal};
 use jidoka_factory_store::{
-    Advance, Decision, Error, Inbox, Message, MessageId, Messages, Replied, Replier, Row, Sender,
+    Advance, Decision, Error, Inbox, Message, MessageExtras, MessageId, Messages, Replied, Replier,
+    Row, Sender,
 };
 use postgres::{GenericClient, Transaction};
 
@@ -60,6 +61,18 @@ pub(crate) fn next_id(client: &mut impl GenericClient) -> Result<MessageId, Erro
     Ok(MessageId(unsigned(next)?))
 }
 
+fn decode_follow_ups(raw: Option<String>) -> Result<Vec<String>, Error> {
+    raw.map_or_else(
+        || Ok(Vec::new()),
+        |s| serde_json::from_str::<Vec<String>>(&s).map_err(|e| Error::Storage(e.to_string())),
+    )
+}
+
+fn encode_follow_ups(list: Option<&Vec<String>>) -> Option<String> {
+    list.filter(|v| !v.is_empty())
+        .and_then(|v| serde_json::to_string(v).ok())
+}
+
 /// The Messages the rules look at when they act on `id`: it, what it refers to, and what refers to either.
 pub(crate) fn book_around(
     transaction: &mut Transaction<'_>,
@@ -72,7 +85,7 @@ pub(crate) fn book_around(
     let rows = transaction
         .query(
             &format!(
-                "SELECT {COLUMNS} FROM messages
+                "SELECT {COLUMNS}, head, follow_ups FROM messages
                  WHERE id = $1 OR refers = $1
                     OR id = (SELECT refers FROM messages WHERE id = $1)
                     OR refers = (SELECT refers FROM messages WHERE id = $1)"
@@ -80,7 +93,22 @@ pub(crate) fn book_around(
             &[&signed(id.0)?],
         )
         .map_err(storage)?;
-    Ok(Book::restore(decode(&rows)?, next))
+    let mut messages = BTreeMap::new();
+    let mut heads = BTreeMap::new();
+    let mut follow_ups = BTreeMap::new();
+    for pg_row in &rows {
+        let (mid, row) = message_of(pg_row);
+        let mid = MessageId(unsigned(mid)?);
+        messages.insert(mid, Message::try_from(row).map_err(Error::Storage)?);
+        if let Some(h) = pg_row.get::<_, Option<String>>(16) {
+            heads.insert(mid, h);
+        }
+        let fu = decode_follow_ups(pg_row.get::<_, Option<String>>(17))?;
+        if !fu.is_empty() {
+            follow_ups.insert(mid, fu);
+        }
+    }
+    Ok(Book::restore_with_state(messages, heads, follow_ups, next))
 }
 
 pub(crate) fn save(
@@ -89,17 +117,22 @@ pub(crate) fn save(
     after: &Book,
 ) -> Result<(), Error> {
     for (id, message) in after.messages() {
-        if before.messages().get(id) == Some(message) {
+        if before.messages().get(id) == Some(message)
+            && before.heads().get(id) == after.heads().get(id)
+            && before.all_follow_ups().get(id) == after.all_follow_ups().get(id)
+        {
             continue;
         }
         let row = Row::from(message);
         let refers = row.refers.map(signed).transpose()?;
         let failure = row.failure.map(signed).transpose()?;
+        let head = after.heads().get(id).cloned();
+        let follow_ups = encode_follow_ups(after.all_follow_ups().get(id));
         transaction
             .execute(
                 &format!(
-                    "INSERT INTO messages ({COLUMNS}) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
-                     ON CONFLICT (id) DO UPDATE SET open = excluded.open, replier = excluded.replier, reply = excluded.reply, hidden = excluded.hidden"
+                    "INSERT INTO messages ({COLUMNS}, head, follow_ups) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)
+                     ON CONFLICT (id) DO UPDATE SET open = excluded.open, replier = excluded.replier, reply = excluded.reply, hidden = excluded.hidden, head = excluded.head, follow_ups = excluded.follow_ups"
                 ),
                 &[
                     &signed(id.0)?,
@@ -118,6 +151,8 @@ pub(crate) fn save(
                     &row.open,
                     &row.by,
                     &row.reply,
+                    &head,
+                    &follow_ups,
                 ],
             )
             .map_err(storage)?;
@@ -209,6 +244,24 @@ impl Messages for Postgres {
         )
     }
 
+    fn send_handoff_for_head(
+        &self,
+        project: &str,
+        head: &str,
+        body: &str,
+        at: i64,
+    ) -> Result<MessageId, Error> {
+        self.edit(
+            None,
+            at,
+            "message_sent",
+            |book| Ok(book.hand_off_for_head(project, head, body)),
+            |id| {
+                serde_json::json!({"id": id.0, "kind": "handoff", "project": project, "head": head})
+            },
+        )
+    }
+
     fn send_notice(&self, project: &str, body: &str, at: i64) -> Result<MessageId, Error> {
         self.edit(
             None,
@@ -245,6 +298,28 @@ impl Messages for Postgres {
         )
     }
 
+    fn follow_up(
+        &self,
+        id: MessageId,
+        user: Option<jidoka_auth::UserId>,
+        body: &str,
+        at: i64,
+    ) -> Result<(), Error> {
+        self.edit(
+            Some(id),
+            at,
+            "message_followed_up",
+            |book| book.follow_up(id, body),
+            |()| {
+                serde_json::json!({
+                    "id": id.0,
+                    "user": user.map(|u| u.0),
+                    "body": body,
+                })
+            },
+        )
+    }
+
     fn reply(
         &self,
         id: MessageId,
@@ -253,11 +328,23 @@ impl Messages for Postgres {
         body: &str,
         at: i64,
     ) -> Result<Replied, Error> {
+        self.reply_for_head(id, by, user, None, body, at)
+    }
+
+    fn reply_for_head(
+        &self,
+        id: MessageId,
+        by: Replier,
+        user: Option<jidoka_auth::UserId>,
+        current_head: Option<&str>,
+        body: &str,
+        at: i64,
+    ) -> Result<Replied, Error> {
         self.edit(
             Some(id),
             at,
             "message_replied",
-            |book| book.reply(id, by, body),
+            |book| book.decide(id, by, current_head, body),
             |replied| {
                 serde_json::json!({
                     "id": id.0,
@@ -312,6 +399,25 @@ impl Messages for Postgres {
             )
             .map_err(storage)?;
         Ok(decode(&rows)?.into_values().next())
+    }
+
+    fn message_extras(&self, id: MessageId) -> Result<MessageExtras, Error> {
+        let mut client = self.lock()?;
+        let found = client
+            .query_opt(
+                "SELECT head, follow_ups FROM messages WHERE id = $1",
+                &[&signed(id.0)?],
+            )
+            .map_err(storage)?;
+        found.map_or_else(
+            || Ok(MessageExtras::default()),
+            |row| {
+                Ok(MessageExtras {
+                    head: row.get::<_, Option<String>>(0),
+                    follow_ups: decode_follow_ups(row.get::<_, Option<String>>(1))?,
+                })
+            },
+        )
     }
 
     fn inbox(

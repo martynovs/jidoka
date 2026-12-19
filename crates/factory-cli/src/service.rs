@@ -678,6 +678,7 @@ impl<S: Store + Messages + Fleet + Registry + Managers + People + Enrolments + Q
                     &outpost,
                     &says.token,
                     id,
+                    says.head_sha.as_deref(),
                     &says.body,
                     clock::now_ms(),
                 )
@@ -715,7 +716,7 @@ impl<S: Store + Messages + Fleet + Registry + Managers + People + Enrolments + Q
         let open = ask.open.unwrap_or(true);
         let found = self
             .call(move |store| {
-                managers::inbox(
+                let res = managers::inbox(
                     store,
                     &admins,
                     &outpost,
@@ -724,7 +725,18 @@ impl<S: Store + Messages + Fleet + Registry + Managers + People + Enrolments + Q
                     after,
                     open,
                     clock::now_ms(),
-                )
+                )?;
+                match res {
+                    Ok(messages) => {
+                        let mut out = Vec::with_capacity(messages.len());
+                        for (id, m) in messages {
+                            let extras = store.message_extras(id)?;
+                            out.push((id, m, extras));
+                        }
+                        Ok(Ok(out))
+                    }
+                    Err(r) => Ok(Err(r)),
+                }
             })
             .await
             .map_err(|message| internal(&message))?;
@@ -732,13 +744,16 @@ impl<S: Store + Messages + Fleet + Registry + Managers + People + Enrolments + Q
             Ok(messages) => Ok(wire::ManagerInboxPage {
                 messages: messages
                     .into_iter()
-                    .map(|(id, m)| {
+                    .map(|(id, m, extras)| {
                         let row = jidoka_factory_store::Row::from(&m);
                         Ok(wire::ManagerInboxMessage {
                             id: number(id.0)?,
                             kind: row.kind,
                             body: row.body,
                             answered: matches!(m.state, jidoka_domain::message::State::Closed(_)),
+                            head_sha: extras.head,
+                            follow_ups: (!extras.follow_ups.is_empty())
+                                .then_some(extras.follow_ups),
                         })
                     })
                     .collect::<Result<Vec<_>, manager_inbox::Error>>()?,
