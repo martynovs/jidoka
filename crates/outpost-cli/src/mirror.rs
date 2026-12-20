@@ -129,6 +129,32 @@ fn protocol_for(url: &str) -> &'static str {
     }
 }
 
+/// Upgrade an `http(s)://` Forge URL (on default port) to SSH when the Project's ADR 0017
+/// keypair and pinned `known_hosts` are provisioned under `project_dir`.
+fn effective_url(project_dir: &Path, url: &str) -> String {
+    let Some((scheme_port, rest)) = url
+        .strip_prefix("https://")
+        .map(|r| (":443", r))
+        .or_else(|| url.strip_prefix("http://").map(|r| (":80", r)))
+    else {
+        return url.to_owned();
+    };
+    if !project_dir.join("id_ed25519").is_file() || !project_dir.join("known_hosts").is_file() {
+        return url.to_owned();
+    }
+    let Some((authority_raw, path)) = rest.split_once('/') else {
+        return url.to_owned();
+    };
+    let authority = authority_raw
+        .rsplit_once('@')
+        .map_or(authority_raw, |(_, host)| host);
+    let host = authority.strip_suffix(scheme_port).unwrap_or(authority);
+    if host.is_empty() || path.is_empty() || host.contains(':') {
+        return url.to_owned();
+    }
+    format!("git@{host}:{path}")
+}
+
 fn ssh_for(project_dir: &Path, url: &str) -> Option<String> {
     if protocol_for(url) != "ssh" {
         return None;
@@ -232,12 +258,18 @@ impl Mirrors {
         let pdir = self.project_dir(project);
         std::fs::create_dir_all(&pdir).map_err(|e| MirrorError::Git(e.to_string()))?;
         let mirror = pdir.join("mirror.git");
-        let proto = protocol_for(url);
-        let ssh = ssh_for(&pdir, url);
-        if !mirror.exists() {
+        let eff = effective_url(&pdir, url);
+        let proto = protocol_for(&eff);
+        let ssh = ssh_for(&pdir, &eff);
+        if mirror.exists() {
+            let _ = run_ok(
+                self.hardened_git(Some(&mirror), "file", None)
+                    .args(["remote", "set-url", "origin", &eff]),
+            )?;
+        } else {
             let _ = run_upstream_ok(
                 self.hardened_git(None, proto, ssh.as_deref())
-                    .args(["clone", "--bare", "--quiet", url])
+                    .args(["clone", "--bare", "--quiet", &eff])
                     .arg(&mirror),
             )?;
         }
@@ -267,8 +299,10 @@ impl Mirrors {
         let _guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
         let mirror = self.ensure_mirror(project, url)?;
         // Refresh the default branch on existing mirrors so merged .jidoka/ changes take effect.
-        let proto = protocol_for(url);
-        let ssh = ssh_for(&self.project_dir(project), url);
+        let pdir = self.project_dir(project);
+        let eff = effective_url(&pdir, url);
+        let proto = protocol_for(&eff);
+        let ssh = ssh_for(&pdir, &eff);
         drop(
             self.hardened_git(Some(&mirror), proto, ssh.as_deref())
                 .args([
@@ -508,6 +542,7 @@ impl Mirrors {
         }
 
         let pdir = self.project_dir(project);
+        let eff = effective_url(&pdir, url);
         let lease = match &expected {
             Some(tip) => format!("--force-with-lease={full_ref}:{tip}"),
             None => format!("--force-with-lease={full_ref}:"),
@@ -515,8 +550,8 @@ impl Mirrors {
         let pushed = run_upstream_ok(
             self.hardened_git(
                 Some(&mirror),
-                protocol_for(url),
-                ssh_for(&pdir, url).as_deref(),
+                protocol_for(&eff),
+                ssh_for(&pdir, &eff).as_deref(),
             )
             .args(["push", "--quiet", &lease, "origin", &full_ref]),
         );
@@ -549,11 +584,12 @@ impl Mirrors {
         let _guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
         let mirror = self.ensure_mirror(project, url)?;
         let pdir = self.project_dir(project);
+        let eff = effective_url(&pdir, url);
         let _ = run_upstream_ok(
             self.hardened_git(
                 Some(&mirror),
-                protocol_for(url),
-                ssh_for(&pdir, url).as_deref(),
+                protocol_for(&eff),
+                ssh_for(&pdir, &eff).as_deref(),
             )
             .args([
                 "fetch",
@@ -578,7 +614,7 @@ impl Mirrors {
 
 #[cfg(test)]
 mod tests {
-    use super::protocol_for;
+    use super::{effective_url, protocol_for};
 
     #[test]
     fn protocol_for_matches_url_scheme() {
@@ -587,5 +623,64 @@ mod tests {
         assert_eq!(protocol_for("https://github.com/org/repo.git"), "https");
         assert_eq!(protocol_for("http://git.local/org/repo.git"), "http");
         assert_eq!(protocol_for("git@github.com:org/repo.git"), "ssh");
+    }
+
+    #[test]
+    fn effective_url_upgrades_https_to_ssh_when_key_and_known_hosts_exist() {
+        let dir = std::env::temp_dir().join(format!("jidoka-mirror-url-{}", std::process::id()));
+        drop(std::fs::remove_dir_all(&dir));
+        std::fs::create_dir_all(&dir).unwrap();
+        let https = "https://github.com/org/repo.git";
+        assert_eq!(effective_url(&dir, https), https);
+        std::fs::write(dir.join("id_ed25519"), "key").unwrap();
+        assert_eq!(effective_url(&dir, https), https);
+        std::fs::write(dir.join("known_hosts"), "kh").unwrap();
+        assert_eq!(effective_url(&dir, https), "git@github.com:org/repo.git");
+        assert_eq!(
+            effective_url(&dir, "https://github.com:443/org/repo.git"),
+            "git@github.com:org/repo.git"
+        );
+        assert_eq!(
+            effective_url(&dir, "http://git.local:3000/org/repo.git"),
+            "http://git.local:3000/org/repo.git"
+        );
+        assert_eq!(
+            effective_url(&dir, "file:///tmp/repo.git"),
+            "file:///tmp/repo.git"
+        );
+        assert_eq!(
+            effective_url(&dir, "https://github.com"),
+            "https://github.com"
+        );
+        assert_eq!(
+            effective_url(&dir, "https://github.com/"),
+            "https://github.com/"
+        );
+        let mirrors = super::Mirrors::new("git", &dir);
+        let err = mirrors
+            .read_default_branch_file("p", "file:///unused", "../escape")
+            .unwrap_err();
+        assert!(err.to_string().contains("invalid mirror path"), "{err}");
+        let err = mirrors
+            .read_default_branch_file("p", "file:///unused", "")
+            .unwrap_err();
+        assert!(err.to_string().contains("invalid mirror path"), "{err}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let fake_git = dir.join("fake-git");
+            std::fs::write(
+                &fake_git,
+                "#!/bin/sh\nfor a in \"$@\"; do [ \"$a\" = show ] && echo 'fatal: corrupt object' >&2 && exit 128; done\nexit 0\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(&fake_git, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::create_dir_all(dir.join("p/mirror.git")).unwrap();
+            let err = super::Mirrors::new(&fake_git, &dir)
+                .read_default_branch_file("p", "file:///unused", ".jidoka/teardown.toml")
+                .unwrap_err();
+            assert!(err.to_string().contains("corrupt object"), "{err}");
+        }
+        drop(std::fs::remove_dir_all(&dir));
     }
 }

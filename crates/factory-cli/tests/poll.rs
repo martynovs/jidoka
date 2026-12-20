@@ -40,7 +40,7 @@ fn forgejo(model: &mut Model, request: &Request) -> Reply {
         .issues
         .iter()
         .filter(|(_, issue)| issue.open)
-        .map(|(number, issue)| json!({"number": number, "title": issue.title, "body": "", "state": "open", "labels": []}))
+        .map(|(number, issue)| json!({"number": number, "title": issue.title, "body": issue.body, "state": "open", "labels": []}))
         .skip((page - 1) * 50)
         .take(50)
         .collect();
@@ -636,6 +636,39 @@ fn the_repository_of_a_project_is_read_through_its_forge_and_what_cannot_be_read
     );
     let unknown = unreachable.projects().read("widgets", ".jidoka/roles.toml");
     assert_ne!(unknown.unwrap_err(), "");
+}
+
+#[test]
+fn projects_issue_body_returns_open_issue_body_or_none_on_missing_or_error() {
+    use jidoka_factory_cli::layers::Files;
+
+    let dir = Dir::new("issue-body");
+    let stub = Stub::start(forgejo);
+    let mut with_body = issue("has body", true);
+    with_body.body = "Full specification text.".to_owned();
+    stub.model().add(with_body);
+    stub.model().add(issue("empty body", true));
+    let list = json!([config(
+        &dir,
+        "forgejo",
+        stub.url(),
+        "acme/widgets",
+        "widgets"
+    )])
+    .to_string();
+    let poller = Poller::new(
+        Arc::new(Sqlite::memory().unwrap()),
+        projects(&list).unwrap(),
+    );
+    let files = poller.projects();
+    assert_eq!(
+        files.issue_body("widgets", 1).as_deref(),
+        Some("Full specification text.")
+    );
+    assert_eq!(files.issue_body("widgets", 2), None);
+    assert_eq!(files.issue_body("unknown", 1), None);
+    stub.model().reject = true;
+    assert_eq!(files.issue_body("widgets", 1), None);
 }
 
 #[test]

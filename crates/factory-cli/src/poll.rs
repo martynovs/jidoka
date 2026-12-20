@@ -596,6 +596,21 @@ impl Files for Projects {
             }
         }
     }
+
+    fn issue_body(&self, project: &str, number: u64) -> Option<String> {
+        let found = self.0.project(project)?;
+        match found.forge.open_issues(&found.repo) {
+            Ok(issues) => issues
+                .into_iter()
+                .find(|issue| issue.number == number)
+                .map(|issue| issue.body)
+                .filter(|body| !body.trim().is_empty()),
+            Err(error) => {
+                tracing::warn!(project, number, %error, "issue body could not be read for Brief");
+                None
+            }
+        }
+    }
 }
 
 impl crate::wrq::BranchTrees for Projects {

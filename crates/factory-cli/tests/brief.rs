@@ -622,3 +622,65 @@ fn read_only_role_fences_forge_text_and_fixed_sections_enforce_brief_discipline(
         coord.text
     );
 }
+
+#[test]
+fn worker_brief_embeds_fenced_issue_body_and_truncates_oversized_bodies() {
+    use jidoka_factory_cli::layers::{Files, Remembered};
+    use jidoka_factory_store::{ProjectRow, Registry as _};
+    use std::time::Duration;
+
+    struct BodyFiles(String);
+    impl Files for BodyFiles {
+        fn read(&self, _project: &str, _path: &str) -> Result<Option<String>, String> {
+            Ok(None)
+        }
+
+        fn issue_body(&self, project: &str, number: u64) -> Option<String> {
+            (project == "widgets" && number == 12).then(|| self.0.clone())
+        }
+    }
+
+    let store = store();
+    store
+        .set_project(
+            &ProjectRow {
+                id: "widgets".into(),
+                forge: "github".into(),
+                url: "https://api.github.com".into(),
+                repo: "acme/widgets".into(),
+                close_on_completion: true,
+                token_last_four: String::new(),
+            },
+            None,
+        )
+        .unwrap();
+
+    let remembered = Remembered::new(
+        Arc::new(BodyFiles("Detailed acceptance criteria.".to_owned())),
+        Duration::from_secs(60),
+    );
+    let brief = build(&*store, &remembered, &WorkerId("triage-widgets-12".into()))
+        .unwrap()
+        .unwrap();
+    assert!(brief.text.contains("forge-issue-body"), "{}", brief.text);
+    assert!(
+        brief.text.contains("Detailed acceptance criteria."),
+        "{}",
+        brief.text
+    );
+
+    // Oversized multi-byte UTF-8 body (offset by 1 byte so 32 KiB lands mid-codepoint) truncates cleanly.
+    let huge = format!("a{}", "ж".repeat(20_000));
+    let brief_huge = build(
+        &*store,
+        &BodyFiles(huge),
+        &WorkerId("triage-widgets-12".into()),
+    )
+    .unwrap()
+    .unwrap();
+    assert!(
+        brief_huge.text.contains("[truncated]"),
+        "{}",
+        brief_huge.text
+    );
+}

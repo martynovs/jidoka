@@ -143,7 +143,7 @@ A named share of the machine of an Outpost that Agents run on, with a directory 
 _Avoid_: server, box, node
 
 **Brief**:
-The text an Agent starts with for its Role, built from Brief sections. It holds the Factory's and the Project's own instructions, and the ids and means of reading what the Agent works on, never a copy of that.
+The text an Agent starts with for its Role, built from Brief sections. It holds the Factory's and the Project's own instructions, the ids and means of reading what the Agent works on, and a bounded, untrusted-fenced copy of the Forge issue body when available so Agents on private repositories need no Forge credentials.
 _Avoid_: prompt, system prompt, instructions
 
 **Brief section**:

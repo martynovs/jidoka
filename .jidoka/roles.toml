@@ -4,6 +4,7 @@
 
 [triage]
 kind = "claude-code"
+read_only = true
 section = """
 Read the issue and decide which Pipeline it goes through: `dev` for a change to the code, the specs, the docs or the contract, and name it
 in your done. Read `AGENTS.md` and `CONTEXT.md` first: they are how work in this repository is done, and the words it uses.

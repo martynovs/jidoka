@@ -21,6 +21,11 @@ pub trait Files: Send + Sync {
     /// # Errors
     /// Why the Forge could not be asked.
     fn read(&self, project: &str, path: &str) -> Result<Option<String>, String>;
+
+    /// The body text of issue `number` on `project`'s Forge, if available.
+    fn issue_body(&self, _project: &str, _number: u64) -> Option<String> {
+        None
+    }
 }
 
 /// No repository can be read: the Factory knows none.
@@ -71,6 +76,10 @@ impl Files for Remembered {
             .unwrap_or_else(PoisonError::into_inner)
             .insert(key, (Instant::now(), text.clone()));
         Ok(text)
+    }
+
+    fn issue_body(&self, project: &str, number: u64) -> Option<String> {
+        self.files.issue_body(project, number)
     }
 }
 
