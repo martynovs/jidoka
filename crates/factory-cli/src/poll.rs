@@ -6,7 +6,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use jidoka_factory_store::{
-    Failures, Fleet, Issue, ProjectRow, Registry, Store, WorkerId, project_token,
+    Failures, Fleet, ForgeIntent, Intents, Issue, ProjectRow, Registry, Store, WorkerId,
+    project_token,
 };
 use jidoka_forge::{Forge, Repo};
 use jidoka_forge_forgejo::Forgejo;
@@ -265,7 +266,7 @@ pub struct Poller<S> {
     waiting: Mutex<BTreeMap<String, String>>,
 }
 
-impl<S: Store + Failures + Fleet> Poller<S> {
+impl<S: Store + Failures + Fleet + Intents> Poller<S> {
     /// A poller of `projects`, registering what it finds in `store`.
     #[must_use]
     pub fn new(store: Arc<S>, projects: Vec<Project>) -> Self {
@@ -465,6 +466,9 @@ impl<S: Store + Failures + Fleet> Poller<S> {
         if row.state != State::Completed {
             return None;
         }
+        if let Err(what) = self.land_branch(project, issue, id) {
+            return Some(trouble(what));
+        }
         let mut labels = issue.labels.clone();
         if !labels.iter().any(|label| label == COMPLETED) {
             labels.push(COMPLETED.to_owned());
@@ -487,6 +491,177 @@ impl<S: Store + Failures + Fleet> Poller<S> {
         }
         tracing::info!(project = %project.id, issue = issue.number, "an issue whose Pipeline completed was closed");
         None
+    }
+
+    fn visible_id_for(intent_id: &str) -> jidoka_domain::intent::VisibleId {
+        let mut hash: u32 = 0x811C_9DC5;
+        for byte in intent_id.as_bytes() {
+            hash ^= u32::from(*byte);
+            hash = hash.wrapping_mul(0x0100_0193);
+        }
+        jidoka_domain::intent::VisibleId::from_u32(hash)
+    }
+
+    /// Ensure a completed Pipeline's branch on the Forge is opened as a merge request and merged via ADR 0015 Intents before closing the issue.
+    fn land_branch(
+        &self,
+        project: &Project,
+        issue: &jidoka_forge::Issue,
+        id: &str,
+    ) -> Result<(), String> {
+        let merge_id = format!("merge-mr:{}:{}", project.id, issue.number);
+        if let Some(existing_intent) = self
+            .store
+            .intent_by_id(&merge_id)
+            .map_err(|e| format!("cannot read merge intent: {e}"))?
+        {
+            if existing_intent.completed_at.is_some() {
+                return Ok(());
+            }
+            crate::intents::execute(
+                &*self.store,
+                &*project.forge,
+                &project.repo,
+                &existing_intent,
+                clock::now_ms(),
+            )
+            .map_err(|e| {
+                format!(
+                    "merge request #{} cannot be merged: {e}",
+                    existing_intent.target
+                )
+            })?;
+            return Ok(());
+        }
+        let stored_title = self
+            .store
+            .issue(id)
+            .map_err(|e| format!("cannot read stored issue: {e}"))?
+            .map_or_else(|| issue.title.clone(), |row| row.title);
+        let branch = crate::brief::branch_of(&issue.number.to_string(), &stored_title);
+        let existing = project
+            .forge
+            .find_merge_request(&project.repo, &branch)
+            .map_err(|e| format!("cannot check merge request for {branch}: {e}"))?;
+        let (mr, method) = match existing {
+            Some(mr) => {
+                let rules = project
+                    .forge
+                    .repo_rules(&project.repo)
+                    .map_err(|e| format!("cannot read repository rules: {e}"))?;
+                let method = rules
+                    .allowed_merge_methods
+                    .first()
+                    .copied()
+                    .unwrap_or(jidoka_domain::merge::MergeMethod::Merge);
+                (mr, method)
+            }
+            None => match self.open_branch_mr(project, issue, &branch)? {
+                Some(pair) => pair,
+                None => return Ok(()),
+            },
+        };
+        if mr.draft {
+            project
+                .forge
+                .mark_ready(&project.repo, mr.number)
+                .map_err(|e| format!("cannot mark merge request #{} ready: {e}", mr.number))?;
+        }
+        let intent = ForgeIntent {
+            id: merge_id.clone(),
+            project: project.id.clone(),
+            kind: jidoka_domain::intent::IntentKind::Merge,
+            target: mr.number.to_string(),
+            visible_id: Self::visible_id_for(&merge_id),
+            body: serde_json::json!({
+                "expected_head_sha": mr.head_sha,
+                "method": method.as_str(),
+            })
+            .to_string(),
+            decided_at: clock::now_ms(),
+            completed_at: None,
+        };
+        crate::intents::execute(
+            &*self.store,
+            &*project.forge,
+            &project.repo,
+            &intent,
+            clock::now_ms(),
+        )
+        .map_err(|e| format!("merge request #{} cannot be merged: {e}", mr.number))?;
+        tracing::info!(
+            project = %project.id,
+            issue = issue.number,
+            mr = mr.number,
+            "merged merge request for completed Pipeline"
+        );
+        Ok(())
+    }
+
+    fn open_branch_mr(
+        &self,
+        project: &Project,
+        issue: &jidoka_forge::Issue,
+        branch: &str,
+    ) -> Result<
+        Option<(
+            jidoka_forge::MergeRequest,
+            jidoka_domain::merge::MergeMethod,
+        )>,
+        String,
+    > {
+        let head = project
+            .forge
+            .branch_head_tree(&project.repo, branch)
+            .map_err(|e| format!("cannot inspect branch {branch}: {e}"))?;
+        if head.is_none() {
+            return Ok(None);
+        }
+        let rules = project
+            .forge
+            .repo_rules(&project.repo)
+            .map_err(|e| format!("cannot read repository rules: {e}"))?;
+        let base_branch = if rules.default_branch.is_empty() {
+            "main"
+        } else {
+            rules.default_branch.as_str()
+        };
+        let method = rules
+            .allowed_merge_methods
+            .first()
+            .copied()
+            .unwrap_or(jidoka_domain::merge::MergeMethod::Merge);
+        let open_id = format!("open-mr:{}:{}", project.id, issue.number);
+        let intent = ForgeIntent {
+            id: open_id.clone(),
+            project: project.id.clone(),
+            kind: jidoka_domain::intent::IntentKind::OpenMergeRequest,
+            target: branch.to_owned(),
+            visible_id: Self::visible_id_for(&open_id),
+            body: serde_json::json!({
+                "base_branch": base_branch,
+                "title": format!("{} (#{})", issue.title, issue.number),
+                "body": format!("Closes #{}", issue.number),
+                "draft": false,
+            })
+            .to_string(),
+            decided_at: clock::now_ms(),
+            completed_at: None,
+        };
+        crate::intents::execute(
+            &*self.store,
+            &*project.forge,
+            &project.repo,
+            &intent,
+            clock::now_ms(),
+        )
+        .map_err(|e| format!("cannot open merge request for {branch}: {e}"))?;
+        let mr = project
+            .forge
+            .find_merge_request(&project.repo, branch)
+            .map_err(|e| format!("cannot read opened merge request for {branch}: {e}"))?
+            .ok_or_else(|| format!("opened merge request for {branch} was not found"))?;
+        Ok(Some((mr, method)))
     }
 
     /// The Projects on the same Forge as `project`, itself included.

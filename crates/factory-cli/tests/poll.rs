@@ -920,7 +920,14 @@ fn forgejo_that_writes(model: &mut Model, request: &Request) -> Reply {
             let page: usize = request.path.split("page=").nth(1).unwrap().parse().unwrap();
             ok(Value::Array(if page == 1 { open } else { vec![] }))
         }
-        ("GET", "/labels") => ok(json!([])),
+        ("GET", "") => ok(json!({"default_branch": "main", "allow_merge_commits": true})),
+        ("GET", "/labels" | "/pulls") => ok(json!([])),
+        ("GET", p) if p.starts_with("/branches/") || p.starts_with("/branch_protections/") => {
+            Reply {
+                status: 404,
+                body: json!({"message": "not found"}),
+            }
+        }
         ("POST", "/labels") => ok(json!({})),
         ("PUT", labels) => {
             let number: u64 = labels.split('/').nth(2).unwrap().parse().unwrap();
@@ -997,6 +1004,211 @@ fn an_issue_whose_pipeline_completed_is_labelled_and_closed_on_the_forge() {
     assert_eq!(model.issues[&1].labels, Vec::<String>::new());
     assert!(!model.issues[&2].open);
     assert_eq!(model.issues[&2].labels, ["completed"]);
+}
+
+fn stub_mr_json(draft: bool, merged: bool) -> Value {
+    json!({
+        "number": 7,
+        "title": "done (#1)",
+        "state": if merged { "closed" } else { "open" },
+        "merged": merged,
+        "draft": draft,
+        "head": {"ref": "ji/feature/1-done", "sha": "abc123"},
+        "base": {"ref": "main"},
+        "html_url": "https://forge.example/acme/widgets/pulls/7"
+    })
+}
+
+struct MrStubState {
+    open: std::sync::atomic::AtomicBool,
+    draft: std::sync::atomic::AtomicBool,
+    merged: std::sync::atomic::AtomicBool,
+    fail_merge: std::sync::atomic::AtomicBool,
+    fail_close: std::sync::atomic::AtomicBool,
+}
+
+fn mr_stub_reply(state: &MrStubState, model: &mut Model, request: &Request) -> Reply {
+    use std::sync::atomic::Ordering;
+    let path = request.path.split('?').next().unwrap();
+    let base = "/api/v1/repos/acme/widgets";
+    let draft = state.draft.load(Ordering::SeqCst);
+    let merged = state.merged.load(Ordering::SeqCst);
+    match (request.method.as_str(), path.strip_prefix(base).unwrap()) {
+        ("GET", p) if p.starts_with("/branches/") => Reply {
+            status: 200,
+            body: json!({"name": "ji/feature/1-done", "commit": {"id": "abc123", "tree": {"sha": "tree123"}}}),
+        },
+        ("GET", "/pulls") => Reply {
+            status: 200,
+            body: if state.open.load(Ordering::SeqCst) && !merged {
+                json!([stub_mr_json(draft, false)])
+            } else {
+                json!([])
+            },
+        },
+        ("POST", "/pulls") => {
+            assert!(!merged, "must not re-open an already merged branch");
+            state.open.store(true, Ordering::SeqCst);
+            Reply {
+                status: 201,
+                body: stub_mr_json(draft, false),
+            }
+        }
+        ("PATCH", "/pulls/7") => {
+            state.draft.store(false, Ordering::SeqCst);
+            Reply {
+                status: 200,
+                body: stub_mr_json(false, false),
+            }
+        }
+        ("GET", "/pulls/7") => Reply {
+            status: 200,
+            body: stub_mr_json(draft, merged),
+        },
+        ("POST", "/pulls/7/merge") if state.fail_merge.load(Ordering::SeqCst) => Reply {
+            status: 405,
+            body: json!({"message": "not mergeable"}),
+        },
+        ("POST", "/pulls/7/merge") => {
+            state.merged.store(true, Ordering::SeqCst);
+            Reply {
+                status: 200,
+                body: json!({}),
+            }
+        }
+        ("PATCH", "/issues/1") if state.fail_close.load(Ordering::SeqCst) => Reply {
+            status: 500,
+            body: json!({"message": "transient close failure"}),
+        },
+        _ => forgejo_that_writes(model, request),
+    }
+}
+
+#[test]
+fn a_completed_pipeline_with_a_pushed_branch_opens_and_merges_its_merge_request_before_closing() {
+    use jidoka_domain::pipeline::{State, dev};
+    use jidoka_factory_store::{Advance, CourseRow, Intents as _};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let dir = Dir::new("land-branch");
+    let state = Arc::new(MrStubState {
+        open: AtomicBool::new(false),
+        draft: AtomicBool::new(true),
+        merged: AtomicBool::new(false),
+        fail_merge: AtomicBool::new(true),
+        fail_close: AtomicBool::new(true),
+    });
+    let state_c = Arc::clone(&state);
+    let stub = Stub::start(move |model, request| mr_stub_reply(&state_c, model, request));
+    stub.model().add(issue("done", true));
+    let store = Arc::new(Sqlite::memory().unwrap());
+    let list = json!([config(
+        &dir,
+        "forgejo",
+        stub.url(),
+        "acme/widgets",
+        "widgets"
+    )])
+    .to_string();
+    let poller = Poller::new(Arc::clone(&store), projects(&list).unwrap());
+    assert_eq!(poller.poll().0.len(), 1);
+    store
+        .advance(
+            "o1",
+            0,
+            Some(&Advance {
+                issue: "widgets#1".to_owned(),
+                course: CourseRow {
+                    pipeline: "dev".to_owned(),
+                    definition: dev(),
+                    state: State::Completed,
+                    visits: Vec::new(),
+                },
+                next: None,
+                close: false,
+                decision: None,
+            }),
+            1,
+        )
+        .unwrap();
+
+    // First poll opens MR #7 (as draft), marks it ready, fails merge, and leaves issue #1 open.
+    let (_, troubles) = poller.poll();
+    assert_eq!(troubles.len(), 1, "{troubles:?}");
+    assert!(state.open.load(Ordering::SeqCst));
+    assert!(!state.draft.load(Ordering::SeqCst));
+    assert!(!state.merged.load(Ordering::SeqCst));
+    assert!(stub.model().issues[&1].open);
+
+    // Second poll merges MR #7, labels completed, but close fails transiently.
+    state.fail_merge.store(false, Ordering::SeqCst);
+    let (_, troubles) = poller.poll();
+    assert_eq!(troubles.len(), 1, "{troubles:?}");
+    assert!(state.merged.load(Ordering::SeqCst));
+    assert!(stub.model().issues[&1].open);
+    assert_eq!(store.pending_intents("widgets").unwrap().len(), 0);
+
+    // Third poll sees the completed merge Intent, skips re-opening/re-merging even though the branch still exists, and closes issue #1.
+    state.fail_close.store(false, Ordering::SeqCst);
+    let (_, troubles) = poller.poll();
+    assert_eq!(troubles.len(), 0, "{troubles:?}");
+    assert!(!stub.model().issues[&1].open);
+    assert_eq!(stub.model().issues[&1].labels, ["completed"]);
+}
+
+#[test]
+fn a_completed_pipeline_with_an_existing_open_merge_request_merges_and_closes_on_first_poll() {
+    use jidoka_domain::pipeline::{State, dev};
+    use jidoka_factory_store::{Advance, CourseRow};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let dir = Dir::new("land-existing-mr");
+    let state = Arc::new(MrStubState {
+        open: AtomicBool::new(true),
+        draft: AtomicBool::new(false),
+        merged: AtomicBool::new(false),
+        fail_merge: AtomicBool::new(false),
+        fail_close: AtomicBool::new(false),
+    });
+    let state_c = Arc::clone(&state);
+    let stub = Stub::start(move |model, request| mr_stub_reply(&state_c, model, request));
+    stub.model().add(issue("done", true));
+    let store = Arc::new(Sqlite::memory().unwrap());
+    let list = json!([config(
+        &dir,
+        "forgejo",
+        stub.url(),
+        "acme/widgets",
+        "widgets"
+    )])
+    .to_string();
+    let poller = Poller::new(Arc::clone(&store), projects(&list).unwrap());
+    assert_eq!(poller.poll().0.len(), 1);
+    store
+        .advance(
+            "o1",
+            0,
+            Some(&Advance {
+                issue: "widgets#1".to_owned(),
+                course: CourseRow {
+                    pipeline: "dev".to_owned(),
+                    definition: dev(),
+                    state: State::Completed,
+                    visits: Vec::new(),
+                },
+                next: None,
+                close: false,
+                decision: None,
+            }),
+            1,
+        )
+        .unwrap();
+
+    let (_, troubles) = poller.poll();
+    assert_eq!(troubles.len(), 0, "{troubles:?}");
+    assert!(state.merged.load(Ordering::SeqCst));
+    assert!(!stub.model().issues[&1].open);
+    assert_eq!(stub.model().issues[&1].labels, ["completed"]);
 }
 
 #[test]
