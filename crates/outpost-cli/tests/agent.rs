@@ -533,7 +533,10 @@ fn read_only_roles_use_restricted_flags_and_help_verification_catches_missing_fl
 
     let (argv, env) = command(AgentKind::ClaudeCode, &ro);
     assert!(!argv.iter().any(|a| a == "--dangerously-skip-permissions"));
-    assert!(argv.windows(2).any(|w| w == ["--permission-mode", "plan"]));
+    assert!(
+        argv.windows(2)
+            .any(|w| w == ["--permission-mode", "dontAsk"])
+    );
     assert!(argv.iter().any(|a| a == "--disallowedTools"));
     assert_eq!(env.get("JIDOKA_READ_ONLY").map(String::as_str), Some("1"));
     assert_eq!(env.get("GIT_CONFIG_COUNT").map(String::as_str), Some("1"));

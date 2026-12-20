@@ -342,7 +342,7 @@ fn started_claude(launch: &Launch<'_>, brief: String) -> (Vec<String>, BTreeMap<
     if launch.read_only {
         argv.extend([
             "--permission-mode".to_owned(),
-            "plan".to_owned(),
+            "dontAsk".to_owned(),
             "--disallowedTools".to_owned(),
             "Bash,Edit,Write,NotebookEdit".to_owned(),
             "--allowedTools".to_owned(),
