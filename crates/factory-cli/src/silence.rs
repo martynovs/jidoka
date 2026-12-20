@@ -1,15 +1,13 @@
 //! A Worker that no Event shows working ([events](../../../docs/events.md#an-agent-that-stops-working)): what an Event says of a Worker is
 //! noted as it is looked at, and each pass of the Driver looks at every current Worker with the rules of `jidoka_domain::silence`, opening a
-//! Failure of silence for those that are silent and ending it for those that are not. How many times to ask the Agent for a report, and when
-//! to restart it, are not built: the Failure stays open and visible for a person to act on.
+//! Failure of silence for those that are silent and ending it for those that are not. Past the grace window, [`respond_to_silent`] supersedes
+//! silent Workers up to the restart cap so work resumes automatically.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use jidoka_domain::failure::{Resolution, Subject, Thing};
 use jidoka_domain::silence::{Watch, Watched};
-use jidoka_factory_store::{
-    Current, Error, Failures, Fleet, Key, MessageId, Messages, Store, WorkerId,
-};
+use jidoka_factory_store::{Current, Error, Failures, Fleet, Key, Messages, Store, WorkerId};
 use serde_json::Value;
 
 use crate::coordinator;
@@ -211,7 +209,7 @@ fn idle_coordinator<S: Store + Messages>(
     let Some(project) = coordinator::project_of_key(&one.key) else {
         return Ok(false);
     };
-    Ok(coordinator::requests(store, project, MessageId(0), 1)?.is_empty())
+    Ok(!coordinator::has_open_requests(store, project)?)
 }
 
 /// What the Factory knows of the current Workers, and how long each may be unheard.
@@ -358,4 +356,57 @@ pub fn sweep<S: Store + Failures + Messages + Fleet>(
         }
     }
     Ok(())
+}
+
+/// Default number of automatic silence restarts per Role on an issue before leaving the Failure open.
+pub const DEFAULT_SILENCE_RESTARTS: u32 = 2;
+
+/// Default grace period (5 minutes) after a `SILENT` Failure opens before automatically superseding
+/// the Worker, giving the Worker or Coordinator a window to report back first.
+pub const DEFAULT_SILENCE_GRACE_MS: i64 = 5 * 60 * 1_000;
+
+/// Respond to Workers that remain silent past `grace_ms` by superseding them up to
+/// `max_restarts` times per `(issue, role)`, resolving their `SILENT` Failure as `Replaced`.
+///
+/// `seen` tracks when each currently-open `SILENT` Worker was first observed silent so a
+/// newly opened `SILENT` Failure gets a full `grace_ms` window before automatic restart.
+///
+/// # Errors
+/// [`Error`] when the store fails.
+pub fn respond_to_silent<S: Store + Failures>(
+    store: &S,
+    seen: &mut BTreeMap<WorkerId, i64>,
+    max_restarts: u32,
+    grace_ms: i64,
+    now: i64,
+) -> Result<usize, Error> {
+    let current = store.current_workers()?;
+    let open = faults::open_of(store, SILENT)?;
+    let open_names: BTreeSet<&str> = open.iter().map(|(_, f)| f.subject.name.as_str()).collect();
+    seen.retain(|worker, _| open_names.contains(worker.0.as_str()));
+    let mut restarted = 0;
+    for (failure_id, fault) in &open {
+        let Some(one) = current.iter().find(|w| w.worker.0 == fault.subject.name) else {
+            continue;
+        };
+        let first_seen = *seen.entry(one.worker.clone()).or_insert(now);
+        if now.saturating_sub(first_seen) < grace_ms {
+            continue;
+        }
+        let (base, prior_restarts) = coordinator::split_restart_suffix(&one.worker.0);
+        if prior_restarts >= max_restarts {
+            continue;
+        }
+        let replacement = WorkerId(format!("{base}-r{}", prior_restarts + 1));
+        match store.supersede(&one.key, replacement, now) {
+            Ok(_) => {
+                store.resolve_failure(*failure_id, Resolution::Replaced, now)?;
+                seen.remove(&one.worker);
+                restarted += 1;
+            }
+            Err(Error::Refused(_)) => {}
+            Err(other) => return Err(other),
+        }
+    }
+    Ok(restarted)
 }

@@ -177,6 +177,35 @@ struct Launched {
     read_only: bool,
 }
 
+/// Per-Worker Outpost watchdog state kept in memory for the current Run.
+struct WatchdogEntry {
+    spin: crate::watchdogs::SpinLoopDetector,
+    state: jidoka_domain::run_watchdogs::RunWatchdogs,
+    started_at: std::time::SystemTime,
+    session_path: Option<PathBuf>,
+    session_offset: u64,
+    seen_working: bool,
+    startup_reported: bool,
+    failure_reported: bool,
+    pending_nudges: std::collections::VecDeque<String>,
+}
+
+impl Default for WatchdogEntry {
+    fn default() -> Self {
+        Self {
+            spin: crate::watchdogs::SpinLoopDetector::default(),
+            state: jidoka_domain::run_watchdogs::RunWatchdogs::default(),
+            started_at: std::time::SystemTime::now(),
+            session_path: None,
+            session_offset: 0,
+            seen_working: false,
+            startup_reported: false,
+            failure_reported: false,
+            pending_nudges: std::collections::VecDeque::new(),
+        }
+    }
+}
+
 /// What lives only as long as the process: claims already refused are not asked for again, and the driver's changes are read once.
 #[derive(Default)]
 struct Local {
@@ -194,6 +223,8 @@ struct Local {
     last_quota_probe_ms: Option<i64>,
     /// Cached real quota reports from the most recent probe refresh.
     cached_quotas: Vec<wire::QuotaReport>,
+    /// Per-Worker Run watchdog state (spin-loop detector, session offset, startup dialog flag).
+    watchdogs: BTreeMap<WorkerId, WatchdogEntry>,
 }
 
 /// The Hosts of the Outpost and what looks at them.
@@ -371,9 +402,171 @@ impl<A: Api, S: OutpostStore + 'static, D: Driver + 'static> Outpost<A, S, D> {
         let (started, refused) = self.apply(late).await?;
         report.started = started;
         report.refused = refused;
+        keep(late, self.run_watchdogs_pass().await)?;
         report.held = self.report().await?;
         keep(late, self.close_finished().await)?;
         Ok(())
+    }
+
+    /// Run Outpost-local watchdogs for every active terminal: pre-first-turn startup-dialog detection,
+    /// Worktree activity observation, incremental Session JSONL tailing (`RunWatchdogs` + active
+    /// spin-loop breaker), and retryable steering nudge delivery via `Driver::send`.
+    async fn run_watchdogs_pass(&self) -> Result<(), Error> {
+        let terminals = self.driver(Driver::list).await?;
+        for terminal in terminals {
+            let Some(worker) = worker_of(&terminal) else {
+                continue;
+            };
+            self.check_startup_dialog(&terminal, &worker).await?;
+            self.process_session_watchdogs(&terminal, &worker).await?;
+            self.flush_watchdog_nudges(&terminal.id, &worker).await;
+        }
+        Ok(())
+    }
+
+    async fn check_startup_dialog(
+        &self,
+        terminal: &jidoka_outpost_driver::Terminal,
+        worker: &WorkerId,
+    ) -> Result<(), Error> {
+        let check_startup = {
+            let mut local = self.local();
+            let entry = local.watchdogs.entry(worker.clone()).or_default();
+            !entry.seen_working && !entry.startup_reported
+        };
+        if !check_startup {
+            return Ok(());
+        }
+        let tid = terminal.id.clone();
+        if let Ok(tail) = self.driver(move |driver| driver.read(&tid, 40)).await
+            && crate::watchdogs::detect_startup_dialog(&tail).is_some()
+        {
+            self.report_asked(worker, "startup dialog waiting for human input")
+                .await?;
+            self.local()
+                .watchdogs
+                .entry(worker.clone())
+                .or_default()
+                .startup_reported = true;
+        }
+        Ok(())
+    }
+
+    async fn process_session_watchdogs(
+        &self,
+        terminal: &jidoka_outpost_driver::Terminal,
+        worker: &WorkerId,
+    ) -> Result<(), Error> {
+        let Some(session_path) = crate::watchdogs::find_session_file(&terminal.cwd) else {
+            let started_at = {
+                let mut local = self.local();
+                let entry = local.watchdogs.entry(worker.clone()).or_default();
+                (!entry.seen_working).then_some(entry.started_at)
+            };
+            if let Some(at) = started_at {
+                let active = crate::watchdogs::worktree_active_since(
+                    &terminal.cwd,
+                    at,
+                    std::time::SystemTime::now(),
+                );
+                self.local()
+                    .watchdogs
+                    .entry(worker.clone())
+                    .or_default()
+                    .seen_working |= active;
+            }
+            return Ok(());
+        };
+        let mut offset = {
+            let mut local = self.local();
+            let entry = local.watchdogs.entry(worker.clone()).or_default();
+            if entry.session_path.as_ref() != Some(&session_path) {
+                entry.session_path = Some(session_path.clone());
+                entry.session_offset = 0;
+            }
+            entry.session_offset
+        };
+        if let Some(chunk) = crate::watchdogs::read_complete_jsonl_delta(&session_path, &mut offset)
+        {
+            let events = crate::watchdogs::parse_session_events(&chunk);
+            let strip_pi = {
+                let mut local = self.local();
+                let entry = local.watchdogs.entry(worker.clone()).or_default();
+                entry.session_offset = offset;
+                apply_session_events(entry, events)
+            };
+            if strip_pi
+                && let Ok(raw) = std::fs::read_to_string(&session_path)
+                && let Some(split) = usize::try_from(offset)
+                    .ok()
+                    .filter(|&n| n <= raw.len() && raw.is_char_boundary(n))
+                && let Some((prefix, suffix)) = raw.split_at_checked(split)
+            {
+                let cleaned_prefix = crate::watchdogs::strip_pi_failed_thinking(prefix);
+                if cleaned_prefix != prefix {
+                    let tmp_path = session_path.with_extension("jsonl.tmp");
+                    let rebuilt = format!("{cleaned_prefix}{suffix}");
+                    if std::fs::write(&tmp_path, &rebuilt).is_ok()
+                        && std::fs::rename(&tmp_path, &session_path).is_ok()
+                    {
+                        let new_offset = u64::try_from(cleaned_prefix.len()).unwrap_or(0);
+                        self.local()
+                            .watchdogs
+                            .entry(worker.clone())
+                            .or_default()
+                            .session_offset = new_offset;
+                    } else {
+                        drop(std::fs::remove_file(&tmp_path));
+                    }
+                }
+            }
+        }
+        let unreported_failure = self.local().watchdogs.get(worker).and_then(|entry| {
+            (!entry.failure_reported)
+                .then_some(entry.state.failure)
+                .flatten()
+                .map(|cause| {
+                    format!(
+                        "run watchdog stopped after provider failure: {}",
+                        cause.as_str()
+                    )
+                })
+        });
+        if let Some(question) = unreported_failure {
+            self.report_asked(worker, &question).await?;
+            self.local()
+                .watchdogs
+                .entry(worker.clone())
+                .or_default()
+                .failure_reported = true;
+        }
+        Ok(())
+    }
+
+    async fn flush_watchdog_nudges(&self, tid: &TerminalId, worker: &WorkerId) {
+        loop {
+            let next = self
+                .local()
+                .watchdogs
+                .get(worker)
+                .and_then(|entry| entry.pending_nudges.front().cloned());
+            let Some(nudge) = next else {
+                break;
+            };
+            let tid_clone = tid.clone();
+            let input = jidoka_outpost_driver::Input::Text(nudge);
+            if self
+                .driver(move |driver| driver.send(&tid_clone, &input))
+                .await
+                .is_ok()
+            {
+                if let Some(entry) = self.local().watchdogs.get_mut(worker) {
+                    entry.pending_nudges.pop_front();
+                }
+            } else {
+                break;
+            }
+        }
     }
 
     /// Close the Agent of each Worker that said its Step is done, a while after it did: its slot is free, and nothing more is expected of it.
@@ -1164,6 +1357,11 @@ impl<A: Api, S: OutpostStore + 'static, D: Driver + 'static> Outpost<A, S, D> {
         state: &str,
         message: &str,
     ) -> Result<(), Error> {
+        self.local()
+            .watchdogs
+            .entry(worker.clone())
+            .or_default()
+            .seen_working = true;
         let body = serde_json::json!({
             "worker": worker.0,
             "state": cut(state, MAX_STATUS),
@@ -1172,6 +1370,18 @@ impl<A: Api, S: OutpostStore + 'static, D: Driver + 'static> Outpost<A, S, D> {
         .to_string();
         let at = clock::now_ms();
         self.store(move |store| store.record_event("worker_status", &body, at))
+            .await
+            .map(drop)
+    }
+
+    async fn report_asked(&self, worker: &WorkerId, question: &str) -> Result<(), Error> {
+        let body = serde_json::json!({
+            "worker": worker.0,
+            "question": cut(question, MAX_STATUS),
+        })
+        .to_string();
+        let at = clock::now_ms();
+        self.store(move |store| store.record_event("agent_asked", &body, at))
             .await
             .map(drop)
     }
@@ -1258,6 +1468,7 @@ impl<A: Api, S: OutpostStore + 'static, D: Driver + 'static> Outpost<A, S, D> {
 
     /// Revoke the bearers of a Worker whose Agent is over, and remove the file that held one.
     fn revoke(&self, worker: &WorkerId) {
+        self.local().watchdogs.remove(worker);
         if let Some(git) = &self.git {
             git.unbind(worker);
         }
@@ -1431,4 +1642,48 @@ fn by_role(known: Option<&Known>, mcp: &Mcp) -> Vec<String> {
             .collect(),
         mcp,
     )
+}
+
+fn apply_session_events(
+    entry: &mut WatchdogEntry,
+    events: Vec<crate::watchdogs::SessionEvent>,
+) -> bool {
+    use crate::watchdogs::SessionEvent;
+    use jidoka_domain::run_watchdogs::{ProviderFault, WatchdogAction};
+    let mut strip_pi = false;
+    for ev in events {
+        match ev {
+            SessionEvent::ToolCompletion {
+                name,
+                args,
+                result,
+                is_error,
+            } => {
+                entry.seen_working = true;
+                let generation = entry.state.generation;
+                entry.state.working(generation);
+                if let Some(trig) = entry.spin.observe(&name, &args, &result, is_error) {
+                    entry
+                        .pending_nudges
+                        .push_back(crate::watchdogs::format_spin_nudge(&trig));
+                }
+            }
+            SessionEvent::ProviderFault(fault) => {
+                let action = match fault {
+                    ProviderFault::ContextOverflow => entry.state.context_overflow(),
+                    ProviderFault::AuthFailed => entry.state.provider_auth_failed(),
+                    ProviderFault::Outage => entry.state.provider_outage(),
+                    ProviderFault::Refusal => entry.state.provider_refusal(),
+                };
+                if matches!(action, WatchdogAction::RenewSession { .. }) {
+                    strip_pi = true;
+                    entry.pending_nudges.push_back(
+                        "context window overflow: starting a fresh Session — re-read your Brief and unread Inbox Messages and continue from the current Worktree state."
+                            .to_owned(),
+                    );
+                }
+            }
+        }
+    }
+    strip_pi
 }

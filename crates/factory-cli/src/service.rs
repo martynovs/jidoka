@@ -505,7 +505,11 @@ impl<S: Store + Messages + Fleet + Registry + Managers + People + Enrolments + Q
                             Some(Sender::Step { issue, step }) => format!("{issue} step {step}"),
                             _ => "factory".to_owned(),
                         },
-                        body: message.body,
+                        body: if message.kind == jidoka_domain::message::Kind::Alert {
+                            format!("[ALERT] {}", message.body)
+                        } else {
+                            message.body
+                        },
                     })
                 })
                 .collect::<Result<_, Error<_>>>()?,

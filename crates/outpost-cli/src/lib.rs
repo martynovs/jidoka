@@ -14,4 +14,5 @@ pub mod otlp;
 pub mod quota;
 pub mod sync;
 pub mod teardown;
+pub mod watchdogs;
 pub mod worktree;

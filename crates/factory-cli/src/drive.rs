@@ -45,6 +45,8 @@ pub struct Driver<S> {
     limits_files: Arc<dyn Files>,
     /// Where each Outpost's stream waited at the last pass that did, and why.
     waiting: Mutex<BTreeMap<String, (u64, String)>>,
+    /// When each currently-silent Worker was first seen with an open `SILENT` Failure.
+    silent_since: Mutex<BTreeMap<WorkerId, i64>>,
 }
 
 impl<S: Store + Failures + Messages + Fleet + People> Driver<S> {
@@ -57,6 +59,7 @@ impl<S: Store + Failures + Messages + Fleet + People> Driver<S> {
             files: Arc::new(NoFiles),
             limits_files: Arc::new(NoFiles),
             waiting: Mutex::new(BTreeMap::new()),
+            silent_since: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -104,12 +107,22 @@ impl<S: Store + Failures + Messages + Fleet + People> Driver<S> {
             return (skipped, Some(error));
         }
         // After the Events: what they said of the Workers is noted before the Workers are looked at.
-        let looked = crate::silence::sweep(
-            &*self.store,
-            &*self.limits_files,
-            &outposts,
-            clock::now_ms(),
-        );
+        let now = clock::now_ms();
+        let looked = crate::silence::sweep(&*self.store, &*self.limits_files, &outposts, now)
+            .and_then(|()| {
+                let mut seen = self
+                    .silent_since
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                crate::silence::respond_to_silent(
+                    &*self.store,
+                    &mut seen,
+                    crate::silence::DEFAULT_SILENCE_RESTARTS,
+                    crate::silence::DEFAULT_SILENCE_GRACE_MS,
+                    now,
+                )
+                .map(drop)
+            });
         (skipped, looked.err())
     }
 
@@ -227,6 +240,15 @@ impl<S: Store + Failures + Messages + Fleet + People> Driver<S> {
                 crate::asks::asked(&*self.store, &event.body).map(drop)
             }
             "agent_done" | "worker_started" | "worker_status" => working(&*self.store, &event.body),
+            "worker_exited" => {
+                if let Some(worker) = serde_json::from_str::<serde_json::Value>(&event.body)
+                    .ok()
+                    .and_then(|v| v.get("worker")?.as_str().map(|s| WorkerId(s.to_owned())))
+                {
+                    crate::coordinator::restart_on_exit(&*self.store, &worker, event.at)?;
+                }
+                Ok(())
+            }
             _ => Ok(()),
         }
     }

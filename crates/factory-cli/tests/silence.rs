@@ -6,6 +6,7 @@
     reason = "the helpers of a test: a failed step is a failed test"
 )]
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use jidoka_domain::failure::{Resolution, Standing, Thing};
@@ -659,4 +660,170 @@ fn a_quiet_outpost_suppresses_the_silence_of_its_own_workers_and_of_those_bound_
     store.bind(&WorkerId("w3".to_owned()), "gone", "a").unwrap();
     sweep(&*store, &NoFiles, &outposts, at).unwrap();
     assert_eq!(names(&silent(&store, true)), ["w1"]);
+}
+
+#[test]
+fn silence_response_restarts_up_to_limit() {
+    use jidoka_factory_cli::silence::{
+        DEFAULT_SILENCE_GRACE_MS, DEFAULT_SILENCE_RESTARTS, respond_to_silent,
+    };
+
+    let store = store();
+    let mut seen = BTreeMap::new();
+    // Initial look starts silence timers at t = 1; keep c1 heard so only w1 goes silent.
+    look(&store, 1);
+    store
+        .hear(&WorkerId("c1".to_owned()), LIMIT * 10, None)
+        .unwrap();
+    // Silence opens Failure on w1; within grace period it is not yet restarted.
+    look(&store, LIMIT + 2);
+    assert_eq!(
+        respond_to_silent(
+            &*store,
+            &mut seen,
+            DEFAULT_SILENCE_RESTARTS,
+            DEFAULT_SILENCE_GRACE_MS,
+            LIMIT + 3,
+        )
+        .unwrap(),
+        0
+    );
+    // After grace period -> restarts to w1-r1.
+    assert_eq!(
+        respond_to_silent(
+            &*store,
+            &mut seen,
+            DEFAULT_SILENCE_RESTARTS,
+            DEFAULT_SILENCE_GRACE_MS,
+            LIMIT + 3 + DEFAULT_SILENCE_GRACE_MS,
+        )
+        .unwrap(),
+        1
+    );
+    let cur = store.current_workers().unwrap();
+    assert!(cur.iter().any(|w| w.worker.0 == "w1-r1"));
+
+    // Second silence -> first look starts w1-r1's timer, second look past LIMIT opens SILENT -> restarts to w1-r2.
+    look(&store, LIMIT * 2);
+    look(&store, LIMIT * 3 + 2);
+    assert_eq!(
+        respond_to_silent(
+            &*store,
+            &mut seen,
+            DEFAULT_SILENCE_RESTARTS,
+            0,
+            LIMIT * 3 + 3
+        )
+        .unwrap(),
+        1
+    );
+    let cur = store.current_workers().unwrap();
+    assert!(cur.iter().any(|w| w.worker.0 == "w1-r2"));
+
+    // Third silence -> at limit (2), leaves SILENT Failure open without restarting again.
+    look(&store, LIMIT * 4);
+    look(&store, LIMIT * 5 + 2);
+    assert_eq!(
+        respond_to_silent(
+            &*store,
+            &mut seen,
+            DEFAULT_SILENCE_RESTARTS,
+            0,
+            LIMIT * 5 + 3
+        )
+        .unwrap(),
+        0
+    );
+}
+
+#[test]
+fn coordinator_restarts_on_exit_and_surfaces_alerts() {
+    use jidoka_factory_cli::coordinator;
+
+    let store = store();
+    look(&store, 1);
+    look(&store, LIMIT + 2);
+    // Coordinator Inbox surfaces unhidden Failure Alerts alongside DecisionRequests.
+    let inbox = coordinator::requests(&*store, "p", MessageId(0), 20).unwrap();
+    assert!(
+        inbox
+            .iter()
+            .any(|(_, m)| m.kind == jidoka_domain::message::Kind::Alert),
+        "expected Failure Alert in Coordinator Inbox"
+    );
+
+    // Coordinator restarts automatically when its Agent exits via Driver::pass;
+    // non-Coordinator, unknown, and malformed worker_exited Events are ignored.
+    let driver = Driver::new(Arc::clone(&store), vec!["o1".to_owned()]);
+    store
+        .accept_events(
+            "o1",
+            &[
+                Event {
+                    seq: 1,
+                    at: LIMIT * 6,
+                    kind: "worker_exited".to_owned(),
+                    body: serde_json::json!({"worker": "c1", "status": 1}).to_string(),
+                },
+                Event {
+                    seq: 2,
+                    at: LIMIT * 6 + 1,
+                    kind: "worker_exited".to_owned(),
+                    body: serde_json::json!({"worker": "w1", "status": 1}).to_string(),
+                },
+                Event {
+                    seq: 3,
+                    at: LIMIT * 6 + 2,
+                    kind: "worker_exited".to_owned(),
+                    body: serde_json::json!({"worker": "ghost", "status": 1}).to_string(),
+                },
+                Event {
+                    seq: 4,
+                    at: LIMIT * 6 + 3,
+                    kind: "worker_exited".to_owned(),
+                    body: "not-json".to_owned(),
+                },
+            ],
+        )
+        .unwrap();
+    let _ = driver.pass();
+    let cur_after = store.current_workers().unwrap();
+    assert!(
+        cur_after
+            .iter()
+            .any(|w| w.key == coordinator::key_of("p") && w.worker.0 == "c1-r1"),
+        "expected Coordinator to be superseded to c1-r1 after worker_exited"
+    );
+    // Refusal (e.g. colliding WorkerId) returns Ok(false) without wedging Driver::drive.
+    store
+        .place(
+            &Key {
+                issue: "p#99".to_owned(),
+                role: "developer".to_owned(),
+            },
+            WorkerId("c1-r2".to_owned()),
+            LIMIT * 7,
+        )
+        .unwrap();
+    assert!(
+        !coordinator::restart_on_exit(&*store, &WorkerId("c1-r1".to_owned()), LIMIT * 7 + 1)
+            .unwrap()
+    );
+    // Repeated exits on a fresh project cap at MAX_COORDINATOR_RESTARTS without stalling.
+    store
+        .place(&coordinator::key_of("q"), WorkerId("cq".to_owned()), 1)
+        .unwrap();
+    for i in 0..=coordinator::MAX_COORDINATOR_RESTARTS {
+        let cur_name = if i == 0 {
+            "cq".to_owned()
+        } else {
+            format!("cq-r{i}")
+        };
+        let expected = i < coordinator::MAX_COORDINATOR_RESTARTS;
+        assert_eq!(
+            coordinator::restart_on_exit(&*store, &WorkerId(cur_name), LIMIT * 8 + i64::from(i))
+                .unwrap(),
+            expected
+        );
+    }
 }

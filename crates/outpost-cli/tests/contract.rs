@@ -1512,3 +1512,87 @@ async fn outpost_injects_git_config_count_hooks_when_default_branch_enables_stri
     }
     drop(std::fs::remove_dir_all(&root));
 }
+
+#[tokio::test]
+async fn watchdogs_pass_detects_startup_dialog_and_nudges_spin_loop() {
+    let dir = std::env::temp_dir().join(format!(
+        "jidoka-watchdogs-pass-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let driver = Arc::new(FakeDriver::default());
+    let tid = driver
+        .open(&Open {
+            name: "w-spin".to_owned(),
+            argv: vec!["agent".to_owned()],
+            cwd: dir.clone(),
+            env: std::collections::BTreeMap::new(),
+            labels: std::collections::BTreeMap::from([("worker".to_owned(), "w-spin".to_owned())]),
+        })
+        .unwrap();
+    // Simulate a startup trust dialog in the terminal buffer.
+    driver
+        .send(
+            &tid,
+            &jidoka_outpost_driver::Input::Text(
+                "Do you trust the files in this folder? [y/N]".to_owned(),
+            ),
+        )
+        .unwrap();
+    // Simulate 3 identical failing tool calls + outage + refusal + failed Pi thinking + context_overflow + provider_auth_failed.
+    let line =
+        r#"{"tool_name":"bash","arguments":{"cmd":"false"},"result":"exit 1","is_error":true}"#;
+    let outage = r#"{"http_status":503}"#;
+    let refusal = r#"{"http_status":400}"#;
+    let pi_err = r#"{"role":"assistant","stopReason":"error","content":[{"type":"thinking","thinking":"x"},{"type":"text","text":"err"}]}"#;
+    let overflow = r#"{"error_code":"context_length_exceeded"}"#;
+    let auth_err = r#"{"http_status":401}"#;
+    std::fs::write(
+        dir.join(".jidoka-session.jsonl"),
+        format!("{line}\n{line}\n{line}\n{outage}\n{refusal}\n{pi_err}\n{overflow}\n{auth_err}\n"),
+    )
+    .unwrap();
+
+    let store = Arc::new(Sqlite::memory().unwrap());
+    let outpost = Outpost::new(
+        silent(),
+        Arc::clone(&store),
+        Arc::clone(&driver),
+        settings(),
+    );
+    outpost.pass().await.unwrap();
+
+    // Verify spin-loop steering nudge and context-overflow renewal note were sent via Driver::send.
+    let sent = driver.sent(&tid);
+    assert!(
+        sent.iter().any(|input| matches!(
+            input,
+            jidoka_outpost_driver::Input::Text(t) if t.contains("failing `bash`")
+        )),
+        "expected spin-loop nudge in sent inputs: {sent:?}"
+    );
+    assert!(
+        sent.iter().any(|input| matches!(
+            input,
+            jidoka_outpost_driver::Input::Text(t) if t.contains("context window overflow")
+        )),
+        "expected context overflow renewal note in sent inputs: {sent:?}"
+    );
+    // Verify startup dialog and provider_auth_failed were reported as agent_asked events.
+    let events = store.events_after(0, 100).unwrap();
+    assert!(
+        events.iter().any(|e| e.kind == "agent_asked"
+            && e.body.contains("startup dialog waiting for human input")),
+        "expected startup dialog agent_asked event: {events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| e.kind == "agent_asked" && e.body.contains("provider_auth_failed")),
+        "expected provider_auth_failed agent_asked event: {events:?}"
+    );
+    drop(std::fs::remove_dir_all(&dir));
+}

@@ -61,7 +61,7 @@ pub fn ensure_where_waiting<S: Store + Messages>(store: &S, at: i64) -> Result<u
         if current.iter().any(|one| one.key == key) {
             continue;
         }
-        if !requests(store, project, MessageId(0), 1)?.is_empty() && ensure(store, project, at)? {
+        if has_open_requests(store, project)? && ensure(store, project, at)? {
             placed += 1;
         }
     }
@@ -103,7 +103,54 @@ pub fn project_of_key(key: &Key) -> Option<&str> {
     key.issue.strip_suffix("#0").filter(|_| key.role == ROLE)
 }
 
-/// The Decision requests that the Coordinator of `project` may answer after `after`: open, and not passed to the people.
+/// Maximum automatic Coordinator restarts on Agent exit before leaving it stopped for human action.
+pub const MAX_COORDINATOR_RESTARTS: u32 = 3;
+
+/// Split a trailing `-r<N>` restart counter only when `<N>` parses as `u32`.
+pub(crate) fn split_restart_suffix(name: &str) -> (&str, u32) {
+    name.rsplit_once("-r")
+        .and_then(|(base, n)| n.parse::<u32>().ok().map(|count| (base, count)))
+        .unwrap_or((name, 0))
+}
+
+/// Restart a Project's Coordinator when its current Agent exits, up to [`MAX_COORDINATOR_RESTARTS`].
+///
+/// Refusals (e.g. already superseded) return `Ok(false)` so `Driver::drive` never stalls on a
+/// duplicate or stale `worker_exited` Event.
+///
+/// # Errors
+/// [`Error`] when the store fails.
+pub fn restart_on_exit<S: Store>(store: &S, worker: &WorkerId, at: i64) -> Result<bool, Error> {
+    let Some((key, true)) = store.worker_standing(worker)? else {
+        return Ok(false);
+    };
+    if project_of_key(&key).is_none() {
+        return Ok(false);
+    }
+    let (base, prior) = split_restart_suffix(&worker.0);
+    if prior >= MAX_COORDINATOR_RESTARTS {
+        return Ok(false);
+    }
+    let replacement = WorkerId(format!("{base}-r{}", prior + 1));
+    match store.supersede(&key, replacement, at) {
+        Ok(_) => Ok(true),
+        Err(Error::Refused(_)) => Ok(false),
+        Err(other) => Err(other),
+    }
+}
+
+/// Whether the Coordinator of `project` has any open unescalated Decision request awaiting an answer.
+///
+/// Alerts do not carry a reply lifecycle, so they are surfaced in [`requests`] for visibility
+/// without making an otherwise idle Coordinator permanently non-idle.
+///
+/// # Errors
+/// [`Error`] when the store fails.
+pub fn has_open_requests<S: Messages>(store: &S, project: &str) -> Result<bool, Error> {
+    Ok(!requests_filtered(store, project, MessageId(0), 1, false)?.is_empty())
+}
+
+/// The Decision requests and unhidden Failure Alerts waiting for the Coordinator of `project` after `after`.
 ///
 /// # Errors
 /// [`Error`] when the store fails.
@@ -113,16 +160,39 @@ pub fn requests<S: Messages>(
     after: MessageId,
     limit: u32,
 ) -> Result<Vec<(MessageId, jidoka_factory_store::Message)>, Error> {
+    requests_filtered(store, project, after, limit, true)
+}
+
+fn requests_filtered<S: Messages>(
+    store: &S,
+    project: &str,
+    after: MessageId,
+    limit: u32,
+    include_alerts: bool,
+) -> Result<Vec<(MessageId, jidoka_factory_store::Message)>, Error> {
     let mut escalated: Option<std::collections::BTreeSet<MessageId>> = None;
     let mut found = Vec::new();
     let mut cursor = after;
     while found.len() < limit as usize {
-        let page = store.inbox(Some(project), &Inbox::Coordinator, true, cursor, 100)?;
+        let page = store.inbox(
+            Some(project),
+            &Inbox::Coordinator,
+            !include_alerts,
+            cursor,
+            100,
+        )?;
         let Some((last, _)) = page.last() else {
             break;
         };
         cursor = *last;
         for (id, message) in page {
+            if include_alerts && message.kind == Kind::Alert && !message.hidden {
+                found.push((id, message));
+                if found.len() >= limit as usize {
+                    break;
+                }
+                continue;
+            }
             if message.kind != Kind::DecisionRequest || message.state != State::Open {
                 continue;
             }
