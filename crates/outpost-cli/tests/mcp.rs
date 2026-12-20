@@ -764,3 +764,89 @@ async fn read_only_grant_taints_ask_and_done_and_escalate_validates_structured_f
 
     endpoint.task.abort();
 }
+
+#[tokio::test]
+async fn mcp_done_validates_findings_and_post_merge_actions() {
+    let endpoint = endpoint().await;
+    let bearer = endpoint.tokens.mint(&worker("rev-1"), &["done"]).unwrap();
+
+    // Invalid severity is refused with -32602.
+    let bad_sev = rpc(
+        &endpoint,
+        &bearer,
+        &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "done", "arguments": {
+            "outcome": "changes_requested",
+            "findings": [{"categories": ["security"], "severity": "critical", "location": "a.rs:1", "problem": "p", "fix": "f"}]
+        }}}),
+    )
+    .await;
+    assert_eq!(bad_sev["error"]["code"], -32602);
+
+    // Blank why_only_human on post_merge_actions is refused with -32602.
+    let bad_pm = rpc(
+        &endpoint,
+        &bearer,
+        &json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "done", "arguments": {
+            "outcome": "approved",
+            "post_merge_actions": [{"action": "rotate key", "why_only_human": "   "}]
+        }}}),
+    )
+    .await;
+    assert_eq!(bad_pm["error"]["code"], -32602);
+
+    // Invalid answers / head_sha / non-string category / oversized payload rejected.
+    let huge = "x".repeat(33 * 1024);
+    for bad_args in [
+        json!({"outcome": "approved", "head_sha": "  "}),
+        json!({"outcome": "approved", "head_sha": "not-hex!"}),
+        json!({"outcome": "approved", "head_sha": 42}),
+        json!({"outcome": "approved", "findings": [{"categories": [123], "severity": "nit", "location": "a.rs:1", "problem": "p", "fix": "f"}]}),
+        json!({"outcome": "approved", "findings": [{"categories": ["style"], "severity": "nit", "location": "a.rs:1", "problem": huge, "fix": "f"}]}),
+        json!({"outcome": "approved", "answers": "bad"}),
+        json!({"outcome": "approved", "answers": {"abc": "fixed"}}),
+        json!({"outcome": "approved", "answers": {"1": "unknown"}}),
+        json!({"outcome": "approved", "answers": {"1": {"disputed": "  "}}}),
+        json!({"outcome": "approved", "answers": {"1": {"other": "x"}}}),
+    ] {
+        let bad = rpc(
+            &endpoint,
+            &bearer,
+            &json!({"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": "done", "arguments": bad_args}}),
+        )
+        .await;
+        assert_eq!(bad["error"]["code"], -32602, "{bad}");
+    }
+
+    // Valid findings + answers + head_sha + base_head + post_merge_actions succeed and preserve wire fields.
+    let ok = rpc(
+        &endpoint,
+        &bearer,
+        &json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "done", "arguments": {
+            "outcome": "approved",
+            "head_sha": "abc1234",
+            "base_head": "0123456",
+            "findings": [{"categories": ["style"], "severity": "nit", "location": "a.rs:1", "problem": "p", "fix": "f"}],
+            "answers": {"1": "fixed", "2": "still_present", "3": "withdrawn", "4": {"disputed": "valid reason"}, "5": {"out_of_scope": "separate issue"}},
+            "post_merge_actions": [{"action": "rotate key", "why_only_human": "hardware HSM"}]
+        }}}),
+    )
+    .await;
+    assert!(ok.get("error").is_none(), "{ok}");
+    let events = endpoint.store.events_after(0, 10).unwrap();
+    let done_ev = events
+        .iter()
+        .find(|e| e.kind == "agent_done")
+        .expect("agent_done event recorded");
+    assert!(done_ev.body.contains("findings_json"));
+    assert!(done_ev.body.contains("answers_json"));
+    assert!(done_ev.body.contains("post_merge_actions_json"));
+    assert!(done_ev.body.contains("abc1234"));
+    assert!(done_ev.body.contains("0123456"));
+    let wire_ev = jidoka_outpost_cli::events::to_wire(done_ev).unwrap();
+    let wire_json = serde_json::to_string(&wire_ev).unwrap();
+    assert!(wire_json.contains("findings_json"));
+    assert!(wire_json.contains("answers_json"));
+    assert!(wire_json.contains("post_merge_actions_json"));
+    assert!(wire_json.contains("abc1234"));
+    endpoint.task.abort();
+}

@@ -43,8 +43,18 @@ pub struct Service<S> {
     enrol_limiter: Arc<RateLimiter>,
 }
 
-impl<S: Store + Messages + Fleet + Registry + Managers + People + Enrolments + Quotas + 'static>
-    Service<S>
+impl<
+    S: Store
+        + Messages
+        + Fleet
+        + Registry
+        + Managers
+        + People
+        + Enrolments
+        + Quotas
+        + jidoka_factory_store::Findings
+        + 'static,
+> Service<S>
 {
     /// The service for the Outpost with endpoint id `outpost`.
     #[must_use]
@@ -257,8 +267,18 @@ fn stored_event<R>(event: &wire::Event) -> Result<Event, Error<R>> {
     })
 }
 
-impl<S: Store + Messages + Fleet + Registry + Managers + People + Enrolments + Quotas + 'static> Api
-    for Service<S>
+impl<
+    S: Store
+        + Messages
+        + Fleet
+        + Registry
+        + Managers
+        + People
+        + Enrolments
+        + Quotas
+        + jidoka_factory_store::Findings
+        + 'static,
+> Api for Service<S>
 {
     async fn read_commands(
         &self,
@@ -950,7 +970,16 @@ fn wire_enrol_refusal(why: StoreEnrolRefusal) -> wire::EnrolRefusal {
 /// Serve the link on `endpoint` to the registered Outposts, each with its own service over the one store, and the repositories of the
 /// Projects for the configuration of a Role that a Project keeps in its own.
 pub fn serve_with<
-    S: Store + Messages + Fleet + Registry + Managers + People + Enrolments + Quotas + 'static,
+    S: Store
+        + Messages
+        + Fleet
+        + Registry
+        + Managers
+        + People
+        + Enrolments
+        + Quotas
+        + jidoka_factory_store::Findings
+        + 'static,
 >(
     endpoint: Endpoint,
     store: Arc<S>,
@@ -962,7 +991,16 @@ pub fn serve_with<
 
 /// [`serve_with`], knowing the Factory admins that the configuration names, whose Access a Manager of theirs has.
 pub async fn serve_as<
-    S: Store + Messages + Fleet + Registry + Managers + People + Enrolments + Quotas + 'static,
+    S: Store
+        + Messages
+        + Fleet
+        + Registry
+        + Managers
+        + People
+        + Enrolments
+        + Quotas
+        + jidoka_factory_store::Findings
+        + 'static,
 >(
     endpoint: Endpoint,
     store: Arc<S>,

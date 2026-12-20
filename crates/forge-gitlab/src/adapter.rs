@@ -326,6 +326,34 @@ impl Forge for Gitlab {
             .map(|(idx, item)| gitlab_status_of(item, idx))
             .collect()
     }
+
+    fn merge_request_files(&self, repo: &Repo, number: u64) -> Result<Vec<String>, Error> {
+        let resp = self.cache.get(
+            &self.client,
+            &format!("{}/merge_requests/{number}/changes", project(repo)),
+        )?;
+        if resp.get("overflow").and_then(Value::as_bool) == Some(true) {
+            return Err(Error::Bad(
+                "merge request changes truncated by GitLab (overflow=true)".to_owned(),
+            ));
+        }
+        let changes = resp
+            .get("changes")
+            .and_then(Value::as_array)
+            .ok_or_else(|| Error::Bad(format!("merge request changes array expected: {resp}")))?;
+        let mut files = Vec::new();
+        for item in changes {
+            if let Some(p) = item.get("new_path").and_then(Value::as_str) {
+                files.push(p.to_owned());
+            }
+            if let Some(old) = item.get("old_path").and_then(Value::as_str)
+                && !files.iter().any(|f| f == old)
+            {
+                files.push(old.to_owned());
+            }
+        }
+        Ok(files)
+    }
 }
 
 fn mr_of(value: &Value) -> Result<MergeRequest, Error> {

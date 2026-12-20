@@ -5,7 +5,9 @@
 use jidoka_domain::agent::AgentKind;
 use jidoka_domain::pipeline::State;
 use jidoka_domain::strategy::{PlacementDecision, Strategy, choose};
-use jidoka_factory_store::{Error, Fleet, Key, ProjectRow, Quotas, Registry, Store, WorkerId};
+use jidoka_factory_store::{
+    Error, Findings, Fleet, Key, ProjectRow, Quotas, Registry, Store, WorkerId,
+};
 
 use crate::coordinator;
 use crate::drive;
@@ -105,7 +107,7 @@ fn where_work_is_kept(branch: &str, read_only: bool) -> String {
 ///
 /// # Errors
 /// [`Error`] when the store fails.
-pub fn build<S: Store + Registry + Fleet + Quotas>(
+pub fn build<S: Store + Registry + Fleet + Quotas + Findings>(
     store: &S,
     files: &dyn Files,
     worker: &WorkerId,
@@ -165,6 +167,7 @@ pub fn build<S: Store + Registry + Fleet + Quotas>(
             ));
         }
     }
+    push_review_delta(&mut sections, store, files, &key, worker)?;
     // The answer to an `ask` is not in its result, and nothing wakes an Agent that ended its turn: it is told to read for it.
     if coordinator::project_of_key(&key).is_none() && tools.iter().any(|tool| tool == "inbox") {
         sections.push(
@@ -426,6 +429,86 @@ pub fn repository<S: Store + Registry + Fleet>(
         branch: branch_of(number, &title),
         fresh: fresh(store, &key, worker)?,
     }))
+}
+
+fn push_review_delta<S: Store + Fleet + Findings>(
+    sections: &mut Vec<String>,
+    store: &S,
+    files: &dyn Files,
+    key: &Key,
+    worker: &WorkerId,
+) -> Result<(), Error> {
+    if coordinator::project_of_key(key).is_some() {
+        return Ok(());
+    }
+    let is_fresh = fresh(store, key, worker)?;
+    let review_head = if is_fresh {
+        None
+    } else {
+        store.review_head(&key.issue, &key.role)?
+    };
+    let gate = match store.course(&key.issue)? {
+        Some(row) => match &row.state {
+            State::At(step) if row.definition.role_of(step) == Some(&key.role) => {
+                pipelines::step_gate(files, &key.issue, &row.pipeline, &step.0).map_err(
+                    |e| match e {
+                        crate::layers::LayerError::Store(err) => err,
+                        crate::layers::LayerError::Files(msg) => Error::Storage(msg),
+                    },
+                )?
+            }
+            _ => None,
+        },
+        None => None,
+    };
+    let scope_role = gate.as_ref().map(|_| key.role.as_str());
+    let lines: Vec<String> = store
+        .open_findings(&key.issue, scope_role)?
+        .into_iter()
+        .filter(|f| f.blocking)
+        .map(|f| {
+            format!(
+                "- Finding #{} [{}] ({} at {}): {} — Fix: {}",
+                f.id,
+                f.role,
+                f.severity.as_str(),
+                f.location,
+                f.problem,
+                f.fix
+            )
+        })
+        .collect();
+    if review_head.is_none() && lines.is_empty() {
+        return Ok(());
+    }
+    let mut text = if let Some(review_head) = review_head {
+        let diff_cmd = if let Some(base) = &review_head.base_head {
+            format!(
+                "git range-diff {base}..{} <new-base>..HEAD",
+                review_head.last_reviewed_head
+            )
+        } else {
+            format!("git diff {}..HEAD", review_head.last_reviewed_head)
+        };
+        format!(
+            "## Incremental review delta\n\nThis is a resumed review Session. Your previous review covered commit `{}`{}. Inspect the incremental delta with `{diff_cmd}` and answer every open blocking Finding on `done`.\n",
+            review_head.last_reviewed_head,
+            review_head
+                .base_head
+                .as_deref()
+                .map_or_else(String::new, |b| format!(" (base `{b}`)")),
+        )
+    } else {
+        "## Open blocking Findings\n\nAnswer every open blocking Finding below on `done`.\n"
+            .to_owned()
+    };
+    if !lines.is_empty() {
+        text.push_str("\nOpen blocking Findings to answer:\n");
+        text.push_str(&lines.join("\n"));
+        text.push('\n');
+    }
+    sections.push(text);
+    Ok(())
 }
 
 /// Whether a Worker replaces one on another Host, and so starts in a Worktree made anew from the branch. Only a Host's sweep binds a

@@ -2,14 +2,18 @@
 
 use std::collections::BTreeSet;
 
+use jidoka_domain::finding::PostMergeAction;
 use jidoka_domain::intent::{IntentKind, VisibleId, neutralise_comment};
 use jidoka_domain::merge::{
     CheckPollTracker, MergeConfig, MergeDecision, MergeInput, STALE_BRANCH_REASON, evaluate,
+    evaluate_with_guarded,
 };
-use jidoka_factory_store::{ForgeIntent, Inbox, Intents, MessageId, Messages};
+use jidoka_domain::message::Kind;
+use jidoka_factory_store::{Findings, ForgeIntent, Inbox, Intents, MessageId, Messages};
 use jidoka_forge::{Forge, MergeRequest, Repo};
 
 use crate::intents::{IntentError, Outcome, execute};
+use crate::layers::{Files, LayerError};
 
 /// Visible marker included in every Status comment so the Factory finds and rewrites it in place.
 pub const STATUS_MARKER: &str = "ji:status";
@@ -266,4 +270,205 @@ pub fn poll_merge_checks<S: Messages>(
         }
         other => Ok(MergePollOutcome::Decision(other)),
     }
+}
+
+/// Read Project-configured extra Guarded path globs from `.jidoka/guarded.toml` on the default branch.
+///
+/// # Errors
+/// [`LayerError`] when reading or parsing `.jidoka/guarded.toml` fails.
+pub fn read_extra_guarded_paths(
+    files: &dyn Files,
+    project: &str,
+) -> Result<Vec<String>, LayerError> {
+    let Some(raw) = files
+        .read(project, ".jidoka/guarded.toml")
+        .map_err(LayerError::Files)?
+    else {
+        return Ok(Vec::new());
+    };
+    let table: toml::Table = raw
+        .parse()
+        .map_err(|e: toml::de::Error| LayerError::Files(format!(".jidoka/guarded.toml: {e}")))?;
+    let Some(paths) = table.get("paths") else {
+        return Ok(Vec::new());
+    };
+    let arr = paths.as_array().ok_or_else(|| {
+        LayerError::Files(".jidoka/guarded.toml: `paths` must be an array".to_owned())
+    })?;
+    arr.iter()
+        .map(|v| {
+            v.as_str().map(str::to_owned).ok_or_else(|| {
+                LayerError::Files(".jidoka/guarded.toml: each path must be a string".to_owned())
+            })
+        })
+        .collect()
+}
+
+fn has_open_guarded_handoff<S: Messages>(
+    store: &S,
+    project: &str,
+    head_sha: &str,
+    prefix: &str,
+) -> Result<bool, IntentError> {
+    let mut after = MessageId(0);
+    loop {
+        let page = store.inbox(Some(project), &Inbox::Human, true, after, 100)?;
+        if page.is_empty() {
+            return Ok(false);
+        }
+        for (id, msg) in &page {
+            if msg.kind == Kind::Handoff
+                && msg.body.starts_with(prefix)
+                && store.message_extras(*id)?.head.as_deref() == Some(head_sha)
+            {
+                return Ok(true);
+            }
+            after = *id;
+        }
+        if page.len() < 100 {
+            return Ok(false);
+        }
+    }
+}
+
+/// Result of evaluating the merge gate with Guarded-path enforcement, pinning the checked `head_sha`
+/// so a subsequent `forge.merge` cannot merge a different commit than the one checked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuardedMergeCheck {
+    /// Commit SHA checked against rules, check runs, and Guarded paths.
+    pub head_sha: String,
+    /// Merge gate decision for `head_sha`.
+    pub decision: MergeDecision,
+    /// Newly opened head-bound human Inbox Handoff id, if any.
+    pub handoff_id: Option<MessageId>,
+}
+
+/// Evaluate the merge gate including Guarded paths (read from default branch) and open a
+/// head-bound human Inbox Handoff when Guarded paths are touched and not yet approved for `head_sha`.
+///
+/// `approved_head` must match the live `mr.head_sha` fetched from the Forge; if new commits landed
+/// after an earlier approval, approval does not carry over.
+///
+/// # Errors
+/// [`IntentError`] when the Forge or store fails.
+pub fn check_guarded_merge<S: Messages>(
+    store: &S,
+    forge: &dyn Forge,
+    repo: &Repo,
+    poll: &MergePoll<'_>,
+    extra_guarded: &[String],
+    approved_head: Option<&str>,
+) -> Result<GuardedMergeCheck, IntentError> {
+    let mr = forge.merge_request(repo, poll.number)?;
+    let rules = forge.repo_rules(repo)?;
+    let checks = forge.check_runs(repo, &mr.head_sha)?;
+    let input = MergeInput {
+        config: poll.config,
+        rules: &rules,
+        checks: &checks,
+        up_to_date: poll.up_to_date,
+        open_inputs: poll.open_inputs,
+    };
+    let base = evaluate(&input);
+    let head_approved = approved_head == Some(mr.head_sha.as_str());
+    if !matches!(base, MergeDecision::Ready { .. }) || head_approved {
+        return Ok(GuardedMergeCheck {
+            head_sha: mr.head_sha,
+            decision: base,
+            handoff_id: None,
+        });
+    }
+    let changed_files = forge.merge_request_files(repo, poll.number)?;
+    let decision = evaluate_with_guarded(&input, &changed_files, extra_guarded, false);
+    if let MergeDecision::GuardedPathsApproval { ref paths } = decision {
+        let prefix = format!("Guarded paths touched on MR #{} (", poll.number);
+        if has_open_guarded_handoff(store, poll.project, &mr.head_sha, &prefix)? {
+            return Ok(GuardedMergeCheck {
+                head_sha: mr.head_sha,
+                decision,
+                handoff_id: None,
+            });
+        }
+        let body = format!("{prefix}{}): {}", mr.head_sha, paths.join(", "));
+        let id = store.send_handoff_for_head(poll.project, &mr.head_sha, &body, poll.now_ms)?;
+        return Ok(GuardedMergeCheck {
+            head_sha: mr.head_sha,
+            decision,
+            handoff_id: Some(id),
+        });
+    }
+    Ok(GuardedMergeCheck {
+        head_sha: mr.head_sha,
+        decision,
+        handoff_id: None,
+    })
+}
+
+/// Emit all persisted post-merge human-only actions for `issue` as open Handoffs in the Project's human Inbox.
+///
+/// # Errors
+/// [`IntentError`] when a stored action is invalid or the store fails.
+pub fn emit_post_merge_handoffs<S: Findings + Messages>(
+    store: &S,
+    issue: &str,
+    project: &str,
+    mr_number: u64,
+    now_ms: i64,
+) -> Result<Vec<MessageId>, IntentError> {
+    let actions = store.post_merge_actions(issue)?;
+    record_post_merge_handoffs(store, project, mr_number, &actions, now_ms)
+}
+
+fn has_handoff_body<S: Messages>(
+    store: &S,
+    project: &str,
+    body: &str,
+) -> Result<bool, IntentError> {
+    let mut after = MessageId(0);
+    loop {
+        let page = store.inbox(Some(project), &Inbox::Human, false, after, 100)?;
+        if page.is_empty() {
+            return Ok(false);
+        }
+        for (id, msg) in &page {
+            if msg.kind == Kind::Handoff && msg.body == body {
+                return Ok(true);
+            }
+            after = *id;
+        }
+        if page.len() < 100 {
+            return Ok(false);
+        }
+    }
+}
+
+/// Persist verified post-merge human-only actions as durable Handoffs in the Project's human Inbox
+/// (idempotent: actions already recorded as Handoffs — open or closed — in the Project's human Inbox are skipped).
+///
+/// # Errors
+/// [`IntentError`] when an action has an empty `action` or `why_only_human`, or when the store fails.
+pub fn record_post_merge_handoffs<S: Messages>(
+    store: &S,
+    project: &str,
+    mr_number: u64,
+    actions: &[PostMergeAction],
+    now_ms: i64,
+) -> Result<Vec<MessageId>, IntentError> {
+    for action in actions {
+        action
+            .validate()
+            .map_err(|msg| IntentError::Invalid(msg.to_owned()))?;
+    }
+    let mut ids = Vec::with_capacity(actions.len());
+    for action in actions {
+        let body = format!(
+            "Post-merge action for MR #{mr_number}: {}\nWhy only human: {}",
+            action.action, action.why_only_human
+        );
+        if has_handoff_body(store, project, &body)? {
+            continue;
+        }
+        ids.push(store.send_handoff(project, &body, now_ms)?);
+    }
+    Ok(ids)
 }

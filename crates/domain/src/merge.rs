@@ -202,6 +202,11 @@ pub enum MergeDecision {
         /// Check names awaiting maintainer approval.
         checks: Vec<String>,
     },
+    /// One or more changed files match Guarded paths and need head-bound human Inbox approval.
+    GuardedPathsApproval {
+        /// Matched Guarded relative file paths.
+        paths: Vec<String>,
+    },
     /// Send the issue back to development (failed checks or stale branch).
     ReturnToDevelopment {
         /// Why it must return (failed check names or stale-branch reason).
@@ -255,6 +260,24 @@ pub fn newest_runs(checks: &[CheckRun]) -> BTreeMap<&str, &CheckRun> {
 
 /// Reason returned by [`evaluate`] when a branch is behind the default branch and must be rebased.
 pub const STALE_BRANCH_REASON: &str = "branch is behind the default branch and must be rebased";
+
+/// Evaluate the merge gate including Guarded-path enforcement before `Ready`.
+#[must_use]
+pub fn evaluate_with_guarded(
+    input: &MergeInput<'_>,
+    changed_files: &[String],
+    extra_guarded_patterns: &[String],
+    guarded_approved: bool,
+) -> MergeDecision {
+    let decision = evaluate(input);
+    if matches!(decision, MergeDecision::Ready { .. }) && !guarded_approved {
+        let paths = crate::guarded::matched_guarded_paths(changed_files, extra_guarded_patterns);
+        if !paths.is_empty() {
+            return MergeDecision::GuardedPathsApproval { paths };
+        }
+    }
+    decision
+}
 
 /// Evaluate whether an issue at the merge Step may merge, must wait, must return to development, needs a Handoff, or has a rules Failure.
 #[must_use]
@@ -749,6 +772,44 @@ mod tests {
         assert_eq!(
             repair_action(RepairMode::Rebase, vec!["ci".to_owned()]),
             RepairAction::RebaseNextIssues
+        );
+    }
+
+    #[test]
+    fn evaluate_with_guarded_covers_guarded_approved_and_clean_paths() {
+        let cfg = MergeConfig {
+            ci_mode: CiMode::Forge,
+            repair_mode: None,
+            merge_method: Some(MergeMethod::Squash),
+        };
+        let input = MergeInput {
+            config: &cfg,
+            rules: &rules(&["ci"], false),
+            checks: &[CheckRun {
+                name: "ci".to_owned(),
+                conclusion: CheckConclusion::Pass,
+                completed_at_ms: 1,
+            }],
+            up_to_date: true,
+            open_inputs: 0,
+        };
+        assert_eq!(
+            evaluate_with_guarded(&input, &["src/lib.rs".into()], &[], false),
+            MergeDecision::Ready {
+                method: MergeMethod::Squash
+            }
+        );
+        assert_eq!(
+            evaluate_with_guarded(&input, &[".jidoka/roles.toml".into()], &[], false),
+            MergeDecision::GuardedPathsApproval {
+                paths: vec![".jidoka/roles.toml".into()]
+            }
+        );
+        assert_eq!(
+            evaluate_with_guarded(&input, &[".jidoka/roles.toml".into()], &[], true),
+            MergeDecision::Ready {
+                method: MergeMethod::Squash
+            }
         );
     }
 }

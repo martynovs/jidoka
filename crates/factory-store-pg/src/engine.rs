@@ -126,6 +126,38 @@ CREATE TABLE IF NOT EXISTS forge_intents (
     decided_at BIGINT NOT NULL,
     completed_at BIGINT
 );
+CREATE TABLE IF NOT EXISTS findings (
+    id BIGSERIAL PRIMARY KEY,
+    issue TEXT NOT NULL,
+    step TEXT NOT NULL,
+    role TEXT NOT NULL,
+    categories TEXT NOT NULL,
+    severity TEXT NOT NULL,
+    location TEXT NOT NULL,
+    problem TEXT NOT NULL,
+    fix TEXT NOT NULL,
+    blocking BOOLEAN NOT NULL,
+    status TEXT NOT NULL,
+    bounce_count INTEGER NOT NULL DEFAULT 0,
+    updated_at BIGINT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS findings_issue_status ON findings (issue, status);
+CREATE TABLE IF NOT EXISTS review_heads (
+    issue TEXT NOT NULL,
+    role TEXT NOT NULL,
+    last_reviewed_head TEXT NOT NULL,
+    base_head TEXT,
+    updated_at BIGINT NOT NULL,
+    PRIMARY KEY (issue, role)
+);
+CREATE TABLE IF NOT EXISTS post_merge_actions (
+    id BIGSERIAL PRIMARY KEY,
+    issue TEXT NOT NULL,
+    action TEXT NOT NULL,
+    why_only_human TEXT NOT NULL,
+    created_at BIGINT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS post_merge_actions_issue ON post_merge_actions (issue);
 CREATE TABLE IF NOT EXISTS pipelines (
     scope TEXT NOT NULL, name TEXT NOT NULL,
     PRIMARY KEY (scope, name)

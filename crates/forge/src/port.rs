@@ -210,6 +210,12 @@ pub trait Forge: Send + Sync {
     /// # Errors
     /// [`Error`] when the Forge cannot be reached or refuses.
     fn check_runs(&self, repo: &Repo, head_sha: &str) -> Result<Vec<CheckRun>, Error>;
+
+    /// List relative file paths changed by merge request `number` (for Guarded-path checks).
+    ///
+    /// # Errors
+    /// [`Error`] when the Forge cannot be reached or refuses.
+    fn merge_request_files(&self, repo: &Repo, number: u64) -> Result<Vec<String>, Error>;
 }
 
 /// What an adapter does with an HTTP failure, the same on every Forge. A Forge that is overloaded or failing (429, 5xx) has not answered: it

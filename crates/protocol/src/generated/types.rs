@@ -485,6 +485,28 @@ pub struct AgentDone {
     pub worker: WorkerId,
     #[serde(rename = "outcome")]
     pub outcome: String,
+    #[serde(rename = "head_sha", default, skip_serializing_if = "Option::is_none")]
+    pub head_sha: Option<String>,
+    #[serde(rename = "base_head", default, skip_serializing_if = "Option::is_none")]
+    pub base_head: Option<String>,
+    #[serde(
+        rename = "findings_json",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub findings_json: Option<String>,
+    #[serde(
+        rename = "answers_json",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub answers_json: Option<String>,
+    #[serde(
+        rename = "post_merge_actions_json",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub post_merge_actions_json: Option<String>,
 }
 
 impl AgentDone {

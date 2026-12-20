@@ -452,6 +452,7 @@ trait Engine:
     + Enrolments
     + crate::Quotas
     + crate::Intents
+    + crate::Findings
 {
 }
 
@@ -468,6 +469,7 @@ impl<T> Engine for T where
         + Enrolments
         + crate::Quotas
         + crate::Intents
+        + crate::Findings
 {
 }
 
@@ -487,6 +489,7 @@ impl Dynamic {
         + Enrolments
         + crate::Quotas
         + crate::Intents
+        + crate::Findings
         + 'static,
     ) -> Self {
         Self(Box::new(engine))
@@ -1102,5 +1105,76 @@ impl crate::Intents for Dynamic {
 
     fn complete_intent(&self, id: &str, completed_at: i64) -> Result<(), Error> {
         self.0.complete_intent(id, completed_at)
+    }
+}
+
+impl crate::Findings for Dynamic {
+    fn record_finding(&self, finding: &crate::NewFinding, at: i64) -> Result<u64, Error> {
+        self.0.record_finding(finding, at)
+    }
+
+    fn open_findings(
+        &self,
+        issue: &str,
+        role: Option<&str>,
+    ) -> Result<Vec<crate::StoredFinding>, Error> {
+        self.0.open_findings(issue, role)
+    }
+
+    fn update_finding(
+        &self,
+        id: u64,
+        status: jidoka_domain::finding::FindingStatus,
+        bounce_count: u32,
+        at: i64,
+    ) -> Result<bool, Error> {
+        self.0.update_finding(id, status, bounce_count, at)
+    }
+
+    fn close_non_blocking(&self, issue: &str, step: &str, at: i64) -> Result<usize, Error> {
+        self.0.close_non_blocking(issue, step, at)
+    }
+
+    fn set_review_head(
+        &self,
+        issue: &str,
+        role: &str,
+        head: &str,
+        base_head: Option<&str>,
+        at: i64,
+    ) -> Result<(), Error> {
+        self.0.set_review_head(issue, role, head, base_head, at)
+    }
+
+    fn review_head(&self, issue: &str, role: &str) -> Result<Option<crate::ReviewHead>, Error> {
+        self.0.review_head(issue, role)
+    }
+
+    fn record_post_merge_actions(
+        &self,
+        issue: &str,
+        actions: &[jidoka_domain::finding::PostMergeAction],
+        at: i64,
+    ) -> Result<(), Error> {
+        self.0.record_post_merge_actions(issue, actions, at)
+    }
+
+    fn post_merge_actions(
+        &self,
+        issue: &str,
+    ) -> Result<Vec<jidoka_domain::finding::PostMergeAction>, Error> {
+        self.0.post_merge_actions(issue)
+    }
+
+    fn advance_with_findings(
+        &self,
+        outpost: &str,
+        upto: u64,
+        change: Option<&Advance>,
+        findings: Option<&crate::FindingsCommit>,
+        at: i64,
+    ) -> Result<(), Error> {
+        self.0
+            .advance_with_findings(outpost, upto, change, findings, at)
     }
 }

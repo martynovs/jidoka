@@ -502,6 +502,37 @@ impl Forge for Github {
         }
         Ok(out)
     }
+
+    fn merge_request_files(&self, repo: &Repo, number: u64) -> Result<Vec<String>, Error> {
+        let mut files = Vec::new();
+        for page in 1.. {
+            if page > GITHUB_MAX_PAGE {
+                return Err(Error::Bad(format!(
+                    "more than {GITHUB_MAX_PAGE} pull-request file pages"
+                )));
+            }
+            let query = format!(
+                "{}/pulls/{number}/files?per_page={PAGE}&page={page}",
+                path(repo)
+            );
+            let resp = self.cache.get(&self.client, &query)?;
+            let items = jidoka_forge::json_array(&resp, "pull request files")?;
+            for item in items {
+                if let Some(name) = item.get("filename").and_then(Value::as_str) {
+                    files.push(name.to_owned());
+                }
+                if let Some(prev) = item.get("previous_filename").and_then(Value::as_str)
+                    && !files.iter().any(|f| f == prev)
+                {
+                    files.push(prev.to_owned());
+                }
+            }
+            if items.len() < PAGE {
+                break;
+            }
+        }
+        Ok(files)
+    }
 }
 
 fn mr_of(value: &Value) -> Result<MergeRequest, Error> {

@@ -59,10 +59,12 @@ pub fn conformance<
         + Fleet
         + Managers
         + Quotas
-        + Intents,
+        + Intents
+        + jidoka_factory_store::Findings,
 >(
     make: impl Fn() -> S,
 ) {
+    findings_and_review_heads_persist(&make());
     placing_records_the_command_and_its_event(&make());
     a_refused_step_writes_nothing(&make());
     superseding_voids_and_refuses_the_old_claims(&make());
@@ -2580,4 +2582,171 @@ fn forge_intents_and_input_messages_are_persisted(store: &(impl Intents + Messag
     let msg = store.message(msg_id).unwrap().unwrap();
     assert_eq!(msg.kind, Kind::Input);
     assert_eq!(msg.body, "Please add a regression test.");
+}
+
+fn findings_and_review_heads_persist(
+    store: &(impl Store + jidoka_factory_store::Findings + Messages),
+) {
+    use jidoka_domain::finding::{FindingStatus, Severity};
+    use jidoka_factory_store::{NewFinding, ReviewHead};
+
+    let id1 = store
+        .record_finding(
+            &NewFinding {
+                issue: "p#1".to_owned(),
+                step: "review".to_owned(),
+                role: "reviewer".to_owned(),
+                categories: vec!["security".to_owned()],
+                severity: Severity::Major,
+                location: "src/lib.rs:10".to_owned(),
+                problem: "missing check".to_owned(),
+                fix: "validate input".to_owned(),
+                blocking: true,
+            },
+            10,
+        )
+        .unwrap();
+    let id2 = store
+        .record_finding(
+            &NewFinding {
+                issue: "p#1".to_owned(),
+                step: "review".to_owned(),
+                role: "reviewer".to_owned(),
+                categories: vec!["style".to_owned()],
+                severity: Severity::Nit,
+                location: "src/lib.rs:20".to_owned(),
+                problem: "rename var".to_owned(),
+                fix: "use descriptive name".to_owned(),
+                blocking: false,
+            },
+            11,
+        )
+        .unwrap();
+    assert_eq!(store.open_findings("p#1", None).unwrap().len(), 2);
+    assert_eq!(
+        store.open_findings("p#1", Some("reviewer")).unwrap().len(),
+        2
+    );
+    assert!(
+        store
+            .update_finding(id1, FindingStatus::Fixed, 1, 12)
+            .unwrap()
+    );
+    assert_eq!(store.close_non_blocking("p#1", "review", 13).unwrap(), 1);
+    assert_eq!(store.open_findings("p#1", None).unwrap().len(), 0);
+    assert_ne!(id1, id2);
+
+    assert_eq!(store.review_head("p#1", "reviewer").unwrap(), None);
+    store
+        .set_review_head("p#1", "reviewer", "sha1", None, 14)
+        .unwrap();
+    assert_eq!(
+        store.review_head("p#1", "reviewer").unwrap(),
+        Some(ReviewHead {
+            last_reviewed_head: "sha1".to_owned(),
+            base_head: None,
+        })
+    );
+    store
+        .set_review_head("p#1", "reviewer", "sha2", Some("base1"), 15)
+        .unwrap();
+    assert_eq!(
+        store.review_head("p#1", "reviewer").unwrap(),
+        Some(ReviewHead {
+            last_reviewed_head: "sha2".to_owned(),
+            base_head: Some("base1".to_owned()),
+        })
+    );
+
+    assert_eq!(store.post_merge_actions("p#1").unwrap().len(), 0);
+    store.record_post_merge_actions("p#1", &[], 15).unwrap();
+    let actions = vec![jidoka_domain::finding::PostMergeAction {
+        action: "Rotate prod cert".to_owned(),
+        why_only_human: "Hardware HSM approval".to_owned(),
+    }];
+    store
+        .record_post_merge_actions("p#1", &actions, 16)
+        .unwrap();
+    assert_eq!(store.post_merge_actions("p#1").unwrap(), actions);
+    advance_with_findings_commits_atomically(store, id1, actions);
+}
+
+fn advance_with_findings_commits_atomically(
+    store: &(impl Store + jidoka_factory_store::Findings + Messages),
+    _other_issue_id: u64,
+    actions: Vec<jidoka_domain::finding::PostMergeAction>,
+) {
+    use jidoka_domain::finding::{FindingStatus, Severity};
+    use jidoka_factory_store::{FindingsCommit, NewFinding};
+
+    let p2_id = store
+        .record_finding(
+            &NewFinding {
+                issue: "p#2".to_owned(),
+                step: "review".to_owned(),
+                role: "reviewer".to_owned(),
+                categories: vec!["sec".to_owned()],
+                severity: Severity::Major,
+                location: "a.rs:1".to_owned(),
+                problem: "old".to_owned(),
+                fix: "fix".to_owned(),
+                blocking: true,
+            },
+            17,
+        )
+        .unwrap();
+    let pipeline = jidoka_domain::pipeline::dev();
+    let course = jidoka_domain::pipeline::Course::begin(&pipeline);
+    let adv = Advance {
+        issue: "p#2".to_owned(),
+        course: CourseRow::of("dev", &pipeline, &course),
+        next: Some(("developer".to_owned(), WorkerId("w-atomic-1".to_owned()))),
+        close: false,
+        decision: None,
+    };
+    let commit = FindingsCommit {
+        updates: vec![(p2_id, FindingStatus::Withdrawn, 2)],
+        new_findings: vec![NewFinding {
+            issue: "p#2".to_owned(),
+            step: "review".to_owned(),
+            role: "reviewer".to_owned(),
+            categories: vec!["sec".to_owned()],
+            severity: Severity::Major,
+            location: "b.rs:1".to_owned(),
+            problem: "bug".to_owned(),
+            fix: "fix".to_owned(),
+            blocking: true,
+        }],
+        close_non_blocking_step: Some("review".to_owned()),
+        review_head: Some((
+            "reviewer".to_owned(),
+            "deadbeef".to_owned(),
+            Some("cafebabe".to_owned()),
+        )),
+        post_merge_actions: actions,
+        dispute_escalations: vec![("p".to_owned(), "Dispute limit reached".to_owned())],
+    };
+    store
+        .advance_with_findings("o1", 5, Some(&adv), Some(&commit), 20)
+        .unwrap();
+    assert_eq!(store.driven("o1").unwrap(), 5);
+    let p2_open = store.open_findings("p#2", Some("reviewer")).unwrap();
+    assert_eq!(p2_open.len(), 1);
+    assert_ne!(p2_open[0].id, p2_id);
+    assert_eq!(
+        store
+            .review_head("p#2", "reviewer")
+            .unwrap()
+            .unwrap()
+            .last_reviewed_head,
+        "deadbeef"
+    );
+    assert_eq!(store.post_merge_actions("p#2").unwrap().len(), 1);
+    assert_eq!(
+        store
+            .inbox(Some("p"), &Inbox::Coordinator, true, MessageId(0), 10)
+            .unwrap()
+            .len(),
+        1
+    );
 }

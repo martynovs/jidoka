@@ -168,3 +168,74 @@ pub fn names<S: Store>(
         .collect();
     Ok(all.into_iter().collect())
 }
+
+/// Optional [`jidoka_domain::finding::FindingGate`] declared for `(pipeline, step)` in `.jidoka/pipelines.toml`.
+///
+/// # Errors
+/// [`LayerError`] when `.jidoka/pipelines.toml` cannot be read.
+pub fn step_gate(
+    files: &dyn Files,
+    issue: &str,
+    pipeline: &str,
+    step: &str,
+) -> Result<Option<jidoka_domain::finding::FindingGate>, LayerError> {
+    let Some(project) = project_of(issue) else {
+        return Ok(None);
+    };
+    let Some(text) = read_file(files, project, PIPELINES_FILE)? else {
+        return Ok(None);
+    };
+    let root = toml::from_str::<toml::Table>(&text)
+        .map_err(|e| LayerError::Files(format!("{PIPELINES_FILE}: {e}")))?;
+    let Some(steps) = root
+        .get(pipeline)
+        .and_then(toml::Value::as_table)
+        .and_then(|t| t.get("steps"))
+        .and_then(toml::Value::as_array)
+    else {
+        return Ok(None);
+    };
+    let Some(entry) = steps
+        .iter()
+        .find(|entry| entry.get("name").and_then(toml::Value::as_str) == Some(step))
+    else {
+        return Ok(None);
+    };
+    let Some(gate_val) = entry.get("gate") else {
+        return Ok(None);
+    };
+    let gate_tbl = gate_val.as_table().ok_or_else(|| {
+        LayerError::Files(format!(
+            "{PIPELINES_FILE}: gate for step {step:?} must be a table"
+        ))
+    })?;
+    parse_gate_table(gate_tbl).map(Some)
+}
+
+fn parse_gate_table(
+    table: &toml::Table,
+) -> Result<jidoka_domain::finding::FindingGate, LayerError> {
+    use jidoka_domain::finding::{FindingGate, Severity};
+    let mut gate = FindingGate::default();
+    for (k, v) in table {
+        let raw = v.as_str().ok_or_else(|| {
+            LayerError::Files(format!(
+                "{PIPELINES_FILE}: gate threshold for {k:?} must be a string"
+            ))
+        })?;
+        let level = match raw {
+            "none" => None,
+            other => Some(Severity::from_name(other).ok_or_else(|| {
+                LayerError::Files(format!(
+                    "{PIPELINES_FILE}: invalid gate threshold {other:?} for {k:?} (expected major, minor, nit, or none)"
+                ))
+            })?),
+        };
+        if k == "default" {
+            gate.default = level;
+        } else {
+            gate.categories.insert(k.clone(), level);
+        }
+    }
+    Ok(gate)
+}

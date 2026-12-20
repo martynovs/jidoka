@@ -5,6 +5,7 @@ mod directory;
 mod engine;
 mod enrolments;
 mod failures;
+mod findings;
 mod fleet;
 mod intents;
 mod managers;

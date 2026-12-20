@@ -174,6 +174,9 @@ impl Forge for FakeForge {
     fn check_runs(&self, _: &Repo, _: &str) -> Result<Vec<CheckRun>, Error> {
         Ok(self.0.lock().unwrap().checks.clone())
     }
+    fn merge_request_files(&self, _: &Repo, _: u64) -> Result<Vec<String>, Error> {
+        Ok(Vec::new())
+    }
 }
 
 fn repo() -> Repo {
@@ -439,6 +442,7 @@ fn inputs_route_to_active_role_or_human_and_coordinator_and_merge_evaluates() {
         merge_method: Some(MergeMethod::Squash),
     };
     let (_, decision) = evaluate_merge(&forge, &r, 1, &cfg, true, 0).unwrap();
+    assert_eq!(forge.merge_request_files(&r, 1).unwrap().len(), 0);
     assert_eq!(
         decision,
         MergeDecision::Ready {

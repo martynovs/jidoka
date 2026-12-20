@@ -2126,6 +2126,81 @@ macro_rules! broken_quotas {
                 Err(storage())
             }
         }
+        impl jidoka_factory_store::Findings for $ty {
+            fn record_finding(
+                &self,
+                _: &jidoka_factory_store::NewFinding,
+                _: i64,
+            ) -> Result<u64, jidoka_factory_store::Error> {
+                Err(storage())
+            }
+            fn open_findings(
+                &self,
+                _: &str,
+                _: Option<&str>,
+            ) -> Result<Vec<jidoka_factory_store::StoredFinding>, jidoka_factory_store::Error> {
+                Err(storage())
+            }
+            fn update_finding(
+                &self,
+                _: u64,
+                _: jidoka_domain::finding::FindingStatus,
+                _: u32,
+                _: i64,
+            ) -> Result<bool, jidoka_factory_store::Error> {
+                Err(storage())
+            }
+            fn close_non_blocking(
+                &self,
+                _: &str,
+                _: &str,
+                _: i64,
+            ) -> Result<usize, jidoka_factory_store::Error> {
+                Err(storage())
+            }
+            fn set_review_head(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+                _: Option<&str>,
+                _: i64,
+            ) -> Result<(), jidoka_factory_store::Error> {
+                Err(storage())
+            }
+            fn review_head(
+                &self,
+                _: &str,
+                _: &str,
+            ) -> Result<Option<jidoka_factory_store::ReviewHead>, jidoka_factory_store::Error> {
+                Err(storage())
+            }
+            fn record_post_merge_actions(
+                &self,
+                _: &str,
+                _: &[jidoka_domain::finding::PostMergeAction],
+                _: i64,
+            ) -> Result<(), jidoka_factory_store::Error> {
+                Err(storage())
+            }
+            fn post_merge_actions(
+                &self,
+                _: &str,
+            ) -> Result<Vec<jidoka_domain::finding::PostMergeAction>, jidoka_factory_store::Error>
+            {
+                Err(storage())
+            }
+            fn advance_with_findings(
+                &self,
+                _: &str,
+                _: u64,
+                _: Option<&jidoka_factory_store::Advance>,
+                _: Option<&jidoka_factory_store::FindingsCommit>,
+                _: i64,
+            ) -> Result<(), jidoka_factory_store::Error> {
+                Err(storage())
+            }
+        }
     };
 }
 

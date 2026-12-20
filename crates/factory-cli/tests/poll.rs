@@ -505,6 +505,13 @@ impl jidoka_forge::Forge for Panicking {
     ) -> Result<Vec<jidoka_forge::CheckRun>, jidoka_forge::Error> {
         panic!("check_runs")
     }
+    fn merge_request_files(
+        &self,
+        _: &jidoka_forge::Repo,
+        _: u64,
+    ) -> Result<Vec<String>, jidoka_forge::Error> {
+        panic!("merge_request_files")
+    }
 }
 
 #[tokio::test]
@@ -1267,6 +1274,13 @@ impl jidoka_forge::Forge for Switch {
         _: &jidoka_forge::Repo,
         _: &str,
     ) -> Result<Vec<jidoka_forge::CheckRun>, jidoka_forge::Error> {
+        unreachable!()
+    }
+    fn merge_request_files(
+        &self,
+        _: &jidoka_forge::Repo,
+        _: u64,
+    ) -> Result<Vec<String>, jidoka_forge::Error> {
         unreachable!()
     }
 }

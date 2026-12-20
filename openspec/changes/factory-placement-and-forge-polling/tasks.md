@@ -12,5 +12,5 @@
 - [x] 2.4 Add `checks_awaiting_approval` Event for `ACTION_REQUIRED` check suites, wiring merge Step Wait and human Inbox Handoff.
 
 ## 3. Incremental Review Deltas
-- [ ] 3.1 Persist `last_reviewed_head` (and `base_head` on rebase) per reviewer Step visit in `crates/factory-store`.
-- [ ] 3.2 Pass `last_reviewed_head` on resumed reviewer Session visits and omit it on fresh Sessions.
+- [x] 3.1 Persist `last_reviewed_head` (and `base_head` on rebase) per reviewer Step visit in `crates/factory-store`.
+- [x] 3.2 Pass `last_reviewed_head` on resumed reviewer Session visits and omit it on fresh Sessions.

@@ -13,7 +13,8 @@ use crate::outposts::Outposts;
 use crate::pipelines;
 use jidoka_domain::pipeline::{Course, Outcome, Pipeline, State, StepName};
 use jidoka_factory_store::{
-    Advance, CourseRow, Decision, Event, Failures, Fleet, Messages, People, Store, WorkerId,
+    Advance, CourseRow, Decision, Event, Failures, Findings, Fleet, Messages, People, Store,
+    WorkerId,
 };
 use serde_json::Value;
 
@@ -51,7 +52,7 @@ pub struct Driver<S> {
     silent_since: Mutex<BTreeMap<WorkerId, i64>>,
 }
 
-impl<S: Store + Failures + Messages + Fleet + People> Driver<S> {
+impl<S: Store + Failures + Messages + Fleet + People + Findings> Driver<S> {
     /// A driver of the Courses that the Agents of `outposts` move.
     #[must_use]
     pub fn new(store: Arc<S>, outposts: Vec<String>) -> Self {
@@ -169,9 +170,14 @@ impl<S: Store + Failures + Messages + Fleet + People> Driver<S> {
                 let waiting_issue = reacted
                     .as_ref()
                     .ok()
-                    .and_then(|c| c.as_ref().map(|a| a.issue.clone()));
-                let change = match reacted.and_then(|change| self.runnable(outpost, change)) {
-                    Ok(change) => change,
+                    .and_then(|c| c.as_ref().map(|(a, _)| a.issue.clone()));
+                let outcome = match reacted.and_then(|opt| match opt {
+                    Some((advance, pending)) => self
+                        .runnable(outpost, Some(advance))
+                        .map(|adv| adv.map(|a| (a, pending))),
+                    None => Ok(None),
+                }) {
+                    Ok(outcome) => outcome,
                     Err(Reaction::Nothing(why)) => {
                         skipped.push(Skipped {
                             outpost: outpost.to_owned(),
@@ -204,7 +210,14 @@ impl<S: Store + Failures + Messages + Fleet + People> Driver<S> {
                     }
                     Err(Reaction::Store(error)) => return Err(error),
                 };
-                self.apply(outpost, event.seq, change.as_ref(), skipped)?;
+                let (change, pending) = outcome.map_or((None, None), |(a, p)| (Some(a), p));
+                self.apply(
+                    outpost,
+                    event.seq,
+                    change.as_ref(),
+                    pending.as_ref(),
+                    skipped,
+                )?;
             }
         }
     }
@@ -313,15 +326,23 @@ impl<S: Store + Failures + Messages + Fleet + People> Driver<S> {
         outpost: &str,
         seq: u64,
         change: Option<&Advance>,
+        pending: Option<&jidoka_factory_store::FindingsCommit>,
         skipped: &mut Vec<Skipped>,
     ) -> Result<(), jidoka_factory_store::Error> {
         let now = clock::now_ms();
-        let advanced = self.store.advance(outpost, seq, change, now);
+        let advanced = self
+            .store
+            .advance_with_findings(outpost, seq, change, pending, now);
         // A Coordinator that was idle is asked: its time to answer starts now.
-        if advanced.is_ok()
-            && let Some(decision) = change.and_then(|change| change.decision.as_ref())
-        {
-            crate::coordinator::wake(&*self.store, &decision.project, now)?;
+        if advanced.is_ok() {
+            if let Some(decision) = change.and_then(|change| change.decision.as_ref()) {
+                crate::coordinator::wake(&*self.store, &decision.project, now)?;
+            }
+            if let Some(pf) = pending {
+                for (project, _) in &pf.dispute_escalations {
+                    crate::coordinator::wake(&*self.store, project, now)?;
+                }
+            }
         }
         match advanced {
             Err(jidoka_factory_store::Error::Refused(refusal)) => {
@@ -338,7 +359,10 @@ impl<S: Store + Failures + Messages + Fleet + People> Driver<S> {
     }
 
     /// What one Event changes: nothing for an Event that is not a done, or a done that moves no Course.
-    fn react(&self, event: &Event) -> Result<Option<Advance>, Reaction> {
+    fn react(
+        &self,
+        event: &Event,
+    ) -> Result<Option<(Advance, Option<jidoka_factory_store::FindingsCommit>)>, Reaction> {
         if event.kind != "agent_done" {
             return Ok(None);
         }
@@ -359,17 +383,74 @@ impl<S: Store + Failures + Messages + Fleet + People> Driver<S> {
         };
         let existing = self.store.course(&key.issue)?;
         match existing {
-            None if key.role == TRIAGE => self.begin(&key.issue, outcome),
+            None if key.role == TRIAGE => {
+                Ok(self.begin(&key.issue, outcome)?.map(|adv| (adv, None)))
+            }
             None => Err(Reaction::nothing(format!(
                 "the done of {} on an issue with no Course",
                 worker.0
             ))),
-            Some(row) => carry_on(&key.issue, &key.role, &row, outcome),
+            Some(row) => self.carry_on_with_findings(&key.issue, &key.role, &row, outcome, &body),
         }
+    }
+
+    fn carry_on_with_findings(
+        &self,
+        issue: &str,
+        role: &str,
+        row: &CourseRow,
+        outcome: &str,
+        body: &Value,
+    ) -> Result<Option<(Advance, Option<jidoka_factory_store::FindingsCommit>)>, Reaction> {
+        let map_err = |err: crate::findings::FindingsError| match err {
+            crate::findings::FindingsError::Store(e) => Reaction::Store(e),
+            crate::findings::FindingsError::Invalid(msg) => Reaction::nothing(msg),
+            crate::findings::FindingsError::Unanswered { missing_ids } => Reaction::nothing(
+                format!("unanswered open blocking Findings: {missing_ids:?}"),
+            ),
+        };
+        let step_name = match row.course().state() {
+            State::At(step) => {
+                if row.definition.role_of(step) != Some(role) {
+                    return Err(Reaction::nothing(format!(
+                        "the done of the {role} Role on a Course at {}",
+                        step.0
+                    )));
+                }
+                Some(step.0.clone())
+            }
+            _ => None,
+        };
+        let gate = match &step_name {
+            Some(step) => pipelines::step_gate(&*self.files, issue, &row.pipeline, step)?,
+            None => None,
+        };
+        let payload = crate::findings::parse_event_payload(body)
+            .map_err(Reaction::nothing)?
+            .unwrap_or_default();
+        let (computed, commit) = match &step_name {
+            Some(step) => {
+                let (out, c) = crate::findings::plan_done_findings(
+                    &*self.store,
+                    issue,
+                    step,
+                    role,
+                    gate.as_ref(),
+                    &payload,
+                    crate::findings::DISPUTE_LIMIT,
+                )
+                .map_err(map_err)?;
+                (out, Some(c))
+            }
+            None => (None, None),
+        };
+        let effective = computed.as_ref().map_or(outcome, |o| o.0.as_str());
+        let next = carry_on(issue, row, effective)?;
+        Ok(next.map(|adv| (adv, commit)))
     }
 }
 
-impl<S: Store + Failures + Messages + Fleet + People> Driver<S> {
+impl<S: Store + Failures + Messages + Fleet + People + Findings> Driver<S> {
     /// Triage said which Pipeline an issue goes through, by a name: the Pipeline of that name that the layers give the issue's Project, and
     /// the Course begins at its first Step.
     fn begin(&self, issue: &str, outcome: &str) -> Result<Option<Advance>, Reaction> {
@@ -384,22 +465,9 @@ impl<S: Store + Failures + Messages + Fleet + People> Driver<S> {
 }
 
 /// A Worker of the Step a Course is at said it is done, with an outcome.
-fn carry_on(
-    issue: &str,
-    role: &str,
-    row: &CourseRow,
-    outcome: &str,
-) -> Result<Option<Advance>, Reaction> {
+fn carry_on(issue: &str, row: &CourseRow, outcome: &str) -> Result<Option<Advance>, Reaction> {
     let pipeline = &row.definition;
     let mut course = row.course();
-    if let State::At(step) = course.state()
-        && pipeline.role_of(step) != Some(role)
-    {
-        return Err(Reaction::nothing(format!(
-            "the done of the {role} Role on a Course at {}",
-            step.0
-        )));
-    }
     course
         .done(pipeline, &Outcome(outcome.to_owned()))
         .map_err(|refusal| Reaction::nothing(format!("{refusal:?}: {outcome:?}")))?;

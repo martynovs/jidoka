@@ -418,3 +418,40 @@ fn a_listing_that_never_ends_is_an_error_and_not_a_poll_that_never_returns() {
         Err(Error::Bad(_))
     ));
 }
+
+#[test]
+fn gitlab_merge_request_files_collects_new_and_old_paths() {
+    let repo = Repo {
+        owner: "acme".into(),
+        name: "widgets".into(),
+    };
+    let stub = Stub::start(|_, req| {
+        assert_eq!(
+            req.path,
+            "/api/v4/projects/acme%2Fwidgets/merge_requests/3/changes"
+        );
+        Reply {
+            status: 200,
+            body: json!({
+                "changes": [
+                    {"new_path": "src/new.rs", "old_path": "src/old.rs"},
+                    {"new_path": ".gitlab-ci.yml", "old_path": ".gitlab-ci.yml"}
+                ]
+            }),
+        }
+    });
+    assert_eq!(
+        Gitlab::new(stub.url(), "secret")
+            .merge_request_files(&repo, 3)
+            .unwrap(),
+        vec!["src/new.rs", "src/old.rs", ".gitlab-ci.yml"]
+    );
+    let overflow_stub = Stub::start(|_, _| Reply {
+        status: 200,
+        body: json!({"overflow": true, "changes": []}),
+    });
+    assert!(matches!(
+        Gitlab::new(overflow_stub.url(), "secret").merge_request_files(&repo, 3),
+        Err(Error::Bad(_))
+    ));
+}

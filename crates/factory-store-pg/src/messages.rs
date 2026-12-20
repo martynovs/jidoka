@@ -217,6 +217,28 @@ pub(crate) fn send_decision(
     Ok(())
 }
 
+pub(crate) fn send_machine_request(
+    transaction: &mut Transaction<'_>,
+    project: &str,
+    body: &str,
+    at: i64,
+) -> Result<(), Error> {
+    let before = book_around(transaction, None)?;
+    let mut after = before.clone();
+    let id = after.request(project, Sender::Machine, body);
+    save(transaction, &before, &after)?;
+    let event_body =
+        serde_json::json!({"id": id.0, "kind": "request", "project": project}).to_string();
+    transaction
+        .execute(
+            "INSERT INTO events (seq, at, kind, body)
+             SELECT COALESCE(MAX(seq), 0) + 1, $1, $2, $3 FROM events",
+            &[&at, &"message_sent", &event_body],
+        )
+        .map_err(storage)?;
+    Ok(())
+}
+
 impl Messages for Postgres {
     fn send_request(
         &self,

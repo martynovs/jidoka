@@ -532,3 +532,42 @@ fn a_label_listing_that_never_ends_is_an_error_too() {
         Err(Error::Bad(_))
     ));
 }
+
+#[test]
+fn forgejo_merge_request_files_lists_changed_filenames() {
+    let repo = Repo {
+        owner: "acme".into(),
+        name: "widgets".into(),
+    };
+    let stub = Stub::start(|_, req| {
+        assert_eq!(
+            req.path,
+            "/api/v1/repos/acme/widgets/pulls/4/files?limit=50&page=1"
+        );
+        Reply {
+            status: 200,
+            body: json!([{
+                "filename": ".forgejo/workflows/ci.yml",
+                "previous_filename": "old/ci.yml"
+            }]),
+        }
+    });
+    assert_eq!(
+        Forgejo::new(stub.url(), "secret")
+            .merge_request_files(&repo, 4)
+            .unwrap(),
+        vec![".forgejo/workflows/ci.yml", "old/ci.yml"]
+    );
+    let cap_stub = Stub::start(|_, _| Reply {
+        status: 200,
+        body: serde_json::Value::Array(
+            (0..50)
+                .map(|i| json!({"filename": format!("f{i}.rs")}))
+                .collect(),
+        ),
+    });
+    assert!(matches!(
+        Forgejo::new(cap_stub.url(), "secret").merge_request_files(&repo, 4),
+        Err(Error::Bad(_))
+    ));
+}

@@ -11,6 +11,7 @@ pub mod drive;
 pub mod engine;
 pub mod enrolment;
 pub mod faults;
+pub mod findings;
 pub mod forges;
 pub mod hosts;
 pub mod identity;

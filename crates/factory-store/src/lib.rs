@@ -6,6 +6,7 @@
 mod directory;
 mod enrolments;
 mod failures;
+mod findings;
 mod fleet;
 mod intents;
 mod managers;
@@ -19,6 +20,7 @@ mod signins;
 pub use directory::*;
 pub use enrolments::*;
 pub use failures::*;
+pub use findings::*;
 pub use fleet::*;
 pub use intents::*;
 pub use jidoka_secrets::{Error as SecretError, Sealed};

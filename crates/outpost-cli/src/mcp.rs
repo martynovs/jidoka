@@ -320,7 +320,14 @@ fn tool_list(granted: &BTreeSet<String>) -> Vec<Value> {
             "description": "Say that the work of this Step is done, with its outcome. Nothing else moves the work forward.",
             "inputSchema": {
                 "type": "object",
-                "properties": {"outcome": {"type": "string", "description": "How the Step ended, as its Pipeline names it."}},
+                "properties": {
+                    "outcome": {"type": "string", "description": "How the Step ended, as its Pipeline names it."},
+                    "findings": {"type": "array", "description": "Optional typed review Findings (categories, severity, location, problem, fix)."},
+                    "answers": {"type": "object", "description": "Optional answers to open Finding ids (still_present, fixed, withdrawn, disputed, out_of_scope)."},
+                    "head_sha": {"type": "string", "description": "Optional commit SHA reviewed on this visit."},
+                    "base_head": {"type": "string", "description": "Optional base commit SHA for range-diff after rebase."},
+                    "post_merge_actions": {"type": "array", "description": "Optional declared post-merge human-only actions ({action, why_only_human})."},
+                },
                 "required": ["outcome"],
             },
         }));
@@ -511,6 +518,10 @@ async fn call<S: OutpostStore + 'static>(
     if text.len() > longest {
         return failure(id, -32602, &format!("{said} is at most {longest} bytes"));
     }
+    let body = match build_event_body(name, grant, field, text, params.get("arguments")) {
+        Ok(body) => body,
+        Err(err) => return failure(id, -32602, &err),
+    };
     if name == "done"
         && !grant.read_only
         && grant.tools.contains("push")
@@ -523,12 +534,6 @@ async fn call<S: OutpostStore + 'static>(
             json!({"content": [{"type": "text", "text": message}], "isError": true}),
         );
     }
-    let body = if grant.read_only && name == "ask" {
-        let tainted = format!("[tainted: derived from untrusted Forge text]\n{text}");
-        json!({"worker": grant.worker.0, field: tainted}).to_string()
-    } else {
-        json!({"worker": grant.worker.0, field: text}).to_string()
-    };
     let store = Arc::clone(&shared.store);
     let recorded =
         tokio::task::spawn_blocking(move || store.record_event(kind, &body, clock::now_ms())).await;
@@ -570,6 +575,196 @@ async fn record_git_refusal<S: OutpostStore + 'static>(
     drop(
         tokio::task::spawn_blocking(move || store.record_event(kind, &body, clock::now_ms())).await,
     );
+}
+
+fn build_event_body(
+    name: &str,
+    grant: &Grant,
+    field: &str,
+    text: &str,
+    arguments: Option<&Value>,
+) -> Result<String, String> {
+    if grant.read_only && name == "ask" {
+        let tainted = format!("[tainted: derived from untrusted Forge text]\n{text}");
+        return Ok(json!({"worker": grant.worker.0, field: tainted}).to_string());
+    }
+    if name != "done" {
+        return Ok(json!({"worker": grant.worker.0, field: text}).to_string());
+    }
+    validate_done_extras(arguments)?;
+    let mut obj = serde_json::Map::new();
+    obj.insert("worker".to_owned(), json!(grant.worker.0));
+    obj.insert(field.to_owned(), json!(text));
+    if let Some(args) = arguments.and_then(Value::as_object) {
+        for key in ["head_sha", "base_head"] {
+            if let Some(val) = args.get(key).and_then(Value::as_str) {
+                obj.insert(key.to_owned(), json!(val.trim()));
+            }
+        }
+        for (arg_key, wire_key) in [
+            ("findings", "findings_json"),
+            ("answers", "answers_json"),
+            ("post_merge_actions", "post_merge_actions_json"),
+        ] {
+            if let Some(val) = args.get(arg_key) {
+                obj.insert(wire_key.to_owned(), Value::String(val.to_string()));
+            }
+        }
+    }
+    let encoded = Value::Object(obj).to_string();
+    if encoded.len() > MAX_DONE_BODY {
+        return Err(format!(
+            "done payload exceeds {MAX_DONE_BODY}-byte limit ({} bytes)",
+            encoded.len()
+        ));
+    }
+    Ok(encoded)
+}
+
+const MAX_DONE_BODY: usize = 32 * 1024;
+
+fn validate_done_extras(arguments: Option<&Value>) -> Result<(), String> {
+    let Some(args) = arguments.and_then(Value::as_object) else {
+        return Ok(());
+    };
+    if let Some(findings) = args.get("findings") {
+        validate_findings_arg(findings)?;
+    }
+    if let Some(answers) = args.get("answers") {
+        validate_answers_arg(answers)?;
+    }
+    for key in ["head_sha", "base_head"] {
+        if let Some(val) = args.get(key) {
+            validate_sha_arg(key, val)?;
+        }
+    }
+    if let Some(actions) = args.get("post_merge_actions") {
+        validate_post_merge_arg(actions)?;
+    }
+    Ok(())
+}
+
+fn validate_sha_arg(name: &str, value: &Value) -> Result<(), String> {
+    let Some(s) = value.as_str() else {
+        return Err(format!("{name} must be a hex commit SHA string"));
+    };
+    let trimmed = s.trim();
+    if !(7..=64).contains(&trimmed.len()) || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!(
+            "{name} must be 7..=64 ASCII hex characters (git commit SHA)"
+        ));
+    }
+    Ok(())
+}
+
+fn validate_findings_arg(findings: &Value) -> Result<(), String> {
+    use jidoka_domain::finding::{FindingReport, Severity};
+    let arr = findings
+        .as_array()
+        .ok_or_else(|| "findings must be an array".to_owned())?;
+    for item in arr {
+        let raw_cats = item
+            .get("categories")
+            .and_then(Value::as_array)
+            .ok_or_else(|| "finding categories must be an array of strings".to_owned())?;
+        let mut categories = Vec::with_capacity(raw_cats.len());
+        for cat in raw_cats {
+            let s = cat
+                .as_str()
+                .ok_or_else(|| "finding categories must contain only strings".to_owned())?;
+            categories.push(s.to_owned());
+        }
+        let severity = item
+            .get("severity")
+            .and_then(Value::as_str)
+            .and_then(Severity::from_name)
+            .ok_or_else(|| "finding severity must be major, minor, or nit".to_owned())?;
+        let report = FindingReport {
+            categories,
+            severity,
+            location: item
+                .get("location")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+            problem: item
+                .get("problem")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+            fix: item
+                .get("fix")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+        };
+        report.validate().map_err(str::to_owned)?;
+    }
+    Ok(())
+}
+
+fn validate_answers_arg(answers: &Value) -> Result<(), String> {
+    use jidoka_domain::finding::FindingAnswer;
+    let obj = answers
+        .as_object()
+        .ok_or_else(|| "answers must be an object keyed by Finding id".to_owned())?;
+    for (id_str, val) in obj {
+        if id_str.parse::<u64>().is_err() {
+            return Err("answers keys must be numeric Finding ids".to_owned());
+        }
+        let parsed = match val {
+            Value::String(s) if s == "still_present" => FindingAnswer::StillPresent,
+            Value::String(s) if s == "fixed" => FindingAnswer::Fixed,
+            Value::String(s) if s == "withdrawn" => FindingAnswer::Withdrawn,
+            Value::Object(map) if map.len() == 1 => {
+                if let Some(reason) = map.get("disputed").and_then(Value::as_str) {
+                    FindingAnswer::Disputed {
+                        reason: reason.to_owned(),
+                    }
+                } else if let Some(reason) = map.get("out_of_scope").and_then(Value::as_str) {
+                    FindingAnswer::OutOfScope {
+                        reason: reason.to_owned(),
+                    }
+                } else {
+                    return Err(
+                        "answer must be still_present, fixed, withdrawn, {disputed}, or {out_of_scope}"
+                            .to_owned(),
+                    );
+                }
+            }
+            _ => {
+                return Err(
+                    "answer must be still_present, fixed, withdrawn, {disputed}, or {out_of_scope}"
+                        .to_owned(),
+                );
+            }
+        };
+        parsed.validate().map_err(str::to_owned)?;
+    }
+    Ok(())
+}
+
+fn validate_post_merge_arg(actions: &Value) -> Result<(), String> {
+    use jidoka_domain::finding::PostMergeAction;
+    let arr = actions
+        .as_array()
+        .ok_or_else(|| "post_merge_actions must be an array".to_owned())?;
+    for item in arr {
+        let action = PostMergeAction {
+            action: item
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+            why_only_human: item
+                .get("why_only_human")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+        };
+        action.validate().map_err(str::to_owned)?;
+    }
+    Ok(())
 }
 
 async fn run_push<S: OutpostStore + 'static>(

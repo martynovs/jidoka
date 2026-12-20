@@ -154,6 +154,11 @@ model AgentDone {
   kind: "agent_done";
   worker: WorkerId;
   outcome: string;
+  head_sha?: string;
+  base_head?: string;
+  findings_json?: string;
+  answers_json?: string;
+  post_merge_actions_json?: string;
 }
 
 /** An Agent asked, through the Outpost's MCP endpoint, for a decision or for data it cannot go on without: a Decision request. */

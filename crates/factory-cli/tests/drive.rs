@@ -1140,6 +1140,76 @@ impl jidoka_factory_store::Quotas for Panicking {
     }
 }
 
+impl jidoka_factory_store::Findings for Panicking {
+    fn record_finding(
+        &self,
+        _: &jidoka_factory_store::NewFinding,
+        _: i64,
+    ) -> Result<u64, StoreError> {
+        panic!("panicking store")
+    }
+    fn open_findings(
+        &self,
+        _: &str,
+        _: Option<&str>,
+    ) -> Result<Vec<jidoka_factory_store::StoredFinding>, StoreError> {
+        panic!("panicking store")
+    }
+    fn update_finding(
+        &self,
+        _: u64,
+        _: jidoka_domain::finding::FindingStatus,
+        _: u32,
+        _: i64,
+    ) -> Result<bool, StoreError> {
+        panic!("panicking store")
+    }
+    fn close_non_blocking(&self, _: &str, _: &str, _: i64) -> Result<usize, StoreError> {
+        panic!("panicking store")
+    }
+    fn set_review_head(
+        &self,
+        _: &str,
+        _: &str,
+        _: &str,
+        _: Option<&str>,
+        _: i64,
+    ) -> Result<(), StoreError> {
+        panic!("panicking store")
+    }
+    fn review_head(
+        &self,
+        _: &str,
+        _: &str,
+    ) -> Result<Option<jidoka_factory_store::ReviewHead>, StoreError> {
+        panic!("panicking store")
+    }
+    fn record_post_merge_actions(
+        &self,
+        _: &str,
+        _: &[jidoka_domain::finding::PostMergeAction],
+        _: i64,
+    ) -> Result<(), StoreError> {
+        panic!("panicking store")
+    }
+    fn post_merge_actions(
+        &self,
+        _: &str,
+    ) -> Result<Vec<jidoka_domain::finding::PostMergeAction>, StoreError> {
+        panic!("panicking store")
+    }
+    fn advance_with_findings(
+        &self,
+        _: &str,
+        _: u64,
+        _: Option<&jidoka_factory_store::Advance>,
+        _: Option<&jidoka_factory_store::FindingsCommit>,
+        _: i64,
+    ) -> Result<(), StoreError> {
+        panic!("panicking store")
+    }
+}
+
 impl jidoka_factory_store::Intents for Panicking {
     fn record_intent(
         &self,

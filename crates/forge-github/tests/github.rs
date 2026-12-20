@@ -900,3 +900,39 @@ fn github_check_runs_paginates_and_cache_rejects_uncached_304_and_clears_on_erro
     ));
     h3.join().unwrap();
 }
+
+#[test]
+fn github_merge_request_files_lists_changed_filenames() {
+    let repo = Repo {
+        owner: "acme".into(),
+        name: "widgets".into(),
+    };
+    let stub = Stub::start(|_, req| {
+        assert!(req.path.starts_with("/repos/acme/widgets/pulls/7/files?"));
+        Reply {
+            status: 200,
+            body: json!([
+                {"filename": "src/lib.rs", "previous_filename": "src/old.rs"},
+                {"filename": ".jidoka/roles.toml"}
+            ]),
+        }
+    });
+    assert_eq!(
+        Github::new(stub.url(), "secret")
+            .merge_request_files(&repo, 7)
+            .unwrap(),
+        vec!["src/lib.rs", "src/old.rs", ".jidoka/roles.toml"]
+    );
+    let cap_stub = Stub::start(|_, _| Reply {
+        status: 200,
+        body: Value::Array(
+            (0..100)
+                .map(|i| json!({"filename": format!("f{i}.rs")}))
+                .collect(),
+        ),
+    });
+    assert!(matches!(
+        Github::new(cap_stub.url(), "secret").merge_request_files(&repo, 7),
+        Err(Error::Bad(_))
+    ));
+}

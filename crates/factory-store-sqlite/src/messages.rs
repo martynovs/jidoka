@@ -218,6 +218,29 @@ pub(crate) fn send_decision(
     Ok(())
 }
 
+pub(crate) fn send_machine_request(
+    transaction: &Transaction<'_>,
+    project: &str,
+    body: &str,
+    at: i64,
+) -> Result<(), Error> {
+    let before = book_around(transaction, None)?;
+    let mut after = before.clone();
+    let id = after.request(project, Sender::Machine, body);
+    save(transaction, &before, &after)?;
+    transaction
+        .execute(
+            "INSERT INTO events (at, kind, body) VALUES (?1, ?2, ?3)",
+            params![
+                at,
+                "message_sent",
+                serde_json::json!({"id": id.0, "kind": "request", "project": project}).to_string()
+            ],
+        )
+        .map_err(storage)?;
+    Ok(())
+}
+
 impl Messages for Sqlite {
     fn send_request(
         &self,

@@ -387,6 +387,40 @@ impl Forge for Forgejo {
             .map(|(idx, item)| forgejo_status_of(item, idx))
             .collect()
     }
+
+    fn merge_request_files(&self, repo: &Repo, number: u64) -> Result<Vec<String>, Error> {
+        let mut files = Vec::new();
+        for page in 1.. {
+            if page > jidoka_forge::MAX_PAGES {
+                return Err(Error::Bad(format!(
+                    "more than {} pull-request file pages",
+                    jidoka_forge::MAX_PAGES
+                )));
+            }
+            let resp = self.cache.get(
+                &self.client,
+                &format!(
+                    "{}/pulls/{number}/files?limit={PAGE}&page={page}",
+                    path(repo)
+                ),
+            )?;
+            let items = jidoka_forge::json_array(&resp, "pull request files")?;
+            for item in items {
+                if let Some(name) = item.get("filename").and_then(Value::as_str) {
+                    files.push(name.to_owned());
+                }
+                if let Some(prev) = item.get("previous_filename").and_then(Value::as_str)
+                    && !files.iter().any(|f| f == prev)
+                {
+                    files.push(prev.to_owned());
+                }
+            }
+            if items.len() < PAGE {
+                break;
+            }
+        }
+        Ok(files)
+    }
 }
 
 fn mr_of(value: &Value) -> Result<MergeRequest, Error> {
