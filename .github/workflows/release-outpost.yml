@@ -49,7 +49,7 @@ jobs:
           FULL_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
-          JIDOKA_BUILD_SHA="${FULL_SHA:0:7}" cargo build --release --locked --bin jidoka-outpost
+          JIDOKA_BUILD_SHA="${FULL_SHA:0:7}" cargo build --release --bin jidoka-outpost
 
       - name: Package tarball and checksum
         shell: bash
