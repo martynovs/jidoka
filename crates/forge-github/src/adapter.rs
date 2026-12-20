@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Mutex, PoisonError};
 
-use jidoka_forge::http::{Client, Conditional};
+use jidoka_forge::http::{Client, Conditional, ConditionalCache, FULL_SWEEP_EVERY};
 use jidoka_forge::{
     CheckConclusion, CheckRun, Comment, Error, Forge, Issue, MergeMethod, MergeRequest,
     MergeRequestState, Repo, RepoRules, map_merge_conflict, path_segments,
@@ -15,14 +15,15 @@ const GITHUB_MAX_PAGE: usize = 10;
 
 #[derive(Clone)]
 struct CachedPage {
-    etag: String,
+    etag: Option<String>,
+    last_modified: Option<String>,
     issues: Vec<Issue>,
     /// Whether the unfiltered JSON page was full (pull requests included), which decides if another page follows.
     full: bool,
+    hits_since_sweep: u32,
 }
 
 enum CacheUpdate {
-    Keep,
     Store(CachedPage),
     Remove,
 }
@@ -39,6 +40,7 @@ type PageKey = (String, String, usize);
 pub struct Github {
     client: Client,
     pages: Mutex<BTreeMap<PageKey, CachedPage>>,
+    cache: ConditionalCache,
 }
 
 impl Github {
@@ -48,6 +50,7 @@ impl Github {
         Self {
             client: Client::new(base, ("Authorization", format!("Bearer {token}"))),
             pages: Mutex::new(BTreeMap::new()),
+            cache: ConditionalCache::default(),
         }
     }
 
@@ -68,7 +71,6 @@ impl Github {
         for (page, update) in updates {
             let key = (repo.owner.clone(), repo.name.clone(), page);
             match update {
-                CacheUpdate::Keep => {}
                 CacheUpdate::Store(cached) => {
                     guard.insert(key, cached);
                 }
@@ -88,25 +90,45 @@ impl Github {
             path(repo)
         );
         let cached = self.cached_page(repo, page);
-        let etag = cached.as_ref().map(|hit| hit.etag.as_str());
-        match self.client.get_conditional(&query, etag)? {
+        let sweep = cached
+            .as_ref()
+            .is_some_and(|hit| hit.hits_since_sweep >= FULL_SWEEP_EVERY);
+        let (etag, last_mod) = if sweep {
+            (None, None)
+        } else {
+            (
+                cached.as_ref().and_then(|hit| hit.etag.as_deref()),
+                cached.as_ref().and_then(|hit| hit.last_modified.as_deref()),
+            )
+        };
+        match self.client.get_conditional_with(&query, etag, last_mod)? {
             Conditional::NotModified => {
-                let hit = cached.ok_or_else(|| Error::Bad(format!("GET {query}: HTTP 304")))?;
+                let mut hit = if sweep { None } else { cached }
+                    .ok_or_else(|| Error::Bad(format!("GET {query}: HTTP 304")))?;
+                hit.hits_since_sweep = hit.hits_since_sweep.saturating_add(1);
                 Ok(PageOutcome {
-                    issues: hit.issues,
+                    issues: hit.issues.clone(),
                     full: hit.full,
-                    update: CacheUpdate::Keep,
+                    update: CacheUpdate::Store(hit),
                 })
             }
-            Conditional::Modified { body, etag } => {
+            Conditional::Modified {
+                body,
+                etag,
+                last_modified,
+            } => {
                 let (issues, full) = parse_page(&body)?;
-                let update = etag.map_or(CacheUpdate::Remove, |etag| {
+                let update = if etag.is_some() || last_modified.is_some() {
                     CacheUpdate::Store(CachedPage {
                         etag,
+                        last_modified,
                         issues: issues.clone(),
                         full,
+                        hits_since_sweep: 0,
                     })
-                });
+                } else {
+                    CacheUpdate::Remove
+                };
                 Ok(PageOutcome {
                     issues,
                     full,
@@ -454,22 +476,31 @@ impl Forge for Github {
     }
 
     fn check_runs(&self, repo: &Repo, head_sha: &str) -> Result<Vec<CheckRun>, Error> {
-        let resp = self.client.call(
-            "GET",
-            &format!(
-                "{}/commits/{head_sha}/check-runs?per_page={PAGE}",
+        let mut out = Vec::new();
+        for page in 1.. {
+            if page > GITHUB_MAX_PAGE {
+                return Err(Error::Bad(format!(
+                    "more than {GITHUB_MAX_PAGE} check-run pages"
+                )));
+            }
+            let query = format!(
+                "{}/commits/{head_sha}/check-runs?per_page={PAGE}&page={page}",
                 path(repo)
-            ),
-            None,
-        )?;
-        let runs = resp
-            .get("check_runs")
-            .and_then(Value::as_array)
-            .ok_or_else(|| Error::Bad(format!("check_runs array expected: {resp}")))?;
-        runs.iter()
-            .enumerate()
-            .map(|(idx, item)| github_check_of(item, idx))
-            .collect()
+            );
+            let resp = self.cache.get(&self.client, &query)?;
+            let runs = resp
+                .get("check_runs")
+                .and_then(Value::as_array)
+                .ok_or_else(|| Error::Bad(format!("check_runs array expected: {resp}")))?;
+            let offset = out.len();
+            for (idx, item) in runs.iter().enumerate() {
+                out.push(github_check_of(item, offset + idx)?);
+            }
+            if runs.len() < PAGE {
+                break;
+            }
+        }
+        Ok(out)
     }
 }
 

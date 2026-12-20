@@ -262,6 +262,30 @@ impl Messages for Postgres {
         )
     }
 
+    fn record_checks_awaiting_approval(
+        &self,
+        project: &str,
+        head: &str,
+        checks: &[String],
+        body: &str,
+        at: i64,
+    ) -> Result<MessageId, Error> {
+        self.edit(
+            None,
+            at,
+            "checks_awaiting_approval",
+            |book| Ok(book.hand_off_for_head(project, head, body)),
+            |id| {
+                serde_json::json!({
+                    "id": id.0,
+                    "project": project,
+                    "head": head,
+                    "checks": checks,
+                })
+            },
+        )
+    }
+
     fn send_notice(&self, project: &str, body: &str, at: i64) -> Result<MessageId, Error> {
         self.edit(
             None,

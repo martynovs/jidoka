@@ -747,3 +747,156 @@ fn uncached_304_errors_and_failures_leave_no_stale_cache() {
     assert_eq!(after_bad_body.len(), 1);
     assert!(after_bad_body[0].if_none_match.is_none());
 }
+
+#[test]
+fn conditional_cache_supports_etag_last_modified_and_full_sweep_fallback() {
+    use jidoka_forge::http::{Client, ConditionalCache, FULL_SWEEP_EVERY};
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+
+    let seen_headers: Arc<Mutex<Vec<(bool, bool)>>> = Arc::new(Mutex::new(Vec::new()));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let headers_clone = Arc::clone(&seen_headers);
+    let total_calls = usize::try_from(FULL_SWEEP_EVERY).unwrap() + 2;
+    let handle = std::thread::spawn(move || {
+        for _ in 0..total_calls {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 2048];
+            let n = stream.read(&mut buf).unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let has_inm = req.to_ascii_lowercase().contains("if-none-match:");
+            let has_ims = req.to_ascii_lowercase().contains("if-modified-since:");
+            headers_clone.lock().unwrap().push((has_inm, has_ims));
+            if has_inm && has_ims {
+                stream
+                    .write_all(b"HTTP/1.1 304 Not Modified\r\nContent-Length: 0\r\n\r\n")
+                    .unwrap();
+            } else {
+                let body = r#"{"ok":true}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nETag: \"v1\"\r\nLast-Modified: Wed, 21 Oct 2015 07:28:00 GMT\r\nContent-Length: {}\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                stream.write_all(resp.as_bytes()).unwrap();
+            }
+        }
+    });
+
+    let client = Client::new(
+        &format!("http://{addr}"),
+        ("Authorization", "Bearer t".into()),
+    );
+    let cache = ConditionalCache::default();
+    for _ in 0..total_calls {
+        let v = cache.get(&client, "/check").unwrap();
+        assert_eq!(v["ok"], true);
+    }
+    handle.join().unwrap();
+    let recorded = seen_headers.lock().unwrap();
+    // First call is unconditional; next FULL_SWEEP_EVERY calls send both validators; final call forces a full sweep.
+    assert_eq!(recorded[0], (false, false));
+    assert_eq!(recorded[1], (true, true));
+    assert_eq!(recorded[total_calls - 1], (false, false));
+}
+
+#[test]
+fn github_check_runs_paginates_and_cache_rejects_uncached_304_and_clears_on_error() {
+    use jidoka_forge::http::{Client, ConditionalCache};
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+
+    // 1) Multi-page Github::check_runs (page 1 has 100 runs, page 2 has 1 run).
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = std::thread::spawn(move || {
+        for page in 1..=2usize {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = stream.read(&mut buf).unwrap();
+            let runs: Vec<Value> = if page == 1 {
+                (0..100)
+                    .map(|i| json!({"id": i + 1, "name": format!("c{i}"), "status": "completed", "conclusion": "success"}))
+                    .collect()
+            } else {
+                vec![
+                    json!({"id": 101, "name": "final", "status": "completed", "conclusion": "action_required"}),
+                ]
+            };
+            let body = json!({"check_runs": runs}).to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nETag: \"p{page}\"\r\nContent-Length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+        }
+    });
+    let github = Github::new(&format!("http://{addr}"), "secret");
+    let repo = Repo {
+        owner: "acme".into(),
+        name: "widgets".into(),
+    };
+    let runs = github.check_runs(&repo, "deadbeef").unwrap();
+    handle.join().unwrap();
+    assert_eq!(runs.len(), 101);
+    assert_eq!(runs[100].name, "final");
+
+    // 2) ConditionalCache rejects uncached 304 and clears cached entry on HTTP 500.
+    let l2 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let a2 = l2.local_addr().unwrap();
+    let h2 = std::thread::spawn(move || {
+        let replies = [
+            "HTTP/1.1 304 Not Modified\r\nContent-Length: 0\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nETag: \"v1\"\r\nContent-Length: 11\r\n\r\n{\"ok\":true}",
+            "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 2\r\n\r\n{}",
+        ];
+        for r in replies {
+            let (mut s, _) = l2.accept().unwrap();
+            let mut b = [0u8; 1024];
+            let _ = s.read(&mut b).unwrap();
+            s.write_all(r.as_bytes()).unwrap();
+        }
+    });
+    let client = Client::new(
+        &format!("http://{a2}"),
+        ("Authorization", "Bearer t".into()),
+    );
+    let cache = ConditionalCache::default();
+    assert!(matches!(cache.get(&client, "/x"), Err(Error::Bad(_))));
+    assert_eq!(cache.get(&client, "/x").unwrap()["ok"], true);
+    assert!(matches!(
+        cache.get(&client, "/x"),
+        Err(Error::Unreachable(_))
+    ));
+    h2.join().unwrap();
+
+    // 3) > GITHUB_MAX_PAGE full pages of check_runs returns Err(Error::Bad).
+    let l3 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let a3 = l3.local_addr().unwrap();
+    let h3 = std::thread::spawn(move || {
+        let runs: Vec<Value> = (0..100)
+            .map(|i| json!({"id": i + 1, "name": format!("c{i}"), "status": "completed", "conclusion": "success"}))
+            .collect();
+        let body = json!({"check_runs": runs}).to_string();
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        for _ in 0..10 {
+            let (mut s, _) = l3.accept().unwrap();
+            let mut b = [0u8; 1024];
+            let _ = s.read(&mut b).unwrap();
+            s.write_all(resp.as_bytes()).unwrap();
+        }
+    });
+    let gh3 = Github::new(&format!("http://{a3}"), "secret");
+    assert!(matches!(
+        gh3.check_runs(&repo, "cafebabe"),
+        Err(Error::Bad(_))
+    ));
+    h3.join().unwrap();
+}

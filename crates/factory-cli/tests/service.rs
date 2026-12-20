@@ -1510,6 +1510,16 @@ macro_rules! failing_messages {
             ) -> Result<jidoka_factory_store::MessageId, jidoka_factory_store::Error> {
                 Err(storage())
             }
+            fn record_checks_awaiting_approval(
+                &self,
+                _: &str,
+                _: &str,
+                _: &[String],
+                _: &str,
+                _: i64,
+            ) -> Result<jidoka_factory_store::MessageId, jidoka_factory_store::Error> {
+                Err(storage())
+            }
             fn send_notice(
                 &self,
                 _: &str,

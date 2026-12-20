@@ -3,7 +3,9 @@
 use std::collections::BTreeSet;
 
 use jidoka_domain::intent::{IntentKind, VisibleId, neutralise_comment};
-use jidoka_domain::merge::{MergeConfig, MergeDecision, MergeInput, evaluate};
+use jidoka_domain::merge::{
+    CheckPollTracker, MergeConfig, MergeDecision, MergeInput, STALE_BRANCH_REASON, evaluate,
+};
 use jidoka_factory_store::{ForgeIntent, Inbox, Intents, MessageId, Messages};
 use jidoka_forge::{Forge, MergeRequest, Repo};
 
@@ -153,4 +155,115 @@ pub fn evaluate_merge(
         open_inputs,
     });
     Ok((mr, decision))
+}
+
+/// Outcome of polling merge checks with `(head_sha, check_name)` deduplication and
+/// `ACTION_REQUIRED` Handoff + `checks_awaiting_approval` Event handling.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MergePollOutcome {
+    /// Merge gate decision with no deduplicated suppression.
+    Decision(MergeDecision),
+    /// Check failures were already reported for `(head_sha, check_name)`; stay waiting.
+    FailuresAlreadyReported {
+        /// Head commit SHA.
+        head_sha: String,
+    },
+    /// `ACTION_REQUIRED` check suites hold the merge Step in a Wait; `handoff_id` is `Some` when a
+    /// new `checks_awaiting_approval` Event and human Inbox Handoff were recorded on this poll.
+    WaitingForApproval {
+        /// Head commit SHA.
+        head_sha: String,
+        /// Check names awaiting approval.
+        checks: Vec<String>,
+        /// Newly created head-bound human Inbox Handoff id, if not already reported for this head.
+        handoff_id: Option<MessageId>,
+    },
+}
+
+/// Parameters for [`poll_merge_checks`].
+pub struct MergePoll<'a> {
+    /// Project name.
+    pub project: &'a str,
+    /// Merge request number on the Forge.
+    pub number: u64,
+    /// Project merge configuration.
+    pub config: &'a MergeConfig,
+    /// Whether the merge request branch is up to date with the default branch.
+    pub up_to_date: bool,
+    /// Count of open Input Messages on the issue.
+    pub open_inputs: usize,
+    /// Current epoch milliseconds.
+    pub now_ms: i64,
+}
+
+/// Poll merge checks with `(head_sha, check_name)` failure deduplication and atomic
+/// `checks_awaiting_approval` Event + head-bound human Inbox Handoff on `ACTION_REQUIRED`.
+///
+/// # Errors
+/// [`IntentError`] when the Forge or store fails.
+pub fn poll_merge_checks<S: Messages>(
+    store: &S,
+    forge: &dyn Forge,
+    repo: &Repo,
+    poll: &MergePoll<'_>,
+    tracker: &mut CheckPollTracker,
+) -> Result<MergePollOutcome, IntentError> {
+    let (mr, decision) = evaluate_merge(
+        forge,
+        repo,
+        poll.number,
+        poll.config,
+        poll.up_to_date,
+        poll.open_inputs,
+    )?;
+    tracker.prune_other_heads(&mr.head_sha);
+    match decision {
+        MergeDecision::ReturnToDevelopment { reasons } => {
+            if reasons.as_slice() == [STALE_BRANCH_REASON] {
+                return Ok(MergePollOutcome::Decision(
+                    MergeDecision::ReturnToDevelopment { reasons },
+                ));
+            }
+            let new_failures = tracker.record_failures(&mr.head_sha, &reasons);
+            if new_failures.is_empty() {
+                Ok(MergePollOutcome::FailuresAlreadyReported {
+                    head_sha: mr.head_sha,
+                })
+            } else {
+                Ok(MergePollOutcome::Decision(
+                    MergeDecision::ReturnToDevelopment {
+                        reasons: new_failures,
+                    },
+                ))
+            }
+        }
+        MergeDecision::AwaitingApproval { checks } => {
+            let new_checks = tracker.unreported_approvals(&mr.head_sha, &checks);
+            let handoff_id = if new_checks.is_empty() {
+                None
+            } else {
+                let body = format!(
+                    "Checks awaiting approval on MR #{} ({}): {}",
+                    poll.number,
+                    mr.head_sha,
+                    new_checks.join(", ")
+                );
+                let id = store.record_checks_awaiting_approval(
+                    poll.project,
+                    &mr.head_sha,
+                    &new_checks,
+                    &body,
+                    poll.now_ms,
+                )?;
+                tracker.record_approvals(&mr.head_sha, &new_checks);
+                Some(id)
+            };
+            Ok(MergePollOutcome::WaitingForApproval {
+                head_sha: mr.head_sha,
+                checks,
+                handoff_id,
+            })
+        }
+        other => Ok(MergePollOutcome::Decision(other)),
+    }
 }

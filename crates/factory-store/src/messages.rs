@@ -46,6 +46,20 @@ pub trait Messages: Send + Sync {
         at: i64,
     ) -> Result<MessageId, Error>;
 
+    /// Atomically send a head-bound Handoff to the Project's human Inbox and record a typed
+    /// `checks_awaiting_approval` Event for `ACTION_REQUIRED` check suites.
+    ///
+    /// # Errors
+    /// [`Error::Storage`] when the database fails.
+    fn record_checks_awaiting_approval(
+        &self,
+        project: &str,
+        head: &str,
+        checks: &[String],
+        body: &str,
+        at: i64,
+    ) -> Result<MessageId, Error>;
+
     /// A Notice, delivered to the Project's human Inbox: it needs no reply.
     ///
     /// # Errors

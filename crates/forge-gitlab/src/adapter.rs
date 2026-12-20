@@ -1,4 +1,4 @@
-use jidoka_forge::http::Client;
+use jidoka_forge::http::{Client, ConditionalCache};
 use jidoka_forge::{
     CheckConclusion, CheckRun, Comment, Error, Forge, Issue, MergeMethod, MergeRequest,
     MergeRequestState, Repo, RepoRules, map_merge_conflict, path_segments, strip_draft_prefix,
@@ -10,6 +10,7 @@ const PAGE: usize = 100;
 /// A GitLab at `base`, reached with a token.
 pub struct Gitlab {
     client: Client,
+    cache: ConditionalCache,
 }
 
 impl Gitlab {
@@ -21,6 +22,7 @@ impl Gitlab {
                 &format!("{}/api/v4", base.trim_end_matches('/')),
                 ("PRIVATE-TOKEN", token.to_owned()),
             ),
+            cache: ConditionalCache::default(),
         }
     }
 }
@@ -74,13 +76,12 @@ impl Forge for Gitlab {
                     jidoka_forge::MAX_PAGES
                 )));
             }
-            let listing = self.client.call(
-                "GET",
+            let listing = self.cache.get(
+                &self.client,
                 &format!(
                     "{}/issues?state=opened&per_page={PAGE}&page={page}",
                     project(repo)
                 ),
-                None,
             )?;
             let items = listing
                 .as_array()
@@ -314,10 +315,9 @@ impl Forge for Gitlab {
     }
 
     fn check_runs(&self, repo: &Repo, head_sha: &str) -> Result<Vec<CheckRun>, Error> {
-        let listing = self.client.call(
-            "GET",
+        let listing = self.cache.get(
+            &self.client,
             &format!("{}/repository/commits/{head_sha}/statuses", project(repo)),
-            None,
         )?;
         let items = jidoka_forge::json_array(&listing, "commit statuses")?;
         items

@@ -906,6 +906,16 @@ impl jidoka_factory_store::Messages for Panicking {
     ) -> Result<jidoka_factory_store::MessageId, StoreError> {
         panic!("send_handoff_for_head")
     }
+    fn record_checks_awaiting_approval(
+        &self,
+        _: &str,
+        _: &str,
+        _: &[String],
+        _: &str,
+        _: i64,
+    ) -> Result<jidoka_factory_store::MessageId, StoreError> {
+        panic!("record_checks_awaiting_approval")
+    }
     fn send_notice(
         &self,
         _: &str,

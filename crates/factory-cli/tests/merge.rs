@@ -446,3 +446,123 @@ fn inputs_route_to_active_role_or_human_and_coordinator_and_merge_evaluates() {
         }
     );
 }
+
+fn sample_merge_forge() -> FakeForge {
+    let forge = FakeForge::new();
+    let mut s = forge.0.lock().unwrap();
+    s.mrs.push(MergeRequest {
+        number: 1,
+        head_branch: "ji/feat/1".to_owned(),
+        base_branch: "main".to_owned(),
+        head_sha: "sha1".to_owned(),
+        draft: false,
+        state: MergeRequestState::Open,
+        title: "Feat".to_owned(),
+        body: String::new(),
+    });
+    s.rules = Some(RepoRules {
+        default_branch: "main".to_owned(),
+        allowed_merge_methods: vec![MergeMethod::Squash],
+        required_checks: vec!["ci".to_owned()],
+        require_up_to_date: true,
+        require_signed_commits: false,
+    });
+    drop(s);
+    forge
+}
+
+#[test]
+fn poll_merge_checks_dedups_failures_and_handles_action_required() {
+    use jidoka_domain::merge::CheckPollTracker;
+    use jidoka_factory_cli::merge::{MergePoll, MergePollOutcome, poll_merge_checks};
+    use jidoka_factory_store::Store as _;
+
+    let store = Sqlite::memory().unwrap();
+    let forge = sample_merge_forge();
+    let r = repo();
+    let check = |conclusion, completed_at_ms| CheckRun {
+        name: "ci".to_owned(),
+        conclusion,
+        completed_at_ms,
+    };
+    // Superseded older Fail + newer Pass -> Ready!
+    forge.0.lock().unwrap().checks = vec![
+        check(CheckConclusion::Fail, 10),
+        check(CheckConclusion::Pass, 20),
+    ];
+    let cfg = MergeConfig {
+        ci_mode: CiMode::Forge,
+        repair_mode: None,
+        merge_method: Some(MergeMethod::Squash),
+    };
+    let mut tracker = CheckPollTracker::default();
+    let poll = MergePoll {
+        project: "widgets",
+        number: 1,
+        config: &cfg,
+        up_to_date: true,
+        open_inputs: 0,
+        now_ms: 100,
+    };
+    assert_eq!(
+        poll_merge_checks(&store, &forge, &r, &poll, &mut tracker).unwrap(),
+        MergePollOutcome::Decision(MergeDecision::Ready {
+            method: MergeMethod::Squash
+        })
+    );
+
+    // Failing check on sha1 -> reported once, then deduplicated on repeat poll.
+    forge.0.lock().unwrap().checks = vec![check(CheckConclusion::Fail, 30)];
+    assert!(matches!(
+        poll_merge_checks(&store, &forge, &r, &poll, &mut tracker).unwrap(),
+        MergePollOutcome::Decision(MergeDecision::ReturnToDevelopment { .. })
+    ));
+    assert_eq!(
+        poll_merge_checks(&store, &forge, &r, &poll, &mut tracker).unwrap(),
+        MergePollOutcome::FailuresAlreadyReported {
+            head_sha: "sha1".to_owned()
+        }
+    );
+
+    // ACTION_REQUIRED on sha2 -> emits checks_awaiting_approval Event + human Inbox Handoff once.
+    {
+        let mut s = forge.0.lock().unwrap();
+        s.mrs[0].head_sha = "sha2".to_owned();
+        s.checks = vec![check(CheckConclusion::ActionRequired, 40)];
+    }
+    let first = poll_merge_checks(&store, &forge, &r, &poll, &mut tracker).unwrap();
+    assert!(matches!(
+        first,
+        MergePollOutcome::WaitingForApproval {
+            handoff_id: Some(_),
+            ..
+        }
+    ));
+    let second = poll_merge_checks(&store, &forge, &r, &poll, &mut tracker).unwrap();
+    assert!(matches!(
+        second,
+        MergePollOutcome::WaitingForApproval {
+            handoff_id: None,
+            ..
+        }
+    ));
+    assert!(
+        store
+            .events(0, 100)
+            .unwrap()
+            .iter()
+            .any(|e| e.kind == "checks_awaiting_approval" && e.body.contains("sha2"))
+    );
+
+    // Stale branch return is NOT deduplicated by CheckPollTracker.
+    let stale_poll = MergePoll {
+        up_to_date: false,
+        ..poll
+    };
+    for _ in 0..2 {
+        assert!(matches!(
+            poll_merge_checks(&store, &forge, &r, &stale_poll, &mut tracker).unwrap(),
+            MergePollOutcome::Decision(MergeDecision::ReturnToDevelopment { .. })
+        ));
+    }
+}

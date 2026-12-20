@@ -1,6 +1,6 @@
 //! Pure CI mode, Repair mode, and merge-gate rules ([work](../../../docs/work.md#moving-a-pipeline-forward)).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// A Project's choice of where CI must pass before an issue's merge.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -253,6 +253,9 @@ pub fn newest_runs(checks: &[CheckRun]) -> BTreeMap<&str, &CheckRun> {
     newest
 }
 
+/// Reason returned by [`evaluate`] when a branch is behind the default branch and must be rebased.
+pub const STALE_BRANCH_REASON: &str = "branch is behind the default branch and must be rebased";
+
 /// Evaluate whether an issue at the merge Step may merge, must wait, must return to development, needs a Handoff, or has a rules Failure.
 #[must_use]
 pub fn evaluate(input: &MergeInput<'_>) -> MergeDecision {
@@ -322,7 +325,7 @@ pub fn evaluate(input: &MergeInput<'_>) -> MergeDecision {
 
     if input.rules.require_up_to_date && !input.up_to_date {
         return MergeDecision::ReturnToDevelopment {
-            reasons: vec!["branch is behind the default branch and must be rebased".to_owned()],
+            reasons: vec![STALE_BRANCH_REASON.to_owned()],
         };
     }
 
@@ -377,6 +380,64 @@ pub fn repair_action(mode: RepairMode, failed_checks: Vec<String>) -> RepairActi
     }
 }
 
+/// Deduplicates reported check failures and `ACTION_REQUIRED` check approvals by `(head_sha, check_name)`.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct CheckPollTracker {
+    reported_failures: BTreeSet<(String, String)>,
+    reported_approvals: BTreeSet<(String, String)>,
+}
+
+impl CheckPollTracker {
+    /// Record failing check names for `head_sha` and return only those not previously reported
+    /// for this `(head_sha, check_name)` pair.
+    pub fn record_failures(&mut self, head_sha: &str, failed: &[String]) -> Vec<String> {
+        failed
+            .iter()
+            .filter(|name| {
+                self.reported_failures
+                    .insert((head_sha.to_owned(), (*name).clone()))
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// Return the subset of `checks` not yet recorded as `ACTION_REQUIRED` for `head_sha`
+    /// without mutating the tracker (so callers can commit to storage before recording).
+    #[must_use]
+    pub fn unreported_approvals(&self, head_sha: &str, checks: &[String]) -> Vec<String> {
+        checks
+            .iter()
+            .filter(|name| {
+                !self
+                    .reported_approvals
+                    .contains(&(head_sha.to_owned(), (*name).clone()))
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// Record `ACTION_REQUIRED` check names for `head_sha` and return only those not previously
+    /// reported for this `(head_sha, check_name)` pair.
+    pub fn record_approvals(&mut self, head_sha: &str, checks: &[String]) -> Vec<String> {
+        checks
+            .iter()
+            .filter(|name| {
+                self.reported_approvals
+                    .insert((head_sha.to_owned(), (*name).clone()))
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// Drop entries for older head SHAs once a merge request advances to `current_head_sha`.
+    pub fn prune_other_heads(&mut self, current_head_sha: &str) {
+        self.reported_failures
+            .retain(|(sha, _)| sha == current_head_sha);
+        self.reported_approvals
+            .retain(|(sha, _)| sha == current_head_sha);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -389,6 +450,40 @@ mod tests {
             require_up_to_date: true,
             require_signed_commits: signed,
         }
+    }
+
+    #[test]
+    fn check_poll_tracker_deduplicates_by_head_sha_and_check_name() {
+        let mut tracker = CheckPollTracker::default();
+        let failed = vec!["ci/test".to_owned(), "ci/lint".to_owned()];
+        assert_eq!(tracker.record_failures("sha1", &failed), failed);
+        assert_eq!(
+            tracker.record_failures("sha1", &failed),
+            Vec::<String>::new()
+        );
+        // New check name on same SHA is reported; same check on new SHA is reported.
+        assert_eq!(
+            tracker.record_failures("sha1", &["ci/test".to_owned(), "ci/clippy".to_owned()]),
+            vec!["ci/clippy".to_owned()]
+        );
+        assert_eq!(
+            tracker.record_failures("sha2", &["ci/test".to_owned()]),
+            vec!["ci/test".to_owned()]
+        );
+        // ACTION_REQUIRED deduplication and head pruning.
+        assert_eq!(
+            tracker.record_approvals("sha2", &["external-ci".to_owned()]),
+            vec!["external-ci".to_owned()]
+        );
+        assert_eq!(
+            tracker.record_approvals("sha2", &["external-ci".to_owned()]),
+            Vec::<String>::new()
+        );
+        tracker.prune_other_heads("sha2");
+        assert_eq!(
+            tracker.record_failures("sha1", &["ci/test".to_owned()]),
+            vec!["ci/test".to_owned()]
+        );
     }
 
     #[test]

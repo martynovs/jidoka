@@ -704,6 +704,18 @@ impl Messages for Dynamic {
         self.0.send_handoff_for_head(project, head, body, at)
     }
 
+    fn record_checks_awaiting_approval(
+        &self,
+        project: &str,
+        head: &str,
+        checks: &[String],
+        body: &str,
+        at: i64,
+    ) -> Result<MessageId, Error> {
+        self.0
+            .record_checks_awaiting_approval(project, head, checks, body, at)
+    }
+
     fn send_notice(&self, project: &str, body: &str, at: i64) -> Result<MessageId, Error> {
         self.0.send_notice(project, body, at)
     }

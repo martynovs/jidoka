@@ -1334,6 +1334,26 @@ fn follow_ups_and_head_bound_handoffs_persist(store: &(impl Store + Messages)) {
         ),
         Err(Error::Message(MessageRefusal::StaleHead))
     ));
+    let approval_id = store
+        .record_checks_awaiting_approval(
+            "p",
+            "abc1234",
+            &["external-ci".to_owned()],
+            "Approve external-ci",
+            24,
+        )
+        .unwrap();
+    assert_eq!(
+        store.message_extras(approval_id).unwrap().head.as_deref(),
+        Some("abc1234")
+    );
+    assert!(
+        store
+            .events(0, 200)
+            .unwrap()
+            .iter()
+            .any(|e| e.kind == "checks_awaiting_approval" && e.body.contains("external-ci"))
+    );
     assert!(matches!(
         store.reply_for_head(head_handoff, Replier::Person, None, None, "ok", 24),
         Err(Error::Message(MessageRefusal::StaleHead))

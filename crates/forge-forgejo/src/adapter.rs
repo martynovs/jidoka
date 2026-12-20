@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 
-use jidoka_forge::http::Client;
+use jidoka_forge::http::{Client, ConditionalCache};
 use jidoka_forge::{
     CheckConclusion, CheckRun, Comment, Error, Forge, Issue, MergeMethod, MergeRequest,
     MergeRequestState, Repo, RepoRules, map_merge_conflict, path_segments, strip_draft_prefix,
@@ -12,6 +12,7 @@ const PAGE: usize = 50;
 /// A Forgejo or Gitea at `base`, reached with a token.
 pub struct Forgejo {
     client: Client,
+    cache: ConditionalCache,
 }
 
 impl Forgejo {
@@ -23,6 +24,7 @@ impl Forgejo {
                 &format!("{}/api/v1", base.trim_end_matches('/')),
                 ("Authorization", format!("token {token}")),
             ),
+            cache: ConditionalCache::default(),
         }
     }
 }
@@ -73,13 +75,12 @@ impl Forge for Forgejo {
                     jidoka_forge::MAX_PAGES
                 )));
             }
-            let listing = self.client.call(
-                "GET",
+            let listing = self.cache.get(
+                &self.client,
                 &format!(
                     "{}/issues?state=open&type=issues&limit={PAGE}&page={page}",
                     path(repo)
                 ),
-                None,
             )?;
             let items = listing
                 .as_array()
@@ -375,10 +376,9 @@ impl Forge for Forgejo {
     }
 
     fn check_runs(&self, repo: &Repo, head_sha: &str) -> Result<Vec<CheckRun>, Error> {
-        let listing = self.client.call(
-            "GET",
+        let listing = self.cache.get(
+            &self.client,
             &format!("{}/commits/{head_sha}/statuses", path(repo)),
-            None,
         )?;
         let items = jidoka_forge::json_array(&listing, "commit statuses")?;
         items
