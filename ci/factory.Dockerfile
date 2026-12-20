@@ -14,6 +14,7 @@ RUN apt-get update -qq \
  && rm -rf /var/lib/apt/lists/*
 COPY --from=builder /work/target/release/jidoka-factory /usr/local/bin/jidoka-factory
 COPY --from=builder /work/target/release/jidoka-outpost /usr/local/bin/jidoka-outpost
+COPY deploy/update-factory.sh /usr/local/bin/update-factory.sh
 RUN mkdir -p /data
 WORKDIR /data
 ENTRYPOINT ["/usr/local/bin/jidoka-factory"]

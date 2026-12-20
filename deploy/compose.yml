@@ -9,7 +9,8 @@
 #   JIDOKA_INITIAL_CLIENT_ID     OAuth app client id (first bootstrap)
 #   JIDOKA_INITIAL_CLIENT_SECRET OAuth app client secret (first bootstrap)
 # Optional in `deploy/.env` (omit when unused; do not set to empty strings):
-#   JIDOKA_WRQ_URL, JIDOKA_WRQ_TOKEN, JIDOKA_UPDATE_COMMAND, RUST_LOG
+#   JIDOKA_WRQ_URL, JIDOKA_WRQ_TOKEN, RUST_LOG
+# JIDOKA_UPDATE_COMMAND is for the Quadlet deployment only: a restarted Compose container keeps its old image.
 services:
   postgres:
     image: mirror.gcr.io/library/postgres:17-alpine

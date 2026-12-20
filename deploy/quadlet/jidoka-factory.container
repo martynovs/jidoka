@@ -3,6 +3,10 @@
 # ~/.local/share/jidoka-factory, place secrets in ~/.config/jidoka/factory.env (chmod 600),
 # then run:
 #   systemctl --user daemon-reload && systemctl --user start jidoka-factory.service
+#
+# One-click Web UI updates: set JIDOKA_UPDATE_COMMAND=/usr/local/bin/update-factory.sh in factory.env and enable
+# the host units deploy/systemd/jidoka-factory-update.{path,service}. The command inside the container asks them,
+# through /data/update, to move this unit's image tag; docs/self-hosting.md has the whole setup.
 
 [Unit]
 Description=Jidoka Factory

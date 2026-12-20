@@ -1,0 +1,12 @@
+# Pulls the released Factory image the container asked for and moves localhost/jidoka-factory:latest to it
+# (the previous one stays as :previous). Started by jidoka-factory-update.path; install
+# deploy/update-factory-host.sh as ~/.local/bin/update-factory-host.sh and set JIDOKA_RELEASE_IMAGE in
+# ~/.config/jidoka/factory-update.env (chmod 600).
+
+[Unit]
+Description=Jidoka Factory update
+
+[Service]
+Type=oneshot
+EnvironmentFile=%h/.config/jidoka/factory-update.env
+ExecStart=%h/.local/bin/update-factory-host.sh

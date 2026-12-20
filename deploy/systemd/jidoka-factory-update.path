@@ -1,0 +1,12 @@
+# Systemd user path unit: starts jidoka-factory-update.service when the Factory container asks for an update.
+# Install both units to ~/.config/systemd/user/ and enable the path unit:
+#   systemctl --user daemon-reload && systemctl --user enable --now jidoka-factory-update.path
+
+[Unit]
+Description=Jidoka Factory update requests
+
+[Path]
+PathExists=%h/.local/share/jidoka-factory/update/request
+
+[Install]
+WantedBy=default.target

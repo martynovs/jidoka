@@ -3,6 +3,10 @@
 # ~/.config/jidoka/outpost.env (chmod 600), then run:
 #   systemctl --user daemon-reload && systemctl --user enable --now jidoka-outpost.service
 #
+# One-click Web UI updates: install deploy/update-outpost.sh and deploy/install-outpost.sh to ~/.local/bin and set
+# JIDOKA_OUTPOST_UPDATE_COMMAND=<home>/.local/bin/update-outpost.sh and JIDOKA_OUTPOST_RELEASE_IMAGE=<image repo>
+# in outpost.env (docs/self-hosting.md).
+#
 # Graceful restart guarantee: exiting jidoka-outpost (e.g. after a Web UI self-update)
 # leaves running Agent terminals and Worktrees intact; the restarted Outpost re-adopts them.
 

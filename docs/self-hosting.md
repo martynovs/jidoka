@@ -4,26 +4,26 @@ This runbook covers production packaging, installation, and end-to-end operation
 and **Outpost** against a real Forge (GitHub or Forgejo) using the **Orca** terminal driver and
 **Claude Code**, **Codex**, **Pi**, and **Antigravity (`agy`)** Agents.
 
-## 1. Build release binaries / container image
+## 1. Build and publish a release
 
-Build the release container image (which compiles both `jidoka-factory` and `jidoka-outpost` with
-the current git commit embedded as `JIDOKA_BUILD_SHA`; pass `--build-arg CARGO_FLAGS=--offline`
-when building with a pre-warmed Cargo registry volume):
-
-```sh
-podman build \
-  -f ci/factory.Dockerfile \
-  --build-arg "JIDOKA_BUILD_SHA=$(git rev-parse --short HEAD)" \
-  -t localhost/jidoka-factory:latest .
-```
-
-Extract `jidoka-outpost` from the built image for Host installation:
+`deploy/release.sh` (or `just release`) builds `ci/factory.Dockerfile` for the checked-out commit with
+`JIDOKA_BUILD_SHA` set to its 12-character SHA, tags the Factory image `<image-repo>:<sha>` and
+`<image-repo>:latest`, and exports the `jidoka-outpost` binary of that same image to
+`dist/jidoka-outpost` with `dist/jidoka-outpost.sha256` beside it. It refuses a working tree with
+uncommitted changes, so a tag always names the commit it was built from.
 
 ```sh
-cid=$(podman create localhost/jidoka-factory:latest)
-podman cp "$cid:/usr/local/bin/jidoka-outpost" ./tmp/jidoka-outpost
-podman rm "$cid"
+# Build for a Factory on this machine (the Quadlet unit's Image= is localhost/jidoka-factory:latest):
+deploy/release.sh localhost/jidoka-factory
+
+# Build and publish, for Factory and Outpost updates from the Web UI:
+podman login registry.example.com
+deploy/release.sh --push registry.example.com/jidoka/factory
 ```
+
+`JIDOKA_RELEASE_ENGINE=docker` selects Docker, which honours `DOCKER_CONTEXT`; the default is `podman`.
+The Factory image is the one thing published: Outposts take their binary out of it, so a Factory and
+its Outposts built from one release always match.
 
 ## 2. Deploy the Factory behind TLS
 
@@ -53,8 +53,10 @@ cp deploy/quadlet/jidoka-factory.container ~/.config/containers/systemd/
    `JIDOKA_POSTGRES=...`), `JIDOKA_BIND=0.0.0.0:47123`, `JIDOKA_HTTP=0.0.0.0:8088`,
    `JIDOKA_ORIGIN=https://<host>`, `JIDOKA_SECRET_SEED`, the initial Forge OAuth variables for
    first sign-in (`JIDOKA_INITIAL_FORGE`, `JIDOKA_INITIAL_USER`, `JIDOKA_INITIAL_CLIENT_ID`,
-   `JIDOKA_INITIAL_CLIENT_SECRET`), and optional `JIDOKA_WRQ_URL` / `JIDOKA_WRQ_TOKEN` /
-   `JIDOKA_UPDATE_COMMAND`.
+   `JIDOKA_INITIAL_CLIENT_SECRET`), and optional `JIDOKA_WRQ_URL` / `JIDOKA_WRQ_TOKEN`. For
+   one-click updates from the Web UI also set `JIDOKA_UPDATE_COMMAND=/usr/local/bin/update-factory.sh`
+   (the image carries that script; the command is split on whitespace and run without a shell, so
+   it takes no arguments or quotes) and install the update units (step 5).
 3. Terminate TLS in your reverse proxy (Traefik / Caddy / Nginx) forwarding `https://<host>` to
    `http://127.0.0.1:8088`, and expose UDP `47123` for the iroh Link.
 4. Reload systemd (which generates `jidoka-factory.service` from the Quadlet `[Install]` section)
@@ -65,6 +67,24 @@ systemctl --user daemon-reload
 systemctl --user start jidoka-factory.service
 curl -fsS https://<host>/api/health
 ```
+
+5. For one-click updates, install the host side of the update. The container cannot change the
+   image its own unit starts, so `update-factory.sh` asks the host through `/data/update` and
+   waits for the answer; `update-factory-host.sh` runs on the host, pulls the release image and
+   only then moves `localhost/jidoka-factory:latest` to it, keeping the old one as `:previous`:
+
+```sh
+install -m 0755 deploy/update-factory-host.sh ~/.local/bin/
+mkdir -p ~/.config/systemd/user
+cp deploy/systemd/jidoka-factory-update.{path,service} ~/.config/systemd/user/
+echo 'JIDOKA_RELEASE_IMAGE=registry.example.com/jidoka/factory' > ~/.config/jidoka/factory-update.env
+chmod 600 ~/.config/jidoka/factory-update.env
+systemctl --user daemon-reload
+systemctl --user enable --now jidoka-factory-update.path
+```
+
+   Compose restarts a container on its old image, so one-click Factory updates need the Quadlet
+   deployment.
 
 ## 3. Sign in, register a passkey, and adopt a Project
 
@@ -80,7 +100,14 @@ curl -fsS https://<host>/api/health
 1. Install the binary atomically on the Agent Host:
 
 ```sh
-./deploy/install-outpost.sh ./tmp/jidoka-outpost
+./deploy/install-outpost.sh ./dist/jidoka-outpost
+```
+
+   For one-click updates also install the update script and set its variables in `outpost.env` (step 5):
+   `install-outpost.sh` replaces the binary atomically, and `update-outpost.sh` calls the copy next to it.
+
+```sh
+install -m 0755 deploy/update-outpost.sh deploy/install-outpost.sh ~/.local/bin/
 ```
 
 2. Ensure `orca` (or `orca-ide` on Linux) and the Agent CLIs (`claude`, `codex`, `pi`, `agy`) are
@@ -109,8 +136,15 @@ JIDOKA_OUTPOST_DRIVERS=orca,hc
 # Optional: proxy wrq Evidence calls and enable Web UI self-updates
 # JIDOKA_OUTPOST_WRQ_URL=http://<wrq-host>:<port>
 # JIDOKA_OUTPOST_WRQ_TOKEN=<wrq token>
-# JIDOKA_OUTPOST_UPDATE_COMMAND=/home/<user>/.local/bin/update-jidoka-outpost.sh
+# JIDOKA_OUTPOST_UPDATE_COMMAND=/home/<user>/.local/bin/update-outpost.sh
+# JIDOKA_OUTPOST_RELEASE_IMAGE=registry.example.com/jidoka/factory
 ```
+
+   `update-outpost.sh` pulls `JIDOKA_OUTPOST_RELEASE_IMAGE` at the tag the admin typed (default
+   `latest`) with `podman` (or `JIDOKA_RELEASE_ENGINE=docker`, which then belongs in `outpost.env`
+   too), takes `jidoka-outpost` out of it, checks that it runs on this Host and only then installs
+   it into `~/.local/bin` (`JIDOKA_OUTPOST_BIN_DIR` overrides). The command is run without a shell,
+   so no path in it may contain a space.
 
 6. Enrol once on first start using `outpost.env` (keeping the enrolment code out of CLI argv),
    then enable and start the systemd service:
@@ -134,7 +168,17 @@ systemctl --user enable --now jidoka-outpost.service
 - **Web UI Self-Update**: Factory admins can inspect Factory and Outpost versions/SHAs and trigger
   updates from the **Overview** and **Outposts & Enrolments** tabs. Outpost updates exit cleanly
   without closing active Agent terminals or touching Worktrees; systemd restarts the new binary
-  which re-adopts running Workers and reports completion.
+  which re-adopts running Workers and reports completion. End to end:
+  1. Merge to `main`, check it out and run `deploy/release.sh --push <image-repo>` (section 1).
+  2. Click **Update Factory** or **Update Outpost**. The optional version is an image tag (the
+     short commit SHA the release printed); empty means `latest`. A tag with characters outside
+     `[A-Za-z0-9_.-]` is refused before anything changes.
+  3. A failed update shows the script's error in the Web UI and changes nothing: the
+     Factory keeps `localhost/jidoka-factory:latest` and the Outpost keeps its installed binary.
+     After a bad release, roll the Factory back with
+     `podman tag localhost/jidoka-factory:previous localhost/jidoka-factory:latest` and restart
+     `jidoka-factory.service`.
+  4. A command that does not answer within 300 s is killed and reported as timed out.
 - **Offline Retrospectives**:
   - `jidoka-factory --db <path> retro misses` — derive candidate missed Coordinator escalations.
   - `jidoka-factory --db <path> retro usage` — aggregate OpenTelemetry Usage by Worker/issue/Role/Project.

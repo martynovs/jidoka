@@ -12,6 +12,10 @@ import 'just/quint.justfile'
 default:
     @just --list
 
+# Build the Factory image of HEAD and export its jidoka-outpost to dist/ (deploy/release.sh): `just release [--push] <image-repo>`.
+release *args:
+    deploy/release.sh "$@"
+
 # Format all code.
 fmt:
     cargo fmt --all
