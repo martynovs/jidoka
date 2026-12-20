@@ -990,11 +990,17 @@ impl<A: Api, S: OutpostStore + Sessions + 'static, D: Driver + 'static> Outpost<
                     .map_err(|error| Error::Driver(format!("{}: {error}", file.display())))?;
                 let token = bearer.trim();
                 if launched.kind == Some(AgentKind::Agy) {
-                    let plugin_dir = self.agy_plugin_dir(worker);
-                    agent::prepare_agy_plugin(&open.cwd, &plugin_dir, &mcp.url, token, &tools)
-                        .map_err(|error| {
-                            Error::Driver(format!("{}: {error}", plugin_dir.display()))
-                        })?;
+                    if let Err(error) =
+                        agent::prepare_agy_plugin(&open.cwd, &mcp.url, token, &tools)
+                    {
+                        self.revoke(worker);
+                        return Err(Error::Driver(format!("{}: {error}", open.cwd.display())));
+                    }
+                    let plugin_dir = open.cwd.join(".agents").join("plugins").join("jidoka");
+                    drop(std::fs::write(
+                        self.agy_plugin_record(worker),
+                        plugin_dir.display().to_string(),
+                    ));
                 } else {
                     let home = self.freehand_home(worker);
                     let host =
@@ -1840,7 +1846,14 @@ impl<A: Api, S: OutpostStore + Sessions + 'static, D: Driver + 'static> Outpost<
             mcp.tokens.revoke(worker);
             drop(std::fs::remove_file(self.bearer_file(worker)));
             drop(std::fs::remove_file(self.brief_file(worker)));
-            drop(std::fs::remove_dir_all(self.agy_plugin_dir(worker)));
+            let record = self.agy_plugin_record(worker);
+            if let Ok(path) = std::fs::read_to_string(&record) {
+                let dir = PathBuf::from(path.trim());
+                if agent::is_safe_agy_plugin_dir(&dir) {
+                    drop(std::fs::remove_dir_all(dir));
+                }
+            }
+            drop(std::fs::remove_file(record));
             drop(std::fs::remove_dir_all(self.wrq_bin_dir(worker)));
             drop(std::fs::remove_file(
                 self.freehand_home(worker).join("config.json"),
@@ -1866,10 +1879,10 @@ impl<A: Api, S: OutpostStore + Sessions + 'static, D: Driver + 'static> Outpost<
             .join(format!("{}.bearer", terminal_name(worker)))
     }
 
-    fn agy_plugin_dir(&self, worker: &WorkerId) -> PathBuf {
+    fn agy_plugin_record(&self, worker: &WorkerId) -> PathBuf {
         self.settings
             .work_dir
-            .join(format!("{}.agy-plugins", terminal_name(worker)))
+            .join(format!("{}.agy-plugin", terminal_name(worker)))
     }
 
     fn freehand_home(&self, worker: &WorkerId) -> PathBuf {

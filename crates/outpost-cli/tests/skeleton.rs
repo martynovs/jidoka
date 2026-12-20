@@ -2196,15 +2196,18 @@ async fn agy_and_freehand_prepare_mcp_and_with_agents_filters_advertisement() {
         ["agy", "freehand"]
     );
 
-    // Removing the clash lets agy start and write its plugin dir + plugins.json.
+    // Removing the clash lets agy start and write its in-Worktree plugin under `.agents/plugins/jidoka/`.
     drop(std::fs::remove_file(&repo_mcp));
     outpost.pass().await.unwrap();
     assert_eq!(world.driver.started(), 1);
-    assert!(
-        work.join(format!("{}.agy-plugins/jidoka/mcp_config.json", name("w1")))
-            .exists()
-    );
-    assert!(agents_dir.join("plugins.json").exists());
+    let agy_plugin = agents_dir.join("plugins/jidoka");
+    assert!(agy_plugin.join("plugin.json").exists());
+    assert!(agy_plugin.join("mcp_config.json").exists());
+    // When the Worker exits, revoke removes the in-Worktree plugin directory containing the bearer.
+    let terminal = world.driver.list().unwrap().remove(0).id;
+    world.driver.exit(&terminal, Exit::Code(0));
+    outpost.pass().await.unwrap();
+    assert!(!agy_plugin.exists());
 
     // Freehand prepares its isolated FREEHAND_HOME config.json.
     let base2 = std::env::temp_dir().join(format!("jidoka-fh-{}", std::process::id()));

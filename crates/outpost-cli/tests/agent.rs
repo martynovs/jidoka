@@ -353,29 +353,27 @@ fn agy_plugin_freehand_home_and_path_provisioning_work() {
     std::fs::create_dir_all(&gitdir).unwrap();
     std::fs::write(gitdir.join("commondir"), "../..\n").unwrap();
     std::fs::write(wt.join(".git"), format!("gitdir: {}\n", gitdir.display())).unwrap();
-    // Pre-existing malformed `plugins.json` with non-array `entries` is repaired cleanly.
-    std::fs::create_dir_all(wt.join(".agents")).unwrap();
-    std::fs::write(wt.join(".agents/plugins.json"), r#"{"entries":null}"#).unwrap();
 
     assert_eq!(defines_agy_jidoka(&wt), None);
-    let plugin_root = base.join("agy-plugins");
     let tools = vec!["done".to_owned(), "ask".to_owned()];
-    prepare_agy_plugin(&wt, &plugin_root, "http://127.0.0.1:9/mcp", "tok", &tools).unwrap();
-    // Second call is idempotent on plugins.json and common info/exclude.
-    prepare_agy_plugin(&wt, &plugin_root, "http://127.0.0.1:9/mcp", "tok", &tools).unwrap();
+    prepare_agy_plugin(&wt, "http://127.0.0.1:9/mcp", "tok", &tools).unwrap();
+    // Second call is idempotent on plugin files and common info/exclude.
+    prepare_agy_plugin(&wt, "http://127.0.0.1:9/mcp", "tok", &tools).unwrap();
 
-    let mcp_json = std::fs::read_to_string(plugin_root.join("jidoka/mcp_config.json")).unwrap();
+    let mcp_json =
+        std::fs::read_to_string(wt.join(".agents/plugins/jidoka/mcp_config.json")).unwrap();
     assert!(mcp_json.contains("Bearer tok"), "{mcp_json}");
+    assert!(
+        mcp_json.contains(r#""url":"http://127.0.0.1:9/mcp""#),
+        "{mcp_json}"
+    );
     assert!(mcp_json.contains(r#""eager":true"#), "{mcp_json}");
-    let plugins_json = std::fs::read_to_string(wt.join(".agents/plugins.json")).unwrap();
-    assert_eq!(
-        plugins_json
-            .matches(&plugin_root.display().to_string())
-            .count(),
-        1
+    assert!(
+        wt.join(".agents/plugins/jidoka/plugin.json").is_file(),
+        "plugin manifest must exist inside the Worktree"
     );
     let exclude = std::fs::read_to_string(common_git.join("info/exclude")).unwrap();
-    assert_eq!(exclude.matches(".agents/plugins.json").count(), 1);
+    assert_eq!(exclude.matches("/.agents/plugins/jidoka/").count(), 1);
 
     // Repo defining `jidoka` in `.agents/mcp_config.json` is detected.
     std::fs::write(
@@ -389,9 +387,9 @@ fn agy_plugin_freehand_home_and_path_provisioning_work() {
     let wt2 = base.join("wt2");
     std::fs::create_dir_all(wt2.join(".git/info")).unwrap();
     std::fs::write(wt2.join(".git/info/exclude"), "*.log").unwrap();
-    prepare_agy_plugin(&wt2, &plugin_root, "http://127.0.0.1:9/mcp", "tok", &tools).unwrap();
+    prepare_agy_plugin(&wt2, "http://127.0.0.1:9/mcp", "tok", &tools).unwrap();
     let exclude2 = std::fs::read_to_string(wt2.join(".git/info/exclude")).unwrap();
-    assert_eq!(exclude2, "*.log\n.agents/plugins.json\n");
+    assert_eq!(exclude2, "*.log\n/.agents/plugins/jidoka/\n");
 
     // Freehand home shares host auth and merges mcp_servers.jidoka.
     let host_fh = base.join("host-freehand");
@@ -437,6 +435,46 @@ fn agy_plugin_freehand_home_and_path_provisioning_work() {
     );
     drop(provisioned_agents());
 
+    drop(std::fs::remove_dir_all(&base));
+}
+
+#[cfg(unix)]
+#[test]
+fn agy_plugin_rejects_ancestor_and_leaf_symlinks() {
+    use jidoka_outpost_cli::agent::{is_safe_agy_plugin_dir, prepare_agy_plugin};
+
+    let base = std::env::temp_dir().join(format!("jidoka-agy-sym-{}", std::process::id()));
+    drop(std::fs::remove_dir_all(&base));
+    let wt_sym = base.join("wt-sym");
+    let outside = base.join("outside-target");
+    std::fs::create_dir_all(&wt_sym).unwrap();
+    std::fs::create_dir_all(outside.join("plugins/jidoka")).unwrap();
+    std::os::unix::fs::symlink(&outside, wt_sym.join(".agents")).unwrap();
+    let tools = vec!["done".to_owned()];
+    let err = prepare_agy_plugin(&wt_sym, "http://127.0.0.1:9/mcp", "tok", &tools).unwrap_err();
+    assert!(err.to_string().contains("symlink"), "{err}");
+    assert!(!is_safe_agy_plugin_dir(
+        &wt_sym.join(".agents/plugins/jidoka")
+    ));
+
+    let wt_leaf = base.join("wt-leaf-sym");
+    std::fs::create_dir_all(wt_leaf.join(".agents/plugins/jidoka")).unwrap();
+    assert!(is_safe_agy_plugin_dir(
+        &wt_leaf.join(".agents/plugins/jidoka")
+    ));
+    std::os::unix::fs::symlink(
+        outside.join("leak.json"),
+        wt_leaf.join(".agents/plugins/jidoka/mcp_config.json"),
+    )
+    .unwrap();
+    let err = prepare_agy_plugin(&wt_leaf, "http://127.0.0.1:9/mcp", "tok", &tools).unwrap_err();
+    assert!(err.to_string().contains("symlink"), "{err}");
+
+    let wt_file = base.join("wt-agents-file");
+    std::fs::create_dir_all(&wt_file).unwrap();
+    std::fs::write(wt_file.join(".agents"), "not a dir").unwrap();
+    let err = prepare_agy_plugin(&wt_file, "http://127.0.0.1:9/mcp", "tok", &tools).unwrap_err();
+    assert_ne!(err.kind(), std::io::ErrorKind::NotFound);
     drop(std::fs::remove_dir_all(&base));
 }
 

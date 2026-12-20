@@ -693,25 +693,58 @@ fn ensure_git_excluded(worktree: &Path, pattern: &str) -> std::io::Result<()> {
     std::fs::write(&exclude, updated)
 }
 
-/// Prepare a per-Worker Antigravity plugin directory outside the Worktree and link it from git-excluded `.agents/plugins.json`.
+fn reject_symlink(path: &Path) -> std::io::Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("refusing to follow symlink at {}", path.display()),
+        )),
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+/// Verify that `dir` (`.agents/plugins/jidoka`) and its `.agents/plugins` and `.agents` ancestors are not symlinks.
+#[must_use]
+pub fn is_safe_agy_plugin_dir(dir: &Path) -> bool {
+    let not_symlink =
+        |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|meta| !meta.file_type().is_symlink());
+    not_symlink(dir)
+        && dir.parent().is_some_and(not_symlink)
+        && dir.parent().and_then(Path::parent).is_some_and(not_symlink)
+}
+
+/// Prepare a per-Worker Antigravity plugin inside the Worktree at `.agents/plugins/jidoka/` (git-excluded via `.git/info/exclude`).
+///
+/// Antigravity rejects plugin paths that escape the Worktree root, so the plugin must live under `.agents/plugins/` inside the Worktree.
 ///
 /// # Errors
-/// Returns an I/O error if any plugin or exclusion file cannot be written.
+/// Returns an I/O error if any ancestor or target file is a symlink or if any plugin or exclusion file cannot be written.
 pub fn prepare_agy_plugin(
     worktree: &Path,
-    plugin_root: &Path,
     mcp_url: &str,
     bearer: &str,
     tools: &[String],
 ) -> std::io::Result<()> {
-    let plugin_dir = plugin_root.join("jidoka");
+    let agents_dir = worktree.join(".agents");
+    let plugins_root = agents_dir.join("plugins");
+    let plugin_dir = plugins_root.join("jidoka");
+    let manifest_path = plugin_dir.join("plugin.json");
+    let mcp_path = plugin_dir.join("mcp_config.json");
+    reject_symlink(&agents_dir)?;
+    reject_symlink(&plugins_root)?;
+    reject_symlink(&plugin_dir)?;
+    reject_symlink(&manifest_path)?;
+    reject_symlink(&mcp_path)?;
+    ensure_git_excluded(worktree, "/.agents/plugins/jidoka/")?;
     std::fs::create_dir_all(&plugin_dir)?;
     let manifest = serde_json::json!({
         "name": "jidoka",
         "version": "0.1.0",
         "description": "Jidoka Outpost MCP",
     });
-    std::fs::write(plugin_dir.join("plugin.json"), manifest.to_string())?;
+    std::fs::write(&manifest_path, manifest.to_string())?;
     let eager_tools: serde_json::Map<String, serde_json::Value> = tools
         .iter()
         .map(|tool| (tool.clone(), serde_json::json!({ "eager": true })))
@@ -719,40 +752,13 @@ pub fn prepare_agy_plugin(
     let mcp = serde_json::json!({
         "mcpServers": {
             "jidoka": {
-                "serverUrl": mcp_url,
+                "url": mcp_url,
                 "headers": { "Authorization": format!("Bearer {bearer}") },
                 "tools": eager_tools,
             }
         }
     });
-    write_private_file(&plugin_dir.join("mcp_config.json"), &mcp.to_string())?;
-
-    let agents_dir = worktree.join(".agents");
-    std::fs::create_dir_all(&agents_dir)?;
-    let plugins_file = agents_dir.join("plugins.json");
-    let mut doc = std::fs::read_to_string(&plugins_file)
-        .ok()
-        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
-        .filter(serde_json::Value::is_object)
-        .unwrap_or_else(|| serde_json::json!({}));
-    let target = plugin_root.display().to_string();
-    if let Some(obj) = doc.as_object_mut() {
-        let entries = obj
-            .entry("entries")
-            .or_insert_with(|| serde_json::json!([]));
-        if !entries.is_array() {
-            *entries = serde_json::json!([]);
-        }
-        if let Some(list) = entries.as_array_mut()
-            && !list
-                .iter()
-                .any(|item| item.get("path").and_then(serde_json::Value::as_str) == Some(&target))
-        {
-            list.push(serde_json::json!({ "path": target }));
-        }
-    }
-    std::fs::write(&plugins_file, doc.to_string())?;
-    ensure_git_excluded(worktree, ".agents/plugins.json")
+    write_private_file(&mcp_path, &mcp.to_string())
 }
 
 /// Prepare a per-Worker `FREEHAND_HOME` directory sharing host auth files and injecting `mcp_servers.jidoka` into `config.json`.

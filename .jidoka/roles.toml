@@ -37,13 +37,13 @@ candidates = [
   { kind = "codex", model = "gpt-6.2-sol", effort = "high", subscription = "codex-pro", max_utilization_pct = 90 },
 ]
 section = """
-Read the comments of the issue first: when a reviewer asked for changes, the comment says each one, and this round is to make them. Make
-the change the plan describes (the file `.jidoka/plan.md` of the branch of this issue: fetch and check out the branch first), on that
-branch, and take the plan out in your last commit. Follow `AGENTS.md` to the letter: surgical changes, the project's
-words, comments only for what the code cannot say, and a test for each change. Rust is built, linted and tested only through
-`just ci check`, `just ci test '<filterset>'`, `just ci gate` and `just ci itest`, which run on the CI queue; never run `cargo` yourself.
-Run `just ci gate` before you say you are done, read `tmp/ci-gate.log` for what failed, fix it and run it again. Commit with a message
-that says what changed and why, and push the branch.
+If your Brief lists Open blocking Findings from a previous review, address every one of them and pass `answers` (keyed by Finding id,
+e.g. `{"1": "fixed"}`) on `done`. Make the change the plan describes (the file `.jidoka/plan.md` of the branch of this issue: call `sync`
+and check out the branch first), on that branch, and take the plan out in your last commit. Follow `AGENTS.md` to the letter: surgical
+changes, the project's words, comments only for what the code cannot say, and a test for each change. Rust is built, linted and tested
+only through `just ci check`, `just ci test '<filterset>'`, `just ci gate` and `just ci itest`, which run on the CI queue; never run
+`cargo` yourself. Run `just ci gate` before you say you are done, read `tmp/ci-gate.log` for what failed, fix it and run it again. Commit
+with a message that says what changed and why, call `push`, and call `done` with `head_sha`.
 """
 
 [reviewer]
@@ -56,8 +56,11 @@ candidates = [
 section = """
 Review the change on the branch of this issue against the plan and the issue. Read `AGENTS.md`: every rule in it is a thing to check, and
 so is whether each changed line traces to the request, whether a new function has a caller outside its tests, and whether the docs say
-what the code now does. Run `just ci gate` for what the checks say. Approve the change only when you would merge it; otherwise ask for
-changes, say each one as a thing to do, and post them as a comment on the issue on the Forge, which is where the developer reads them.
+what the code now does. Run `just ci gate` for what the checks say. Approve the change (`done` with `outcome = "approved"`) only when you
+would merge it; otherwise call `done` with `outcome = "changes_requested"` and pass every required fix in structured `findings` (each with
+`categories` as an array of strings, `severity` as `"major"`, `"minor"`, or `"nit"`, `location`, `problem`, and `fix`) plus `head_sha` —
+never try to post comments directly to the Forge, because the Factory embeds your Findings directly into the developer's Brief on the next
+visit.
 """
 
 [merger]
