@@ -351,6 +351,9 @@ impl Store for Unwell {
     ) -> Result<(), jidoka_factory_store::Error> {
         Err(sick())
     }
+    fn unwait(&self, _: &WorkerId, _: i64) -> Result<(), jidoka_factory_store::Error> {
+        Err(sick())
+    }
     fn current_workers(
         &self,
     ) -> Result<Vec<jidoka_factory_store::Current>, jidoka_factory_store::Error> {
@@ -561,6 +564,16 @@ impl jidoka_factory_store::Messages for Unwell {
         &self,
         _: &str,
         _: jidoka_factory_store::Inbox,
+        _: &str,
+        _: i64,
+    ) -> Result<jidoka_factory_store::MessageId, jidoka_factory_store::Error> {
+        Err(sick())
+    }
+    fn send_reply(
+        &self,
+        _: &str,
+        _: &str,
+        _: &str,
         _: &str,
         _: i64,
     ) -> Result<jidoka_factory_store::MessageId, jidoka_factory_store::Error> {

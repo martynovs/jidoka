@@ -239,3 +239,96 @@ fn parse_gate_table(
     }
     Ok(gate)
 }
+
+/// Optional [`jidoka_domain::evidence::EvidenceRequirement`] declared for `(pipeline, step)` in `.jidoka/pipelines.toml`.
+///
+/// # Errors
+/// [`LayerError`] when `.jidoka/pipelines.toml` cannot be read or contains malformed `evidence` config.
+pub fn step_evidence(
+    files: &dyn Files,
+    issue: &str,
+    pipeline: &str,
+    step: &str,
+) -> Result<Option<jidoka_domain::evidence::EvidenceRequirement>, LayerError> {
+    let Some(project) = project_of(issue) else {
+        return Ok(None);
+    };
+    let Some(text) = read_file(files, project, PIPELINES_FILE)? else {
+        return Ok(None);
+    };
+    let root = toml::from_str::<toml::Table>(&text)
+        .map_err(|e| LayerError::Files(format!("{PIPELINES_FILE}: {e}")))?;
+    let Some(steps) = root
+        .get(pipeline)
+        .and_then(toml::Value::as_table)
+        .and_then(|t| t.get("steps"))
+        .and_then(toml::Value::as_array)
+    else {
+        return Ok(None);
+    };
+    let Some(entry) = steps
+        .iter()
+        .find(|entry| entry.get("name").and_then(toml::Value::as_str) == Some(step))
+    else {
+        return Ok(None);
+    };
+    let Some(ev_val) = entry.get("evidence") else {
+        return Ok(None);
+    };
+    let tbl = ev_val.as_table().ok_or_else(|| {
+        LayerError::Files(format!(
+            "{PIPELINES_FILE}: evidence for step {step:?} must be a table"
+        ))
+    })?;
+    parse_evidence_table(tbl, step).map(Some)
+}
+
+fn parse_evidence_table(
+    table: &toml::Table,
+    step: &str,
+) -> Result<jidoka_domain::evidence::EvidenceRequirement, LayerError> {
+    let source = match table.get("source") {
+        None => "wrq",
+        Some(val) => val.as_str().ok_or_else(|| {
+            LayerError::Files(format!(
+                "{PIPELINES_FILE}: evidence.source on step {step:?} must be a string"
+            ))
+        })?,
+    };
+    if source != "wrq" {
+        return Err(LayerError::Files(format!(
+            "{PIPELINES_FILE}: unsupported evidence source {source:?} on step {step:?} (only \"wrq\" is supported)"
+        )));
+    }
+    let arr = table
+        .get("jobs")
+        .and_then(toml::Value::as_array)
+        .ok_or_else(|| {
+            LayerError::Files(format!(
+                "{PIPELINES_FILE}: evidence.jobs on step {step:?} must be a non-empty array of strings"
+            ))
+        })?;
+    let mut jobs = Vec::with_capacity(arr.len());
+    for item in arr {
+        let s = item.as_str().map(str::trim).ok_or_else(|| {
+            LayerError::Files(format!(
+                "{PIPELINES_FILE}: evidence.jobs on step {step:?} must contain only strings"
+            ))
+        })?;
+        if s.is_empty() {
+            return Err(LayerError::Files(format!(
+                "{PIPELINES_FILE}: evidence.jobs on step {step:?} cannot contain blank names"
+            )));
+        }
+        jobs.push(s.to_owned());
+    }
+    if jobs.is_empty() {
+        return Err(LayerError::Files(format!(
+            "{PIPELINES_FILE}: evidence.jobs on step {step:?} must not be empty"
+        )));
+    }
+    Ok(jidoka_domain::evidence::EvidenceRequirement {
+        source: source.to_owned(),
+        jobs,
+    })
+}

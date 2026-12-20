@@ -29,3 +29,4 @@ pub mod reconcile;
 pub mod service;
 pub mod silence;
 pub mod ui;
+pub mod wrq;

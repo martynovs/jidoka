@@ -138,6 +138,12 @@ pub struct Run {
     /// Origin of the Factory Web UI for Manager OAuth consent links (e.g. `https://fac.pve.local`).
     #[arg(long, env = "JIDOKA_OUTPOST_FACTORY_ORIGIN")]
     pub factory_origin: Option<String>,
+    /// Optional upstream `wrq` HTTP API base URL proxied to Agents via the Outpost loopback endpoint.
+    #[arg(long, env = "JIDOKA_OUTPOST_WRQ_URL")]
+    pub wrq_url: Option<String>,
+    /// Optional upstream `wrq` bearer token held by the Outpost (never exposed to Agents).
+    #[arg(long, env = "JIDOKA_OUTPOST_WRQ_TOKEN", hide_env_values = true)]
+    pub wrq_token: Option<jidoka_secrets::Secret>,
     /// One-time enrolment code minted in the Factory UI to register this Outpost on first start.
     #[arg(long, env = "JIDOKA_OUTPOST_ENROL", hide_env_values = true)]
     pub enrol: Option<jidoka_secrets::Secret>,
@@ -391,6 +397,12 @@ async fn run_prepared<D: Driver + 'static>(
             .with_max_bundle_bytes(args.max_bundle_bytes),
     );
     let worker_git = Arc::new(WorkerGit::new(mirrors));
+    let wrq_activity = Arc::new(crate::wrq_proxy::WrqActivity::default());
+    let wrq_upstream = args.wrq_url.map(|base_url| crate::wrq_proxy::WrqUpstream {
+        base_url,
+        token: args.wrq_token.map(|s| s.expose().to_owned()),
+    });
+    let wrq_proxy_enabled = wrq_upstream.is_some();
     let (mcp, endpoint_task) = match &args.mcp_bind {
         Some(address) => {
             let (mcp, task) = serve_mcp(
@@ -398,6 +410,8 @@ async fn run_prepared<D: Driver + 'static>(
                 &store,
                 link.clone(),
                 Arc::clone(&worker_git),
+                Arc::clone(&wrq_activity),
+                wrq_upstream,
                 args.factory_origin.as_deref(),
                 out,
             )
@@ -424,6 +438,7 @@ async fn run_prepared<D: Driver + 'static>(
         .with_agents(crate::agent::provisioned_agents())
         .with_capabilities_and_quotas(args.capability, args.quota_probe)
         .with_git(worker_git)
+        .with_wrq_activity(wrq_activity, wrq_proxy_enabled)
         .with_worktrees(crate::worktree::Worktrees::new(args.git));
     if !args.host.is_empty() {
         let least = args.min_free_mb.saturating_mul(1024 * 1024);
@@ -464,12 +479,14 @@ pub async fn redeem_enrolment<A: Api>(link: &A, code: &str) -> Result<()> {
     }
 }
 
-/// Serve the MCP endpoint and the receiver of OpenTelemetry on `address`, and say how Agents are told of it.
+/// Serve the MCP endpoint, the `wrq` loopback proxy, and the receiver of OpenTelemetry on `address`.
 async fn serve_mcp(
     address: &str,
     store: &Arc<Dynamic>,
     link: impl Api + Clone + 'static,
     git: Arc<WorkerGit>,
+    wrq_activity: Arc<crate::wrq_proxy::WrqActivity>,
+    wrq_upstream: Option<crate::wrq_proxy::WrqUpstream>,
     factory_origin: Option<&str>,
     out: &mut (dyn Write + Send),
 ) -> Result<(Mcp, tokio::task::JoinHandle<()>)> {
@@ -491,9 +508,16 @@ async fn serve_mcp(
         Arc::clone(&tokens),
         Arc::clone(store),
         Arc::new(mcp::OverLink(link.clone())),
-        git,
+        Arc::clone(&git),
     )
-    .merge(otlp::router(Arc::clone(&tokens), Arc::clone(store)));
+    .merge(otlp::router(Arc::clone(&tokens), Arc::clone(store)))
+    .merge(crate::wrq_proxy::router(
+        Arc::clone(&tokens),
+        Arc::clone(store),
+        git,
+        wrq_activity,
+        wrq_upstream,
+    ));
     if let Some(consent_origin) = factory_origin.filter(|s| !s.is_empty()) {
         router = router.merge(oauth::router(
             &issuer,

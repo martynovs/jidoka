@@ -512,6 +512,13 @@ impl jidoka_forge::Forge for Panicking {
     ) -> Result<Vec<String>, jidoka_forge::Error> {
         panic!("merge_request_files")
     }
+    fn branch_head_tree(
+        &self,
+        _: &jidoka_forge::Repo,
+        _: &str,
+    ) -> Result<Option<String>, jidoka_forge::Error> {
+        panic!("branch_head_tree")
+    }
 }
 
 #[tokio::test]
@@ -1281,6 +1288,13 @@ impl jidoka_forge::Forge for Switch {
         _: &jidoka_forge::Repo,
         _: u64,
     ) -> Result<Vec<String>, jidoka_forge::Error> {
+        unreachable!()
+    }
+    fn branch_head_tree(
+        &self,
+        _: &jidoka_forge::Repo,
+        _: &str,
+    ) -> Result<Option<String>, jidoka_forge::Error> {
         unreachable!()
     }
 }

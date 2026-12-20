@@ -1737,6 +1737,19 @@ fn what_was_heard_of_the_current_workers_only_moves_forward(store: &impl Store) 
     assert_eq!((w1.heard, w1.waiting_until), (Some(140), Some(500)));
     assert_eq!(w1.key, key("p#1", "developer"));
 
+    // unwait clears waiting_until while advancing heard.
+    store.unwait(&worker("w1"), 160).unwrap();
+    let w1_unwaited = store
+        .current_workers()
+        .unwrap()
+        .into_iter()
+        .find(|current| current.worker == worker("w1"))
+        .unwrap();
+    assert_eq!(
+        (w1_unwaited.heard, w1_unwaited.waiting_until),
+        (Some(160), None)
+    );
+
     // A Worker that another replaced, or that was closed, is not current; one the Factory never placed is not made one by being heard.
     store.hear(&worker("nobody"), 9, None).unwrap();
     store
@@ -2748,5 +2761,25 @@ fn advance_with_findings_commits_atomically(
             .unwrap()
             .len(),
         1
+    );
+    let reply_id = store
+        .send_reply("p", "p#2", "developer", "missing wrq job gate", 21)
+        .unwrap();
+    let agent_msgs = store
+        .inbox(
+            Some("p"),
+            &Inbox::Agent {
+                issue: "p#2".to_owned(),
+                role: "developer".to_owned(),
+            },
+            false,
+            MessageId(0),
+            10,
+        )
+        .unwrap();
+    assert!(
+        agent_msgs
+            .iter()
+            .any(|(id, m)| *id == reply_id && m.body == "missing wrq job gate")
     );
 }

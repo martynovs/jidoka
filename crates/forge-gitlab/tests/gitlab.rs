@@ -454,4 +454,47 @@ fn gitlab_merge_request_files_collects_new_and_old_paths() {
         Gitlab::new(overflow_stub.url(), "secret").merge_request_files(&repo, 3),
         Err(Error::Bad(_))
     ));
+
+    let tree_stub = Stub::start(|_, req| {
+        if req.path.ends_with("/branches/missing") {
+            Reply {
+                status: 404,
+                body: json!({"message": "404 Branch Not Found"}),
+            }
+        } else if req.path.contains("/repository/commits/") {
+            Reply {
+                status: 200,
+                body: json!({"tree_id": "tree-gl-1"}),
+            }
+        } else {
+            Reply {
+                status: 200,
+                body: json!({"commit": {"id": "c456"}}),
+            }
+        }
+    });
+    let gl = Gitlab::new(tree_stub.url(), "secret");
+    assert_eq!(
+        gl.branch_head_tree(&repo, "ji/feat/15").unwrap().as_deref(),
+        Some("tree-gl-1")
+    );
+    assert_eq!(gl.branch_head_tree(&repo, "missing").unwrap(), None);
+
+    let no_tree_stub = Stub::start(|_, req| {
+        if req.path.contains("/repository/commits/") {
+            Reply {
+                status: 200,
+                body: json!({"id": "c456"}),
+            }
+        } else {
+            Reply {
+                status: 200,
+                body: json!({"commit": {"id": "c456"}}),
+            }
+        }
+    });
+    assert!(matches!(
+        Gitlab::new(no_tree_stub.url(), "secret").branch_head_tree(&repo, "main"),
+        Err(Error::Bad(_))
+    ));
 }

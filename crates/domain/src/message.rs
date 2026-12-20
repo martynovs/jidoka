@@ -298,6 +298,24 @@ impl Book {
         })
     }
 
+    /// A standalone Reply delivered directly to an Agent's Inbox (e.g. a refused `done` naming missing Evidence).
+    pub fn send_reply(&mut self, project: &str, issue: &str, role: &str, body: &str) -> MessageId {
+        self.add(Message {
+            kind: Kind::Reply,
+            project: Some(project.to_owned()),
+            inbox: Inbox::Agent {
+                issue: issue.to_owned(),
+                role: role.to_owned(),
+            },
+            from: None,
+            refers: None,
+            failure: None,
+            hidden: false,
+            body: body.to_owned(),
+            state: State::Closed(None),
+        })
+    }
+
     /// An Alert of a Failure, delivered to an Inbox: nothing awaits a reply to it.
     pub fn alert(
         &mut self,

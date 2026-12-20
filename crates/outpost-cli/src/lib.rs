@@ -16,3 +16,4 @@ pub mod sync;
 pub mod teardown;
 pub mod watchdogs;
 pub mod worktree;
+pub mod wrq_proxy;

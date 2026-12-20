@@ -598,6 +598,18 @@ impl Files for Projects {
     }
 }
 
+impl crate::wrq::BranchTrees for Projects {
+    fn head_tree(&self, project: &str, branch: &str) -> Result<Option<String>, String> {
+        let Some(found) = self.0.project(project) else {
+            return Err(format!("unknown Project {project:?}"));
+        };
+        found
+            .forge
+            .branch_head_tree(&found.repo, branch)
+            .map_err(|e| e.to_string())
+    }
+}
+
 impl<S> Poller<S> {
     /// The Projects it polls, to read their repositories with.
     #[must_use]

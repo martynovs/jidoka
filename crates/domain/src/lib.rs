@@ -6,6 +6,7 @@
 pub mod agent;
 pub mod command;
 pub mod cursor;
+pub mod evidence;
 pub mod failure;
 pub mod finding;
 pub mod guarded;

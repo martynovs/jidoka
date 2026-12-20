@@ -354,6 +354,38 @@ impl Forge for Gitlab {
         }
         Ok(files)
     }
+
+    fn branch_head_tree(&self, repo: &Repo, branch: &str) -> Result<Option<String>, Error> {
+        let encoded = path_segments(branch).replace('/', "%2F");
+        let branch_val = match self.client.call(
+            "GET",
+            &format!("{}/repository/branches/{encoded}", project(repo)),
+            None,
+        ) {
+            Ok(val) => val,
+            Err(Error::NotFound(_)) => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        let sha = branch_val
+            .pointer("/commit/id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| Error::Bad(format!("branch without commit.id: {branch_val}")))?;
+        let commit_val = self.client.call(
+            "GET",
+            &format!("{}/repository/commits/{sha}", project(repo)),
+            None,
+        )?;
+        commit_val
+            .get("tree_id")
+            .or_else(|| commit_val.pointer("/tree/id"))
+            .and_then(Value::as_str)
+            .map(|s| Some(s.to_owned()))
+            .ok_or_else(|| {
+                Error::Bad(format!(
+                    "GitLab REST commit response for {sha} does not include tree_id; commit root tree SHA is unavailable"
+                ))
+            })
+    }
 }
 
 fn mr_of(value: &Value) -> Result<MergeRequest, Error> {

@@ -743,6 +743,19 @@ impl Store for Sqlite {
             .map_err(storage)
     }
 
+    fn unwait(&self, worker: &WorkerId, at: i64) -> Result<(), Error> {
+        self.lock()?
+            .execute(
+                "INSERT INTO worker_heard (worker, heard, waiting_until) VALUES (?1, ?2, NULL)
+                 ON CONFLICT (worker) DO UPDATE SET
+                    heard = MAX(heard, excluded.heard),
+                    waiting_until = NULL",
+                params![worker.0, at],
+            )
+            .map(drop)
+            .map_err(storage)
+    }
+
     fn current_workers(&self) -> Result<Vec<Current>, Error> {
         let connection = self.lock()?;
         let mut statement = connection

@@ -22,6 +22,8 @@ pub enum Thing {
     Worker,
     /// A Project's Coordinator's Worker.
     Coordinator,
+    /// The `wrq` job queue.
+    Wrq,
 }
 
 /// What a fault is of: one of these, or one of these as seen by one Project.
@@ -171,7 +173,7 @@ impl Failures {
         }
         let clears_only = matches!(
             failure.subject.thing,
-            Thing::Host | Thing::Outpost | Thing::Forge
+            Thing::Host | Thing::Outpost | Thing::Forge | Thing::Wrq
         );
         if clears_only && how != Resolution::Cleared {
             return Err(Refusal::OnlyCleared);
@@ -247,7 +249,7 @@ pub fn concerned(subject: &Subject, projects: &[String]) -> Vec<Concern> {
                 ]
             })
             .collect(),
-        Thing::Coordinator => projects
+        Thing::Coordinator | Thing::Wrq => projects
             .iter()
             .map(|name| project(name, Inbox::Human))
             .collect(),

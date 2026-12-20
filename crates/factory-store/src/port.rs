@@ -401,6 +401,12 @@ pub trait Store: Send + Sync {
     /// [`Error::Storage`] when the database fails.
     fn hear(&self, worker: &WorkerId, at: i64, waiting_until: Option<i64>) -> Result<(), Error>;
 
+    /// Clear any `waiting_until` deadline on `worker` and record it as heard at `at` (e.g. when a `done` is refused and the Worker must keep working).
+    ///
+    /// # Errors
+    /// [`Error::Storage`] when the database fails.
+    fn unwait(&self, worker: &WorkerId, at: i64) -> Result<(), Error>;
+
     /// Every Worker that is the current one for a Role on an issue, in the order of issue and Role.
     ///
     /// # Errors
@@ -733,6 +739,17 @@ impl Messages for Dynamic {
         self.0.send_input(project, inbox, body, at)
     }
 
+    fn send_reply(
+        &self,
+        project: &str,
+        issue: &str,
+        role: &str,
+        body: &str,
+        at: i64,
+    ) -> Result<MessageId, Error> {
+        self.0.send_reply(project, issue, role, body, at)
+    }
+
     fn escalate(&self, id: MessageId, body: &str, at: i64) -> Result<MessageId, Error> {
         self.0.escalate(id, body, at)
     }
@@ -913,6 +930,9 @@ impl Store for Dynamic {
 
     fn hear(&self, worker: &WorkerId, at: i64, waiting_until: Option<i64>) -> Result<(), Error> {
         self.0.hear(worker, at, waiting_until)
+    }
+    fn unwait(&self, worker: &WorkerId, at: i64) -> Result<(), Error> {
+        self.0.unwait(worker, at)
     }
 
     fn current_workers(&self) -> Result<Vec<Current>, Error> {

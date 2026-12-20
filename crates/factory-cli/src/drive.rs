@@ -5,7 +5,7 @@
 //! reports it as an `agent_done` Event, and the done of Triage names the Pipeline. Each Event is looked at once, in order, and the place
 //! looked at is moved in the same transaction as what the Event changed.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::layers::{Files, LayerError, NoFiles, project_of, resolve};
@@ -50,6 +50,14 @@ pub struct Driver<S> {
     waiting_issues: Mutex<BTreeMap<String, crate::reconcile::WaitingIssue>>,
     /// When each currently-silent Worker was first seen with an open `SILENT` Failure.
     silent_since: Mutex<BTreeMap<WorkerId, i64>>,
+    /// `wrq` API client for verifying Step Evidence on `done`.
+    wrq: Arc<dyn crate::wrq::WrqClient>,
+    /// Forge branch-head tree reader for verifying `wrq` Evidence content hashes.
+    branches: Arc<dyn crate::wrq::BranchTrees>,
+    /// Active `wrq` job count per Worker id (non-zero exempts the Worker from silence).
+    /// Rebuilt from live `wrq_started`/`wrq_finished` Events; an in-flight `wrq` job across a
+    /// Factory restart falls back to the Role's normal silence limit.
+    wrq_busy: Mutex<BTreeMap<String, usize>>,
 }
 
 impl<S: Store + Failures + Messages + Fleet + People + Findings> Driver<S> {
@@ -64,7 +72,24 @@ impl<S: Store + Failures + Messages + Fleet + People + Findings> Driver<S> {
             waiting: Mutex::new(BTreeMap::new()),
             waiting_issues: Mutex::new(BTreeMap::new()),
             silent_since: Mutex::new(BTreeMap::new()),
+            wrq: Arc::new(crate::wrq::NoWrq),
+            branches: Arc::new(crate::wrq::NoBranchTrees),
+            wrq_busy: Mutex::new(BTreeMap::new()),
         }
+    }
+
+    /// Configure the `wrq` API client used to verify Step Evidence on `done`.
+    #[must_use]
+    pub fn with_wrq(mut self, wrq: Arc<dyn crate::wrq::WrqClient>) -> Self {
+        self.wrq = wrq;
+        self
+    }
+
+    /// Configure the Forge branch-head tree reader used to verify `wrq` Evidence content hashes.
+    #[must_use]
+    pub fn with_branches(mut self, branches: Arc<dyn crate::wrq::BranchTrees>) -> Self {
+        self.branches = branches;
+        self
     }
 
     /// The driver of the Outposts that are registered, as that copy keeps them, and not of those it was given.
@@ -116,36 +141,49 @@ impl<S: Store + Failures + Messages + Fleet + People + Findings> Driver<S> {
         }
         // After the Events: what they said of the Workers is noted before the Workers are looked at.
         let now = clock::now_ms();
-        let looked = crate::silence::sweep(&*self.store, &*self.limits_files, &outposts, now)
-            .and_then(|()| {
-                let mut seen = self
-                    .silent_since
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                crate::silence::respond_to_silent(
-                    &*self.store,
-                    &mut seen,
-                    crate::silence::DEFAULT_SILENCE_RESTARTS,
-                    crate::silence::DEFAULT_SILENCE_GRACE_MS,
-                    now,
-                )
-                .map(drop)
-            })
-            .and_then(|()| {
-                let waiting_issues = self
-                    .waiting_issues
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .clone();
-                crate::reconcile::sweep(
-                    &*self.store,
-                    &*self.limits_files,
-                    &outposts,
-                    &waiting_issues,
-                    now,
-                )
-                .map(drop)
-            });
+        let busy: BTreeSet<String> = self
+            .wrq_busy
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .keys()
+            .cloned()
+            .collect();
+        let looked = crate::silence::sweep_with_wrq_busy(
+            &*self.store,
+            &*self.limits_files,
+            &outposts,
+            &busy,
+            now,
+        )
+        .and_then(|()| {
+            let mut seen = self
+                .silent_since
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            crate::silence::respond_to_silent(
+                &*self.store,
+                &mut seen,
+                crate::silence::DEFAULT_SILENCE_RESTARTS,
+                crate::silence::DEFAULT_SILENCE_GRACE_MS,
+                now,
+            )
+            .map(drop)
+        })
+        .and_then(|()| {
+            let waiting_issues = self
+                .waiting_issues
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            crate::reconcile::sweep(
+                &*self.store,
+                &*self.limits_files,
+                &outposts,
+                &waiting_issues,
+                now,
+            )
+            .map(drop)
+        });
         (skipped, looked.err())
     }
 
@@ -294,9 +332,32 @@ impl<S: Store + Failures + Messages + Fleet + People + Findings> Driver<S> {
         Ok(())
     }
 
+    fn track_wrq_busy(&self, kind: &str, body: &str) {
+        let Some(worker) = worker_of(body) else {
+            return;
+        };
+        let mut map = self.wrq_busy.lock().unwrap_or_else(PoisonError::into_inner);
+        match kind {
+            "wrq_started" => *map.entry(worker).or_insert(0) += 1,
+            "wrq_finished" => {
+                if let Some(count) = map.get_mut(&worker) {
+                    *count = count.saturating_sub(1);
+                    if *count == 0 {
+                        map.remove(&worker);
+                    }
+                }
+            }
+            "agent_done" | "worker_exited" | "worker_stopped" => {
+                map.remove(&worker);
+            }
+            _ => {}
+        }
+    }
+
     /// What an Event says of what the Factory keeps: an Agent that could not be started is a Failure, a Worker that says it is done is a Worker
     /// whose Agent runs, and an Agent that asks is a Decision request.
     fn note(&self, outpost: &str, event: &Event) -> Result<(), jidoka_factory_store::Error> {
+        self.track_wrq_busy(&event.kind, &event.body);
         match event.kind.as_str() {
             "worker_start_failed" => faults::start_failed(&*self.store, &event.body),
             "host_fault" => faults::host_faulted(&*self.store, outpost, &event.body, event.at),
@@ -305,13 +366,12 @@ impl<S: Store + Failures + Messages + Fleet + People + Findings> Driver<S> {
                 working(&*self.store, &event.body)?;
                 crate::asks::asked(&*self.store, &event.body).map(drop)
             }
-            "agent_done" | "worker_started" | "worker_status" => working(&*self.store, &event.body),
+            "agent_done" | "worker_started" | "worker_status" | "wrq_started" | "wrq_finished" => {
+                working(&*self.store, &event.body)
+            }
             "worker_exited" => {
-                if let Some(worker) = serde_json::from_str::<serde_json::Value>(&event.body)
-                    .ok()
-                    .and_then(|v| v.get("worker")?.as_str().map(|s| WorkerId(s.to_owned())))
-                {
-                    crate::coordinator::restart_on_exit(&*self.store, &worker, event.at)?;
+                if let Some(worker) = worker_of(&event.body) {
+                    crate::coordinator::restart_on_exit(&*self.store, &WorkerId(worker), event.at)?;
                 }
                 Ok(())
             }
@@ -390,12 +450,15 @@ impl<S: Store + Failures + Messages + Fleet + People + Findings> Driver<S> {
                 "the done of {} on an issue with no Course",
                 worker.0
             ))),
-            Some(row) => self.carry_on_with_findings(&key.issue, &key.role, &row, outcome, &body),
+            Some(row) => {
+                self.carry_on_with_findings(&worker, &key.issue, &key.role, &row, outcome, &body)
+            }
         }
     }
 
     fn carry_on_with_findings(
         &self,
+        worker: &WorkerId,
         issue: &str,
         role: &str,
         row: &CourseRow,
@@ -421,6 +484,9 @@ impl<S: Store + Failures + Messages + Fleet + People + Findings> Driver<S> {
             }
             _ => None,
         };
+        if let Some(step) = &step_name {
+            self.verify_step_evidence(worker, issue, role, &row.pipeline, step, body)?;
+        }
         let gate = match &step_name {
             Some(step) => pipelines::step_gate(&*self.files, issue, &row.pipeline, step)?,
             None => None,
@@ -448,6 +514,142 @@ impl<S: Store + Failures + Messages + Fleet + People + Findings> Driver<S> {
         let next = carry_on(issue, row, effective)?;
         Ok(next.map(|adv| (adv, commit)))
     }
+
+    fn verify_step_evidence(
+        &self,
+        worker: &WorkerId,
+        issue: &str,
+        role: &str,
+        pipeline: &str,
+        step: &str,
+        body: &Value,
+    ) -> Result<(), Reaction> {
+        let Some(req) = pipelines::step_evidence(&*self.files, issue, pipeline, step)? else {
+            return Ok(());
+        };
+        let Some((project, number)) = issue.rsplit_once('#') else {
+            return Err(Reaction::nothing(format!(
+                "evidence required on malformed issue id {issue:?}"
+            )));
+        };
+        let submitted = match parse_evidence_ids(body) {
+            Ok(ids) => ids,
+            Err(err) => {
+                return self.refuse_evidence(
+                    worker,
+                    project,
+                    issue,
+                    role,
+                    &format!("done refused: {err}"),
+                );
+            }
+        };
+        let title = self
+            .store
+            .issue(issue)?
+            .map_or_else(String::new, |row| row.title);
+        let branch = crate::brief::branch_of(number, &title);
+        let head_tree = match self.branches.head_tree(project, &branch) {
+            Ok(Some(tree)) => tree,
+            Ok(None) => {
+                return self.refuse_evidence(
+                    worker,
+                    project,
+                    issue,
+                    role,
+                    &format!(
+                        "done refused: branch `{branch}` does not exist on the Forge yet. Push your commits with `push`, run the required wrq job(s) ({}), and call `done` again.",
+                        req.jobs.join(", ")
+                    ),
+                );
+            }
+            Err(why) => return Err(Reaction::Wait(format!("forge_branch_tree: {why}"))),
+        };
+        let now = clock::now_ms();
+        let mut records = BTreeMap::new();
+        let mut wrq_answered = false;
+        let unique_ids: BTreeSet<&str> = submitted.iter().map(String::as_str).collect();
+        for id in unique_ids {
+            if !crate::wrq::valid_job_id(id) {
+                continue;
+            }
+            match self.wrq.get_job(id) {
+                Ok(rec) => {
+                    wrq_answered = true;
+                    records.insert(id.to_owned(), rec);
+                }
+                Err(crate::wrq::WrqError::NotFound(_)) => {
+                    wrq_answered = true;
+                }
+                Err(err) => {
+                    faults::wrq_down(
+                        &*self.store,
+                        self.wrq.name(),
+                        project,
+                        &err.to_string(),
+                        now,
+                    )?;
+                    return Err(Reaction::Wait(format!("wrq_unavailable: {err}")));
+                }
+            }
+        }
+        if wrq_answered {
+            faults::wrq_cleared(&*self.store, self.wrq.name(), now)?;
+        }
+        let expected = jidoka_domain::evidence::ExpectedContext {
+            project: project.to_owned(),
+            issue: issue.to_owned(),
+            head_tree,
+        };
+        if let Err(mismatches) =
+            jidoka_domain::evidence::verify_evidence(&req, &expected, &submitted, &records)
+        {
+            let reply = jidoka_domain::evidence::format_refusal(&mismatches);
+            return self.refuse_evidence(worker, project, issue, role, &reply);
+        }
+        Ok(())
+    }
+
+    fn refuse_evidence(
+        &self,
+        worker: &WorkerId,
+        project: &str,
+        issue: &str,
+        role: &str,
+        reply: &str,
+    ) -> Result<(), Reaction> {
+        let now = clock::now_ms();
+        self.store.send_reply(project, issue, role, reply, now)?;
+        self.store.unwait(worker, now)?;
+        Err(Reaction::nothing(format!(
+            "evidence refused for {issue} ({role})"
+        )))
+    }
+}
+
+const MAX_EVIDENCE_IDS: usize = 32;
+
+fn parse_evidence_ids(body: &Value) -> Result<Vec<String>, String> {
+    let Some(val) = body.get("evidence_json") else {
+        return Ok(Vec::new());
+    };
+    if val.is_null() {
+        return Ok(Vec::new());
+    }
+    let raw = val
+        .as_str()
+        .ok_or_else(|| "evidence_json must be a JSON string".to_owned())?;
+    let ids: Vec<String> = serde_json::from_str(raw).map_err(|e| format!("evidence_json: {e}"))?;
+    if ids.len() > MAX_EVIDENCE_IDS {
+        return Err(format!("evidence_json exceeds {MAX_EVIDENCE_IDS} job ids"));
+    }
+    Ok(ids)
+}
+
+fn worker_of(body: &str) -> Option<String> {
+    serde_json::from_str::<Value>(body)
+        .ok()
+        .and_then(|v| v.get("worker")?.as_str().map(str::to_owned))
 }
 
 impl<S: Store + Failures + Messages + Fleet + People + Findings> Driver<S> {

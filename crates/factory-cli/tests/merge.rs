@@ -177,6 +177,9 @@ impl Forge for FakeForge {
     fn merge_request_files(&self, _: &Repo, _: u64) -> Result<Vec<String>, Error> {
         Ok(Vec::new())
     }
+    fn branch_head_tree(&self, _: &Repo, _: &str) -> Result<Option<String>, Error> {
+        Ok(None)
+    }
 }
 
 fn repo() -> Repo {

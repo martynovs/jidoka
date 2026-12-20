@@ -25,8 +25,8 @@ use crate::mirror::{MirrorError, Mirrors};
 
 /// What a bearer lets its Agent do.
 #[derive(Debug, Clone)]
-struct Grant {
-    worker: WorkerId,
+pub(crate) struct Grant {
+    pub(crate) worker: WorkerId,
     tools: BTreeSet<String>,
     read_only: bool,
 }
@@ -95,7 +95,7 @@ impl Tokens {
             .retain(|_, grant| &grant.worker != worker);
     }
 
-    fn grant(&self, bearer: &str) -> Option<Grant> {
+    pub(crate) fn grant(&self, bearer: &str) -> Option<Grant> {
         self.grants
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -172,6 +172,8 @@ fn no_coordination<'a>() -> Told<'a> {
 pub struct WorkerBinding {
     /// Project name (scopes the Outpost's bare Mirror and Forge key).
     pub project: String,
+    /// Factory issue id (`project#number`) for `wrq` auto-tagging.
+    pub issue: String,
     /// Upstream repository URL.
     pub url: String,
     /// Agent's Worktree directory.
@@ -327,6 +329,7 @@ fn tool_list(granted: &BTreeSet<String>) -> Vec<Value> {
                     "head_sha": {"type": "string", "description": "Optional commit SHA reviewed on this visit."},
                     "base_head": {"type": "string", "description": "Optional base commit SHA for range-diff after rebase."},
                     "post_merge_actions": {"type": "array", "description": "Optional declared post-merge human-only actions ({action, why_only_human})."},
+                    "evidence": {"type": "array", "items": {"type": "string"}, "description": "Optional wrq job ids proving required Step checks passed."},
                 },
                 "required": ["outcome"],
             },
@@ -605,6 +608,7 @@ fn build_event_body(
             ("findings", "findings_json"),
             ("answers", "answers_json"),
             ("post_merge_actions", "post_merge_actions_json"),
+            ("evidence", "evidence_json"),
         ] {
             if let Some(val) = args.get(arg_key) {
                 obj.insert(wire_key.to_owned(), Value::String(val.to_string()));
@@ -640,6 +644,36 @@ fn validate_done_extras(arguments: Option<&Value>) -> Result<(), String> {
     }
     if let Some(actions) = args.get("post_merge_actions") {
         validate_post_merge_arg(actions)?;
+    }
+    if let Some(evidence) = args.get("evidence") {
+        validate_evidence_arg(evidence)?;
+    }
+    Ok(())
+}
+
+const MAX_EVIDENCE_IDS: usize = 32;
+
+fn validate_evidence_arg(evidence: &Value) -> Result<(), String> {
+    let arr = evidence
+        .as_array()
+        .ok_or_else(|| "evidence must be an array of wrq job id strings".to_owned())?;
+    if arr.len() > MAX_EVIDENCE_IDS {
+        return Err(format!("evidence exceeds {MAX_EVIDENCE_IDS} job ids"));
+    }
+    for item in arr {
+        let s = item
+            .as_str()
+            .ok_or_else(|| "evidence entries must be strings".to_owned())?;
+        if s.is_empty()
+            || s.len() > 128
+            || s == "."
+            || s == ".."
+            || !s
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        {
+            return Err("evidence entries must be non-empty ASCII wrq job ids".to_owned());
+        }
     }
     Ok(())
 }

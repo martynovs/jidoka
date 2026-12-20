@@ -935,4 +935,24 @@ fn github_merge_request_files_lists_changed_filenames() {
         Github::new(cap_stub.url(), "secret").merge_request_files(&repo, 7),
         Err(Error::Bad(_))
     ));
+
+    let tree_stub = Stub::start(|_, req| {
+        if req.path.ends_with("/branches/missing") {
+            Reply {
+                status: 404,
+                body: json!({"message": "Not Found"}),
+            }
+        } else {
+            Reply {
+                status: 200,
+                body: json!({"commit": {"commit": {"tree": {"sha": "tree-gh-1"}}}}),
+            }
+        }
+    });
+    let gh = Github::new(tree_stub.url(), "secret");
+    assert_eq!(
+        gh.branch_head_tree(&repo, "ji/feat/15").unwrap().as_deref(),
+        Some("tree-gh-1")
+    );
+    assert_eq!(gh.branch_head_tree(&repo, "missing").unwrap(), None);
 }

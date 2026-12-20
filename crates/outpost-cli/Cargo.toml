@@ -36,6 +36,7 @@ time = { version = "0.3", features = ["formatting", "parsing"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "time"] }
 tracing = "0.1"
 tracing-subscriber = "0.3"
+ureq = { version = "3", features = ["json"] }
 url = "2"
 
 [dev-dependencies]
@@ -44,7 +45,6 @@ jidoka-factory-cli = { path = "../factory-cli" }
 jidoka-factory-store = { path = "../factory-store" }
 jidoka-factory-store-sqlite = { path = "../factory-store-sqlite" }
 jidoka-testkit = { path = "../testkit" }
-ureq = { version = "3", features = ["json"] }
 
 [lints]
 workspace = true

@@ -2232,3 +2232,69 @@ async fn agy_and_freehand_prepare_mcp_and_with_agents_filters_advertisement() {
     drop(std::fs::remove_dir_all(base));
     drop(std::fs::remove_dir_all(base2));
 }
+
+#[tokio::test]
+async fn refused_done_keeps_terminal_open_until_second_done_succeeds() {
+    use jidoka_factory_store::Messages;
+
+    let world = world(true).await;
+    let outpost = world.outpost().closing_after(0);
+    world
+        .factory
+        .place(&key_of("p#1"), worker("w1"), 1)
+        .unwrap();
+    outpost.pass().await.unwrap();
+    assert_eq!(world.terminals().len(), 1);
+
+    // First agent_done is refused by the Factory via a "done refused:" Reply.
+    world
+        .factory
+        .send_reply("p", "p#1", "developer", "done refused: missing gate", 2)
+        .unwrap();
+    world
+        .outpost_store
+        .record_event("agent_done", r#"{"worker":"w1","outcome":"done"}"#, 3)
+        .unwrap();
+    outpost.pass().await.unwrap();
+    assert_eq!(
+        world.terminals().len(),
+        1,
+        "terminal stays open when Factory refused done"
+    );
+
+    // Second agent_done with no new refusal Reply closes the terminal cleanly.
+    world
+        .outpost_store
+        .record_event("agent_done", r#"{"worker":"w1","outcome":"done"}"#, 4)
+        .unwrap();
+    outpost.pass().await.unwrap();
+    assert_eq!(
+        world.terminals().len(),
+        0,
+        "terminal closes once subsequent done is accepted"
+    );
+
+    // When a Worker is superseded before close_finished runs, read_replies returns 404
+    // (LinkError::Refused) and close_finished still closes it without leaking.
+    world
+        .factory
+        .place(&key_of("p#2"), worker("w2"), 5)
+        .unwrap();
+    outpost.pass().await.unwrap();
+    assert_eq!(world.terminals().len(), 1);
+    world
+        .factory
+        .supersede(&key_of("p#2"), worker("w2-next"), 6)
+        .unwrap();
+    world
+        .outpost_store
+        .record_event("agent_done", r#"{"worker":"w2","outcome":"done"}"#, 7)
+        .unwrap();
+    outpost.pass().await.unwrap();
+    assert_eq!(
+        world.terminals().len(),
+        1,
+        "superseded worker closes cleanly on 404 while replacement stays open"
+    );
+    drop(std::fs::remove_dir_all(&world.work));
+}

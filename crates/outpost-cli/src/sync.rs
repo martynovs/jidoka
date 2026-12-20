@@ -13,7 +13,7 @@ use jidoka_outpost_store::{Known, OutpostStore};
 use jidoka_protocol::client::Error as LinkError;
 use jidoka_protocol::client::jidoka_link::{
     Api, advertise, ask_for_manager, claim, manager_reply, read_brief, read_commands, read_held,
-    read_superseded, report_events, take_manager_token,
+    read_replies, read_superseded, report_events, take_manager_token,
 };
 use jidoka_protocol::types as wire;
 
@@ -154,6 +154,7 @@ fn worker_binding(
             .and_then(|k| k.issue.split(['#', '/']).next())
             .unwrap_or("default")
             .to_owned(),
+        issue: known.map(|k| k.issue.clone()).unwrap_or_default(),
         url: repo.url.clone(),
         worktree: directory.to_path_buf(),
         branch: repo.branch.clone(),
@@ -225,6 +226,9 @@ struct Local {
     cached_quotas: Vec<wire::QuotaReport>,
     /// Per-Worker Run watchdog state (spin-loop detector, session offset, startup dialog flag).
     watchdogs: BTreeMap<WorkerId, WatchdogEntry>,
+    /// Highest Inbox Reply id already observed for each Worker so historical `"done refused:"`
+    /// Replies from earlier visits or fixed refusals never prevent terminal teardown.
+    reply_watermark: BTreeMap<WorkerId, u64>,
 }
 
 /// The Hosts of the Outpost and what looks at them.
@@ -247,6 +251,8 @@ pub struct Outpost<A, S, D> {
     provided: Option<Provided>,
     worktrees: Option<Worktrees>,
     git: Option<Arc<WorkerGit>>,
+    wrq_activity: Arc<crate::wrq_proxy::WrqActivity>,
+    wrq_proxy_enabled: bool,
     close_after: i64,
 }
 
@@ -295,8 +301,23 @@ impl<A: Api, S: OutpostStore + 'static, D: Driver + 'static> Outpost<A, S, D> {
             provided: None,
             worktrees: None,
             git: None,
+            wrq_activity: Arc::new(crate::wrq_proxy::WrqActivity::default()),
+            wrq_proxy_enabled: false,
             close_after: CLOSE_AFTER,
         }
+    }
+
+    /// Attach a shared [`crate::wrq_proxy::WrqActivity`] tracker so `RunWatchdogs` pauses during `wrq` waits,
+    /// and record whether an upstream `wrq` HTTP proxy is configured for `WRQ_URL` injection.
+    #[must_use]
+    pub fn with_wrq_activity(
+        mut self,
+        activity: Arc<crate::wrq_proxy::WrqActivity>,
+        proxy_enabled: bool,
+    ) -> Self {
+        self.wrq_activity = activity;
+        self.wrq_proxy_enabled = proxy_enabled;
+        self
     }
 
     /// Wire the Outpost's Mirror git bindings so MCP `push`, `sync`, and auto-push on `done` operate on each Worker's Worktree.
@@ -431,6 +452,11 @@ impl<A: Api, S: OutpostStore + 'static, D: Driver + 'static> Outpost<A, S, D> {
             let Some(worker) = worker_of(&terminal) else {
                 continue;
             };
+            {
+                let mut local = self.local();
+                let entry = local.watchdogs.entry(worker.clone()).or_default();
+                entry.state.set_wrq(self.wrq_activity.is_busy(&worker));
+            }
             self.check_startup_dialog(&terminal, &worker).await?;
             self.process_session_watchdogs(&terminal, &worker).await?;
             self.flush_watchdog_nudges(&terminal.id, &worker).await;
@@ -597,13 +623,39 @@ impl<A: Api, S: OutpostStore + 'static, D: Driver + 'static> Outpost<A, S, D> {
         if due.is_empty() {
             return Ok(());
         }
-        let closing = due.clone();
-        let closed = self
-            .driver(move |driver| {
+        // Keep any Worker open whose latest `done` was refused by the Factory via a new refusal
+        // Reply after its watermark (ADR 0018). On RPC error, keep it in `finished` to retry next pass.
+        let mut closing = BTreeSet::new();
+        let mut clear_finished = Vec::new();
+        for worker in &due {
+            let wm = self
+                .local()
+                .reply_watermark
+                .get(worker)
+                .copied()
+                .unwrap_or(0);
+            match self.scan_refusal_replies(worker, wm).await {
+                Some((next, true)) => {
+                    self.local().reply_watermark.insert(worker.clone(), next);
+                    clear_finished.push(worker.clone());
+                }
+                Some((next, false)) => {
+                    self.local().reply_watermark.insert(worker.clone(), next);
+                    closing.insert(worker.clone());
+                    clear_finished.push(worker.clone());
+                }
+                None => {}
+            }
+        }
+        let closed = if closing.is_empty() {
+            Vec::new()
+        } else {
+            let closing_set = closing.clone();
+            self.driver(move |driver| {
                 let mut closed = Vec::new();
                 for terminal in driver.list()? {
                     if let Some(worker) =
-                        worker_of(&terminal).filter(|worker| closing.contains(worker))
+                        worker_of(&terminal).filter(|worker| closing_set.contains(worker))
                     {
                         driver.close(&terminal.id)?;
                         closed.push((terminal.id.0.clone(), worker));
@@ -611,7 +663,8 @@ impl<A: Api, S: OutpostStore + 'static, D: Driver + 'static> Outpost<A, S, D> {
                 }
                 Ok(closed)
             })
-            .await?;
+            .await?
+        };
         // Its Agent has ended, which the Outpost records as it records any end: or it would open the terminal of a Worker whose start it holds
         // and whose terminal is not there.
         for (terminal, worker) in closed {
@@ -622,10 +675,41 @@ impl<A: Api, S: OutpostStore + 'static, D: Driver + 'static> Outpost<A, S, D> {
                 .await?;
         }
         let mut local = self.local();
-        for worker in &due {
+        for worker in &clear_finished {
             local.finished.remove(worker);
         }
         Ok(())
+    }
+
+    async fn scan_refusal_replies(&self, worker: &WorkerId, after: u64) -> Option<(u64, bool)> {
+        let mut cursor = after;
+        let mut refused = false;
+        for _ in 0..100 {
+            let resp = match self
+                .link
+                .read_replies(read_replies::Request {
+                    id: worker.0.clone(),
+                    after: Some(cursor.to_string()),
+                    limit: Some("100".to_owned()),
+                })
+                .await
+            {
+                Ok(resp) => resp,
+                Err(LinkError::Refused(_)) => return Some((cursor, false)),
+                Err(_) => return None,
+            };
+            for reply in &resp.replies {
+                if reply.body.starts_with("done refused:") {
+                    refused = true;
+                }
+            }
+            let next = u64::try_from(resp.next.0).unwrap_or(cursor);
+            if resp.replies.is_empty() || next <= cursor {
+                return Some((next.max(cursor), refused));
+            }
+            cursor = next;
+        }
+        Some((cursor, refused))
     }
 
     /// Open the terminal of every Worker whose start is recorded, whose Agent has not ended and whose terminal is not there: a crash between the record and the open
@@ -644,10 +728,21 @@ impl<A: Api, S: OutpostStore + 'static, D: Driver + 'static> Outpost<A, S, D> {
             .collect();
         let mut first = None;
         for known in running {
-            if !present.contains(&known.worker)
-                && !exited.contains(&known.worker)
-                && let Err(error) = self.start(&known.worker.clone(), Some(&known)).await
-            {
+            if exited.contains(&known.worker) {
+                continue;
+            }
+            if present.contains(&known.worker) {
+                let needs_seed = {
+                    let local = self.local();
+                    !local.reply_watermark.contains_key(&known.worker)
+                        && !local.finished.contains_key(&known.worker)
+                };
+                if needs_seed
+                    && let Some((wm, _)) = self.scan_refusal_replies(&known.worker, 0).await
+                {
+                    self.local().reply_watermark.insert(known.worker, wm);
+                }
+            } else if let Err(error) = self.start(&known.worker.clone(), Some(&known)).await {
                 first.get_or_insert(error);
             }
         }
@@ -730,6 +825,7 @@ impl<A: Api, S: OutpostStore + 'static, D: Driver + 'static> Outpost<A, S, D> {
                 .insert("JIDOKA_MCP_URL".to_owned(), mcp.url.clone());
             open.env
                 .insert("JIDOKA_BEARER_FILE".to_owned(), file.display().to_string());
+            self.attach_wrq_env(&mut open, worker, &mcp.url, &file);
         }
         if let (Some(git), Some(binding)) = (&self.git, binding) {
             git.bind(worker.clone(), binding);
@@ -738,11 +834,37 @@ impl<A: Api, S: OutpostStore + 'static, D: Driver + 'static> Outpost<A, S, D> {
         if opened.is_err() {
             self.revoke(worker);
         }
+        if opened.is_ok()
+            && let Some((wm, _)) = self.scan_refusal_replies(worker, 0).await
+        {
+            self.local().reply_watermark.insert(worker.clone(), wm);
+        }
         // From now on the Worktree holds the conversation of an Agent, which the next one goes on with.
         if let (Ok(_), Some(dir)) = (&opened, &worktree) {
             drop(Worktrees::started(dir));
         }
         opened
+    }
+
+    fn attach_wrq_env(
+        &self,
+        open: &mut Open,
+        worker: &WorkerId,
+        mcp_url: &str,
+        bearer_file: &std::path::Path,
+    ) {
+        if let Some(loopback_base) = mcp_url.strip_suffix("/mcp") {
+            let bin_dir = self.wrq_bin_dir(worker);
+            let real_wrq = find_in_path("wrq");
+            crate::wrq_proxy::install_wrq_env(
+                &mut open.env,
+                &bin_dir,
+                loopback_base,
+                bearer_file,
+                real_wrq.as_deref(),
+                self.wrq_proxy_enabled,
+            );
+        }
     }
 
     /// The program of the Agent of a Worker, with its arguments and environment: the program the Outpost was given, or, when it was given
@@ -1503,7 +1625,13 @@ impl<A: Api, S: OutpostStore + 'static, D: Driver + 'static> Outpost<A, S, D> {
 
     /// Revoke the bearers of a Worker whose Agent is over, and remove the file that held one.
     fn revoke(&self, worker: &WorkerId) {
-        self.local().watchdogs.remove(worker);
+        {
+            let mut local = self.local();
+            local.watchdogs.remove(worker);
+            local.reply_watermark.remove(worker);
+            local.finished.remove(worker);
+        }
+        self.wrq_activity.clear(worker);
         if let Some(git) = &self.git {
             git.unbind(worker);
         }
@@ -1512,10 +1640,17 @@ impl<A: Api, S: OutpostStore + 'static, D: Driver + 'static> Outpost<A, S, D> {
             drop(std::fs::remove_file(self.bearer_file(worker)));
             drop(std::fs::remove_file(self.brief_file(worker)));
             drop(std::fs::remove_dir_all(self.agy_plugin_dir(worker)));
+            drop(std::fs::remove_dir_all(self.wrq_bin_dir(worker)));
             drop(std::fs::remove_file(
                 self.freehand_home(worker).join("config.json"),
             ));
         }
+    }
+
+    fn wrq_bin_dir(&self, worker: &WorkerId) -> PathBuf {
+        self.settings
+            .work_dir
+            .join(format!("{}.wrq-bin", terminal_name(worker)))
     }
 
     fn brief_file(&self, worker: &WorkerId) -> PathBuf {
@@ -1721,4 +1856,11 @@ fn apply_session_events(
         }
     }
     strip_pi
+}
+
+fn find_in_path(name: &str) -> Option<PathBuf> {
+    let paths = std::env::var_os("PATH")?;
+    std::env::split_paths(&paths)
+        .map(|dir| dir.join(name))
+        .find(|candidate| candidate.is_file())
 }

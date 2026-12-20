@@ -70,6 +70,12 @@ pub fn forge_secret(name: &str) -> String {
     format!("forge/{name}/client_secret")
 }
 
+/// The name of the secret that holds the Factory's `wrq` API credential: the context it is sealed for.
+#[must_use]
+pub const fn wrq_secret() -> &'static str {
+    "wrq/token"
+}
+
 /// The Projects and the secrets.
 pub trait Registry: Send + Sync {
     /// The Projects, by id.

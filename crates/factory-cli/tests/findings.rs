@@ -459,6 +459,9 @@ impl Forge for GuardedForge {
     fn merge_request_files(&self, _: &Repo, _: u64) -> Result<Vec<String>, ForgeError> {
         Ok(self.files.clone())
     }
+    fn branch_head_tree(&self, _: &Repo, _: &str) -> Result<Option<String>, ForgeError> {
+        Ok(None)
+    }
 }
 
 #[test]

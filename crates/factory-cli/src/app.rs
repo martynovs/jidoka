@@ -120,6 +120,12 @@ pub struct Serve {
         default_value_t = crate::enrolment::DEFAULT_TTL_SECS
     )]
     pub enrolment_ttl_secs: u64,
+    /// Base URL of the `wrq` API used to verify Step Evidence on `done`.
+    #[arg(long, env = "JIDOKA_WRQ_URL")]
+    pub wrq_url: Option<String>,
+    /// Bearer token for the `wrq` API (sealed under `wrq/token` when a secret seed is configured).
+    #[arg(long, env = "JIDOKA_WRQ_TOKEN", hide_env_values = true)]
+    pub wrq_token: Option<jidoka_secrets::Secret>,
 }
 
 /// Run the Factory; `shutdown` ends it.
@@ -257,8 +263,10 @@ async fn serve(
         poll::Poller::from_store(Arc::clone(&store), vault.clone())
             .registered_by(registered.clone()),
     );
+    let wrq_client = build_wrq_client(&store, vault.as_ref(), args.wrq_url, args.wrq_token).await;
     // The repositories of the Projects, which the configuration of a Role may be read from.
     let files = poller.projects() as Arc<dyn Files>;
+    let branches = poller.projects() as Arc<dyn crate::wrq::BranchTrees>;
     let polling = async {
         loop {
             poll_once(&poller).await;
@@ -295,13 +303,19 @@ async fn serve(
         () = http_serving => {}
         () = polling => {}
         () = sweeping(Arc::clone(&store)) => {}
-        () = driving(Arc::clone(&store), &registered, Arc::clone(&files)) => {}
+        () = driving(
+            Arc::clone(&store),
+            &registered,
+            Arc::clone(&files),
+            Arc::clone(&branches),
+            Arc::clone(&wrq_client),
+        ) => {}
         () = keeping_outposts(Arc::clone(&store), admins, registered.clone()) => {}
         () = shutdown => {}
     }
     endpoint.close().await;
     // The Postgres client ends its connection by blocking, which a thread that drives tasks must not do.
-    tokio::task::spawn_blocking(move || drop((store, poller, files))).await?;
+    tokio::task::spawn_blocking(move || drop((store, poller, files, branches))).await?;
     Ok(())
 }
 
@@ -530,17 +544,68 @@ fn say_where(out: &mut (dyn Write + Send), endpoint: &jidoka_transport::Endpoint
 }
 
 /// Move the Courses of the issues that the Agents of the registered Outposts work on, as their Events come in.
-async fn driving(store: Arc<Dynamic>, registered: &Outposts, files: Arc<dyn Files>) {
+async fn driving(
+    store: Arc<Dynamic>,
+    registered: &Outposts,
+    files: Arc<dyn Files>,
+    branches: Arc<dyn crate::wrq::BranchTrees>,
+    wrq: Arc<dyn crate::wrq::WrqClient>,
+) {
     let driver = Arc::new(
         Driver::new(store, Vec::new())
             .registered_by(registered.clone())
-            .with_files(files),
+            .with_files(files)
+            .with_branches(branches)
+            .with_wrq(wrq),
     );
     let mut ticks = tokio::time::interval(std::time::Duration::from_secs(1));
     loop {
         ticks.tick().await;
         drive_once(&driver).await;
     }
+}
+
+/// Build the Factory's `wrq` API client, sealing and reading `wrq/token` via `vault` when configured.
+pub async fn build_wrq_client(
+    store: &Arc<Dynamic>,
+    vault: Option<&Arc<Vault>>,
+    wrq_url: Option<String>,
+    wrq_token: Option<jidoka_secrets::Secret>,
+) -> Arc<dyn crate::wrq::WrqClient> {
+    let Some(url) = wrq_url else {
+        return Arc::new(crate::wrq::NoWrq);
+    };
+    let store = Arc::clone(store);
+    let vault = vault.map(Arc::clone);
+    let token = tokio::task::spawn_blocking(move || {
+        let key = jidoka_factory_store::wrq_secret();
+        if let Some(secret) = wrq_token {
+            if let Some(vault) = &vault
+                && let Some(sealed) = vault
+                    .seal(key, &secret)
+                    .inspect_err(|err| tracing::warn!(%err, "could not seal wrq token"))
+                    .ok()
+                && let Err(err) = store.keep_secret(key, &sealed)
+            {
+                tracing::warn!(%err, "could not persist sealed wrq token");
+            }
+            return Some(secret.expose().to_owned());
+        }
+        let vault = vault?;
+        let sealed = store
+            .secret(key)
+            .inspect_err(|err| tracing::warn!(%err, "could not read sealed wrq token"))
+            .ok()??;
+        vault
+            .open(key, &sealed)
+            .inspect_err(|err| tracing::warn!(%err, "could not unseal wrq token"))
+            .ok()
+            .map(|opened| opened.expose().to_owned())
+    })
+    .await
+    .ok()
+    .flatten();
+    Arc::new(crate::wrq::HttpWrqClient::new(&url, token))
 }
 
 /// One pass of the driver, on a thread of its own, with what it went past and what failed logged.

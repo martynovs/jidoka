@@ -570,4 +570,29 @@ fn forgejo_merge_request_files_lists_changed_filenames() {
         Forgejo::new(cap_stub.url(), "secret").merge_request_files(&repo, 4),
         Err(Error::Bad(_))
     ));
+
+    let tree_stub = Stub::start(|_, req| {
+        if req.path.ends_with("/branches/missing") {
+            Reply {
+                status: 404,
+                body: json!({"message": "not found"}),
+            }
+        } else if req.path.contains("/git/commits/") {
+            Reply {
+                status: 200,
+                body: json!({"tree": {"sha": "tree-fj-1"}}),
+            }
+        } else {
+            Reply {
+                status: 200,
+                body: json!({"commit": {"id": "c123"}}),
+            }
+        }
+    });
+    let fj = Forgejo::new(tree_stub.url(), "secret");
+    assert_eq!(
+        fj.branch_head_tree(&repo, "ji/feat/15").unwrap().as_deref(),
+        Some("tree-fj-1")
+    );
+    assert_eq!(fj.branch_head_tree(&repo, "missing").unwrap(), None);
 }

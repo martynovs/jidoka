@@ -203,6 +203,32 @@ async fn a_claim_is_granted_or_refused_with_its_reason() {
     assert_eq!(refusal(late), wire::RefusalReason::Superseded);
 }
 
+fn wrq_events() -> [wire::Event; 2] {
+    [
+        wire::Event {
+            seq: wire::Cursor(6),
+            at: "2026-11-22T00:00:05Z".to_owned(),
+            body: wire::EventBody::WrqStarted(wire::WrqStarted {
+                kind: "wrq_started".to_owned(),
+                worker: wire::WorkerId("w2".to_owned()),
+                job_id: Some("j1".to_owned()),
+                job_name: Some("gate".to_owned()),
+            }),
+        },
+        wire::Event {
+            seq: wire::Cursor(7),
+            at: "2026-11-22T00:00:06Z".to_owned(),
+            body: wire::EventBody::WrqFinished(wire::WrqFinished {
+                kind: "wrq_finished".to_owned(),
+                worker: wire::WorkerId("w2".to_owned()),
+                job_id: Some("j1".to_owned()),
+                job_name: Some("gate".to_owned()),
+                outcome: Some("passed".to_owned()),
+            }),
+        },
+    ]
+}
+
 #[tokio::test]
 async fn events_are_kept_by_cursor_whatever_their_kind() {
     let (store, service) = service();
@@ -244,18 +270,27 @@ async fn events_are_kept_by_cursor_whatever_their_kind() {
             reason: "no Agent of that kind".to_owned(),
         }),
     };
+    let [wrq_start, wrq_end] = wrq_events();
     assert_eq!(
         service.read_held(read_held::Request {}).await.unwrap().held,
         wire::Cursor(0)
     );
     let held = service
-        .report_events(batch(vec![started(1), exited, stopped, dropped, failed]))
+        .report_events(batch(vec![
+            started(1),
+            exited,
+            stopped,
+            dropped,
+            failed,
+            wrq_start,
+            wrq_end,
+        ]))
         .await
         .unwrap();
-    assert_eq!(held.held, wire::Cursor(5));
+    assert_eq!(held.held, wire::Cursor(7));
     assert_eq!(
         service.read_held(read_held::Request {}).await.unwrap().held,
-        wire::Cursor(5)
+        wire::Cursor(7)
     );
     let kinds: Vec<String> = store
         .outpost_events("o1", 0, 10)
@@ -270,7 +305,9 @@ async fn events_are_kept_by_cursor_whatever_their_kind() {
             "worker_exited",
             "worker_stopped",
             "grant_dropped",
-            "worker_start_failed"
+            "worker_start_failed",
+            "wrq_started",
+            "wrq_finished"
         ]
     );
     let stored = store.outpost_events("o1", 0, 1).unwrap();
@@ -281,7 +318,7 @@ async fn events_are_kept_by_cursor_whatever_their_kind() {
         .report_events(batch(vec![started(9)]))
         .await
         .unwrap();
-    assert_eq!(gap.held, wire::Cursor(5), "a batch after a gap is not kept");
+    assert_eq!(gap.held, wire::Cursor(7), "a batch after a gap is not kept");
 }
 
 #[tokio::test]
@@ -445,6 +482,9 @@ impl Store for Broken {
         _: i64,
         _: Option<i64>,
     ) -> Result<(), jidoka_factory_store::Error> {
+        Err(storage())
+    }
+    fn unwait(&self, _: &WorkerId, _: i64) -> Result<(), jidoka_factory_store::Error> {
         Err(storage())
     }
     fn current_workers(
@@ -680,6 +720,9 @@ impl Store for Huge {
         _: i64,
         _: Option<i64>,
     ) -> Result<(), jidoka_factory_store::Error> {
+        Ok(())
+    }
+    fn unwait(&self, _: &WorkerId, _: i64) -> Result<(), jidoka_factory_store::Error> {
         Ok(())
     }
     fn current_workers(
@@ -1532,6 +1575,16 @@ macro_rules! failing_messages {
                 &self,
                 _: &str,
                 _: jidoka_factory_store::Inbox,
+                _: &str,
+                _: i64,
+            ) -> Result<jidoka_factory_store::MessageId, jidoka_factory_store::Error> {
+                Err(storage())
+            }
+            fn send_reply(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
                 _: &str,
                 _: i64,
             ) -> Result<jidoka_factory_store::MessageId, jidoka_factory_store::Error> {

@@ -533,6 +533,22 @@ impl Forge for Github {
         }
         Ok(files)
     }
+
+    fn branch_head_tree(&self, repo: &Repo, branch: &str) -> Result<Option<String>, Error> {
+        let encoded = path_segments(branch);
+        match self
+            .client
+            .call("GET", &format!("{}/branches/{encoded}", path(repo)), None)
+        {
+            Ok(val) => val
+                .pointer("/commit/commit/tree/sha")
+                .and_then(Value::as_str)
+                .map(|s| Some(s.to_owned()))
+                .ok_or_else(|| Error::Bad(format!("branch without commit.commit.tree.sha: {val}"))),
+            Err(Error::NotFound(_)) => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
 }
 
 fn mr_of(value: &Value) -> Result<MergeRequest, Error> {

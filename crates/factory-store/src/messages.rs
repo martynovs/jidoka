@@ -78,6 +78,19 @@ pub trait Messages: Send + Sync {
         at: i64,
     ) -> Result<MessageId, Error>;
 
+    /// A standalone Reply delivered directly to an Agent's Inbox (e.g. a refused `done` naming missing Evidence).
+    ///
+    /// # Errors
+    /// [`Error::Storage`] when the database fails.
+    fn send_reply(
+        &self,
+        project: &str,
+        issue: &str,
+        role: &str,
+        body: &str,
+        at: i64,
+    ) -> Result<MessageId, Error>;
+
     /// The Coordinator passes a Decision request it cannot resolve to the human Inbox: the Escalation that attaches it.
     ///
     /// # Errors

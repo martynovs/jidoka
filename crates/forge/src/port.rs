@@ -216,6 +216,13 @@ pub trait Forge: Send + Sync {
     /// # Errors
     /// [`Error`] when the Forge cannot be reached or refuses.
     fn merge_request_files(&self, repo: &Repo, number: u64) -> Result<Vec<String>, Error>;
+
+    /// Read the git tree SHA of the head commit on `branch` (used to verify `wrq` Evidence content hashes).
+    /// Returns `Ok(None)` if the branch does not exist on the Forge.
+    ///
+    /// # Errors
+    /// [`Error`] when the Forge cannot be reached, refuses, or returns an unexpected body.
+    fn branch_head_tree(&self, repo: &Repo, branch: &str) -> Result<Option<String>, Error>;
 }
 
 /// What an adapter does with an HTTP failure, the same on every Forge. A Forge that is overloaded or failing (429, 5xx) has not answered: it

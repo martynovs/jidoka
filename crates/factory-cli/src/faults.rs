@@ -21,6 +21,8 @@ pub const UNREACHABLE: &str = "unreachable";
 pub const REFUSED: &str = "refused";
 /// The kind of a Failure of an active Course with no live Worker and no valid Wait, or Waiting on a Host while an eligible Host has room.
 pub const STRANDED_COURSE: &str = "stranded_course";
+/// The kind of a Failure when `wrq` cannot be reached or refuses to answer an Evidence check.
+pub const WRQ_UNAVAILABLE: &str = "wrq_unavailable";
 
 /// The open Failures of a kind, with their numbers.
 pub(crate) fn open_of<S: Failures>(
@@ -247,6 +249,47 @@ pub fn host_cleared<S: Failures + Fleet>(
     let subject = host_subject(outpost, &host);
     for (id, failure) in open_of(store, HOST_FAULT)? {
         if failure.subject == subject {
+            store.resolve_failure(id, Resolution::Cleared, at)?;
+        }
+    }
+    Ok(())
+}
+
+/// `wrq` could not be reached or answered with an error while verifying Evidence: open a `Thing::Wrq`
+/// Failure (`wrq_unavailable`) alerting the affected Project's human Inbox.
+///
+/// # Errors
+/// [`Error`] when the store fails.
+pub fn wrq_down<S: Failures>(
+    store: &S,
+    wrq_name: &str,
+    project: &str,
+    why: &str,
+    at: i64,
+) -> Result<(), Error> {
+    let subject = Subject {
+        thing: Thing::Wrq,
+        name: wrq_name.to_owned(),
+        outpost: None,
+        seen_by: None,
+    };
+    store.report_failure(
+        WRQ_UNAVAILABLE,
+        &subject,
+        &[project.to_owned()],
+        &format!("wrq ({wrq_name}) could not verify Evidence: {why}"),
+        at,
+    )?;
+    Ok(())
+}
+
+/// `wrq` answered again: clear any open `wrq_unavailable` Failure for `wrq_name`.
+///
+/// # Errors
+/// [`Error`] when the store fails.
+pub fn wrq_cleared<S: Failures>(store: &S, wrq_name: &str, at: i64) -> Result<(), Error> {
+    for (id, failure) in open_of(store, WRQ_UNAVAILABLE)? {
+        if failure.subject.name == wrq_name {
             store.resolve_failure(id, Resolution::Cleared, at)?;
         }
     }

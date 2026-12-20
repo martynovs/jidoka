@@ -65,7 +65,7 @@ pub enum Said {
 #[must_use]
 pub fn said_by(kind: &str) -> Option<Said> {
     match kind {
-        "worker_started" | "worker_status" => Some(Said::Working),
+        "worker_started" | "worker_status" | "wrq_started" | "wrq_finished" => Some(Said::Working),
         "agent_asked" => Some(Said::Asked),
         "agent_done" => Some(Said::Done),
         _ => None,
@@ -313,6 +313,21 @@ pub fn sweep<S: Store + Failures + Messages + Fleet>(
     outposts: &[String],
     now: i64,
 ) -> Result<(), Error> {
+    sweep_with_wrq_busy(store, files, outposts, &BTreeSet::new(), now)
+}
+
+/// Look at every current Worker at `now`, exempting Workers in `wrq_busy` from silence while
+/// they wait on an active `wrq` job.
+///
+/// # Errors
+/// [`Error`] when the store fails.
+pub fn sweep_with_wrq_busy<S: Store + Failures + Messages + Fleet>(
+    store: &S,
+    files: &dyn Files,
+    outposts: &[String],
+    wrq_busy: &BTreeSet<String>,
+    now: i64,
+) -> Result<(), Error> {
     let current = store.current_workers()?;
     let links = Links::of(store, outposts, now)?;
     let routes: BTreeMap<String, String> = store
@@ -340,7 +355,9 @@ pub fn sweep<S: Store + Failures + Messages + Fleet>(
     );
     let since = |one: &Current| links.since_for(outpost_of(one));
     let Looked { workers, limits } = watched(store, files, &current, &faulty, &since, now)?;
-    let swept = Watch::restore(workers, names(SILENT)?, false).sweep(now);
+    let swept = Watch::restore(workers, names(SILENT)?, false)
+        .with_wrq_busy(wrq_busy.clone())
+        .sweep(now);
     for one in current
         .iter()
         .filter(|one| swept.opened.contains(&one.worker.0))

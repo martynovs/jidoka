@@ -355,6 +355,8 @@ pub enum EventBody {
     WorkerUsage(WorkerUsage),
     HostFault(HostFault),
     HostClear(HostClear),
+    WrqStarted(WrqStarted),
+    WrqFinished(WrqFinished),
 }
 impl EventBody {
     pub const DESCRIPTION: &'static str = r#"What happened."#;
@@ -507,6 +509,12 @@ pub struct AgentDone {
         skip_serializing_if = "Option::is_none"
     )]
     pub post_merge_actions_json: Option<String>,
+    #[serde(
+        rename = "evidence_json",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub evidence_json: Option<String>,
 }
 
 impl AgentDone {
@@ -644,6 +652,55 @@ fn literal_hostclear_kind<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<String, D::Error> {
     one_of(deserializer, &["host_clear"])
+}
+
+/// A Worker started a `wrq` job via the Outpost proxy or wrapper: exempts the Worker from silence.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WrqStarted {
+    #[serde(rename = "kind", deserialize_with = "literal_wrqstarted_kind")]
+    pub kind: String,
+    #[serde(rename = "worker")]
+    pub worker: WorkerId,
+    #[serde(rename = "job_id", default, skip_serializing_if = "Option::is_none")]
+    pub job_id: Option<String>,
+    #[serde(rename = "job_name", default, skip_serializing_if = "Option::is_none")]
+    pub job_name: Option<String>,
+}
+
+impl WrqStarted {
+    pub const DESCRIPTION: &'static str = r#"A Worker started a `wrq` job via the Outpost proxy or wrapper: exempts the Worker from silence."#;
+}
+
+fn literal_wrqstarted_kind<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<String, D::Error> {
+    one_of(deserializer, &["wrq_started"])
+}
+
+/// A Worker's `wrq` job finished via the Outpost proxy or wrapper.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WrqFinished {
+    #[serde(rename = "kind", deserialize_with = "literal_wrqfinished_kind")]
+    pub kind: String,
+    #[serde(rename = "worker")]
+    pub worker: WorkerId,
+    #[serde(rename = "job_id", default, skip_serializing_if = "Option::is_none")]
+    pub job_id: Option<String>,
+    #[serde(rename = "job_name", default, skip_serializing_if = "Option::is_none")]
+    pub job_name: Option<String>,
+    #[serde(rename = "outcome", default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<String>,
+}
+
+impl WrqFinished {
+    pub const DESCRIPTION: &'static str =
+        r#"A Worker's `wrq` job finished via the Outpost proxy or wrapper."#;
+}
+
+fn literal_wrqfinished_kind<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<String, D::Error> {
+    one_of(deserializer, &["wrq_finished"])
 }
 
 /// What an Outpost can run and where: the kinds of Agent it can run, the Hosts it has, its model capabilities and real Subscription quota reports.

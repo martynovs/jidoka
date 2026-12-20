@@ -271,6 +271,7 @@ async fn mcp_push_sync_and_auto_push_on_done() {
         worker.clone(),
         WorkerBinding {
             project: "p".to_owned(),
+            issue: "p#1".to_owned(),
             url: url.clone(),
             worktree: wt.clone(),
             branch: branch.to_owned(),
@@ -327,6 +328,7 @@ async fn mcp_done_skips_auto_push_when_push_tool_is_not_granted() {
         worker.clone(),
         WorkerBinding {
             project: "p".to_owned(),
+            issue: "p#2".to_owned(),
             url: "ssh://invalid.example/none.git".to_owned(),
             worktree: root.clone(),
             branch: "ji/ro".to_owned(),
@@ -399,6 +401,7 @@ async fn mcp_git_error_paths_record_refusals() {
         worker,
         WorkerBinding {
             project: "broken".to_owned(),
+            issue: "broken#3".to_owned(),
             url: "file:///nonexistent-jidoka-upstream".to_owned(),
             worktree: root.clone(),
             branch: "ji/feat/3-err".to_owned(),
@@ -473,6 +476,7 @@ async fn mcp_host_key_mismatch_records_event() {
         worker,
         WorkerBinding {
             project: "hk".to_owned(),
+            issue: "hk#4".to_owned(),
             url: "ssh://git@example.com/o/r.git".to_owned(),
             worktree: root.clone(),
             branch: "ji/feat/4-hk".to_owned(),

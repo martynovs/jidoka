@@ -88,6 +88,7 @@ impl From<&Failure> for FailureRow {
             Thing::Forge => "forge",
             Thing::Worker => "worker",
             Thing::Coordinator => "coordinator",
+            Thing::Wrq => "wrq",
         };
         let standing = match failure.standing {
             Standing::Open => "open",
@@ -117,6 +118,7 @@ impl TryFrom<FailureRow> for Failure {
             "forge" => Thing::Forge,
             "worker" => Thing::Worker,
             "coordinator" => Thing::Coordinator,
+            "wrq" => Thing::Wrq,
             other => return Err(format!("a Failure of a {other:?}")),
         };
         let standing = match row.standing.as_str() {

@@ -421,6 +421,38 @@ impl Forge for Forgejo {
         }
         Ok(files)
     }
+
+    fn branch_head_tree(&self, repo: &Repo, branch: &str) -> Result<Option<String>, Error> {
+        let encoded = path_segments(branch);
+        let branch_val =
+            match self
+                .client
+                .call("GET", &format!("{}/branches/{encoded}", path(repo)), None)
+            {
+                Ok(val) => val,
+                Err(Error::NotFound(_)) => return Ok(None),
+                Err(err) => return Err(err),
+            };
+        if let Some(tree) = branch_val
+            .pointer("/commit/tree/sha")
+            .and_then(Value::as_str)
+        {
+            return Ok(Some(tree.to_owned()));
+        }
+        let sha = branch_val
+            .pointer("/commit/id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| Error::Bad(format!("branch without commit.id: {branch_val}")))?;
+        let commit_val =
+            self.client
+                .call("GET", &format!("{}/git/commits/{sha}", path(repo)), None)?;
+        commit_val
+            .pointer("/commit/tree/sha")
+            .or_else(|| commit_val.pointer("/tree/sha"))
+            .and_then(Value::as_str)
+            .map(|s| Some(s.to_owned()))
+            .ok_or_else(|| Error::Bad(format!("commit without tree.sha: {commit_val}")))
+    }
 }
 
 fn mr_of(value: &Value) -> Result<MergeRequest, Error> {

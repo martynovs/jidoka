@@ -807,6 +807,9 @@ async fn mcp_done_validates_findings_and_post_merge_actions() {
         json!({"outcome": "approved", "answers": {"1": "unknown"}}),
         json!({"outcome": "approved", "answers": {"1": {"disputed": "  "}}}),
         json!({"outcome": "approved", "answers": {"1": {"other": "x"}}}),
+        json!({"outcome": "approved", "evidence": "not-an-array"}),
+        json!({"outcome": "approved", "evidence": [123]}),
+        json!({"outcome": "approved", "evidence": ["bad/id"]}),
     ] {
         let bad = rpc(
             &endpoint,
@@ -827,7 +830,8 @@ async fn mcp_done_validates_findings_and_post_merge_actions() {
             "base_head": "0123456",
             "findings": [{"categories": ["style"], "severity": "nit", "location": "a.rs:1", "problem": "p", "fix": "f"}],
             "answers": {"1": "fixed", "2": "still_present", "3": "withdrawn", "4": {"disputed": "valid reason"}, "5": {"out_of_scope": "separate issue"}},
-            "post_merge_actions": [{"action": "rotate key", "why_only_human": "hardware HSM"}]
+            "post_merge_actions": [{"action": "rotate key", "why_only_human": "hardware HSM"}],
+            "evidence": ["wrq-job-1"]
         }}}),
     )
     .await;
@@ -847,6 +851,7 @@ async fn mcp_done_validates_findings_and_post_merge_actions() {
     assert!(wire_json.contains("findings_json"));
     assert!(wire_json.contains("answers_json"));
     assert!(wire_json.contains("post_merge_actions_json"));
+    assert!(wire_json.contains("evidence_json"));
     assert!(wire_json.contains("abc1234"));
     endpoint.task.abort();
 }

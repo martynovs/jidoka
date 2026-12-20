@@ -159,6 +159,7 @@ model AgentDone {
   findings_json?: string;
   answers_json?: string;
   post_merge_actions_json?: string;
+  evidence_json?: string;
 }
 
 /** An Agent asked, through the Outpost's MCP endpoint, for a decision or for data it cannot go on without: a Decision request. */
@@ -211,6 +212,23 @@ model HostClear {
   host: string;
 }
 
+/** A Worker started a `wrq` job via the Outpost proxy or wrapper: exempts the Worker from silence. */
+model WrqStarted {
+  kind: "wrq_started";
+  worker: WorkerId;
+  job_id?: string;
+  job_name?: string;
+}
+
+/** A Worker's `wrq` job finished via the Outpost proxy or wrapper. */
+model WrqFinished {
+  kind: "wrq_finished";
+  worker: WorkerId;
+  job_id?: string;
+  job_name?: string;
+  outcome?: string;
+}
+
 /** What happened. */
 union EventBody {
   worker_started: WorkerStarted,
@@ -224,6 +242,8 @@ union EventBody {
   worker_usage: WorkerUsage,
   host_fault: HostFault,
   host_clear: HostClear,
+  wrq_started: WrqStarted,
+  wrq_finished: WrqFinished,
 }
 
 /** A recorded change the Outpost observed, with the time it happened on the Host. */

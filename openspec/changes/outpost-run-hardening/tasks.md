@@ -6,7 +6,7 @@
 
 ## 2. Outpost Watchdogs and `wrq` Tracking
 - [ ] 2.1 Implement strict HTTP/machine-code provider error classifier (with unit tests proving free-text `"auth"`/`"token"` never triggers `provider_auth_failed`).
-- [ ] 2.2 Add Outpost loopback `wrq` HTTP proxy (or `PATH` wrapper fallback) emitting start/finish Events and auto-tagging `(Project, issue, Worker, Worktree)`.
+- [x] 2.2 Add Outpost loopback `wrq` HTTP proxy (or `PATH` wrapper fallback) emitting start/finish Events and auto-tagging `(Project, issue, Worker, Worktree)`.
 - [ ] 2.3 Add per-inference watchdog paused during tool/`wrq` waits and synthetic `stopped: time-limit` resume note.
 - [ ] 2.4 Add Pi failed-thinking block stripping on resume, per-Run hook id filtering, pre-first-turn startup-dialog detection, and bounded pre-restart Worktree mtime check.
 

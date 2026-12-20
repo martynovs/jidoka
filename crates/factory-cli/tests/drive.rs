@@ -358,6 +358,9 @@ impl Store for Panicking {
     ) -> Result<(), jidoka_factory_store::Error> {
         panic!("hear")
     }
+    fn unwait(&self, _: &WorkerId, _: i64) -> Result<(), jidoka_factory_store::Error> {
+        panic!("unwait")
+    }
     fn current_workers(
         &self,
     ) -> Result<Vec<jidoka_factory_store::Current>, jidoka_factory_store::Error> {
@@ -932,6 +935,16 @@ impl jidoka_factory_store::Messages for Panicking {
         _: i64,
     ) -> Result<jidoka_factory_store::MessageId, StoreError> {
         panic!("send_input")
+    }
+    fn send_reply(
+        &self,
+        _: &str,
+        _: &str,
+        _: &str,
+        _: &str,
+        _: i64,
+    ) -> Result<jidoka_factory_store::MessageId, StoreError> {
+        panic!("send_reply")
     }
     fn escalate(
         &self,

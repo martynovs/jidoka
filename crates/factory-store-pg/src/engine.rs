@@ -692,6 +692,19 @@ impl Store for Postgres {
             .map_err(storage)
     }
 
+    fn unwait(&self, worker: &WorkerId, at: i64) -> Result<(), Error> {
+        self.lock()?
+            .execute(
+                "INSERT INTO worker_heard (worker, heard, waiting_until) VALUES ($1, $2, NULL)
+                 ON CONFLICT (worker) DO UPDATE SET
+                    heard = GREATEST(worker_heard.heard, excluded.heard),
+                    waiting_until = NULL",
+                &[&worker.0, &at],
+            )
+            .map(drop)
+            .map_err(storage)
+    }
+
     fn current_workers(&self) -> Result<Vec<Current>, Error> {
         let rows = self
             .lock()?
