@@ -1,6 +1,6 @@
 # How the Roles work on jidoka itself: the Factory reads this file from the repository for each Role, over the code's defaults and under
-# what a Factory admin sets for the Project. `rotation = "issue"` rotates candidates per issue so one issue uses agy to implement and Codex
-# to review, and another swaps randomly (Codex to implement, agy to review).
+# what a Factory admin sets for the Project. `rotation = "issue"` rotates candidates per issue so planner and reviewer share one Agent while
+# developer uses the other, swapping randomly across issues.
 
 [triage]
 kind = "agy"
@@ -16,11 +16,11 @@ in your done. Read `AGENTS.md` and `CONTEXT.md` first: they are how work in this
 """
 
 [planner]
-kind = "agy"
+kind = "codex"
 rotation = "issue"
 candidates = [
-  { kind = "agy", model = "gemini-4-neon-high", subscription = "agy-gemini", max_utilization_pct = 85 },
   { kind = "codex", model = "gpt-6.2-sol", effort = "high", subscription = "codex-pro", max_utilization_pct = 90 },
+  { kind = "agy", model = "gemini-4-neon-high", subscription = "agy-gemini", max_utilization_pct = 85 },
 ]
 section = """
 Plan the change. Read `AGENTS.md` (how to work here) and `CONTEXT.md` (the words), then the code and the docs the issue touches. Write the
