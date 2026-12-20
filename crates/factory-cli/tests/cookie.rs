@@ -33,7 +33,7 @@ fn the_cookie_is_host_prefixed_secure_http_only_and_strict() {
         "HttpOnly",
         "SameSite=Strict",
         "Path=/",
-        "Max-Age=86400",
+        "Max-Age=2592000",
     ] {
         assert!(text.contains(attribute), "{text}");
     }

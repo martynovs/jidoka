@@ -206,7 +206,7 @@ async fn an_invited_account_that_the_forge_vouches_for_is_signed_in_and_can_sign
         "HttpOnly",
         "SameSite=Strict",
         "Path=/",
-        "Max-Age=86400",
+        "Max-Age=2592000",
     ] {
         assert!(set.contains(attribute), "{set}");
     }

@@ -26,10 +26,10 @@ pub const CEREMONY_NAME: &str = "__Host-ceremony";
 /// How long a passkey ceremony lives, in milliseconds: the time a person takes to touch an authenticator.
 pub const CEREMONY_LIFE: i64 = 5 * 60 * 1000;
 
-/// How long a sign-in lives: unused for half an hour, or a day whatever its use.
+/// How long a sign-in lives: unused for 7 days, or 30 days whatever its use.
 pub const LIFETIME: Lifetime = Lifetime {
-    idle: 30 * 60 * 1000,
-    absolute: 24 * 60 * 60 * 1000,
+    idle: 7 * 24 * 60 * 60 * 1000,
+    absolute: 30 * 24 * 60 * 60 * 1000,
 };
 
 /// Bytes as lower-case hexadecimal digits.
