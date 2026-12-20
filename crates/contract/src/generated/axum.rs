@@ -345,6 +345,9 @@ pub mod jidoka_api {
         FinishSignIn(super::Route),
         StartSignIn(super::Route),
         SignOut(super::Route),
+        GetUpdates(super::Route),
+        TriggerFactoryUpdate(super::Route),
+        TriggerOutpostUpdate(super::Route),
     }
 
     impl Operation {
@@ -625,8 +628,25 @@ pub mod jidoka_api {
             path: "/api/sign-out",
             extensions: &[],
         });
+        pub const GET_UPDATES: Operation = Operation::GetUpdates(super::Route {
+            method: AxMethod::GET,
+            path: "/api/updates",
+            extensions: &[],
+        });
+        pub const TRIGGER_FACTORY_UPDATE: Operation =
+            Operation::TriggerFactoryUpdate(super::Route {
+                method: AxMethod::POST,
+                path: "/api/updates/factory",
+                extensions: &[],
+            });
+        pub const TRIGGER_OUTPOST_UPDATE: Operation =
+            Operation::TriggerOutpostUpdate(super::Route {
+                method: AxMethod::POST,
+                path: "/api/updates/outposts/{id}",
+                extensions: &[],
+            });
 
-        pub const ALL: [Operation; 54] = [
+        pub const ALL: [Operation; 57] = [
             Self::LIST_COMMANDS,
             Self::LIST_FORGES,
             Self::LIST_GLOBAL_PIPELINES,
@@ -681,6 +701,9 @@ pub mod jidoka_api {
             Self::FINISH_SIGN_IN,
             Self::START_SIGN_IN,
             Self::SIGN_OUT,
+            Self::GET_UPDATES,
+            Self::TRIGGER_FACTORY_UPDATE,
+            Self::TRIGGER_OUTPOST_UPDATE,
         ];
     }
 
@@ -740,7 +763,10 @@ pub mod jidoka_api {
                 | Self::SetSignInForge(route)
                 | Self::FinishSignIn(route)
                 | Self::StartSignIn(route)
-                | Self::SignOut(route) => route,
+                | Self::SignOut(route)
+                | Self::GetUpdates(route)
+                | Self::TriggerFactoryUpdate(route)
+                | Self::TriggerOutpostUpdate(route) => route,
             }
         }
     }
@@ -7584,6 +7610,397 @@ pub mod jidoka_api {
         }
     }
 
+    pub trait GetUpdates: Send + Sync {
+        /// The handler of this operation, or `None` when this node cannot serve it, so the router does not mount the route. The handler
+        /// takes only what it needs from the node (`get_updates::call` boxes a function of the request).
+        fn get_updates_handler(&self) -> Option<get_updates::Call>;
+    }
+
+    pub mod get_updates {
+        use super::*;
+        use axum::extract::FromRequest as _;
+        use axum::response::IntoResponse as _;
+
+        pub const DESCRIPTION: &'static str = r#"Factory version, Outpost versions, and recent self-update history (Factory admin only)."#;
+
+        #[derive(Debug)]
+        pub struct Input {
+            /// How many query pairs name a parameter this operation does not list.
+            pub unknown: usize,
+        }
+
+        pub type Answer = crate::types::UpdatesOverview;
+
+        fn respond(answer: Answer) -> AxResponse {
+            let mut response = AxJson(answer).into_response();
+            *response.status_mut() = AxStatusCode::from_u16(200).expect("contract status");
+            response
+        }
+
+        pub type Call = std::sync::Arc<
+            dyn std::ops::Fn(
+                    AxParts,
+                    Input,
+                ) -> std::pin::Pin<
+                    std::boxed::Box<
+                        dyn std::future::Future<Output = Result<Answer, super::super::Refused>>
+                            + Send,
+                    >,
+                > + Send
+                + Sync,
+        >;
+
+        /// A handler made of a function of the request: boxes the function's future.
+        pub fn call<F, Fut>(handler: F) -> Call
+        where
+            F: Fn(AxParts, Input) -> Fut + Send + Sync + 'static,
+            Fut: std::future::Future<Output = Result<Answer, super::super::Refused>>
+                + Send
+                + 'static,
+        {
+            std::sync::Arc::new(move |parts, input| std::boxed::Box::pin(handler(parts, input)))
+        }
+
+        /// A handler made of a function of a state and the request, such as `State::get_updates` for an `async fn get_updates(self: Arc<Self>, ..)`:
+        /// each request gets a clone of the `Arc`.
+        pub fn call_with_state<T, F, Fut>(state: std::sync::Arc<T>, handler: F) -> Call
+        where
+            T: Send + Sync + 'static,
+            F: Fn(std::sync::Arc<T>, AxParts, Input) -> Fut + Send + Sync + 'static,
+            Fut: std::future::Future<Output = Result<Answer, super::super::Refused>>
+                + Send
+                + 'static,
+        {
+            std::sync::Arc::new(move |parts, input| {
+                std::boxed::Box::pin(handler(state.clone(), parts, input))
+            })
+        }
+
+        /// Mounts this operation's route on `router` when the node has a handler for it, and leaves `router` as it is when not.
+        pub fn mount<S: GetUpdates>(router: AxRouter, api: &S) -> AxRouter {
+            match api.get_updates_handler() {
+                Some(call) => router.route(
+                    Operation::GET_UPDATES.as_ref().path,
+                    axum::routing::get(run).with_state(call),
+                ),
+                None => router,
+            }
+        }
+
+        #[utoipa::path(
+            get,
+            path = "/api/updates",
+            operation_id = "getUpdates",
+            description = "Factory version, Outpost versions, and recent self-update history (Factory admin only).",
+            responses((status = 200, description = "The request has succeeded.", body = crate::types::UpdatesOverview, content_type = "application/json"), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon127, content_type = "application/json"), (status = 403, description = "The signed-in User has not the Access that this needs.", body = crate::types::Anon128, content_type = "application/json")),
+        )]
+        pub(crate) async fn run(AxState(call): AxState<Call>, request: AxRequest) -> AxResponse {
+            let (mut parts, body) = request.into_parts();
+            if let Err(message) = query_within_bounds(&parts.uri) {
+                return reject(AxStatusCode::UNAUTHORIZED, message);
+            }
+            let unknown =
+                form_urlencoded::parse(parts.uri.query().unwrap_or("").as_bytes()).count();
+            let input = Input { unknown };
+            match call(parts, input).await {
+                Ok(answer) => respond(answer),
+                Err(refused) => refused.into_response(),
+            }
+        }
+    }
+
+    pub trait TriggerFactoryUpdate: Send + Sync {
+        /// The handler of this operation, or `None` when this node cannot serve it, so the router does not mount the route. The handler
+        /// takes only what it needs from the node (`trigger_factory_update::call` boxes a function of the request).
+        fn trigger_factory_update_handler(&self) -> Option<trigger_factory_update::Call>;
+    }
+
+    pub mod trigger_factory_update {
+        use super::*;
+        use axum::extract::FromRequest as _;
+        use axum::response::IntoResponse as _;
+
+        pub const DESCRIPTION: &'static str =
+            r#"Trigger a self-update of the Factory itself (Factory admin only)."#;
+
+        #[derive(Debug)]
+        pub struct Input {
+            /// How many query pairs name a parameter this operation does not list.
+            pub unknown: usize,
+
+            pub body: Option<crate::types::UpdateTriggerBody>,
+        }
+
+        pub type Answer = crate::types::UpdateRequestView;
+
+        fn respond(answer: Answer) -> AxResponse {
+            let mut response = AxJson(answer).into_response();
+            *response.status_mut() = AxStatusCode::from_u16(200).expect("contract status");
+            response
+        }
+
+        pub type Call = std::sync::Arc<
+            dyn std::ops::Fn(
+                    AxParts,
+                    Input,
+                ) -> std::pin::Pin<
+                    std::boxed::Box<
+                        dyn std::future::Future<Output = Result<Answer, super::super::Refused>>
+                            + Send,
+                    >,
+                > + Send
+                + Sync,
+        >;
+
+        /// A handler made of a function of the request: boxes the function's future.
+        pub fn call<F, Fut>(handler: F) -> Call
+        where
+            F: Fn(AxParts, Input) -> Fut + Send + Sync + 'static,
+            Fut: std::future::Future<Output = Result<Answer, super::super::Refused>>
+                + Send
+                + 'static,
+        {
+            std::sync::Arc::new(move |parts, input| std::boxed::Box::pin(handler(parts, input)))
+        }
+
+        /// A handler made of a function of a state and the request, such as `State::trigger_factory_update` for an `async fn trigger_factory_update(self: Arc<Self>, ..)`:
+        /// each request gets a clone of the `Arc`.
+        pub fn call_with_state<T, F, Fut>(state: std::sync::Arc<T>, handler: F) -> Call
+        where
+            T: Send + Sync + 'static,
+            F: Fn(std::sync::Arc<T>, AxParts, Input) -> Fut + Send + Sync + 'static,
+            Fut: std::future::Future<Output = Result<Answer, super::super::Refused>>
+                + Send
+                + 'static,
+        {
+            std::sync::Arc::new(move |parts, input| {
+                std::boxed::Box::pin(handler(state.clone(), parts, input))
+            })
+        }
+
+        /// Mounts this operation's route on `router` when the node has a handler for it, and leaves `router` as it is when not.
+        pub fn mount<S: TriggerFactoryUpdate>(router: AxRouter, api: &S) -> AxRouter {
+            match api.trigger_factory_update_handler() {
+                Some(call) => router.route(
+                    Operation::TRIGGER_FACTORY_UPDATE.as_ref().path,
+                    axum::routing::post(run).with_state(call),
+                ),
+                None => router,
+            }
+        }
+
+        #[utoipa::path(
+            post,
+            path = "/api/updates/factory",
+            operation_id = "triggerFactoryUpdate",
+            description = "Trigger a self-update of the Factory itself (Factory admin only).",
+            request_body(content = crate::types::UpdateTriggerBody, content_type = "application/json"),
+            responses((status = 200, description = "The request has succeeded.", body = crate::types::UpdateRequestView, content_type = "application/json"), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon129, content_type = "application/json"), (status = 403, description = "The signed-in User has not the Access that this needs.", body = crate::types::Anon130, content_type = "application/json"), (status = 409, description = "A self-update request was refused (not configured or already in progress).", body = crate::types::Anon131, content_type = "application/json")),
+        )]
+        pub(crate) async fn run(AxState(call): AxState<Call>, request: AxRequest) -> AxResponse {
+            let (mut parts, body) = request.into_parts();
+            if let Err(message) = query_within_bounds(&parts.uri) {
+                return reject(AxStatusCode::UNAUTHORIZED, message);
+            }
+            let unknown =
+                form_urlencoded::parse(parts.uri.query().unwrap_or("").as_bytes()).count();
+            let mut body_request = AxRequest::new(body);
+            *body_request.extensions_mut() = parts.extensions.clone();
+            let bytes = match AxBytes::from_request(body_request, &()).await {
+                Ok(bytes) => bytes,
+                // A body that cannot be read (too large, say) is axum's own answer, whatever the application refuses with.
+                Err(error) => return error.into_response(),
+            };
+            if !json_depth_within(&bytes, MAX_JSON_DEPTH) {
+                return reject(
+                    AxStatusCode::UNAUTHORIZED,
+                    "the request body nests deeper than this API accepts",
+                );
+            }
+            if !bytes.is_empty() && !json_content_type(&parts.headers) {
+                return reject(
+                    AxStatusCode::UNSUPPORTED_MEDIA_TYPE,
+                    "the request body must be JSON",
+                );
+            }
+            let body = if bytes.is_empty() {
+                None
+            } else {
+                match AxJson::<crate::types::UpdateTriggerBody>::from_bytes(&bytes) {
+                    Ok(AxJson(body)) => Some(body),
+                    Err(error) => {
+                        return reject(
+                            AxStatusCode::UNAUTHORIZED,
+                            "the request body does not match the API contract",
+                        );
+                    }
+                }
+            };
+            let input = Input { unknown, body };
+            match call(parts, input).await {
+                Ok(answer) => respond(answer),
+                Err(refused) => refused.into_response(),
+            }
+        }
+    }
+
+    pub trait TriggerOutpostUpdate: Send + Sync {
+        /// The handler of this operation, or `None` when this node cannot serve it, so the router does not mount the route. The handler
+        /// takes only what it needs from the node (`trigger_outpost_update::call` boxes a function of the request).
+        fn trigger_outpost_update_handler(&self) -> Option<trigger_outpost_update::Call>;
+    }
+
+    pub mod trigger_outpost_update {
+        use super::*;
+        use axum::extract::FromRequest as _;
+        use axum::response::IntoResponse as _;
+
+        /// Where `id` sits in `/api/updates/outposts/{id}`: its index among the path's `/`-separated texts, the empty text before the first `/` being 0.
+        const ID_SEGMENT: usize = 4;
+        pub const DESCRIPTION: &'static str =
+            r#"Queue a self-update for a registered Outpost (Factory admin only)."#;
+
+        #[derive(Debug)]
+        pub struct Input {
+            /// How many query pairs name a parameter this operation does not list.
+            pub unknown: usize,
+            pub id: String,
+            pub body: Option<crate::types::UpdateTriggerBody>,
+        }
+
+        pub type Answer = crate::types::UpdateRequestView;
+
+        fn respond(answer: Answer) -> AxResponse {
+            let mut response = AxJson(answer).into_response();
+            *response.status_mut() = AxStatusCode::from_u16(200).expect("contract status");
+            response
+        }
+
+        pub type Call = std::sync::Arc<
+            dyn std::ops::Fn(
+                    AxParts,
+                    Input,
+                ) -> std::pin::Pin<
+                    std::boxed::Box<
+                        dyn std::future::Future<Output = Result<Answer, super::super::Refused>>
+                            + Send,
+                    >,
+                > + Send
+                + Sync,
+        >;
+
+        /// A handler made of a function of the request: boxes the function's future.
+        pub fn call<F, Fut>(handler: F) -> Call
+        where
+            F: Fn(AxParts, Input) -> Fut + Send + Sync + 'static,
+            Fut: std::future::Future<Output = Result<Answer, super::super::Refused>>
+                + Send
+                + 'static,
+        {
+            std::sync::Arc::new(move |parts, input| std::boxed::Box::pin(handler(parts, input)))
+        }
+
+        /// A handler made of a function of a state and the request, such as `State::trigger_outpost_update` for an `async fn trigger_outpost_update(self: Arc<Self>, ..)`:
+        /// each request gets a clone of the `Arc`.
+        pub fn call_with_state<T, F, Fut>(state: std::sync::Arc<T>, handler: F) -> Call
+        where
+            T: Send + Sync + 'static,
+            F: Fn(std::sync::Arc<T>, AxParts, Input) -> Fut + Send + Sync + 'static,
+            Fut: std::future::Future<Output = Result<Answer, super::super::Refused>>
+                + Send
+                + 'static,
+        {
+            std::sync::Arc::new(move |parts, input| {
+                std::boxed::Box::pin(handler(state.clone(), parts, input))
+            })
+        }
+
+        /// Mounts this operation's route on `router` when the node has a handler for it, and leaves `router` as it is when not.
+        pub fn mount<S: TriggerOutpostUpdate>(router: AxRouter, api: &S) -> AxRouter {
+            match api.trigger_outpost_update_handler() {
+                Some(call) => router.route(
+                    Operation::TRIGGER_OUTPOST_UPDATE.as_ref().path,
+                    axum::routing::post(run).with_state(call),
+                ),
+                None => router,
+            }
+        }
+
+        #[utoipa::path(
+            post,
+            path = "/api/updates/outposts/{id}",
+            operation_id = "triggerOutpostUpdate",
+            description = "Queue a self-update for a registered Outpost (Factory admin only).",
+            params(("id" = crate::types::OutpostId, Path)),
+            request_body(content = crate::types::UpdateTriggerBody, content_type = "application/json"),
+            responses((status = 200, description = "The request has succeeded.", body = crate::types::UpdateRequestView, content_type = "application/json"), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon132, content_type = "application/json"), (status = 403, description = "The signed-in User has not the Access that this needs.", body = crate::types::Anon133, content_type = "application/json"), (status = 404, description = "There is no such Outpost.", body = crate::types::Anon134, content_type = "application/json"), (status = 409, description = "A self-update request was refused (not configured or already in progress).", body = crate::types::Anon135, content_type = "application/json")),
+        )]
+        pub(crate) async fn run(AxState(call): AxState<Call>, request: AxRequest) -> AxResponse {
+            let (mut parts, body) = request.into_parts();
+            if let Err(message) = query_within_bounds(&parts.uri) {
+                return reject(AxStatusCode::UNAUTHORIZED, message);
+            }
+            let mut path_param0: Option<String> = None;
+            for (index, segment) in parts.uri.path().split('/').enumerate() {
+                match index {
+                    ID_SEGMENT => {
+                        path_param0 = Some(match decode_segment(segment) {
+                            Ok(text) => text,
+                            Err(message) => return reject(AxStatusCode::UNAUTHORIZED, message),
+                        })
+                    }
+                    _ => {}
+                }
+            }
+            let Some(path_param0) = path_param0 else {
+                return missing_segment();
+            };
+            let unknown =
+                form_urlencoded::parse(parts.uri.query().unwrap_or("").as_bytes()).count();
+            let mut body_request = AxRequest::new(body);
+            *body_request.extensions_mut() = parts.extensions.clone();
+            let bytes = match AxBytes::from_request(body_request, &()).await {
+                Ok(bytes) => bytes,
+                // A body that cannot be read (too large, say) is axum's own answer, whatever the application refuses with.
+                Err(error) => return error.into_response(),
+            };
+            if !json_depth_within(&bytes, MAX_JSON_DEPTH) {
+                return reject(
+                    AxStatusCode::UNAUTHORIZED,
+                    "the request body nests deeper than this API accepts",
+                );
+            }
+            if !bytes.is_empty() && !json_content_type(&parts.headers) {
+                return reject(
+                    AxStatusCode::UNSUPPORTED_MEDIA_TYPE,
+                    "the request body must be JSON",
+                );
+            }
+            let body = if bytes.is_empty() {
+                None
+            } else {
+                match AxJson::<crate::types::UpdateTriggerBody>::from_bytes(&bytes) {
+                    Ok(AxJson(body)) => Some(body),
+                    Err(error) => {
+                        return reject(
+                            AxStatusCode::UNAUTHORIZED,
+                            "the request body does not match the API contract",
+                        );
+                    }
+                }
+            };
+            let input = Input {
+                unknown,
+                id: path_param0,
+                body,
+            };
+            match call(parts, input).await {
+                Ok(answer) => respond(answer),
+                Err(refused) => refused.into_response(),
+            }
+        }
+    }
+
     /// Mounts every route of this contract that `api` can serve on `router`, which the caller starts as it likes.
     pub fn mount<S>(router: AxRouter, api: &S) -> AxRouter
     where
@@ -7641,7 +8058,10 @@ pub mod jidoka_api {
             + SetSignInForge
             + FinishSignIn
             + StartSignIn
-            + SignOut,
+            + SignOut
+            + GetUpdates
+            + TriggerFactoryUpdate
+            + TriggerOutpostUpdate,
     {
         let router = list_commands::mount(router, api);
         let router = list_forges::mount(router, api);
@@ -7697,6 +8117,9 @@ pub mod jidoka_api {
         let router = finish_sign_in::mount(router, api);
         let router = start_sign_in::mount(router, api);
         let router = sign_out::mount(router, api);
+        let router = get_updates::mount(router, api);
+        let router = trigger_factory_update::mount(router, api);
+        let router = trigger_outpost_update::mount(router, api);
         router
     }
 
@@ -7761,7 +8184,10 @@ pub mod jidoka_api {
             set_sign_in_forge::run,
             finish_sign_in::run,
             start_sign_in::run,
-            sign_out::run
+            sign_out::run,
+            get_updates::run,
+            trigger_factory_update::run,
+            trigger_outpost_update::run
         ),
         components(schemas(
             crate::types::Health,
@@ -7812,6 +8238,11 @@ pub mod jidoka_api {
             crate::types::ManagerAuthorizationView,
             crate::types::EnrolmentView,
             crate::types::EnrolmentList,
+            crate::types::UpdateTriggerBody,
+            crate::types::UpdateRequestView,
+            crate::types::FactoryUpdateInfo,
+            crate::types::OutpostVersionView,
+            crate::types::UpdatesOverview,
             crate::types::OutpostId,
             crate::types::Seq,
             crate::types::Anon3,
@@ -7939,7 +8370,16 @@ pub mod jidoka_api {
             crate::types::Anon27,
             crate::types::Anon28,
             crate::types::Anon26,
-            crate::types::Anon29
+            crate::types::Anon29,
+            crate::types::Anon127,
+            crate::types::Anon128,
+            crate::types::Anon129,
+            crate::types::Anon130,
+            crate::types::Anon131,
+            crate::types::Anon132,
+            crate::types::Anon133,
+            crate::types::Anon134,
+            crate::types::Anon135
         ))
     )]
     pub struct ApiDoc;
@@ -8006,6 +8446,9 @@ pub mod jidoka_api {
                 ("finishSignIn", &[], false, None),
                 ("startSignIn", &[], false, None),
                 ("signOut", &[], false, None),
+                ("getUpdates", &[], false, None),
+                ("triggerFactoryUpdate", &[], false, Some(false)),
+                ("triggerOutpostUpdate", &[], false, Some(false)),
             ],
         );
         document

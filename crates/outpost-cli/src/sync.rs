@@ -13,7 +13,8 @@ use jidoka_outpost_store::{Known, OutpostStore, Sessions};
 use jidoka_protocol::client::Error as LinkError;
 use jidoka_protocol::client::jidoka_link::{
     Api, advertise, ask_for_manager, claim, manager_reply, read_brief, read_commands, read_held,
-    read_replies, read_superseded, report_events, take_manager_token,
+    read_pending_update, read_replies, read_superseded, report_events, report_update_status,
+    take_manager_token,
 };
 use jidoka_protocol::types as wire;
 
@@ -82,6 +83,8 @@ pub struct Report {
     pub stopped: usize,
     /// How far the Factory holds the Outpost's Event stream.
     pub held: u64,
+    /// Whether a self-update succeeded and the Outpost loop should exit cleanly for restart.
+    pub restart_requested: bool,
 }
 
 /// What the Outpost finds when it asks for the token of its request for a Manager.
@@ -253,6 +256,7 @@ pub struct Outpost<A, S, D> {
     git: Option<Arc<WorkerGit>>,
     wrq_activity: Arc<crate::wrq_proxy::WrqActivity>,
     wrq_proxy_enabled: bool,
+    update_command: Option<Vec<String>>,
     close_after: i64,
 }
 
@@ -303,8 +307,16 @@ impl<A: Api, S: OutpostStore + Sessions + 'static, D: Driver + 'static> Outpost<
             git: None,
             wrq_activity: Arc::new(crate::wrq_proxy::WrqActivity::default()),
             wrq_proxy_enabled: false,
+            update_command: None,
             close_after: CLOSE_AFTER,
         }
+    }
+
+    /// Configure the shell-free command argv run when a Factory admin triggers an Outpost self-update.
+    #[must_use]
+    pub fn with_update_command(mut self, command: Option<Vec<String>>) -> Self {
+        self.update_command = command.filter(|argv| !argv.is_empty());
+        self
     }
 
     /// Attach a shared [`crate::wrq_proxy::WrqActivity`] tracker so `RunWatchdogs` pauses during `wrq` waits,
@@ -440,7 +452,112 @@ impl<A: Api, S: OutpostStore + Sessions + 'static, D: Driver + 'static> Outpost<
         keep(late, self.run_watchdogs_pass().await)?;
         report.held = self.report().await?;
         keep(late, self.close_finished().await)?;
+        if late.is_none() {
+            report.restart_requested = self.check_self_update().await?;
+        }
         Ok(())
+    }
+
+    async fn send_update_status(&self, body: wire::UpdateStatusReport) -> Result<(), Error> {
+        self.link
+            .report_update_status(report_update_status::Request { body })
+            .await
+            .map(|_| ())
+            .map_err(|error| link(&error))
+    }
+
+    async fn check_self_update(&self) -> Result<bool, Error> {
+        if let Some(done_id) = crate::update::read_marker(&self.settings.work_dir) {
+            self.send_update_status(wire::UpdateStatusReport {
+                id: done_id,
+                status: "completed".to_owned(),
+                from_version: None,
+                to_version: Some(crate::update::outpost_version().to_owned()),
+                error: None,
+            })
+            .await?;
+            crate::update::clear_marker(&self.settings.work_dir);
+        }
+        let check = self
+            .link
+            .read_pending_update(read_pending_update::Request {})
+            .await
+            .map_err(|error| link(&error))?;
+        let Some(pending) = check.pending else {
+            return Ok(false);
+        };
+        // No marker on disk yet the Factory still sees `in_progress`: a prior update was
+        // interrupted mid-flight; mark it failed so future updates are not wedged.
+        if pending.status == "in_progress" {
+            self.send_update_status(wire::UpdateStatusReport {
+                id: pending.id,
+                status: "failed".to_owned(),
+                from_version: Some(crate::update::outpost_version().to_owned()),
+                to_version: None,
+                error: Some(
+                    "previous Outpost self-update was interrupted before completing".to_owned(),
+                ),
+            })
+            .await?;
+            return Ok(false);
+        }
+        if pending.status != "pending" {
+            return Ok(false);
+        }
+        let Some(argv) = self.update_command.as_deref() else {
+            self.send_update_status(wire::UpdateStatusReport {
+                id: pending.id,
+                status: "failed".to_owned(),
+                from_version: Some(crate::update::outpost_version().to_owned()),
+                to_version: None,
+                error: Some(
+                    "Outpost self-update is not configured (set --update-command / JIDOKA_OUTPOST_UPDATE_COMMAND)"
+                        .to_owned(),
+                ),
+            })
+            .await?;
+            return Ok(false);
+        };
+        self.send_update_status(wire::UpdateStatusReport {
+            id: pending.id.clone(),
+            status: "in_progress".to_owned(),
+            from_version: Some(crate::update::outpost_version().to_owned()),
+            to_version: None,
+            error: None,
+        })
+        .await?;
+        match crate::update::run_update_command(
+            argv,
+            &pending.id,
+            pending.target_version.as_deref(),
+        )
+        .await
+        {
+            Ok(()) => {
+                let wrote = crate::update::write_marker(&self.settings.work_dir, &pending.id);
+                if let Err(err) = wrote {
+                    self.report_update_failed(pending.id, format!("write update marker: {err}"))
+                        .await?;
+                    return Ok(false);
+                }
+                Ok(true)
+            }
+            Err(err) => {
+                self.report_update_failed(pending.id, err).await?;
+                Ok(false)
+            }
+        }
+    }
+
+    async fn report_update_failed(&self, id: String, error: String) -> Result<(), Error> {
+        self.send_update_status(wire::UpdateStatusReport {
+            id,
+            status: "failed".to_owned(),
+            from_version: Some(crate::update::outpost_version().to_owned()),
+            to_version: None,
+            error: Some(error),
+        })
+        .await
     }
 
     /// Run Outpost-local watchdogs for every active terminal: pre-first-turn startup-dialog detection,
@@ -1344,6 +1461,8 @@ impl<A: Api, S: OutpostStore + Sessions + 'static, D: Driver + 'static> Outpost<
                     hosts,
                     capabilities,
                     quotas,
+                    version: Some(crate::update::outpost_version().to_owned()),
+                    build_sha: crate::update::outpost_build_sha().map(str::to_owned),
                 },
             })
             .await

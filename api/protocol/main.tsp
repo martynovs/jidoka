@@ -353,6 +353,12 @@ model Advertised {
 
   /** Real quota utilization reports observed by this Outpost for its Subscriptions. */
   quotas?: QuotaReport[];
+
+  /** Running `jidoka-outpost` package version. */
+  version?: string;
+
+  /** Optional git commit SHA baked into this Outpost build. */
+  build_sha?: string;
 }
 
 /**
@@ -664,3 +670,39 @@ model EnrolRefused {
 @route("/enrol")
 @post
 op enrol(@body request: EnrolRequest): EnrolAnswer | EnrolRefused;
+
+/** A pending or in-progress self-update request queued for this Outpost. */
+model PendingUpdate {
+  id: string;
+  status: string;
+  target_version?: string;
+}
+
+/** Answer to an Outpost polling for a queued self-update. */
+model UpdateCheck {
+  pending?: PendingUpdate;
+}
+
+/** Progress or terminal status reported by an Outpost for a self-update request. */
+model UpdateStatusReport {
+  id: string;
+  status: string;
+  from_version?: string;
+  to_version?: string;
+  error?: string;
+}
+
+/** Acknowledgement that the Factory recorded the Outpost's self-update status. */
+model UpdateAck {
+  recorded: boolean;
+}
+
+/** Poll whether a Factory admin queued a self-update for this Outpost. */
+@route("/update")
+@get
+op readPendingUpdate(): UpdateCheck;
+
+/** Report progress, completion, or failure of a self-update for this Outpost. */
+@route("/update/status")
+@post
+op reportUpdateStatus(@body report: UpdateStatusReport): UpdateAck;

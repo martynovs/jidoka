@@ -158,6 +158,9 @@ pub struct Serve {
     /// Bearer token for the `wrq` API (sealed under `wrq/token` when a secret seed is configured).
     #[arg(long, env = "JIDOKA_WRQ_TOKEN", hide_env_values = true)]
     pub wrq_token: Option<jidoka_secrets::Secret>,
+    /// Optional command argv executed (without a shell) when a Factory admin triggers a Factory self-update.
+    #[arg(long, env = "JIDOKA_UPDATE_COMMAND")]
+    pub update_command: Option<String>,
 }
 
 /// Run the Factory; `shutdown` ends it.
@@ -342,6 +345,18 @@ async fn serve(
     let enrolment_ttl_ms = i64::try_from(args.enrolment_ttl_secs)
         .unwrap_or(900)
         .saturating_mul(1000);
+    let s_reconcile = Arc::clone(&store);
+    tokio::task::spawn_blocking(move || {
+        crate::update::reconcile_stale_factory_updates(&*s_reconcile);
+    })
+    .await?;
+    let update_argv = args
+        .update_command
+        .as_deref()
+        .map(crate::update::parse_command_argv)
+        .transpose()
+        .map_err(|e| anyhow::anyhow!("--update-command: {e}"))?;
+    let updater = Arc::new(crate::update::FactoryUpdater::new(update_argv));
     let api = match &args.http {
         Some(address) => Some(
             http(
@@ -351,6 +366,7 @@ async fn serve(
                 signing,
                 vault,
                 enrolment_ttl_ms,
+                Arc::clone(&updater),
                 out,
             )
             .await?,
@@ -376,6 +392,9 @@ async fn serve(
             Arc::clone(&wrq_client),
         ) => {}
         () = keeping_outposts(Arc::clone(&store), admins, registered.clone()) => {}
+        () = updater.restart_requested() => {
+            tracing::info!("Factory self-update completed; shutting down for restart");
+        }
         () = shutdown => {}
     }
     endpoint.close().await;
@@ -487,6 +506,7 @@ async fn http(
     signing: SignIn,
     vault: Option<Arc<Vault>>,
     enrolment_ttl_ms: i64,
+    updater: Arc<crate::update::FactoryUpdater>,
     out: &mut (dyn Write + Send),
 ) -> Result<(tokio::net::TcpListener, axum::Router)> {
     let listener = tokio::net::TcpListener::bind(address)
@@ -496,6 +516,7 @@ async fn http(
     let mut api = ui::Ui::new(Arc::clone(store), std::collections::BTreeSet::new())
         .registered_by(outposts.clone())
         .with_enrolment_ttl(enrolment_ttl_ms)
+        .with_updater(updater)
         .signed_in_by(
             Arc::new(cookie::CookieCallers::new(Arc::clone(store))),
             signing.admins,

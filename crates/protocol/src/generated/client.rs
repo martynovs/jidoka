@@ -1393,6 +1393,163 @@ pub mod jidoka_link {
         }
     }
 
+    pub mod read_pending_update {
+        use super::*;
+
+        /// What the operation is called with: its parameters, as text, and its body.
+        #[derive(Debug, serde::Serialize, serde::Deserialize)]
+        pub struct Request {}
+
+        pub type Answer = crate::types::UpdateCheck;
+
+        /// The refusals this operation lists, by status, with the body each carries.
+        #[derive(Debug, serde::Serialize, serde::Deserialize)]
+        pub enum Refusal {}
+
+        pub type Error = super::super::Error<Refusal>;
+
+        /// The HTTP request for this operation, to send as it is or to change first (sign it, say).
+        pub fn request(base: &str, input: &Request) -> Result<http::Request<Bytes>, Error> {
+            if base.contains(['?', '#']) {
+                return Err(Error::Request(
+                    "the base address has a query or a fragment: give it as scheme://host[/prefix]"
+                        .to_owned(),
+                ));
+            }
+            let mut uri = String::from(base.trim_end_matches('/'));
+            uri.push_str("/update");
+            let mut query = String::new();
+
+            if !query.is_empty() {
+                uri.push('?');
+                uri.push_str(&query);
+            }
+            let mut builder = http::Request::builder()
+                .method(http::Method::GET)
+                .uri(uri)
+                .header(http::header::ACCEPT, "application/json");
+
+            let payload = Bytes::new();
+            builder
+                .body(payload)
+                .map_err(|error| Error::Request(error.to_string()))
+        }
+
+        /// Reads the response to this operation into its answer, or the way it failed.
+        pub async fn response(response: http::Response<ByteStream>) -> Result<Answer, Error> {
+            let (parts, body) = response.into_parts();
+            match parts.status.as_u16() {
+                200 => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    let value = serde_json::from_slice::<crate::types::UpdateCheck>(&bytes)
+                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
+                    Ok(value)
+                }
+
+                _ => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    Err(Error::Unlisted {
+                        status: parts.status,
+                        body: bytes,
+                    })
+                }
+            }
+        }
+
+        /// Sends the request through the transport and reads the response.
+        pub async fn send<T: Transport>(
+            transport: &T,
+            base: &str,
+            input: &Request,
+        ) -> Result<Answer, Error> {
+            let request = request(base, input)?;
+            let response = transport.send(request).await.map_err(Error::Transport)?;
+            self::response(response).await
+        }
+    }
+
+    pub mod report_update_status {
+        use super::*;
+
+        /// What the operation is called with: its parameters, as text, and its body.
+        #[derive(Debug, serde::Serialize, serde::Deserialize)]
+        pub struct Request {
+            pub body: crate::types::UpdateStatusReport,
+        }
+
+        pub type Answer = crate::types::UpdateAck;
+
+        /// The refusals this operation lists, by status, with the body each carries.
+        #[derive(Debug, serde::Serialize, serde::Deserialize)]
+        pub enum Refusal {}
+
+        pub type Error = super::super::Error<Refusal>;
+
+        /// The HTTP request for this operation, to send as it is or to change first (sign it, say).
+        pub fn request(base: &str, input: &Request) -> Result<http::Request<Bytes>, Error> {
+            if base.contains(['?', '#']) {
+                return Err(Error::Request(
+                    "the base address has a query or a fragment: give it as scheme://host[/prefix]"
+                        .to_owned(),
+                ));
+            }
+            let mut uri = String::from(base.trim_end_matches('/'));
+            uri.push_str("/update");
+            uri.push_str("/status");
+            let mut query = String::new();
+
+            if !query.is_empty() {
+                uri.push('?');
+                uri.push_str(&query);
+            }
+            let mut builder = http::Request::builder()
+                .method(http::Method::POST)
+                .uri(uri)
+                .header(http::header::ACCEPT, "application/json");
+
+            let body = &input.body;
+            builder = builder.header(http::header::CONTENT_TYPE, "application/json");
+            let payload = Bytes::from(
+                serde_json::to_vec(body).map_err(|error| Error::Request(error.to_string()))?,
+            );
+            builder
+                .body(payload)
+                .map_err(|error| Error::Request(error.to_string()))
+        }
+
+        /// Reads the response to this operation into its answer, or the way it failed.
+        pub async fn response(response: http::Response<ByteStream>) -> Result<Answer, Error> {
+            let (parts, body) = response.into_parts();
+            match parts.status.as_u16() {
+                200 => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    let value = serde_json::from_slice::<crate::types::UpdateAck>(&bytes)
+                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
+                    Ok(value)
+                }
+
+                _ => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    Err(Error::Unlisted {
+                        status: parts.status,
+                        body: bytes,
+                    })
+                }
+            }
+        }
+
+        /// Sends the request through the transport and reads the response.
+        pub async fn send<T: Transport>(
+            transport: &T,
+            base: &str,
+            input: &Request,
+        ) -> Result<Answer, Error> {
+            let request = request(base, input)?;
+            let response = transport.send(request).await.map_err(Error::Transport)?;
+            self::response(response).await
+        }
+    }
+
     pub mod read_brief {
         use super::*;
 
@@ -2089,6 +2246,14 @@ pub mod jidoka_link {
             &self,
             request: read_superseded::Request,
         ) -> impl Future<Output = Result<read_superseded::Answer, read_superseded::Error>> + Send;
+        fn read_pending_update(
+            &self,
+            request: read_pending_update::Request,
+        ) -> impl Future<Output = Result<read_pending_update::Answer, read_pending_update::Error>> + Send;
+        fn report_update_status(
+            &self,
+            request: report_update_status::Request,
+        ) -> impl Future<Output = Result<report_update_status::Answer, report_update_status::Error>> + Send;
         fn read_brief(
             &self,
             request: read_brief::Request,
@@ -2199,6 +2364,20 @@ pub mod jidoka_link {
         ) -> impl Future<Output = Result<read_superseded::Answer, read_superseded::Error>> + Send
         {
             async move { read_superseded::send(&self.transport, &self.base, &request).await }
+        }
+        fn read_pending_update(
+            &self,
+            request: read_pending_update::Request,
+        ) -> impl Future<Output = Result<read_pending_update::Answer, read_pending_update::Error>> + Send
+        {
+            async move { read_pending_update::send(&self.transport, &self.base, &request).await }
+        }
+        fn report_update_status(
+            &self,
+            request: report_update_status::Request,
+        ) -> impl Future<Output = Result<report_update_status::Answer, report_update_status::Error>> + Send
+        {
+            async move { report_update_status::send(&self.transport, &self.base, &request).await }
         }
         fn read_brief(
             &self,
@@ -2347,6 +2526,20 @@ pub mod jidoka_link {
             request: read_superseded::Request,
         ) -> Result<read_superseded::Answer, read_superseded::Error> {
             read_superseded::send(&self.transport, &self.base, &request).await
+        }
+
+        pub async fn read_pending_update(
+            &self,
+            request: read_pending_update::Request,
+        ) -> Result<read_pending_update::Answer, read_pending_update::Error> {
+            read_pending_update::send(&self.transport, &self.base, &request).await
+        }
+
+        pub async fn report_update_status(
+            &self,
+            request: report_update_status::Request,
+        ) -> Result<report_update_status::Answer, report_update_status::Error> {
+            report_update_status::send(&self.transport, &self.base, &request).await
         }
 
         pub async fn read_brief(

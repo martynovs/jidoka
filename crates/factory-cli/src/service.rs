@@ -8,13 +8,14 @@ use jidoka_domain::message::Inbox;
 use jidoka_domain::strategy::{Capability, QuotaReport, SubscriptionId};
 use jidoka_factory_store::{
     Answer, EnrolRefusal as StoreEnrolRefusal, Enrolments, Event, Fleet, Managers, MessageId,
-    Messages, People, Quotas, Registry, Sender, Status, Store, Stored,
+    Messages, People, Quotas, Registry, Sender, Status, Store, Stored, Updates,
 };
 use jidoka_protocol::client::Error;
 use jidoka_protocol::client::jidoka_link::{
     Api, advertise, answer_request, ask_for_manager, claim, decide_step, enrol, escalate_request,
     manager_decide, manager_inbox, manager_reply, read_brief, read_commands, read_held,
-    read_replies, read_requests, read_superseded, report_events, send_notice, take_manager_token,
+    read_pending_update, read_replies, read_requests, read_superseded, report_events,
+    report_update_status, send_notice, take_manager_token,
 };
 use jidoka_protocol::irpc::jidoka_link::{Protocol, handler};
 use jidoka_protocol::types as wire;
@@ -53,6 +54,7 @@ impl<
         + Enrolments
         + Quotas
         + jidoka_factory_store::Findings
+        + Updates
         + 'static,
 > Service<S>
 {
@@ -279,6 +281,7 @@ impl<
         + Enrolments
         + Quotas
         + jidoka_factory_store::Findings
+        + Updates
         + 'static,
 > Api for Service<S>
 {
@@ -371,9 +374,13 @@ impl<
             .transpose()?;
         let wire_quotas = request.body.quotas.clone();
         let parsed_quotas = wire_quotas.as_deref().map(parse_quotas).transpose()?;
+        let version = request.body.version.clone();
+        let build_sha = request.body.build_sha.clone();
         let outpost = self.outpost.clone();
         let recorded = kinds.clone();
         let said = hosts.clone();
+        let ver_for_store = version.clone();
+        let sha_for_store = build_sha.clone();
         self.call(move |store| {
             store.set_kinds(&outpost, &recorded)?;
             if let Some(hosts) = said {
@@ -400,6 +407,14 @@ impl<
             if let Some(quotas) = parsed_quotas {
                 store.upsert_quotas(&quotas)?;
             }
+            if let Some(ver) = ver_for_store {
+                store.record_outpost_version(
+                    &outpost,
+                    &ver,
+                    sha_for_store.as_deref(),
+                    clock::now_ms(),
+                )?;
+            }
             Ok(())
         })
         .await
@@ -409,6 +424,8 @@ impl<
             hosts,
             capabilities: wire_caps,
             quotas: wire_quotas,
+            version,
+            build_sha,
         })
     }
 
@@ -957,6 +974,76 @@ impl<
             }))),
         }
     }
+
+    async fn read_pending_update(
+        &self,
+        _: read_pending_update::Request,
+    ) -> Result<read_pending_update::Answer, read_pending_update::Error> {
+        let outpost = self.outpost.clone();
+        let pending = self
+            .call(move |store| store.pending_update_for_outpost(&outpost))
+            .await
+            .map_err(|message| internal(&message))?;
+        Ok(wire::UpdateCheck {
+            pending: pending.map(|row| wire::PendingUpdate {
+                id: row.id,
+                status: row.status,
+                target_version: row.target_version,
+            }),
+        })
+    }
+
+    async fn report_update_status(
+        &self,
+        request: report_update_status::Request,
+    ) -> Result<report_update_status::Answer, report_update_status::Error> {
+        let outpost = self.outpost.clone();
+        let report = request.body;
+        let now = clock::now_ms();
+        let recorded = match report.status.as_str() {
+            "in_progress" => {
+                self.call(move |store| {
+                    store.mark_update_in_progress(
+                        &report.id,
+                        "outpost",
+                        &outpost,
+                        report.from_version.as_deref(),
+                        now,
+                    )
+                })
+                .await
+            }
+            "completed" => {
+                self.call(move |store| {
+                    store.complete_update(
+                        &report.id,
+                        "outpost",
+                        &outpost,
+                        report.to_version.as_deref(),
+                        now,
+                    )
+                })
+                .await
+            }
+            "failed" => {
+                let raw = report
+                    .error
+                    .unwrap_or_else(|| "outpost self-update failed".to_owned());
+                let err_msg = crate::update::truncate_error(&raw);
+                self.call(move |store| {
+                    store.fail_update(&report.id, "outpost", &outpost, &err_msg, now)
+                })
+                .await
+            }
+            other => {
+                return Err(Error::Request(format!(
+                    "{other:?}: update status must be in_progress, completed, or failed"
+                )));
+            }
+        }
+        .map_err(|message| internal(&message))?;
+        Ok(wire::UpdateAck { recorded })
+    }
 }
 
 fn wire_enrol_refusal(why: StoreEnrolRefusal) -> wire::EnrolRefusal {
@@ -981,6 +1068,7 @@ pub fn serve_with<
         + Enrolments
         + Quotas
         + jidoka_factory_store::Findings
+        + Updates
         + 'static,
 >(
     endpoint: Endpoint,
@@ -1002,6 +1090,7 @@ pub async fn serve_as<
         + Enrolments
         + Quotas
         + jidoka_factory_store::Findings
+        + Updates
         + 'static,
 >(
     endpoint: Endpoint,

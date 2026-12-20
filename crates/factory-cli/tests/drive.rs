@@ -1178,6 +1178,67 @@ impl jidoka_factory_store::Usage for Panicking {
     }
 }
 
+impl jidoka_factory_store::Updates for Panicking {
+    fn record_outpost_version(
+        &self,
+        _: &str,
+        _: &str,
+        _: Option<&str>,
+        _: i64,
+    ) -> Result<(), StoreError> {
+        panic!("panicking store")
+    }
+    fn outpost_versions(&self) -> Result<Vec<jidoka_factory_store::OutpostVersionRow>, StoreError> {
+        panic!("panicking store")
+    }
+    fn request_update(
+        &self,
+        _: &jidoka_factory_store::NewUpdateRequest,
+    ) -> Result<jidoka_factory_store::UpdateQueued, StoreError> {
+        panic!("panicking store")
+    }
+    fn pending_update_for_outpost(
+        &self,
+        _: &str,
+    ) -> Result<Option<jidoka_factory_store::UpdateRequestRow>, StoreError> {
+        panic!("panicking store")
+    }
+    fn pending_update_for_factory(
+        &self,
+    ) -> Result<Option<jidoka_factory_store::UpdateRequestRow>, StoreError> {
+        panic!("panicking store")
+    }
+    fn mark_update_in_progress(
+        &self,
+        _: &str,
+        _: &str,
+        _: &str,
+        _: Option<&str>,
+        _: i64,
+    ) -> Result<bool, StoreError> {
+        panic!("panicking store")
+    }
+    fn complete_update(
+        &self,
+        _: &str,
+        _: &str,
+        _: &str,
+        _: Option<&str>,
+        _: i64,
+    ) -> Result<bool, StoreError> {
+        panic!("panicking store")
+    }
+    fn fail_update(&self, _: &str, _: &str, _: &str, _: &str, _: i64) -> Result<bool, StoreError> {
+        panic!("panicking store")
+    }
+    fn list_updates(
+        &self,
+        _: u32,
+    ) -> Result<Vec<jidoka_factory_store::UpdateRequestRow>, StoreError> {
+        panic!("panicking store")
+    }
+}
+
 impl jidoka_factory_store::Findings for Panicking {
     fn record_finding(
         &self,

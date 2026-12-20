@@ -286,6 +286,9 @@ pub mod jidoka_link {
         #[rpc(tx = oneshot::Sender<Reply<api::read_held::Answer, api::read_held::Refusal>>)]
         #[wrap(ReadHeld)]
         ReadHeld(Wire<api::read_held::Request>, String),
+        #[rpc(tx = oneshot::Sender<Reply<api::read_pending_update::Answer, api::read_pending_update::Refusal>>)]
+        #[wrap(ReadPendingUpdate)]
+        ReadPendingUpdate(Wire<api::read_pending_update::Request>, String),
         #[rpc(tx = oneshot::Sender<Reply<api::read_replies::Answer, api::read_replies::Refusal>>)]
         #[wrap(ReadReplies)]
         ReadReplies(Wire<api::read_replies::Request>, String),
@@ -298,6 +301,9 @@ pub mod jidoka_link {
         #[rpc(tx = oneshot::Sender<Reply<api::report_events::Answer, api::report_events::Refusal>>)]
         #[wrap(ReportEvents)]
         ReportEvents(Wire<api::report_events::Request>, String),
+        #[rpc(tx = oneshot::Sender<Reply<api::report_update_status::Answer, api::report_update_status::Refusal>>)]
+        #[wrap(ReportUpdateStatus)]
+        ReportUpdateStatus(Wire<api::report_update_status::Request>, String),
         #[rpc(tx = oneshot::Sender<Reply<api::send_notice::Answer, api::send_notice::Refusal>>)]
         #[wrap(SendNotice)]
         SendNotice(Wire<api::send_notice::Request>, String),
@@ -508,6 +514,25 @@ pub mod jidoka_link {
             }
         }
 
+        fn read_pending_update(
+            &self,
+            request: api::read_pending_update::Request,
+        ) -> impl Future<
+            Output = Result<api::read_pending_update::Answer, api::read_pending_update::Error>,
+        > + Send {
+            let client = self.0.clone();
+            async move {
+                let reply: Reply<_, _> = client
+                    .rpc(ReadPendingUpdate(
+                        Wire(request),
+                        "read_pending_update".to_owned(),
+                    ))
+                    .await
+                    .map_err(|error| Error::Transport(TransportError::new(error)))?;
+                reply.into()
+            }
+        }
+
         fn read_replies(
             &self,
             request: api::read_replies::Request,
@@ -562,6 +587,25 @@ pub mod jidoka_link {
             async move {
                 let reply: Reply<_, _> = client
                     .rpc(ReportEvents(Wire(request), "report_events".to_owned()))
+                    .await
+                    .map_err(|error| Error::Transport(TransportError::new(error)))?;
+                reply.into()
+            }
+        }
+
+        fn report_update_status(
+            &self,
+            request: api::report_update_status::Request,
+        ) -> impl Future<
+            Output = Result<api::report_update_status::Answer, api::report_update_status::Error>,
+        > + Send {
+            let client = self.0.clone();
+            async move {
+                let reply: Reply<_, _> = client
+                    .rpc(ReportUpdateStatus(
+                        Wire(request),
+                        "report_update_status".to_owned(),
+                    ))
                     .await
                     .map_err(|error| Error::Transport(TransportError::new(error)))?;
                 reply.into()
@@ -827,6 +871,23 @@ pub mod jidoka_link {
                             .ok();
                     });
                 }
+                Message::ReadPendingUpdate(WithChannels { inner, tx, .. }) => {
+                    let ReadPendingUpdate(Wire(request), operation) = inner;
+                    tokio::spawn(async move {
+                        if operation != "read_pending_update" {
+                            tx.send(Reply::Failed(Failure::Request(wrong_contract(
+                                &operation,
+                                "read_pending_update",
+                            ))))
+                            .await
+                            .ok();
+                            return;
+                        }
+                        tx.send(Reply::from(api.read_pending_update(request).await))
+                            .await
+                            .ok();
+                    });
+                }
                 Message::ReadReplies(WithChannels { inner, tx, .. }) => {
                     let ReadReplies(Wire(request), operation) = inner;
                     tokio::spawn(async move {
@@ -891,6 +952,23 @@ pub mod jidoka_link {
                             return;
                         }
                         tx.send(Reply::from(api.report_events(request).await))
+                            .await
+                            .ok();
+                    });
+                }
+                Message::ReportUpdateStatus(WithChannels { inner, tx, .. }) => {
+                    let ReportUpdateStatus(Wire(request), operation) = inner;
+                    tokio::spawn(async move {
+                        if operation != "report_update_status" {
+                            tx.send(Reply::Failed(Failure::Request(wrong_contract(
+                                &operation,
+                                "report_update_status",
+                            ))))
+                            .await
+                            .ok();
+                            return;
+                        }
+                        tx.send(Reply::from(api.report_update_status(request).await))
                             .await
                             .ok();
                     });

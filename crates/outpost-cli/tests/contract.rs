@@ -90,6 +90,8 @@ fn silent() -> Link {
                 hosts: None,
                 capabilities: request.body.capabilities.clone(),
                 quotas: request.body.quotas.clone(),
+                version: request.body.version.clone(),
+                build_sha: request.body.build_sha.clone(),
             })
         },
         read_brief: || Err(LinkError::Refused(read_brief::Refusal::Status404)),
@@ -231,6 +233,30 @@ impl Api for Link {
         _: read_brief::Request,
     ) -> impl Future<Output = Result<read_brief::Answer, read_brief::Error>> + Send {
         ready((self.read_brief)())
+    }
+
+    fn read_pending_update(
+        &self,
+        _: jidoka_protocol::client::jidoka_link::read_pending_update::Request,
+    ) -> impl Future<
+        Output = Result<
+            jidoka_protocol::client::jidoka_link::read_pending_update::Answer,
+            jidoka_protocol::client::jidoka_link::read_pending_update::Error,
+        >,
+    > + Send {
+        ready(Ok(wire::UpdateCheck { pending: None }))
+    }
+
+    fn report_update_status(
+        &self,
+        _: jidoka_protocol::client::jidoka_link::report_update_status::Request,
+    ) -> impl Future<
+        Output = Result<
+            jidoka_protocol::client::jidoka_link::report_update_status::Answer,
+            jidoka_protocol::client::jidoka_link::report_update_status::Error,
+        >,
+    > + Send {
+        ready(Ok(wire::UpdateAck { recorded: true }))
     }
 
     fn enrol(
@@ -1468,6 +1494,8 @@ async fn outpost_advertises_configured_capabilities_and_probed_quotas() {
             hosts: request.body.hosts.clone(),
             capabilities: request.body.capabilities.clone(),
             quotas: request.body.quotas.clone(),
+            version: request.body.version.clone(),
+            build_sha: request.body.build_sha.clone(),
         })
     };
 
@@ -1681,6 +1709,8 @@ async fn advertise_reports_sampled_host_vitals() {
                 hosts: request.body.hosts.clone(),
                 capabilities: None,
                 quotas: None,
+                version: None,
+                build_sha: None,
             })
         },
         ..silent()

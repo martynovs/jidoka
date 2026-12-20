@@ -567,6 +567,8 @@ async fn a_store_that_fails_is_a_server_error_on_every_operation() {
                     hosts: None,
                     capabilities: None,
                     quotas: None,
+                    version: None,
+                    build_sha: None,
                 }
             })
             .await
@@ -1212,6 +1214,8 @@ async fn an_outpost_says_its_hosts_and_what_it_does_not_say_stays() {
             }),
             capabilities: None,
             quotas: None,
+            version: None,
+            build_sha: None,
         },
     };
     let answered = service
@@ -1251,6 +1255,8 @@ async fn an_outpost_says_which_kinds_of_agent_it_runs_and_only_kinds_are_taken()
             hosts: None,
             capabilities: None,
             quotas: None,
+            version: None,
+            build_sha: None,
         },
     };
     let answered = service
@@ -2082,6 +2088,79 @@ impl jidoka_factory_store::People for Huge {
 
 macro_rules! broken_enrolments {
     ($t:ty) => {
+        impl jidoka_factory_store::Updates for $t {
+            fn record_outpost_version(
+                &self,
+                _: &str,
+                _: &str,
+                _: Option<&str>,
+                _: i64,
+            ) -> Result<(), jidoka_factory_store::Error> {
+                Err(storage())
+            }
+            fn outpost_versions(
+                &self,
+            ) -> Result<Vec<jidoka_factory_store::OutpostVersionRow>, jidoka_factory_store::Error>
+            {
+                Err(storage())
+            }
+            fn request_update(
+                &self,
+                _: &jidoka_factory_store::NewUpdateRequest,
+            ) -> Result<jidoka_factory_store::UpdateQueued, jidoka_factory_store::Error> {
+                Err(storage())
+            }
+            fn pending_update_for_outpost(
+                &self,
+                _: &str,
+            ) -> Result<Option<jidoka_factory_store::UpdateRequestRow>, jidoka_factory_store::Error>
+            {
+                Err(storage())
+            }
+            fn pending_update_for_factory(
+                &self,
+            ) -> Result<Option<jidoka_factory_store::UpdateRequestRow>, jidoka_factory_store::Error>
+            {
+                Err(storage())
+            }
+            fn mark_update_in_progress(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+                _: Option<&str>,
+                _: i64,
+            ) -> Result<bool, jidoka_factory_store::Error> {
+                Err(storage())
+            }
+            fn complete_update(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+                _: Option<&str>,
+                _: i64,
+            ) -> Result<bool, jidoka_factory_store::Error> {
+                Err(storage())
+            }
+            fn fail_update(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+                _: &str,
+                _: i64,
+            ) -> Result<bool, jidoka_factory_store::Error> {
+                Err(storage())
+            }
+            fn list_updates(
+                &self,
+                _: u32,
+            ) -> Result<Vec<jidoka_factory_store::UpdateRequestRow>, jidoka_factory_store::Error>
+            {
+                Err(storage())
+            }
+        }
         impl jidoka_factory_store::Enrolments for $t {
             fn create_enrolment(
                 &self,
@@ -2311,6 +2390,8 @@ fn strategy_advertise_request() -> advertise::Request {
                     reported_at_ms: 10_000,
                 },
             ]),
+            version: None,
+            build_sha: None,
         },
     }
 }
@@ -2413,6 +2494,8 @@ async fn advertise_rejects_invalid_capabilities_and_quotas() {
                     subscription: "s".to_owned(),
                 }]),
                 quotas: None,
+                version: None,
+                build_sha: None,
             },
         })
         .await
@@ -2431,6 +2514,8 @@ async fn advertise_rejects_invalid_capabilities_and_quotas() {
                     subscription: "s".to_owned(),
                 }]),
                 quotas: None,
+                version: None,
+                build_sha: None,
             },
         })
         .await
@@ -2451,6 +2536,8 @@ async fn advertise_rejects_invalid_capabilities_and_quotas() {
                     cooldown_until_ms: None,
                     reported_at_ms: 1,
                 }]),
+                version: None,
+                build_sha: None,
             },
         })
         .await

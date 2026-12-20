@@ -721,6 +721,12 @@ pub struct Advertised {
     /// Real quota utilization reports observed by this Outpost for its Subscriptions.
     #[serde(rename = "quotas", default, skip_serializing_if = "Option::is_none")]
     pub quotas: Option<Vec<QuotaReport>>,
+    /// Running `jidoka-outpost` package version.
+    #[serde(rename = "version", default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// Optional git commit SHA baked into this Outpost build.
+    #[serde(rename = "build_sha", default, skip_serializing_if = "Option::is_none")]
+    pub build_sha: Option<String>,
 }
 
 impl Advertised {
@@ -730,6 +736,9 @@ impl Advertised {
         r#"The `(Host, Agent kind, model, Subscription)` capabilities this Outpost can run."#;
     pub const QUOTAS_DESCRIPTION: &'static str =
         r#"Real quota utilization reports observed by this Outpost for its Subscriptions."#;
+    pub const VERSION_DESCRIPTION: &'static str = r#"Running `jidoka-outpost` package version."#;
+    pub const BUILD_SHA_DESCRIPTION: &'static str =
+        r#"Optional git commit SHA baked into this Outpost build."#;
 }
 
 /// The name of a kind of Agent: `claude-code`, `codex` or `pi`.
@@ -1236,4 +1245,76 @@ pub struct EnrolRequest {
 
 impl EnrolRequest {
     pub const DESCRIPTION: &'static str = r#"A one-time enrolment code an unregistered Outpost presents to register its endpoint id under the code's owner."#;
+}
+
+/// Answer to an Outpost polling for a queued self-update.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UpdateCheck {
+    #[serde(rename = "pending", default, skip_serializing_if = "Option::is_none")]
+    pub pending: Option<PendingUpdate>,
+}
+
+impl UpdateCheck {
+    pub const DESCRIPTION: &'static str =
+        r#"Answer to an Outpost polling for a queued self-update."#;
+}
+
+/// A pending or in-progress self-update request queued for this Outpost.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PendingUpdate {
+    #[serde(rename = "id")]
+    pub id: String,
+    #[serde(rename = "status")]
+    pub status: String,
+    #[serde(
+        rename = "target_version",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub target_version: Option<String>,
+}
+
+impl PendingUpdate {
+    pub const DESCRIPTION: &'static str =
+        r#"A pending or in-progress self-update request queued for this Outpost."#;
+}
+
+/// Acknowledgement that the Factory recorded the Outpost's self-update status.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UpdateAck {
+    #[serde(rename = "recorded")]
+    pub recorded: bool,
+}
+
+impl UpdateAck {
+    pub const DESCRIPTION: &'static str =
+        r#"Acknowledgement that the Factory recorded the Outpost's self-update status."#;
+}
+
+/// Progress or terminal status reported by an Outpost for a self-update request.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UpdateStatusReport {
+    #[serde(rename = "id")]
+    pub id: String,
+    #[serde(rename = "status")]
+    pub status: String,
+    #[serde(
+        rename = "from_version",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub from_version: Option<String>,
+    #[serde(
+        rename = "to_version",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub to_version: Option<String>,
+    #[serde(rename = "error", default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl UpdateStatusReport {
+    pub const DESCRIPTION: &'static str =
+        r#"Progress or terminal status reported by an Outpost for a self-update request."#;
 }

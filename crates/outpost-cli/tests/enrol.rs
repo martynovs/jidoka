@@ -113,6 +113,28 @@ impl Api for StubLink {
     ) -> impl Future<Output = Result<ask_for_manager::Answer, ask_for_manager::Error>> + Send {
         ready(Err(LinkError::Request("unused".to_owned())))
     }
+    fn read_pending_update(
+        &self,
+        _: jidoka_protocol::client::jidoka_link::read_pending_update::Request,
+    ) -> impl Future<
+        Output = Result<
+            jidoka_protocol::client::jidoka_link::read_pending_update::Answer,
+            jidoka_protocol::client::jidoka_link::read_pending_update::Error,
+        >,
+    > + Send {
+        ready(Ok(jidoka_protocol::types::UpdateCheck { pending: None }))
+    }
+    fn report_update_status(
+        &self,
+        _: jidoka_protocol::client::jidoka_link::report_update_status::Request,
+    ) -> impl Future<
+        Output = Result<
+            jidoka_protocol::client::jidoka_link::report_update_status::Answer,
+            jidoka_protocol::client::jidoka_link::report_update_status::Error,
+        >,
+    > + Send {
+        ready(Ok(jidoka_protocol::types::UpdateAck { recorded: true }))
+    }
     fn take_manager_token(
         &self,
         _: take_manager_token::Request,

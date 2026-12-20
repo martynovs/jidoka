@@ -61,12 +61,14 @@ pub fn conformance<
         + Quotas
         + Intents
         + jidoka_factory_store::Findings
-        + jidoka_factory_store::Usage,
+        + jidoka_factory_store::Usage
+        + jidoka_factory_store::Updates,
 >(
     make: impl Fn() -> S,
 ) {
     findings_and_review_heads_persist(&make());
     usage_records_and_placed_workers_persist(&make());
+    updates_and_outpost_versions_persist(&make());
     placing_records_the_command_and_its_event(&make());
     a_refused_step_writes_nothing(&make());
     superseding_voids_and_refuses_the_old_claims(&make());
@@ -2814,4 +2816,86 @@ fn usage_records_and_placed_workers_persist(store: &(impl Store + jidoka_factory
     assert_eq!(placed.len(), 2);
     assert_eq!(placed[0].worker, "w1");
     assert_eq!(placed[1].worker, "w2");
+}
+
+fn updates_and_outpost_versions_persist(store: &(impl Store + jidoka_factory_store::Updates)) {
+    store
+        .record_outpost_version("o1", "0.1.0", Some("abc1234"), 10)
+        .unwrap();
+    store
+        .record_outpost_version("o1", "0.2.0", Some("def5678"), 20)
+        .unwrap();
+    let versions = store.outpost_versions().unwrap();
+    assert_eq!(versions.len(), 1);
+    assert_eq!(versions[0].version, "0.2.0");
+    assert_eq!(versions[0].build_sha.as_deref(), Some("def5678"));
+
+    let req = jidoka_factory_store::NewUpdateRequest {
+        id: "upd-1".to_owned(),
+        target_kind: "outpost".to_owned(),
+        target_id: "o1".to_owned(),
+        requested_by: jidoka_auth::UserId(7),
+        target_version: Some("0.3.0".to_owned()),
+        from_version: Some("0.2.0".to_owned()),
+        requested_at: 100,
+    };
+    let queued = store.request_update(&req).unwrap();
+    assert!(matches!(
+        queued,
+        jidoka_factory_store::UpdateQueued::Queued(_)
+    ));
+    let dup = store
+        .request_update(&jidoka_factory_store::NewUpdateRequest {
+            id: "upd-2".to_owned(),
+            ..req.clone()
+        })
+        .unwrap();
+    assert_eq!(dup, jidoka_factory_store::UpdateQueued::AlreadyInProgress);
+    assert_eq!(
+        store.pending_update_for_outpost("o1").unwrap().unwrap().id,
+        "upd-1"
+    );
+    assert!(
+        store
+            .mark_update_in_progress("upd-1", "outpost", "o1", Some("0.2.0"), 110)
+            .unwrap()
+    );
+    assert!(
+        !store
+            .complete_update("upd-1", "outpost", "wrong", Some("0.3.0"), 120)
+            .unwrap()
+    );
+    assert!(
+        store
+            .complete_update("upd-1", "outpost", "o1", Some("0.3.0"), 120)
+            .unwrap()
+    );
+    assert!(store.pending_update_for_outpost("o1").unwrap().is_none());
+    assert!(store.pending_update_for_factory().unwrap().is_none());
+
+    let req2 = jidoka_factory_store::NewUpdateRequest {
+        id: "upd-3".to_owned(),
+        requested_at: 200,
+        ..req
+    };
+    assert!(matches!(
+        store.request_update(&req2).unwrap(),
+        jidoka_factory_store::UpdateQueued::Queued(_)
+    ));
+    assert!(
+        store
+            .fail_update("upd-3", "outpost", "o1", "disk full", 210)
+            .unwrap()
+    );
+    let recent = store.list_updates(10).unwrap();
+    assert_eq!(recent.len(), 2);
+    assert_eq!(recent[0].id, "upd-3");
+    assert_eq!(recent[0].status, "failed");
+    assert_eq!(recent[1].id, "upd-1");
+    assert_eq!(recent[1].status, "completed");
+
+    let ev_kinds = kinds(store);
+    assert!(ev_kinds.contains(&"update_requested".to_owned()));
+    assert!(ev_kinds.contains(&"update_completed".to_owned()));
+    assert!(ev_kinds.contains(&"update_failed".to_owned()));
 }

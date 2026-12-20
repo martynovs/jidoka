@@ -1062,3 +1062,69 @@ op listEnrolments(): EnrolmentList | NotSignedIn;
 @route("/api/outpost-enrolments/{id}")
 @delete
 op cancelEnrolment(@path id: string): EnrolmentCancelled | NotSignedIn | Forbidden | EnrolmentNotFound;
+
+/** Optional body when triggering a Factory or Outpost self-update. */
+model UpdateTriggerBody {
+  targetVersion?: string;
+}
+
+/** A recorded Factory or Outpost self-update request and its current status. */
+model UpdateRequestView {
+  id: string;
+  targetKind: string;
+  targetId: string;
+  requestedBy: string;
+  requestedAt: int64;
+  targetVersion?: string;
+  status: string;
+  fromVersion?: string;
+  toVersion?: string;
+  error?: string;
+  updatedAt: int64;
+}
+
+/** Current Factory version, self-update capability, and any active update request. */
+model FactoryUpdateInfo {
+  version: string;
+  buildSha?: string;
+  updateConfigured: boolean;
+  activeUpdate?: UpdateRequestView;
+}
+
+/** Latest advertised version and active update state of a registered Outpost. */
+model OutpostVersionView {
+  id: OutpostId;
+  version?: string;
+  buildSha?: string;
+  reportedAt?: int64;
+  activeUpdate?: UpdateRequestView;
+}
+
+/** Overview of Factory and Outpost versions and recent self-update requests. */
+model UpdatesOverview {
+  factory: FactoryUpdateInfo;
+  outposts: OutpostVersionView[];
+  recent: UpdateRequestView[];
+}
+
+/** A self-update request was refused (not configured or already in progress). */
+@error
+model UpdateRefused {
+  @statusCode _: 409;
+  message: string;
+}
+
+/** Factory version, Outpost versions, and recent self-update history (Factory admin only). */
+@route("/api/updates")
+@get
+op getUpdates(): UpdatesOverview | NotSignedIn | Forbidden;
+
+/** Trigger a self-update of the Factory itself (Factory admin only). */
+@route("/api/updates/factory")
+@post
+op triggerFactoryUpdate(@body body?: UpdateTriggerBody): UpdateRequestView | NotSignedIn | Forbidden | UpdateRefused;
+
+/** Queue a self-update for a registered Outpost (Factory admin only). */
+@route("/api/updates/outposts/{id}")
+@post
+op triggerOutpostUpdate(@path id: OutpostId, @body body?: UpdateTriggerBody): UpdateRequestView | NotSignedIn | Forbidden | OutpostNotFound | UpdateRefused;

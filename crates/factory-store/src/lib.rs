@@ -16,6 +16,7 @@ mod port;
 mod quotas;
 mod registry;
 mod signins;
+mod updates;
 mod usage;
 
 pub use directory::*;
@@ -32,4 +33,5 @@ pub use port::*;
 pub use quotas::*;
 pub use registry::*;
 pub use signins::*;
+pub use updates::*;
 pub use usage::*;

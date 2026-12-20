@@ -164,6 +164,7 @@ async fn a_command_is_claimed_applied_and_its_events_come_back_by_cursor() {
             refused: 0,
             stopped: 0,
             held: 1,
+            restart_requested: false,
         }
     );
     assert_eq!(

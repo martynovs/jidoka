@@ -144,6 +144,9 @@ pub struct Run {
     /// Optional upstream `wrq` bearer token held by the Outpost (never exposed to Agents).
     #[arg(long, env = "JIDOKA_OUTPOST_WRQ_TOKEN", hide_env_values = true)]
     pub wrq_token: Option<jidoka_secrets::Secret>,
+    /// Optional command argv executed (without a shell) when a Factory admin triggers an Outpost self-update.
+    #[arg(long, env = "JIDOKA_OUTPOST_UPDATE_COMMAND")]
+    pub update_command: Option<String>,
     /// One-time enrolment code minted in the Factory UI to register this Outpost on first start.
     #[arg(long, env = "JIDOKA_OUTPOST_ENROL", hide_env_values = true)]
     pub enrol: Option<jidoka_secrets::Secret>,
@@ -466,11 +469,18 @@ async fn run_prepared<D: Driver + 'static>(
             mcp,
         },
     );
+    let update_argv = args
+        .update_command
+        .as_deref()
+        .map(crate::update::parse_command_argv)
+        .transpose()
+        .map_err(|e| anyhow::anyhow!("--update-command: {e}"))?;
     outpost = outpost
         .with_agents(crate::agent::provisioned_agents())
         .with_capabilities_and_quotas(args.capability, args.quota_probe)
         .with_git(worker_git)
         .with_wrq_activity(wrq_activity, wrq_proxy_enabled)
+        .with_update_command(update_argv)
         .with_worktrees(crate::worktree::Worktrees::new(args.git));
     if !args.host.is_empty() {
         let least = args.min_free_mb.saturating_mul(1024 * 1024);
@@ -587,7 +597,13 @@ async fn passes<A: Api, S: OutpostStore + Sessions + 'static, D: Driver + 'stati
             _ = ticks.tick() => {}
         }
         match outpost.pass().await {
-            Ok(report) => tracing::info!(?report, "a pass"),
+            Ok(report) => {
+                tracing::info!(?report, "a pass");
+                if report.restart_requested {
+                    tracing::info!("Outpost self-update applied; exiting cleanly for restart");
+                    return Ok(());
+                }
+            }
             Err(error) if once => return Err(error.into()),
             Err(error) => {
                 tracing::warn!(%error, "a pass failed; the next one goes on from it");

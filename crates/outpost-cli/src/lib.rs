@@ -15,6 +15,7 @@ pub mod quota;
 pub mod retro;
 pub mod sync;
 pub mod teardown;
+pub mod update;
 pub mod watchdogs;
 pub mod worktree;
 pub mod wrq_proxy;

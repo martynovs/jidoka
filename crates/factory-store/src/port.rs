@@ -460,6 +460,7 @@ trait Engine:
     + crate::Intents
     + crate::Findings
     + crate::Usage
+    + crate::Updates
 {
 }
 
@@ -478,6 +479,7 @@ impl<T> Engine for T where
         + crate::Intents
         + crate::Findings
         + crate::Usage
+        + crate::Updates
 {
 }
 
@@ -499,9 +501,81 @@ impl Dynamic {
         + crate::Intents
         + crate::Findings
         + crate::Usage
+        + crate::Updates
         + 'static,
     ) -> Self {
         Self(Box::new(engine))
+    }
+}
+
+impl crate::Updates for Dynamic {
+    fn record_outpost_version(
+        &self,
+        outpost: &str,
+        version: &str,
+        build_sha: Option<&str>,
+        at: i64,
+    ) -> Result<(), Error> {
+        self.0
+            .record_outpost_version(outpost, version, build_sha, at)
+    }
+
+    fn outpost_versions(&self) -> Result<Vec<crate::OutpostVersionRow>, Error> {
+        self.0.outpost_versions()
+    }
+
+    fn request_update(&self, req: &crate::NewUpdateRequest) -> Result<crate::UpdateQueued, Error> {
+        self.0.request_update(req)
+    }
+
+    fn pending_update_for_outpost(
+        &self,
+        outpost: &str,
+    ) -> Result<Option<crate::UpdateRequestRow>, Error> {
+        self.0.pending_update_for_outpost(outpost)
+    }
+
+    fn pending_update_for_factory(&self) -> Result<Option<crate::UpdateRequestRow>, Error> {
+        self.0.pending_update_for_factory()
+    }
+
+    fn mark_update_in_progress(
+        &self,
+        id: &str,
+        target_kind: &str,
+        target_id: &str,
+        from_version: Option<&str>,
+        at: i64,
+    ) -> Result<bool, Error> {
+        self.0
+            .mark_update_in_progress(id, target_kind, target_id, from_version, at)
+    }
+
+    fn complete_update(
+        &self,
+        id: &str,
+        target_kind: &str,
+        target_id: &str,
+        to_version: Option<&str>,
+        at: i64,
+    ) -> Result<bool, Error> {
+        self.0
+            .complete_update(id, target_kind, target_id, to_version, at)
+    }
+
+    fn fail_update(
+        &self,
+        id: &str,
+        target_kind: &str,
+        target_id: &str,
+        error: &str,
+        at: i64,
+    ) -> Result<bool, Error> {
+        self.0.fail_update(id, target_kind, target_id, error, at)
+    }
+
+    fn list_updates(&self, limit: u32) -> Result<Vec<crate::UpdateRequestRow>, Error> {
+        self.0.list_updates(limit)
     }
 }
 

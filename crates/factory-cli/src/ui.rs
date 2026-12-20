@@ -16,7 +16,7 @@ use jidoka_contract::api::{Refused, jidoka_api};
 use jidoka_contract::types as wire;
 use jidoka_factory_store::{
     Enrolments, Failure, FailureId, FailureRow, Failures, Inbox, Managers, Message, MessageId,
-    Messages, Pendings, People, Registry, Replier, SignIns, Store,
+    Messages, Pendings, People, Registry, Replier, SignIns, Store, Updates,
 };
 
 use crate::clock;
@@ -28,6 +28,7 @@ mod managers;
 mod outposts;
 mod projects;
 mod settings;
+mod updates;
 mod workers;
 
 const PAGE: u32 = 1000;
@@ -54,12 +55,30 @@ impl Callers for Nobody {
 
 /// What the UI API asks of a store: the whole of the Factory's, which every engine is.
 pub trait Backing:
-    Store + Messages + Failures + People + SignIns + Pendings + Registry + Managers + Enrolments
+    Store
+    + Messages
+    + Failures
+    + People
+    + SignIns
+    + Pendings
+    + Registry
+    + Managers
+    + Enrolments
+    + Updates
 {
 }
 
 impl<T> Backing for T where
-    T: Store + Messages + Failures + People + SignIns + Pendings + Registry + Managers + Enrolments
+    T: Store
+        + Messages
+        + Failures
+        + People
+        + SignIns
+        + Pendings
+        + Registry
+        + Managers
+        + Enrolments
+        + Updates
 {
 }
 
@@ -74,6 +93,7 @@ pub struct Ui<S> {
     passkeys: Option<Arc<dyn jidoka_auth::Passkeys>>,
     vault: Option<Arc<jidoka_secrets::Vault>>,
     enrolment_ttl_ms: i64,
+    updater: Arc<crate::update::FactoryUpdater>,
 }
 
 impl<S: Backing + 'static> Ui<S> {
@@ -92,7 +112,15 @@ impl<S: Backing + 'static> Ui<S> {
             enrolment_ttl_ms: i64::try_from(crate::enrolment::DEFAULT_TTL_SECS)
                 .unwrap_or(900)
                 .saturating_mul(1000),
+            updater: Arc::new(crate::update::FactoryUpdater::default()),
         }
+    }
+
+    /// Attach a [`crate::update::FactoryUpdater`] to handle Factory self-update triggers.
+    #[must_use]
+    pub fn with_updater(mut self, updater: Arc<crate::update::FactoryUpdater>) -> Self {
+        self.updater = updater;
+        self
     }
 
     /// Set the lifetime of newly created Outpost enrolment codes, in milliseconds.

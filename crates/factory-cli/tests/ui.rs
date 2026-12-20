@@ -1240,6 +1240,76 @@ impl jidoka_factory_store::Usage for Unwell {
     }
 }
 
+impl jidoka_factory_store::Updates for Unwell {
+    fn record_outpost_version(
+        &self,
+        _: &str,
+        _: &str,
+        _: Option<&str>,
+        _: i64,
+    ) -> Result<(), jidoka_factory_store::Error> {
+        Err(sick())
+    }
+    fn outpost_versions(
+        &self,
+    ) -> Result<Vec<jidoka_factory_store::OutpostVersionRow>, jidoka_factory_store::Error> {
+        Err(sick())
+    }
+    fn request_update(
+        &self,
+        _: &jidoka_factory_store::NewUpdateRequest,
+    ) -> Result<jidoka_factory_store::UpdateQueued, jidoka_factory_store::Error> {
+        Err(sick())
+    }
+    fn pending_update_for_outpost(
+        &self,
+        _: &str,
+    ) -> Result<Option<jidoka_factory_store::UpdateRequestRow>, jidoka_factory_store::Error> {
+        Err(sick())
+    }
+    fn pending_update_for_factory(
+        &self,
+    ) -> Result<Option<jidoka_factory_store::UpdateRequestRow>, jidoka_factory_store::Error> {
+        Err(sick())
+    }
+    fn mark_update_in_progress(
+        &self,
+        _: &str,
+        _: &str,
+        _: &str,
+        _: Option<&str>,
+        _: i64,
+    ) -> Result<bool, jidoka_factory_store::Error> {
+        Err(sick())
+    }
+    fn complete_update(
+        &self,
+        _: &str,
+        _: &str,
+        _: &str,
+        _: Option<&str>,
+        _: i64,
+    ) -> Result<bool, jidoka_factory_store::Error> {
+        Err(sick())
+    }
+    fn fail_update(
+        &self,
+        _: &str,
+        _: &str,
+        _: &str,
+        _: &str,
+        _: i64,
+    ) -> Result<bool, jidoka_factory_store::Error> {
+        Err(sick())
+    }
+    fn list_updates(
+        &self,
+        _: u32,
+    ) -> Result<Vec<jidoka_factory_store::UpdateRequestRow>, jidoka_factory_store::Error> {
+        Err(sick())
+    }
+}
+
 impl jidoka_factory_store::Managers for Unwell {
     fn live_requests(
         &self,

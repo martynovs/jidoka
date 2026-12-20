@@ -76,6 +76,15 @@
       <div id="overview-summary" class="muted">Loading...</div>
     </div>
     <div class="card">
+      <h2>Version &amp; Self-Update</h2>
+      <div id="factory-update-box" class="muted">Sign in as a Factory admin to manage updates.</div>
+      <div id="factory-update-status" class="muted" style="margin-top:8px"></div>
+    </div>
+    <div class="card">
+      <h2>Recent Updates</h2>
+      <div id="updates-history-box" class="muted">Sign in as a Factory admin to inspect update history.</div>
+    </div>
+    <div class="card">
       <h2>Recent Commands</h2>
       <div id="commands-box" class="muted">Sign in to view Commands.</div>
     </div>
@@ -109,6 +118,7 @@
     <div class="card">
       <h2>Outposts <button class="btn" onclick="mintEnrolment()">Mint Enrolment Code</button></h2>
       <div id="enrol-minted" style="margin-bottom:10px"></div>
+      <div id="outpost-update-status" class="muted" style="margin-bottom:8px"></div>
       <div id="outposts-list" class="muted">Sign in to view Outposts.</div>
     </div>
     <div class="card">
@@ -376,8 +386,47 @@ function items(data, key) {
   return [];
 }
 
+function fmtVersion(ver, sha) {
+  if (!ver) return '&mdash;';
+  const shortSha = sha ? ` (${esc(String(sha).slice(0, 8))})` : '';
+  return `<code>${esc(ver)}${shortSha}</code>`;
+}
+
+function updatePill(status) {
+  const cls = status === 'completed' ? 'ok' : (status === 'failed' ? 'err' : 'warn');
+  return `<span class="pill ${cls}">${esc(status)}</span>`;
+}
+
+function isActiveUpdate(u) {
+  return u && (u.status === 'pending' || u.status === 'in_progress');
+}
+
+async function triggerFactoryUpdate() {
+  $('factory-update-status').textContent = 'Triggering Factory self-update...';
+  const r = await api('/api/updates/factory', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}'
+  });
+  $('factory-update-status').textContent = r.ok && r.data
+    ? `Factory update ${r.data.id} queued (${r.data.status}).`
+    : `Update refused (${r.status}): ${errText(r)}`;
+  if (r.ok) await loadOverview();
+}
+
+async function triggerOutpostUpdate(id) {
+  $('outpost-update-status').textContent = `Queueing update for Outpost ${id.slice(0, 12)}...`;
+  const r = await api('/api/updates/outposts/' + encodeURIComponent(id), {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}'
+  });
+  $('outpost-update-status').textContent = r.ok && r.data
+    ? `Outpost update ${r.data.id} queued (${r.data.status}).`
+    : `Update refused (${r.status}): ${errText(r)}`;
+  if (r.ok) await loadOutposts();
+}
+
 async function loadOverview() {
-  const [p, o, c] = await Promise.all([api('/api/projects'), api('/api/outposts'), api('/api/commands')]);
+  const reqs = [api('/api/projects'), api('/api/outposts'), api('/api/commands')];
+  if (me && me.factoryAdmin) reqs.push(api('/api/updates'));
+  const [p, o, c, u] = await Promise.all(reqs);
   const projects = p.ok ? items(p.data, 'projects') : null;
   const outposts = o.ok ? items(o.data, 'outposts') : null;
   const commands = c.ok ? items(c.data, 'commands') : null;
@@ -386,6 +435,27 @@ async function loadOverview() {
   if (outposts) parts.push(`Outposts: <strong>${outposts.length}</strong>`);
   if (commands) parts.push(`Commands: <strong>${commands.length}</strong>`);
   $('overview-summary').innerHTML = parts.length ? parts.join(' &middot; ') : 'Sign in to inspect live Factory state (health check is OK).';
+  if (u && u.ok && u.data) {
+    const f = u.data.factory;
+    const active = f.activeUpdate;
+    const disabled = (!f.updateConfigured || isActiveUpdate(active)) ? ' disabled' : '';
+    const note = !f.updateConfigured
+      ? '<span class="muted">Self-update command not configured.</span>'
+      : (active ? updatePill(active.status) : '<span class="pill ok">ready</span>');
+    $('factory-update-box').innerHTML =
+      `<div class="row"><span>Factory version: ${fmtVersion(f.version, f.buildSha)}</span>${note}` +
+      `<button class="btn" data-action="update-factory"${disabled}>Update Factory</button></div>`;
+    const recent = items(u.data, 'recent');
+    $('updates-history-box').innerHTML = recent.length
+      ? '<table><tr><th>Target</th><th>Status</th><th>From &rarr; To</th><th>Requested</th><th>Error</th></tr>' +
+        recent.map(row =>
+          `<tr><td><code>${esc(row.targetKind)}:${esc(row.targetId.slice(0, 16))}</code></td>` +
+          `<td>${updatePill(row.status)}</td>` +
+          `<td>${esc(row.fromVersion || '—')} &rarr; ${esc(row.toVersion || row.targetVersion || '—')}</td>` +
+          `<td class="muted">${esc(fmtTime(row.requestedAt))}</td>` +
+          `<td class="muted">${esc(row.error || '')}</td></tr>`).join('') + '</table>'
+      : '<span class="muted">No updates recorded yet.</span>';
+  }
   if (commands) {
     $('commands-box').innerHTML = commands.length
       ? '<table><tr><th>ID</th><th>Issue</th><th>Role</th><th>Worker</th></tr>' + commands.slice(-25).reverse().map(cmd =>
@@ -457,15 +527,29 @@ async function saveProject() {
 }
 
 async function loadOutposts() {
-  const [o, e] = await Promise.all([api('/api/outposts'), api('/api/outpost-enrolments')]);
+  const reqs = [api('/api/outposts'), api('/api/outpost-enrolments')];
+  if (me && me.factoryAdmin) reqs.push(api('/api/updates'));
+  const [o, e, u] = await Promise.all(reqs);
+  const verMap = {};
+  if (u && u.ok && u.data) {
+    for (const ov of items(u.data, 'outposts')) verMap[ov.id] = ov;
+  }
   if (o.ok) {
     const ops = items(o.data, 'outposts');
     syncSelect('ev-outpost', ops.map(op => typeof op === 'string' ? op : (op.id || '')));
+    const isAdmin = Boolean(me && me.factoryAdmin);
     $('outposts-list').innerHTML = ops.length
-      ? '<table><tr><th>Outpost ID</th><th>Held</th><th>Actions</th></tr>' + ops.map(op => {
+      ? '<table><tr><th>Outpost ID</th><th>Version</th><th>Update</th><th>Held</th><th>Actions</th></tr>' + ops.map(op => {
           const id = typeof op === 'string' ? op : (op.id || '');
           const held = typeof op === 'object' && op && op.held !== undefined ? op.held : '';
-          return `<tr><td><code>${esc(id)}</code></td><td>${esc(held)}</td><td><button class="btn sec" data-action="events" data-id="${esc(id)}">Events</button></td></tr>`;
+          const info = verMap[id] || null;
+          const verCell = info ? fmtVersion(info.version, info.buildSha) : '&mdash;';
+          const active = info && info.activeUpdate ? info.activeUpdate : null;
+          const updCell = active ? updatePill(active.status) : '<span class="muted">&mdash;</span>';
+          const updBtn = isAdmin
+            ? ` <button class="btn" data-action="update-outpost" data-id="${esc(id)}"${isActiveUpdate(active) ? ' disabled' : ''}>Update</button>`
+            : '';
+          return `<tr><td><code>${esc(id)}</code></td><td>${verCell}</td><td>${updCell}</td><td>${esc(held)}</td><td><button class="btn sec" data-action="events" data-id="${esc(id)}">Events</button>${updBtn}</td></tr>`;
         }).join('') + '</table>'
       : '<span class="muted">No Outposts enrolled yet.</span>';
   } else {
@@ -665,6 +749,8 @@ document.addEventListener('click', e => {
   if (!btn) return;
   const id = btn.dataset.id || '';
   if (btn.dataset.action === 'events') { $('ev-outpost').value = id; loadEvents(); }
+  if (btn.dataset.action === 'update-factory') triggerFactoryUpdate();
+  if (btn.dataset.action === 'update-outpost') triggerOutpostUpdate(id);
   if (btn.dataset.action === 'cancel-enrol') cancelEnrol(id);
   if (btn.dataset.action === 'reply') replyMsg(id, btn.dataset.head || '');
   if (btn.dataset.action === 'follow-up') followUpMsg(id);

@@ -175,6 +175,26 @@ CREATE TABLE IF NOT EXISTS worker_usage (
 );
 CREATE INDEX IF NOT EXISTS worker_usage_issue ON worker_usage (issue);
 CREATE INDEX IF NOT EXISTS worker_usage_project ON worker_usage (project);
+CREATE TABLE IF NOT EXISTS outpost_versions (
+    outpost TEXT PRIMARY KEY,
+    version TEXT NOT NULL,
+    build_sha TEXT,
+    reported_at BIGINT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS update_requests (
+    id TEXT PRIMARY KEY,
+    target_kind TEXT NOT NULL,
+    target_id TEXT NOT NULL,
+    requested_by BIGINT NOT NULL,
+    requested_at BIGINT NOT NULL,
+    target_version TEXT,
+    status TEXT NOT NULL,
+    from_version TEXT,
+    to_version TEXT,
+    error TEXT,
+    updated_at BIGINT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS update_requests_target ON update_requests (target_kind, target_id, requested_at);
 CREATE TABLE IF NOT EXISTS pipelines (
     scope TEXT NOT NULL, name TEXT NOT NULL,
     PRIMARY KEY (scope, name)

@@ -30,31 +30,34 @@ fn simple_pipeline() -> Pipeline {
     .unwrap()
 }
 
+fn vitals_adv(avail_ram_mb: u64) -> advertise::Request {
+    advertise::Request {
+        body: wire::Advertised {
+            kinds: vec![wire::AgentKind("codex".to_owned())],
+            hosts: Some(vec![wire::HostSlots {
+                name: "h1".to_owned(),
+                slots: 2,
+                vitals: Some(wire::HostVitals {
+                    avail_ram_mb: Some(avail_ram_mb),
+                    free_disk_mb: Some(20_000),
+                    cpu_load_pct: Some(25),
+                }),
+            }]),
+            capabilities: None,
+            quotas: None,
+            version: None,
+            build_sha: None,
+        },
+    }
+}
+
 #[tokio::test]
 async fn pressured_host_holds_new_placements_without_closing_running_workers() {
     let store = Arc::new(Sqlite::memory().unwrap());
     let service = Service::new(Arc::clone(&store), "o1".to_owned());
 
     // Advertise Host h1 with healthy vitals via Service::advertise.
-    service
-        .advertise(advertise::Request {
-            body: wire::Advertised {
-                kinds: vec![wire::AgentKind("codex".to_owned())],
-                hosts: Some(vec![wire::HostSlots {
-                    name: "h1".to_owned(),
-                    slots: 2,
-                    vitals: Some(wire::HostVitals {
-                        avail_ram_mb: Some(8192),
-                        free_disk_mb: Some(20_000),
-                        cpu_load_pct: Some(25),
-                    }),
-                }]),
-                capabilities: None,
-                quotas: None,
-            },
-        })
-        .await
-        .unwrap();
+    service.advertise(vitals_adv(8192)).await.unwrap();
 
     // Place a running Worker w1 on h1.
     let key1 = Key {
@@ -73,25 +76,7 @@ async fn pressured_host_holds_new_placements_without_closing_running_workers() {
     );
 
     // Advertise RAM pressure on h1 -> holds back new placement WITHOUT closing running w1!
-    service
-        .advertise(advertise::Request {
-            body: wire::Advertised {
-                kinds: vec![wire::AgentKind("codex".to_owned())],
-                hosts: Some(vec![wire::HostSlots {
-                    name: "h1".to_owned(),
-                    slots: 2,
-                    vitals: Some(wire::HostVitals {
-                        avail_ram_mb: Some(256),
-                        free_disk_mb: Some(20_000),
-                        cpu_load_pct: Some(25),
-                    }),
-                }]),
-                capabilities: None,
-                quotas: None,
-            },
-        })
-        .await
-        .unwrap();
+    service.advertise(vitals_adv(256)).await.unwrap();
 
     let pressured = hosts::restore(&*store, &NoFiles, "o1").unwrap().unwrap();
     assert_eq!(pressured.place(hosts::FAST, 20), None);

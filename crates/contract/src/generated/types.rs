@@ -2089,3 +2089,190 @@ pub struct Anon126 {
     #[serde(rename = "message")]
     pub message: String,
 }
+
+/// Overview of Factory and Outpost versions and recent self-update requests.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct UpdatesOverview {
+    #[serde(rename = "factory")]
+    pub factory: FactoryUpdateInfo,
+    #[serde(rename = "outposts")]
+    pub outposts: Vec<OutpostVersionView>,
+    #[serde(rename = "recent")]
+    pub recent: Vec<UpdateRequestView>,
+}
+
+impl UpdatesOverview {
+    pub const DESCRIPTION: &'static str =
+        r#"Overview of Factory and Outpost versions and recent self-update requests."#;
+}
+
+/// Current Factory version, self-update capability, and any active update request.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct FactoryUpdateInfo {
+    #[serde(rename = "version")]
+    pub version: String,
+    #[schema(value_type = String, required = false)]
+    #[serde(rename = "buildSha", default, skip_serializing_if = "Option::is_none")]
+    pub build_sha: Option<String>,
+    #[serde(rename = "updateConfigured")]
+    pub update_configured: bool,
+    #[schema(value_type = UpdateRequestView, required = false)]
+    #[serde(
+        rename = "activeUpdate",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub active_update: Option<UpdateRequestView>,
+}
+
+impl FactoryUpdateInfo {
+    pub const DESCRIPTION: &'static str =
+        r#"Current Factory version, self-update capability, and any active update request."#;
+}
+
+/// A recorded Factory or Outpost self-update request and its current status.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct UpdateRequestView {
+    #[serde(rename = "id")]
+    pub id: String,
+    #[serde(rename = "targetKind")]
+    pub target_kind: String,
+    #[serde(rename = "targetId")]
+    pub target_id: String,
+    #[serde(rename = "requestedBy")]
+    pub requested_by: String,
+    #[serde(rename = "requestedAt")]
+    pub requested_at: i64,
+    #[schema(value_type = String, required = false)]
+    #[serde(
+        rename = "targetVersion",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub target_version: Option<String>,
+    #[serde(rename = "status")]
+    pub status: String,
+    #[schema(value_type = String, required = false)]
+    #[serde(
+        rename = "fromVersion",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub from_version: Option<String>,
+    #[schema(value_type = String, required = false)]
+    #[serde(rename = "toVersion", default, skip_serializing_if = "Option::is_none")]
+    pub to_version: Option<String>,
+    #[schema(value_type = String, required = false)]
+    #[serde(rename = "error", default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(rename = "updatedAt")]
+    pub updated_at: i64,
+}
+
+impl UpdateRequestView {
+    pub const DESCRIPTION: &'static str =
+        r#"A recorded Factory or Outpost self-update request and its current status."#;
+}
+
+/// Latest advertised version and active update state of a registered Outpost.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct OutpostVersionView {
+    #[serde(rename = "id")]
+    pub id: OutpostId,
+    #[schema(value_type = String, required = false)]
+    #[serde(rename = "version", default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[schema(value_type = String, required = false)]
+    #[serde(rename = "buildSha", default, skip_serializing_if = "Option::is_none")]
+    pub build_sha: Option<String>,
+    #[schema(value_type = i64, required = false)]
+    #[serde(
+        rename = "reportedAt",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub reported_at: Option<i64>,
+    #[schema(value_type = UpdateRequestView, required = false)]
+    #[serde(
+        rename = "activeUpdate",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub active_update: Option<UpdateRequestView>,
+}
+
+impl OutpostVersionView {
+    pub const DESCRIPTION: &'static str =
+        r#"Latest advertised version and active update state of a registered Outpost."#;
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Anon127 {
+    #[serde(rename = "message")]
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Anon128 {
+    #[serde(rename = "message")]
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Anon129 {
+    #[serde(rename = "message")]
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Anon130 {
+    #[serde(rename = "message")]
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Anon131 {
+    #[serde(rename = "message")]
+    pub message: String,
+}
+
+/// Optional body when triggering a Factory or Outpost self-update.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct UpdateTriggerBody {
+    #[schema(value_type = String, required = false)]
+    #[serde(
+        rename = "targetVersion",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub target_version: Option<String>,
+}
+
+impl UpdateTriggerBody {
+    pub const DESCRIPTION: &'static str =
+        r#"Optional body when triggering a Factory or Outpost self-update."#;
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Anon132 {
+    #[serde(rename = "message")]
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Anon133 {
+    #[serde(rename = "message")]
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Anon134 {
+    #[serde(rename = "message")]
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Anon135 {
+    #[serde(rename = "message")]
+    pub message: String,
+}
