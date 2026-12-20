@@ -2346,3 +2346,61 @@ async fn outpost_collects_and_flushes_session_files_across_restart() {
     );
     drop(std::fs::remove_dir_all(&world.work));
 }
+
+#[tokio::test]
+async fn manager_only_outpost_skips_worker_commands_and_advertises_no_kinds() {
+    use jidoka_domain::agent::AgentKind;
+    use jidoka_domain::strategy::{Capability, SubscriptionId};
+    use jidoka_factory_store::{Fleet as _, Quotas as _};
+    use jidoka_outpost_cli::quota::CapabilitySpec;
+
+    let world = world(true).await;
+    let oid = world.outpost_endpoint.id().to_string();
+    // Seed stale Hosts and Capabilities on the Factory to verify manager-only clears them.
+    world
+        .factory
+        .set_hosts(&oid, &[("stale-host".to_owned(), 2)])
+        .unwrap();
+    world
+        .factory
+        .set_capabilities(
+            &oid,
+            &[Capability {
+                outpost: oid.clone(),
+                host: "stale-host".to_owned(),
+                kind: AgentKind::Codex,
+                model: "gpt-5".to_owned(),
+                subscription: SubscriptionId("s1".to_owned()),
+            }],
+        )
+        .unwrap();
+    world
+        .factory
+        .place(&key_of("p#1"), worker("w1"), 1)
+        .unwrap();
+
+    // Call with_manager_only(true) BEFORE with_agents/with_capabilities_and_quotas to prove order independence.
+    let outpost = world
+        .outpost()
+        .with_manager_only(true)
+        .with_agents(vec![AgentKind::Codex])
+        .with_capabilities_and_quotas(
+            vec![CapabilitySpec {
+                host: "h1".to_owned(),
+                kind: AgentKind::Codex,
+                model: "gpt-5".to_owned(),
+                subscription: "s1".to_owned(),
+            }],
+            vec![],
+        );
+    let report = outpost.pass().await.unwrap();
+
+    assert_eq!(report.read, 0);
+    assert_eq!(report.started, 0);
+    assert_eq!(report.refused, 0);
+    assert_eq!(world.driver.list().unwrap(), []);
+    assert_eq!(world.factory.kinds(&oid).unwrap(), Vec::<String>::new());
+    assert_eq!(world.factory.hosts().unwrap(), []);
+    assert_eq!(world.factory.capabilities().unwrap(), []);
+    drop(std::fs::remove_dir_all(&world.work));
+}

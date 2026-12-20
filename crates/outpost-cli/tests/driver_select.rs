@@ -123,6 +123,37 @@ async fn app_run_probes_drivers_and_selects_preferred() {
         );
     }
 
+    // --manager-only skips driver probing completely.
+    let manager_cli = Cli::parse_from([
+        "jidoka-outpost",
+        "run",
+        "--db",
+        db_str,
+        "--secret-seed",
+        "12345678901234567890123456789012",
+        "--factory",
+        "0000000000000000000000000000000000000000000000000000000000000000",
+        "--work-dir",
+        blocker_str,
+        "--mcp-bind",
+        "127.0.0.1:0",
+        "--manager-only",
+        "--once",
+    ]);
+    if let Command::Run(options) = &manager_cli.command {
+        assert!(options.manager_only);
+    }
+    let err = run_with_probe(manager_cli, std::future::pending(), |_| {
+        panic!("manager-only must not probe terminal drivers")
+    })
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(
+        err.contains(blocker_str),
+        "expected work_dir error after skipping driver probe, got: {err}"
+    );
+
     drop(std::fs::remove_file(&blocker));
     drop(std::fs::remove_file(&db));
 

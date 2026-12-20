@@ -156,6 +156,10 @@ pub struct Run {
     /// Real Subscription quota probe, `subscription=agy[:group]` or `subscription=json:<path>` (repeatable or comma separated).
     #[arg(long, env = "JIDOKA_OUTPOST_QUOTA_PROBES", value_delimiter = ',')]
     pub quota_probe: Vec<QuotaProbeSpec>,
+    /// Run in Manager-only mode: serve the Manager MCP/OAuth endpoint and self-updates without
+    /// advertising Hosts, Capabilities, or Agent kinds, and without claiming or starting Workers.
+    #[arg(long, env = "JIDOKA_OUTPOST_MANAGER_ONLY", default_value_t = false)]
+    pub manager_only: bool,
     /// Make one pass and exit.
     #[arg(long)]
     pub once: bool,
@@ -286,6 +290,12 @@ pub async fn run_with_probe(
         Command::Retro { db, postgres, json } => run_retro(db, postgres, json, &mut out).await,
         Command::Run(args) => {
             let (args, prepared) = prepare_run(*args, &mut out).await?;
+            if args.manager_only {
+                return run_prepared(args, prepared, &mut out, shutdown, move |owner| {
+                    Arc::new(Orca::new(Orca::default_program(), owner, None))
+                })
+                .await;
+            }
             let probed = probe_drivers_with(&args.drivers, probe_one)?;
             let available: Vec<&str> = probed
                 .available
@@ -476,15 +486,19 @@ async fn run_prepared<D: Driver + 'static>(
         .transpose()
         .map_err(|e| anyhow::anyhow!("--update-command: {e}"))?;
     outpost = outpost
-        .with_agents(crate::agent::provisioned_agents())
-        .with_capabilities_and_quotas(args.capability, args.quota_probe)
         .with_git(worker_git)
         .with_wrq_activity(wrq_activity, wrq_proxy_enabled)
         .with_update_command(update_argv)
-        .with_worktrees(crate::worktree::Worktrees::new(args.git));
-    if !args.host.is_empty() {
-        let least = args.min_free_mb.saturating_mul(1024 * 1024);
-        outpost = outpost.with_hosts(args.host, Arc::new(DiskFree { least }));
+        .with_worktrees(crate::worktree::Worktrees::new(args.git))
+        .with_manager_only(args.manager_only);
+    if !args.manager_only {
+        outpost = outpost
+            .with_agents(crate::agent::provisioned_agents())
+            .with_capabilities_and_quotas(args.capability, args.quota_probe);
+        if !args.host.is_empty() {
+            let least = args.min_free_mb.saturating_mul(1024 * 1024);
+            outpost = outpost.with_hosts(args.host, Arc::new(DiskFree { least }));
+        }
     }
     let ended = passes(&outpost, args.interval_ms, args.once, shutdown).await;
     if let Some(task) = endpoint_task {

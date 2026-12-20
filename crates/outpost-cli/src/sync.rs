@@ -257,6 +257,7 @@ pub struct Outpost<A, S, D> {
     wrq_activity: Arc<crate::wrq_proxy::WrqActivity>,
     wrq_proxy_enabled: bool,
     update_command: Option<Vec<String>>,
+    manager_only: bool,
     close_after: i64,
 }
 
@@ -308,8 +309,18 @@ impl<A: Api, S: OutpostStore + Sessions + 'static, D: Driver + 'static> Outpost<
             wrq_activity: Arc::new(crate::wrq_proxy::WrqActivity::default()),
             wrq_proxy_enabled: false,
             update_command: None,
+            manager_only: false,
             close_after: CLOSE_AFTER,
         }
+    }
+
+    /// Run this Outpost in Manager-only mode: serve the Manager MCP/OAuth endpoint and self-update
+    /// checks without advertising Hosts, Capabilities, or Agent kinds, and without claiming or
+    /// starting Workers.
+    #[must_use]
+    pub fn with_manager_only(mut self, manager_only: bool) -> Self {
+        self.manager_only = manager_only;
+        self
     }
 
     /// Configure the shell-free command argv run when a Factory admin triggers an Outpost self-update.
@@ -426,7 +437,7 @@ impl<A: Api, S: OutpostStore + Sessions + 'static, D: Driver + 'static> Outpost<
         // A terminal that will not open is the driver's trouble, and does not stop the Commands, the Events and the other Agents.
         let mut late = None;
         let outcome = self.steps(&mut report, &mut late).await;
-        if matches!(outcome, Err(Error::Link(_))) {
+        if !self.manager_only && matches!(outcome, Err(Error::Link(_))) {
             // An Agent that ended while the link was down is recorded when it is seen, so that its Event carries the time it ended.
             drop(self.watch().await);
         }
@@ -437,6 +448,11 @@ impl<A: Api, S: OutpostStore + Sessions + 'static, D: Driver + 'static> Outpost<
     async fn steps(&self, report: &mut Report, late: &mut Option<Error>) -> Result<(), Error> {
         self.check_continuity().await?;
         self.advertise().await?;
+        if self.manager_only {
+            report.held = self.report().await?;
+            report.restart_requested = self.check_self_update().await?;
+            return Ok(());
+        }
         keep(late, self.check_hosts().await)?;
         // Before the supersessions are learned and any terminal is closed: an Agent that ended and was superseded since the last pass is
         // recorded as ended, and not stopped as well.
@@ -1381,84 +1397,60 @@ impl<A: Api, S: OutpostStore + Sessions + 'static, D: Driver + 'static> Outpost<
     /// Say which kinds of Agent, model capabilities, and real Subscription quota reports this Outpost provides.
     async fn advertise(&self) -> Result<(), Error> {
         const QUOTA_PROBE_INTERVAL_MS: i64 = 60_000;
-        let kinds = self
-            .advertised
-            .iter()
-            .map(|kind| wire::AgentKind(kind.name().to_owned()))
-            .collect();
-        let capabilities = (!self.capabilities.is_empty()).then(|| {
-            self.capabilities
+        let (kinds, hosts, capabilities, quotas) = if self.manager_only {
+            (Vec::new(), Some(Vec::new()), Some(Vec::new()), None)
+        } else {
+            let kinds = self
+                .advertised
                 .iter()
-                .map(|cap| wire::AdvertisedCapability {
-                    host: cap.host.clone(),
-                    kind: wire::AgentKind(cap.kind.name().to_owned()),
-                    model: cap.model.clone(),
-                    subscription: cap.subscription.clone(),
-                })
-                .collect()
-        });
-        let quotas = if self.quota_probes.is_empty() {
-            None
-        } else {
-            let now = clock::now_ms();
-            let needs_refresh = self
-                .local()
-                .last_quota_probe_ms
-                .is_none_or(|last| now.saturating_sub(last) >= QUOTA_PROBE_INTERVAL_MS);
-            if needs_refresh {
-                let probes = self.quota_probes.clone();
-                let reports = tokio::task::spawn_blocking(move || {
-                    probes
-                        .iter()
-                        .filter_map(|spec| run_probe(spec, now))
-                        .map(|report| wire::QuotaReport {
-                            subscription: report.subscription.0,
-                            utilization_pct: u32::from(report.utilization_pct),
-                            window: report.window,
-                            resets_at_ms: report.resets_at_ms,
-                            cooldown_until_ms: report.cooldown_until_ms,
-                            reported_at_ms: report.reported_at_ms,
-                        })
-                        .collect::<Vec<_>>()
-                })
-                .await
-                .map_err(|error| Error::Driver(error.to_string()))?;
-                let mut local = self.local();
-                local.last_quota_probe_ms = Some(now);
-                local.cached_quotas = reports;
-            }
-            let cached = self.local().cached_quotas.clone();
-            (!cached.is_empty()).then_some(cached)
-        };
-        let hosts = if let Some(provided) = &self.provided {
-            let host_list = provided.hosts.clone();
-            let vitals_probe = Arc::clone(&provided.vitals);
-            let sampled = tokio::task::spawn_blocking(move || {
-                host_list
-                    .into_iter()
-                    .map(|host| {
-                        let v = vitals_probe.sample(&host);
-                        let vitals = (v.avail_ram_mb.is_some()
-                            || v.free_disk_mb.is_some()
-                            || v.cpu_load_pct.is_some())
-                        .then_some(wire::HostVitals {
-                            avail_ram_mb: v.avail_ram_mb,
-                            free_disk_mb: v.free_disk_mb,
-                            cpu_load_pct: v.cpu_load_pct,
-                        });
-                        wire::HostSlots {
-                            name: host.name,
-                            slots: host.slots,
-                            vitals,
-                        }
+                .map(|kind| wire::AgentKind(kind.name().to_owned()))
+                .collect();
+            let capabilities = (!self.capabilities.is_empty()).then(|| {
+                self.capabilities
+                    .iter()
+                    .map(|cap| wire::AdvertisedCapability {
+                        host: cap.host.clone(),
+                        kind: wire::AgentKind(cap.kind.name().to_owned()),
+                        model: cap.model.clone(),
+                        subscription: cap.subscription.clone(),
                     })
-                    .collect::<Vec<_>>()
-            })
-            .await
-            .map_err(|error| Error::Driver(format!("vitals probe task failed: {error}")))?;
-            Some(sampled)
-        } else {
-            None
+                    .collect()
+            });
+            let quotas = if self.quota_probes.is_empty() {
+                None
+            } else {
+                let now = clock::now_ms();
+                let needs_refresh = self
+                    .local()
+                    .last_quota_probe_ms
+                    .is_none_or(|last| now.saturating_sub(last) >= QUOTA_PROBE_INTERVAL_MS);
+                if needs_refresh {
+                    let probes = self.quota_probes.clone();
+                    let reports = tokio::task::spawn_blocking(move || {
+                        probes
+                            .iter()
+                            .filter_map(|spec| run_probe(spec, now))
+                            .map(|report| wire::QuotaReport {
+                                subscription: report.subscription.0,
+                                utilization_pct: u32::from(report.utilization_pct),
+                                window: report.window,
+                                resets_at_ms: report.resets_at_ms,
+                                cooldown_until_ms: report.cooldown_until_ms,
+                                reported_at_ms: report.reported_at_ms,
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .await
+                    .map_err(|error| Error::Driver(error.to_string()))?;
+                    let mut local = self.local();
+                    local.last_quota_probe_ms = Some(now);
+                    local.cached_quotas = reports;
+                }
+                let cached = self.local().cached_quotas.clone();
+                (!cached.is_empty()).then_some(cached)
+            };
+            let hosts = self.sample_hosts().await?;
+            (kinds, hosts, capabilities, quotas)
         };
         self.link
             .advertise(advertise::Request {
@@ -1474,6 +1466,38 @@ impl<A: Api, S: OutpostStore + Sessions + 'static, D: Driver + 'static> Outpost<
             .await
             .map_err(|error| link(&error))?;
         Ok(())
+    }
+
+    async fn sample_hosts(&self) -> Result<Option<Vec<wire::HostSlots>>, Error> {
+        let Some(provided) = &self.provided else {
+            return Ok(None);
+        };
+        let host_list = provided.hosts.clone();
+        let vitals_probe = Arc::clone(&provided.vitals);
+        let sampled = tokio::task::spawn_blocking(move || {
+            host_list
+                .into_iter()
+                .map(|host| {
+                    let v = vitals_probe.sample(&host);
+                    let vitals = (v.avail_ram_mb.is_some()
+                        || v.free_disk_mb.is_some()
+                        || v.cpu_load_pct.is_some())
+                    .then_some(wire::HostVitals {
+                        avail_ram_mb: v.avail_ram_mb,
+                        free_disk_mb: v.free_disk_mb,
+                        cpu_load_pct: v.cpu_load_pct,
+                    });
+                    wire::HostSlots {
+                        name: host.name,
+                        slots: host.slots,
+                        vitals,
+                    }
+                })
+                .collect::<Vec<_>>()
+        })
+        .await
+        .map_err(|error| Error::Driver(format!("vitals probe task failed: {error}")))?;
+        Ok(Some(sampled))
     }
 
     /// Look at each Host: one that has a fault it did not, or none it did, or that is looked at for the first time, is an Event, `host_fault`
