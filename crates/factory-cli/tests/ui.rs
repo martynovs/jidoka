@@ -316,6 +316,11 @@ impl Store for Unwell {
     ) -> Result<Option<jidoka_factory_store::CourseRow>, jidoka_factory_store::Error> {
         Err(sick())
     }
+    fn active_courses(
+        &self,
+    ) -> Result<Vec<(String, jidoka_factory_store::CourseRow)>, jidoka_factory_store::Error> {
+        Err(sick())
+    }
     fn worker_standing(
         &self,
         _: &WorkerId,
@@ -1068,6 +1073,13 @@ impl jidoka_factory_store::Fleet for Unwell {
         Err(sick())
     }
     fn hosts(&self) -> Result<Vec<jidoka_factory_store::HostRow>, jidoka_factory_store::Error> {
+        Err(sick())
+    }
+    fn set_hosts_with_vitals(
+        &self,
+        _: &str,
+        _: &[(String, u32, Option<jidoka_factory_store::HostVitals>)],
+    ) -> Result<(), jidoka_factory_store::Error> {
         Err(sick())
     }
     fn set_fault(

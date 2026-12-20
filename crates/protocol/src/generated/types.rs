@@ -670,17 +670,47 @@ impl AgentKind {
         r#"The name of a kind of Agent: `claude-code`, `codex` or `pi`."#;
 }
 
-/// A Host of an Outpost: the name the Outpost gives it, and how many Workers it holds at once.
+/// A Host of an Outpost: the name the Outpost gives it, how many Workers it holds at once, and optional live vitals.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HostSlots {
     #[serde(rename = "name")]
     pub name: String,
     #[serde(rename = "slots")]
     pub slots: u32,
+    #[serde(rename = "vitals", default, skip_serializing_if = "Option::is_none")]
+    pub vitals: Option<HostVitals>,
 }
 
 impl HostSlots {
-    pub const DESCRIPTION: &'static str = r#"A Host of an Outpost: the name the Outpost gives it, and how many Workers it holds at once."#;
+    pub const DESCRIPTION: &'static str = r#"A Host of an Outpost: the name the Outpost gives it, how many Workers it holds at once, and optional live vitals."#;
+}
+
+/// Lightweight live Host pressure vitals reported by an Outpost alongside its Host slots.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HostVitals {
+    #[serde(
+        rename = "avail_ram_mb",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub avail_ram_mb: Option<u64>,
+    #[serde(
+        rename = "free_disk_mb",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub free_disk_mb: Option<u64>,
+    #[serde(
+        rename = "cpu_load_pct",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub cpu_load_pct: Option<u32>,
+}
+
+impl HostVitals {
+    pub const DESCRIPTION: &'static str =
+        r#"Lightweight live Host pressure vitals reported by an Outpost alongside its Host slots."#;
 }
 
 /// A `(Host, Agent kind, model, Subscription)` capability advertised by an Outpost.

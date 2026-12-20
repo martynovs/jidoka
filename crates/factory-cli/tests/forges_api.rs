@@ -468,6 +468,13 @@ impl jidoka_factory_store::Fleet for Gone {
     fn hosts(&self) -> Result<Vec<jidoka_factory_store::HostRow>, jidoka_factory_store::Error> {
         Err(gone())
     }
+    fn set_hosts_with_vitals(
+        &self,
+        _: &str,
+        _: &[(String, u32, Option<jidoka_factory_store::HostVitals>)],
+    ) -> Result<(), jidoka_factory_store::Error> {
+        Err(gone())
+    }
     fn set_fault(
         &self,
         _: &str,

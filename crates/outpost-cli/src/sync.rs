@@ -231,6 +231,7 @@ struct Local {
 struct Provided {
     hosts: Vec<Host>,
     probe: Arc<dyn Probe>,
+    vitals: Arc<dyn crate::hosts::VitalsProbe>,
 }
 
 /// An Outpost: the link to the Factory, its own store, a terminal driver, and what it runs.
@@ -343,7 +344,20 @@ impl<A: Api, S: OutpostStore + 'static, D: Driver + 'static> Outpost<A, S, D> {
     /// looks at them, of a fault when it begins and when it ends.
     #[must_use]
     pub fn with_hosts(mut self, hosts: Vec<Host>, probe: Arc<dyn Probe>) -> Self {
-        self.provided = Some(Provided { hosts, probe });
+        self.provided = Some(Provided {
+            hosts,
+            probe,
+            vitals: Arc::new(crate::hosts::SystemVitals),
+        });
+        self
+    }
+
+    /// Override the live Host vitals sampler (useful in tests).
+    #[must_use]
+    pub fn with_vitals_probe(mut self, vitals: Arc<dyn crate::hosts::VitalsProbe>) -> Self {
+        if let Some(provided) = &mut self.provided {
+            provided.vitals = vitals;
+        }
         self
     }
 
@@ -1106,20 +1120,41 @@ impl<A: Api, S: OutpostStore + 'static, D: Driver + 'static> Outpost<A, S, D> {
             let cached = self.local().cached_quotas.clone();
             (!cached.is_empty()).then_some(cached)
         };
+        let hosts = if let Some(provided) = &self.provided {
+            let host_list = provided.hosts.clone();
+            let vitals_probe = Arc::clone(&provided.vitals);
+            let sampled = tokio::task::spawn_blocking(move || {
+                host_list
+                    .into_iter()
+                    .map(|host| {
+                        let v = vitals_probe.sample(&host);
+                        let vitals = (v.avail_ram_mb.is_some()
+                            || v.free_disk_mb.is_some()
+                            || v.cpu_load_pct.is_some())
+                        .then_some(wire::HostVitals {
+                            avail_ram_mb: v.avail_ram_mb,
+                            free_disk_mb: v.free_disk_mb,
+                            cpu_load_pct: v.cpu_load_pct,
+                        });
+                        wire::HostSlots {
+                            name: host.name,
+                            slots: host.slots,
+                            vitals,
+                        }
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .await
+            .map_err(|error| Error::Driver(format!("vitals probe task failed: {error}")))?;
+            Some(sampled)
+        } else {
+            None
+        };
         self.link
             .advertise(advertise::Request {
                 body: wire::Advertised {
                     kinds,
-                    hosts: self.provided.as_ref().map(|provided| {
-                        provided
-                            .hosts
-                            .iter()
-                            .map(|host| wire::HostSlots {
-                                name: host.name.clone(),
-                                slots: host.slots,
-                            })
-                            .collect()
-                    }),
+                    hosts,
                     capabilities,
                     quotas,
                 },

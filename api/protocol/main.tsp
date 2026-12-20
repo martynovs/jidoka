@@ -284,10 +284,18 @@ op reportEvents(@body batch: EventBatch): Held;
 @get
 op readHeld(): Held;
 
-/** A Host of an Outpost: the name the Outpost gives it, and how many Workers it holds at once. */
+/** Lightweight live Host pressure vitals reported by an Outpost alongside its Host slots. */
+model HostVitals {
+  avail_ram_mb?: uint64;
+  free_disk_mb?: uint64;
+  cpu_load_pct?: uint32;
+}
+
+/** A Host of an Outpost: the name the Outpost gives it, how many Workers it holds at once, and optional live vitals. */
 model HostSlots {
   name: string;
   slots: uint32;
+  vitals?: HostVitals;
 }
 
 /** A `(Host, Agent kind, model, Subscription)` capability advertised by an Outpost. */

@@ -355,11 +355,22 @@ impl<S: Store + Messages + Fleet + Registry + Managers + People + Enrolments + Q
         self.call(move |store| {
             store.set_kinds(&outpost, &recorded)?;
             if let Some(hosts) = said {
-                let hosts: Vec<(String, u32)> = hosts
+                let hosts_with_vitals: Vec<(
+                    String,
+                    u32,
+                    Option<jidoka_factory_store::HostVitals>,
+                )> = hosts
                     .into_iter()
-                    .map(|host| (host.name, host.slots))
+                    .map(|host| {
+                        let vitals = host.vitals.map(|v| jidoka_factory_store::HostVitals {
+                            avail_ram_mb: v.avail_ram_mb,
+                            free_disk_mb: v.free_disk_mb,
+                            cpu_load_pct: v.cpu_load_pct,
+                        });
+                        (host.name, host.slots, vitals)
+                    })
                     .collect();
-                store.set_hosts(&outpost, &hosts)?;
+                store.set_hosts_with_vitals(&outpost, &hosts_with_vitals)?;
             }
             if let Some(caps) = parsed_caps {
                 store.set_capabilities(&outpost, &caps)?;

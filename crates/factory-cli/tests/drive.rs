@@ -334,6 +334,9 @@ impl Store for Panicking {
     fn course(&self, _: &str) -> Result<Option<CourseRow>, StoreError> {
         panic!("course")
     }
+    fn active_courses(&self) -> Result<Vec<(String, CourseRow)>, StoreError> {
+        panic!("active_courses")
+    }
     fn worker_standing(&self, _: &WorkerId) -> Result<Option<(Key, bool)>, StoreError> {
         panic!("worker_standing")
     }
@@ -1455,6 +1458,13 @@ impl jidoka_factory_store::Fleet for Panicking {
         panic!("fleet")
     }
     fn hosts(&self) -> Result<Vec<jidoka_factory_store::HostRow>, jidoka_factory_store::Error> {
+        panic!("fleet")
+    }
+    fn set_hosts_with_vitals(
+        &self,
+        _: &str,
+        _: &[(String, u32, Option<jidoka_factory_store::HostVitals>)],
+    ) -> Result<(), jidoka_factory_store::Error> {
         panic!("fleet")
     }
     fn set_fault(

@@ -153,8 +153,12 @@ CREATE TABLE IF NOT EXISTS secrets (
 );
 CREATE TABLE IF NOT EXISTS hosts (
     outpost TEXT NOT NULL, name TEXT NOT NULL, slots INTEGER NOT NULL, faulty_since BIGINT,
+    avail_ram_mb BIGINT, free_disk_mb BIGINT, cpu_load_pct INTEGER,
     PRIMARY KEY (outpost, name)
 );
+ALTER TABLE hosts ADD COLUMN IF NOT EXISTS avail_ram_mb BIGINT;
+ALTER TABLE hosts ADD COLUMN IF NOT EXISTS free_disk_mb BIGINT;
+ALTER TABLE hosts ADD COLUMN IF NOT EXISTS cpu_load_pct INTEGER;
 CREATE TABLE IF NOT EXISTS worker_hosts (
     worker TEXT PRIMARY KEY, outpost TEXT NOT NULL, host TEXT NOT NULL
 );
@@ -578,6 +582,26 @@ impl Store for Postgres {
 
     fn course(&self, issue: &str) -> Result<Option<CourseRow>, Error> {
         read_course(&mut *self.lock()?, issue)
+    }
+
+    fn active_courses(&self) -> Result<Vec<(String, CourseRow)>, Error> {
+        let mut client = self.lock()?;
+        let issues: Vec<String> = client
+            .query(
+                "SELECT issue FROM courses WHERE state != 'completed' ORDER BY issue",
+                &[],
+            )
+            .map_err(storage)?
+            .iter()
+            .map(|row| row.get(0))
+            .collect();
+        let mut out = Vec::new();
+        for issue in issues {
+            if let Some(course) = read_course(&mut *client, &issue)? {
+                out.push((issue, course));
+            }
+        }
+        Ok(out)
     }
 
     fn worker_standing(&self, worker: &WorkerId) -> Result<Option<(Key, bool)>, Error> {

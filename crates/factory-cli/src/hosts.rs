@@ -9,11 +9,82 @@ pub const FAST: i64 = 5 * 60 * 1000;
 /// another for the Role.
 pub const SLOW: i64 = 15 * 60 * 1000;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use jidoka_auth::ProjectId;
 use jidoka_domain::hosts::{Hosts, Move, Placed};
-use jidoka_factory_store::{Directory, Error, Fleet, Key, People, Store, WorkerId};
+use jidoka_factory_store::{Directory, Error, Fleet, HostVitals, Key, People, Store, WorkerId};
+
+/// Default minimum available RAM in MiB before a Host is considered pressured.
+pub const DEFAULT_MIN_AVAIL_RAM_MB: u64 = 1024;
+
+/// Default minimum free disk space in MiB before a Host is considered pressured.
+pub const DEFAULT_MIN_FREE_DISK_MB: u64 = 2048;
+
+/// Default maximum normalized CPU load percentage before a Host is considered pressured.
+pub const DEFAULT_MAX_CPU_LOAD_PCT: u32 = 90;
+
+/// Thresholds that determine whether a Host's live vitals mark it pressured for new placements.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PressureThresholds {
+    /// Minimum available RAM (MiB).
+    pub min_avail_ram_mb: u64,
+    /// Minimum free disk space on the Worktree volume (MiB).
+    pub min_free_disk_mb: u64,
+    /// Maximum normalized 1-minute CPU load percentage.
+    pub max_cpu_load_pct: u32,
+}
+
+impl Default for PressureThresholds {
+    fn default() -> Self {
+        Self {
+            min_avail_ram_mb: DEFAULT_MIN_AVAIL_RAM_MB,
+            min_free_disk_mb: DEFAULT_MIN_FREE_DISK_MB,
+            max_cpu_load_pct: DEFAULT_MAX_CPU_LOAD_PCT,
+        }
+    }
+}
+
+/// Whether a Host's live vitals breach any pressure threshold.
+#[must_use]
+pub fn is_pressured(vitals: &HostVitals, thresholds: &PressureThresholds) -> bool {
+    vitals
+        .avail_ram_mb
+        .is_some_and(|ram| ram < thresholds.min_avail_ram_mb)
+        || vitals
+            .free_disk_mb
+            .is_some_and(|disk| disk < thresholds.min_free_disk_mb)
+        || vitals
+            .cpu_load_pct
+            .is_some_and(|cpu| cpu >= thresholds.max_cpu_load_pct)
+}
+
+/// Names of pressured Hosts across `outposts` under default thresholds.
+///
+/// # Errors
+/// [`Error`] when the store fails.
+pub fn pressured_names<S: Fleet>(store: &S, outposts: &[String]) -> Result<Vec<String>, Error> {
+    let thresholds = PressureThresholds::default();
+    let multi = outposts.len() > 1;
+    Ok(store
+        .hosts()?
+        .into_iter()
+        .filter(|host| {
+            outposts.contains(&host.outpost)
+                && host
+                    .vitals
+                    .as_ref()
+                    .is_some_and(|v| is_pressured(v, &thresholds))
+        })
+        .map(|host| {
+            if multi {
+                format!("{}/{}", host.outpost, host.name)
+            } else {
+                host.name
+            }
+        })
+        .collect())
+}
 
 use crate::drive::replacement_for;
 use crate::layers::{Files, project_of};
@@ -72,6 +143,16 @@ fn gather<S: Store + Fleet>(
                 .map(|since| (name(&host.outpost, &host.name), since))
         })
         .collect();
+    let thresholds = PressureThresholds::default();
+    let pressured: BTreeSet<String> = mine
+        .iter()
+        .filter(|host| {
+            host.vitals
+                .as_ref()
+                .is_some_and(|v| is_pressured(v, &thresholds))
+        })
+        .map(|host| name(&host.outpost, &host.name))
+        .collect();
     let names = mine
         .into_iter()
         .map(|host| (name(&host.outpost, &host.name), (host.outpost, host.name)))
@@ -102,7 +183,10 @@ fn gather<S: Store + Fleet>(
             },
         );
     }
-    Ok(Some((Hosts::restore(slots, faulty, workers), names)))
+    Ok(Some((
+        Hosts::restore(slots, faulty, workers).with_pressured(pressured),
+        names,
+    )))
 }
 
 /// Replace, at `now`, the Workers of each Outpost whose Host has had its fault for longer than their Role's slow threshold and that another

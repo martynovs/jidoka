@@ -314,6 +314,12 @@ pub trait Store: Send + Sync {
     /// [`Error::Storage`] when the database fails.
     fn course(&self, issue: &str) -> Result<Option<CourseRow>, Error>;
 
+    /// Every Course that has not yet completed, ordered by issue id.
+    ///
+    /// # Errors
+    /// [`Error::Storage`] when the database fails.
+    fn active_courses(&self) -> Result<Vec<(String, CourseRow)>, Error>;
+
     /// The issue and Role a Worker was placed for, and whether it is the current Worker there; `None` for a Worker never placed.
     ///
     /// # Errors
@@ -832,6 +838,10 @@ impl Store for Dynamic {
         self.0.course(issue)
     }
 
+    fn active_courses(&self) -> Result<Vec<(String, CourseRow)>, Error> {
+        self.0.active_courses()
+    }
+
     fn worker_standing(&self, worker: &WorkerId) -> Result<Option<(Key, bool)>, Error> {
         self.0.worker_standing(worker)
     }
@@ -920,6 +930,14 @@ impl Fleet for Dynamic {
 
     fn hosts(&self) -> Result<Vec<HostRow>, Error> {
         self.0.hosts()
+    }
+
+    fn set_hosts_with_vitals(
+        &self,
+        outpost: &str,
+        hosts: &[(String, u32, Option<crate::HostVitals>)],
+    ) -> Result<(), Error> {
+        self.0.set_hosts_with_vitals(outpost, hosts)
     }
 
     fn set_fault(&self, outpost: &str, host: &str, since: Option<i64>) -> Result<bool, Error> {

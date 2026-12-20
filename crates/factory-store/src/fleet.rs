@@ -5,6 +5,17 @@ use jidoka_domain::command::{CommandId, WorkerId};
 
 use crate::{Error, Stored};
 
+/// Lightweight live Host pressure vitals reported by an Outpost.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HostVitals {
+    /// Available RAM in MiB.
+    pub avail_ram_mb: Option<u64>,
+    /// Free disk space on the Worktree volume in MiB.
+    pub free_disk_mb: Option<u64>,
+    /// Normalized CPU load percentage (e.g. `85` = 85% of cores).
+    pub cpu_load_pct: Option<u32>,
+}
+
 /// A Host an Outpost says it has, as it is kept.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostRow {
@@ -16,6 +27,8 @@ pub struct HostRow {
     pub slots: u32,
     /// When its fault began, as the Factory noted it; none while it has none.
     pub faulty_since: Option<i64>,
+    /// Latest live pressure vitals reported for the Host, if any.
+    pub vitals: Option<HostVitals>,
 }
 
 /// A Worker, and the Host it was started on.
@@ -43,6 +56,16 @@ pub trait Fleet: Send + Sync {
     /// # Errors
     /// [`Error::Storage`] when the database fails.
     fn hosts(&self) -> Result<Vec<HostRow>, Error>;
+
+    /// Atomically replace the Hosts of an Outpost along with their live pressure vitals.
+    ///
+    /// # Errors
+    /// [`Error::Storage`] when the database fails.
+    fn set_hosts_with_vitals(
+        &self,
+        outpost: &str,
+        hosts: &[(String, u32, Option<HostVitals>)],
+    ) -> Result<(), Error>;
 
     /// Note that a Host has a fault since `since`, or, with none, that it has none. A Host that has a fault keeps the earlier time. Whether the
     /// Host is there.

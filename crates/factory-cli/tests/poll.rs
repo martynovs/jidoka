@@ -1431,6 +1431,56 @@ fn an_issue_numbered_zero_is_no_issue_of_the_project_whose_own_number_it_is() {
     );
 }
 
+#[test]
+fn pressured_host_holds_triage_registration_with_typed_wait() {
+    use jidoka_factory_store::Fleet as _;
+    let dir = Dir::new("pressured-host");
+    let stub = Stub::start(|model, request| {
+        match request
+            .path
+            .strip_prefix("/api/v1/repos/acme/widgets/contents/")
+        {
+            Some(path) => jidoka_forge_conformance::file_reply(model, path),
+            None => forgejo(model, request),
+        }
+    });
+    stub.model().add(issue("Fix it", true));
+    let store = Arc::new(Sqlite::memory().unwrap());
+    store.set_kinds("o1", &["claude-code".to_owned()]).unwrap();
+    store
+        .set_hosts_with_vitals(
+            "o1",
+            &[(
+                "h1".to_owned(),
+                2,
+                Some(jidoka_factory_store::HostVitals {
+                    avail_ram_mb: Some(128),
+                    free_disk_mb: Some(10_000),
+                    cpu_load_pct: Some(20),
+                }),
+            )],
+        )
+        .unwrap();
+    let list = json!([config(
+        &dir,
+        "forgejo",
+        stub.url(),
+        "acme/widgets",
+        "widgets"
+    )])
+    .to_string();
+    let poller = Poller::new(Arc::clone(&store), projects(&list).unwrap())
+        .with_outposts(vec!["o1".to_owned()]);
+    let (registered, troubles) = poller.poll();
+    assert_eq!(registered.len(), 0);
+    assert!(
+        troubles
+            .iter()
+            .any(|t| t.what.contains("host_pressured:") && t.what.contains("h1")),
+        "expected host_pressured trouble naming h1: {troubles:?}"
+    );
+}
+
 /// A store that cannot say which Projects the Factory tracks.
 struct Gone;
 
@@ -1519,6 +1569,13 @@ impl jidoka_factory_store::Fleet for Gone {
         Err(gone())
     }
     fn hosts(&self) -> Result<Vec<jidoka_factory_store::HostRow>, jidoka_factory_store::Error> {
+        Err(gone())
+    }
+    fn set_hosts_with_vitals(
+        &self,
+        _: &str,
+        _: &[(String, u32, Option<jidoka_factory_store::HostVitals>)],
+    ) -> Result<(), jidoka_factory_store::Error> {
         Err(gone())
     }
     fn set_fault(

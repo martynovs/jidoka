@@ -626,8 +626,12 @@ fn the_end_of_a_course_closes_the_workers_of_its_issue(store: &impl Store) {
         )
         .unwrap();
     let before = kinds(store).len();
+    let active_before = store.active_courses().unwrap();
+    assert_eq!(active_before.len(), 1);
+    assert_eq!(active_before[0].0, "i1");
     let over = step(CourseState::Completed, None, true);
     store.advance("o1", 2, Some(&over), 13).unwrap();
+    assert_eq!(store.active_courses().unwrap().len(), 0);
     for (name, current) in [("w1", false), ("w2", false), ("w9", true)] {
         assert_eq!(
             store.worker_standing(&worker(name)).unwrap().map(|s| s.1),
@@ -2194,6 +2198,7 @@ fn the_hosts_of_an_outpost_are_what_it_last_said_and_the_workers_are_bound_to_th
         name: name.to_owned(),
         slots,
         faulty_since,
+        vitals: None,
     };
     assert_eq!(store.hosts().unwrap(), []);
     store.set_hosts("o2", &said(&[("beta", 1)])).unwrap();
@@ -2221,6 +2226,28 @@ fn the_hosts_of_an_outpost_are_what_it_last_said_and_the_workers_are_bound_to_th
     assert!(store.set_fault("o1", "beta", None).unwrap());
     assert_eq!(store.hosts().unwrap()[1].faulty_since, None);
     assert!(store.set_fault("o1", "beta", Some(500)).unwrap());
+    let sample_vitals = jidoka_factory_store::HostVitals {
+        avail_ram_mb: Some(4096),
+        free_disk_mb: Some(8192),
+        cpu_load_pct: Some(42),
+    };
+    store
+        .set_hosts_with_vitals(
+            "o1",
+            &[
+                ("alpha".to_owned(), 1, None),
+                ("beta".to_owned(), 2, Some(sample_vitals.clone())),
+            ],
+        )
+        .unwrap();
+    assert_eq!(store.hosts().unwrap()[1].vitals, Some(sample_vitals));
+    store
+        .set_hosts_with_vitals(
+            "o1",
+            &[("alpha".to_owned(), 1, None), ("beta".to_owned(), 2, None)],
+        )
+        .unwrap();
+    assert_eq!(store.hosts().unwrap()[1].vitals, None);
 
     // A Worker is bound to a Host that is there, and to one Host at a time.
     store.bind(&worker("w1"), "o1", "beta").unwrap();

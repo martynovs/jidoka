@@ -24,6 +24,7 @@ pub mod outposts;
 pub mod passkey;
 pub mod pipelines;
 pub mod poll;
+pub mod reconcile;
 pub mod service;
 pub mod silence;
 pub mod ui;

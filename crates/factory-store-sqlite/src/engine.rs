@@ -151,6 +151,7 @@ CREATE TABLE IF NOT EXISTS secrets (
 );
 CREATE TABLE IF NOT EXISTS hosts (
     outpost TEXT NOT NULL, name TEXT NOT NULL, slots INTEGER NOT NULL, faulty_since INTEGER,
+    avail_ram_mb INTEGER, free_disk_mb INTEGER, cpu_load_pct INTEGER,
     PRIMARY KEY (outpost, name)
 );
 CREATE TABLE IF NOT EXISTS worker_hosts (
@@ -266,6 +267,9 @@ impl Sqlite {
         ensure_column(&connection, "role_settings", "read_only", "INTEGER")?;
         ensure_column(&connection, "messages", "head", "TEXT")?;
         ensure_column(&connection, "messages", "follow_ups", "TEXT")?;
+        ensure_column(&connection, "hosts", "avail_ram_mb", "INTEGER")?;
+        ensure_column(&connection, "hosts", "free_disk_mb", "INTEGER")?;
+        ensure_column(&connection, "hosts", "cpu_load_pct", "INTEGER")?;
         Ok(Self {
             connection: Mutex::new(connection),
         })
@@ -624,6 +628,26 @@ impl Store for Sqlite {
     fn course(&self, issue: &str) -> Result<Option<CourseRow>, Error> {
         let connection = self.lock()?;
         read_course(&connection, issue)
+    }
+
+    fn active_courses(&self) -> Result<Vec<(String, CourseRow)>, Error> {
+        let connection = self.lock()?;
+        let mut statement = connection
+            .prepare("SELECT issue FROM courses WHERE state != 'completed' ORDER BY issue")
+            .map_err(storage)?;
+        let issues: Vec<String> = statement
+            .query_map([], |row| row.get(0))
+            .map_err(storage)?
+            .collect::<Result<_, _>>()
+            .map_err(storage)?;
+        drop(statement);
+        let mut out = Vec::new();
+        for issue in issues {
+            if let Some(course) = read_course(&connection, &issue)? {
+                out.push((issue, course));
+            }
+        }
+        Ok(out)
     }
 
     fn worker_standing(&self, worker: &WorkerId) -> Result<Option<(Key, bool)>, Error> {

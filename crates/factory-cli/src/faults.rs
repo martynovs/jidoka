@@ -19,6 +19,8 @@ pub const LINK_QUIET: &str = "link_quiet";
 pub const UNREACHABLE: &str = "unreachable";
 /// The kind of a Failure of a Forge that answered, and refused or said what the Factory cannot read.
 pub const REFUSED: &str = "refused";
+/// The kind of a Failure of an active Course with no live Worker and no valid Wait, or Waiting on a Host while an eligible Host has room.
+pub const STRANDED_COURSE: &str = "stranded_course";
 
 /// The open Failures of a kind, with their numbers.
 pub(crate) fn open_of<S: Failures>(

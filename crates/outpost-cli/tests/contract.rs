@@ -1596,3 +1596,54 @@ async fn watchdogs_pass_detects_startup_dialog_and_nudges_spin_loop() {
     );
     drop(std::fs::remove_dir_all(&dir));
 }
+
+#[tokio::test]
+async fn advertise_reports_sampled_host_vitals() {
+    use jidoka_outpost_cli::hosts::{Host, HostVitals, Probe, VitalsProbe};
+    struct NoFault;
+    impl Probe for NoFault {
+        fn fault(&self, _: &Host) -> Option<String> {
+            None
+        }
+    }
+    struct FixedVitals;
+    impl VitalsProbe for FixedVitals {
+        fn sample(&self, _: &Host) -> HostVitals {
+            HostVitals {
+                avail_ram_mb: Some(2048),
+                free_disk_mb: Some(4096),
+                cpu_load_pct: Some(55),
+            }
+        }
+    }
+    let link = Link {
+        advertise: |request| {
+            let hosts = request.body.hosts.as_ref().unwrap();
+            assert_eq!(hosts.len(), 1);
+            let v = hosts[0].vitals.as_ref().unwrap();
+            assert_eq!(v.avail_ram_mb, Some(2048));
+            assert_eq!(v.free_disk_mb, Some(4096));
+            assert_eq!(v.cpu_load_pct, Some(55));
+            Ok(wire::Advertised {
+                kinds: request.body.kinds.clone(),
+                hosts: request.body.hosts.clone(),
+                capabilities: None,
+                quotas: None,
+            })
+        },
+        ..silent()
+    };
+    let store = Arc::new(Sqlite::memory().unwrap());
+    let driver = Arc::new(FakeDriver::default());
+    let outpost = Outpost::new(link, store, driver, settings())
+        .with_hosts(
+            vec![Host {
+                name: "h1".to_owned(),
+                slots: 2,
+                dir: PathBuf::from("."),
+            }],
+            Arc::new(NoFault),
+        )
+        .with_vitals_probe(Arc::new(FixedVitals));
+    outpost.pass().await.unwrap();
+}

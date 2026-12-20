@@ -411,6 +411,12 @@ impl Store for Broken {
     ) -> Result<Option<jidoka_factory_store::CourseRow>, jidoka_factory_store::Error> {
         Err(storage())
     }
+
+    fn active_courses(
+        &self,
+    ) -> Result<Vec<(String, jidoka_factory_store::CourseRow)>, jidoka_factory_store::Error> {
+        Err(storage())
+    }
     fn worker_standing(
         &self,
         _: &WorkerId,
@@ -640,6 +646,11 @@ impl Store for Huge {
         _: &str,
     ) -> Result<Option<jidoka_factory_store::CourseRow>, jidoka_factory_store::Error> {
         Ok(None)
+    }
+    fn active_courses(
+        &self,
+    ) -> Result<Vec<(String, jidoka_factory_store::CourseRow)>, jidoka_factory_store::Error> {
+        Ok(Vec::new())
     }
     fn worker_standing(
         &self,
@@ -1152,6 +1163,7 @@ async fn an_outpost_says_its_hosts_and_what_it_does_not_say_stays() {
                     .map(|(name, slots)| wire::HostSlots {
                         name: (*name).to_owned(),
                         slots: *slots,
+                        vitals: None,
                     })
                     .collect()
             }),
@@ -1602,6 +1614,13 @@ impl jidoka_factory_store::Fleet for Broken {
     fn hosts(&self) -> Result<Vec<jidoka_factory_store::HostRow>, jidoka_factory_store::Error> {
         Err(storage())
     }
+    fn set_hosts_with_vitals(
+        &self,
+        _: &str,
+        _: &[(String, u32, Option<jidoka_factory_store::HostVitals>)],
+    ) -> Result<(), jidoka_factory_store::Error> {
+        Err(storage())
+    }
     fn set_fault(
         &self,
         _: &str,
@@ -1637,6 +1656,13 @@ impl jidoka_factory_store::Fleet for Huge {
         Err(storage())
     }
     fn hosts(&self) -> Result<Vec<jidoka_factory_store::HostRow>, jidoka_factory_store::Error> {
+        Err(storage())
+    }
+    fn set_hosts_with_vitals(
+        &self,
+        _: &str,
+        _: &[(String, u32, Option<jidoka_factory_store::HostVitals>)],
+    ) -> Result<(), jidoka_factory_store::Error> {
         Err(storage())
     }
     fn set_fault(
@@ -2107,10 +2133,12 @@ fn strategy_advertise_request() -> advertise::Request {
                 wire::HostSlots {
                     name: "mac-a".to_owned(),
                     slots: 2,
+                    vitals: None,
                 },
                 wire::HostSlots {
                     name: "other-host".to_owned(),
                     slots: 1,
+                    vitals: None,
                 },
             ]),
             capabilities: Some(vec![

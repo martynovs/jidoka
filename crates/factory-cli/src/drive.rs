@@ -45,6 +45,8 @@ pub struct Driver<S> {
     limits_files: Arc<dyn Files>,
     /// Where each Outpost's stream waited at the last pass that did, and why.
     waiting: Mutex<BTreeMap<String, (u64, String)>>,
+    /// Issue ids currently holding a typed Wait during this pass.
+    waiting_issues: Mutex<BTreeMap<String, crate::reconcile::WaitingIssue>>,
     /// When each currently-silent Worker was first seen with an open `SILENT` Failure.
     silent_since: Mutex<BTreeMap<WorkerId, i64>>,
 }
@@ -59,6 +61,7 @@ impl<S: Store + Failures + Messages + Fleet + People> Driver<S> {
             files: Arc::new(NoFiles),
             limits_files: Arc::new(NoFiles),
             waiting: Mutex::new(BTreeMap::new()),
+            waiting_issues: Mutex::new(BTreeMap::new()),
             silent_since: Mutex::new(BTreeMap::new()),
         }
     }
@@ -82,6 +85,10 @@ impl<S: Store + Failures + Messages + Fleet + People> Driver<S> {
     /// with the reason, and the first failure of the store: the next pass goes on from where this one stopped.
     pub fn pass(&self) -> (Vec<Skipped>, Option<jidoka_factory_store::Error>) {
         let mut skipped = Vec::new();
+        self.waiting_issues
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
         if let Err(error) = faults::sweep_replaced(&*self.store) {
             return (skipped, Some(error));
         }
@@ -122,6 +129,21 @@ impl<S: Store + Failures + Messages + Fleet + People> Driver<S> {
                     now,
                 )
                 .map(drop)
+            })
+            .and_then(|()| {
+                let waiting_issues = self
+                    .waiting_issues
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone();
+                crate::reconcile::sweep(
+                    &*self.store,
+                    &*self.limits_files,
+                    &outposts,
+                    &waiting_issues,
+                    now,
+                )
+                .map(drop)
             });
         (skipped, looked.err())
     }
@@ -143,10 +165,12 @@ impl<S: Store + Failures + Messages + Fleet + People> Driver<S> {
             }
             for event in &events {
                 self.note(outpost, event)?;
-                let change = match self
-                    .react(event)
-                    .and_then(|change| self.runnable(outpost, change))
-                {
+                let reacted = self.react(event);
+                let waiting_issue = reacted
+                    .as_ref()
+                    .ok()
+                    .and_then(|c| c.as_ref().map(|a| a.issue.clone()));
+                let change = match reacted.and_then(|change| self.runnable(outpost, change)) {
                     Ok(change) => change,
                     Err(Reaction::Nothing(why)) => {
                         skipped.push(Skipped {
@@ -158,6 +182,13 @@ impl<S: Store + Failures + Messages + Fleet + People> Driver<S> {
                         None
                     }
                     Err(Reaction::Wait(why)) => {
+                        if let Some(issue) = waiting_issue {
+                            self.waiting_issues
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .entry(issue)
+                                .or_insert(crate::reconcile::WaitingIssue::Other);
+                        }
                         let before = self
                             .waiting
                             .lock()
@@ -193,7 +224,11 @@ impl<S: Store + Failures + Messages + Fleet + People> Driver<S> {
         let kind = resolved.kind.name();
         let said = self.store.kinds(outpost)?;
         if said.iter().any(|said| said == kind) {
-            self.on_a_host(outpost, worker, role, resolved.fast_after)?;
+            self.on_a_host(outpost, issue, worker, role, resolved.fast_after)?;
+            self.waiting_issues
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(issue);
             return Ok(change);
         }
         let why =
@@ -212,6 +247,7 @@ impl<S: Store + Failures + Messages + Fleet + People> Driver<S> {
     fn on_a_host(
         &self,
         outpost: &str,
+        issue: &str,
         worker: &WorkerId,
         role: &str,
         fast: i64,
@@ -220,9 +256,26 @@ impl<S: Store + Failures + Messages + Fleet + People> Driver<S> {
             return Ok(());
         };
         let Some(host) = hosts.place(fast, clock::now_ms()) else {
-            return Err(Reaction::Wait(format!(
-                "no Host of the Outpost takes new work of the {role} Role"
-            )));
+            self.waiting_issues
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(
+                    issue.to_owned(),
+                    crate::reconcile::WaitingIssue::Host {
+                        outpost: outpost.to_owned(),
+                        fast_after: fast,
+                    },
+                );
+            let pressured = crate::hosts::pressured_names(&*self.store, &[outpost.to_owned()])?;
+            let why = if pressured.is_empty() {
+                format!("no Host of the Outpost takes new work of the {role} Role")
+            } else {
+                format!(
+                    "host_pressured: no Host of the Outpost takes new work of the {role} Role (pressured: {})",
+                    pressured.join(", ")
+                )
+            };
+            return Err(Reaction::Wait(why));
         };
         self.store.bind(worker, outpost, &host)?;
         Ok(())

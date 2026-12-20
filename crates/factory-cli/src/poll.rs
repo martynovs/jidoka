@@ -368,9 +368,18 @@ impl<S: Store + Failures + Fleet> Poller<S> {
                     .map_err(|e| e.to_string());
             }
         }
-        Err(format!(
-            "no Host of the Outposts takes new work of the {TRIAGE} Role: the issue is registered when one does"
-        ))
+        let pressured = crate::hosts::pressured_names(&*self.store, &self.outposts.ids())
+            .map_err(|e| e.to_string())?;
+        if pressured.is_empty() {
+            Err(format!(
+                "no Host of the Outposts takes new work of the {TRIAGE} Role: the issue is registered when one does"
+            ))
+        } else {
+            Err(format!(
+                "host_pressured: no Host of the Outposts takes new work of the {TRIAGE} Role (pressured: {}): the issue is registered when pressure clears",
+                pressured.join(", ")
+            ))
+        }
     }
 
     /// Read each Project's open issues and register those the Factory has no record of. Blocking: the ports are.
