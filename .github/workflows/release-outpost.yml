@@ -1,0 +1,140 @@
+name: Release Outpost
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (leave empty to update rolling outpost-latest)"
+        required: false
+        default: ""
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-outpost-${{ inputs.tag || (github.ref_type == 'tag' && github.ref_name) || 'outpost-latest' }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-14
+            target: aarch64-apple-darwin
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup show active-toolchain
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: outpost-${{ matrix.target }}
+
+      - name: Build jidoka-outpost
+        shell: bash
+        env:
+          FULL_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          JIDOKA_BUILD_SHA="${FULL_SHA:0:7}" cargo build --release --locked --bin jidoka-outpost
+
+      - name: Package tarball and checksum
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          TARBALL="jidoka-outpost-${{ matrix.target }}.tar.gz"
+          COPYFILE_DISABLE=1 tar -czf "dist/${TARBALL}" -C target/release jidoka-outpost
+          if command -v sha256sum >/dev/null 2>&1; then
+            (cd dist && sha256sum "${TARBALL}" > "SHA256SUMS-${{ matrix.target }}.txt")
+          else
+            (cd dist && shasum -a 256 "${TARBALL}" > "SHA256SUMS-${{ matrix.target }}.txt")
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: outpost-${{ matrix.target }}
+          path: dist/
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Merge SHA256SUMS
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat artifacts/SHA256SUMS-*.txt | sort > artifacts/SHA256SUMS.txt
+          rm -f artifacts/SHA256SUMS-*.txt
+          ls -la artifacts/
+          cat artifacts/SHA256SUMS.txt
+
+      - name: Create or update release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          FULL_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if [ -n "$INPUT_TAG" ]; then
+            TAG="$INPUT_TAG"
+          elif [ "$REF_TYPE" = "tag" ]; then
+            TAG="$REF_NAME"
+          else
+            TAG="outpost-latest"
+          fi
+          case "$TAG" in
+            ""|.|..|*..*|*[!A-Za-z0-9._-]*|-*)
+              echo "invalid release tag: $TAG" >&2
+              exit 1
+              ;;
+          esac
+          SHORT="${FULL_SHA:0:7}"
+          VIEW_ERR="$(mktemp)"
+          trap 'rm -f "$VIEW_ERR"' EXIT
+          if gh release view "$TAG" >/dev/null 2>"$VIEW_ERR"; then
+            gh release upload "$TAG" artifacts/jidoka-outpost-*.tar.gz --clobber
+            gh release upload "$TAG" artifacts/SHA256SUMS.txt --clobber
+            if [ "$TAG" = "outpost-latest" ]; then
+              gh api -X PATCH "repos/${GH_REPO}/git/refs/tags/${TAG}" -f sha="$FULL_SHA" -F force=true >/dev/null
+            fi
+            gh release edit "$TAG" --notes "jidoka-outpost built from ${SHORT}"
+          elif grep -qi "release not found" "$VIEW_ERR"; then
+            EXTRA_ARGS=()
+            if [ "$TAG" = "outpost-latest" ]; then
+              EXTRA_ARGS+=(--latest=false)
+            fi
+            gh release create "$TAG" artifacts/jidoka-outpost-*.tar.gz artifacts/SHA256SUMS.txt \
+              --title "Outpost ${TAG}" \
+              --notes "jidoka-outpost built from ${SHORT}" \
+              --target "$FULL_SHA" \
+              "${EXTRA_ARGS[@]}"
+          else
+            cat "$VIEW_ERR" >&2
+            exit 1
+          fi
