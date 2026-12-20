@@ -160,6 +160,9 @@ pub struct Run {
     /// advertising Hosts, Capabilities, or Agent kinds, and without claiming or starting Workers.
     #[arg(long, env = "JIDOKA_OUTPOST_MANAGER_ONLY", default_value_t = false)]
     pub manager_only: bool,
+    /// Default Project scopes advertised by Manager OAuth and used when `/oauth/authorize` omits `scope` (repeatable or comma separated).
+    #[arg(long, env = "JIDOKA_OUTPOST_MANAGER_PROJECTS", value_delimiter = ',')]
+    pub manager_project: Vec<String>,
     /// Make one pass and exit.
     #[arg(long)]
     pub once: bool,
@@ -458,6 +461,7 @@ async fn run_prepared<D: Driver + 'static>(
                 Arc::clone(&wrq_activity),
                 wrq_upstream,
                 args.factory_origin.as_deref(),
+                &args.manager_project,
                 out,
             )
             .await?;
@@ -544,6 +548,7 @@ async fn serve_mcp(
     wrq_activity: Arc<crate::wrq_proxy::WrqActivity>,
     wrq_upstream: Option<crate::wrq_proxy::WrqUpstream>,
     factory_origin: Option<&str>,
+    default_projects: &[String],
     out: &mut (dyn Write + Send),
 ) -> Result<(Mcp, tokio::task::JoinHandle<()>)> {
     // An Agent keeps the URL it was started with, and runs on through an Outpost restart: a port chosen anew would leave it with a dead one.
@@ -575,10 +580,11 @@ async fn serve_mcp(
         wrq_upstream,
     ));
     if let Some(consent_origin) = factory_origin.filter(|s| !s.is_empty()) {
-        router = router.merge(oauth::router(
+        router = router.merge(oauth::router_with_projects(
             &issuer,
             consent_origin,
             Arc::new(oauth::OverLink(link)),
+            default_projects,
         ));
     }
     let task = tokio::spawn(async move { drop(axum::serve(listener, router).await) });

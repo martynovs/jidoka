@@ -302,9 +302,13 @@ async fn manager_oauth_discovery_registration_and_error_paths() {
         -32700
     );
 
-    // Non-loopback, userinfo bypasses, and fragment URIs are rejected by /oauth/register.
+    // Non-loopback plain HTTP, non-HTTP(S) schemes, userinfo bypasses, and fragment URIs are rejected by /oauth/register.
     for bad_uri in [
-        "https://evil.example/cb",
+        "http://evil.example/cb",
+        "javascript:alert(1)",
+        "https://user@evil.example/cb",
+        "https://:pass@evil.example/cb",
+        "https://evil.example/cb#frag",
         "http://localhost:80@evil.example/cb",
         "http://127.0.0.1:@evil.example/cb",
         "http://127.0.0.1:9999/cb#frag",
@@ -327,6 +331,73 @@ async fn manager_oauth_discovery_registration_and_error_paths() {
 
     let cid = register_client(&base, "http://127.0.0.1:9999/cb").await;
     assert!(cid.starts_with("mgr_"));
+    let https_cid = register_client(&base, "https://antigravity.google/oauth-callback").await;
+    assert!(https_cid.starts_with("mgr_"));
+    task.abort();
+}
+
+#[tokio::test]
+async fn manager_oauth_advertises_and_falls_back_to_default_projects() {
+    let store = Arc::new(Sqlite::memory().unwrap());
+    let admins = vec![("github.com".to_owned(), "alice".to_owned())];
+    let service = Service::new(Arc::clone(&store), "o1".to_owned()).with_admins(Arc::new(admins));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let app = oauth::router_with_projects(
+        &base,
+        "https://fac.example",
+        Arc::new(OverLink(service)),
+        &[
+            " project:jidoka ".to_owned(),
+            "jidoka".to_owned(),
+            "  ".to_owned(),
+        ],
+    );
+    let task = tokio::spawn(async move {
+        drop(axum::serve(listener, app).await);
+    });
+
+    for path in [
+        "/.well-known/oauth-protected-resource",
+        "/.well-known/oauth-authorization-server",
+    ] {
+        let meta = http_req("GET", format!("{base}{path}"), None, None, None).await;
+        assert_eq!(meta.status, 200);
+        let meta_json: Value = serde_json::from_str(&meta.body).unwrap();
+        assert_eq!(meta_json["scopes_supported"], json!(["jidoka"]));
+    }
+
+    let cid = register_client(&base, "https://antigravity.google/oauth-callback").await;
+    // Omitted scope and generic OIDC/MCP scopes fall back to default_projects; explicit scope overrides.
+    for (query, expected) in [
+        ("", vec!["jidoka"]),
+        ("&scope=openid%20mcp", vec!["jidoka"]),
+        ("&scope=other", vec!["other"]),
+    ] {
+        let auth = http_req(
+            "GET",
+            format!(
+                "{base}/oauth/authorize?response_type=code&client_id={cid}&redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback&code_challenge=abc&code_challenge_method=S256{query}"
+            ),
+            None,
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(auth.status, 200);
+        assert!(auth.body.contains("https://fac.example/#managers?request="));
+        let req_id = auth
+            .body
+            .split("request=")
+            .nth(1)
+            .unwrap()
+            .split('\'')
+            .next()
+            .unwrap()
+            .to_owned();
+        let stored = store.manager_request(&req_id).unwrap().unwrap();
+        assert_eq!(stored.projects, expected);
+    }
     task.abort();
 }
 

@@ -162,6 +162,22 @@ impl Cli for FakeOrca {
                 state.registered_paths.push((*path).to_owned());
                 Ok(ok_json(&json!({"ok": true, "result": {"path": path}})))
             }
+            ["repo", "add", "--path", path, "--kind", "git", "--json"] => {
+                state.registered_paths.push(format!("git:{path}"));
+                Ok(ok_json(&json!({"ok": true, "result": {"path": path}})))
+            }
+            [
+                "repo",
+                "set",
+                "--repo",
+                selector,
+                "--external-worktree-visibility",
+                "show",
+                "--json",
+            ] => {
+                state.registered_paths.push(format!("show:{selector}"));
+                Ok(ok_json(&json!({"ok": true, "result": {"repo": selector}})))
+            }
             ["terminal", "list", "--limit", "500", "--json"] => Ok(fake_list(&state)),
             ["terminal", "create", ..] => {
                 if let Some(error) = state.force_create_error.take() {
@@ -499,6 +515,115 @@ fn tracked_terminal_omitted_from_list_is_probed_directly_and_never_respawned() {
     assert_eq!(exited_driver.list().unwrap().len(), 0);
     // Subsequent list needs no fallback read because the missing handle was pruned.
     assert_eq!(exited_driver.list().unwrap().len(), 0);
+}
+
+#[test]
+fn git_worktree_registers_parent_repo_instead_of_top_level_folder() {
+    let base = std::env::temp_dir().join(format!("jidoka-orca-wt-{}", std::process::id()));
+    drop(std::fs::remove_dir_all(&base));
+    let repo_root = base.join("repos").join("jidoka");
+    let wt_abs = base.join("worktrees").join("wt-abs");
+    let wt_rel = base.join("worktrees").join("wt-rel");
+    let wt_bad = base.join("worktrees").join("wt-bad");
+    let wt_sub = base.join("worktrees").join("wt-sub");
+    let wt_bare = base.join("worktrees").join("wt-bare");
+    std::fs::create_dir_all(repo_root.join(".git").join("worktrees").join("wt-abs")).unwrap();
+    std::fs::create_dir_all(&wt_abs).unwrap();
+    std::fs::create_dir_all(&wt_rel).unwrap();
+    std::fs::create_dir_all(&wt_bad).unwrap();
+    std::fs::create_dir_all(&wt_sub).unwrap();
+    std::fs::create_dir_all(&wt_bare).unwrap();
+
+    // Absolute gitdir pointing to `<repo>/.git/worktrees/wt-abs`.
+    std::fs::write(
+        wt_abs.join(".git"),
+        format!(
+            "gitdir: {}\n",
+            repo_root
+                .join(".git")
+                .join("worktrees")
+                .join("wt-abs")
+                .display()
+        ),
+    )
+    .unwrap();
+    // Relative gitdir pointing to `../../repos/jidoka/.git/worktrees/wt-rel`.
+    std::fs::write(
+        wt_rel.join(".git"),
+        "gitdir: ../../repos/jidoka/.git/worktrees/wt-rel\n",
+    )
+    .unwrap();
+    // Malformed, submodule, and bare-repo .git files fall back to folder registration.
+    std::fs::write(wt_bad.join(".git"), "not-a-gitdir\n").unwrap();
+    std::fs::write(
+        wt_sub.join(".git"),
+        "gitdir: ../../repos/jidoka/.git/modules/sub\n",
+    )
+    .unwrap();
+    std::fs::write(
+        wt_bare.join(".git"),
+        format!(
+            "gitdir: {}\n",
+            base.join("repos")
+                .join("bare.git")
+                .join("worktrees")
+                .join("wt-bare")
+                .display()
+        ),
+    )
+    .unwrap();
+
+    let fake = FakeOrca::new();
+    let driver = Orca::with(Box::new(fake.clone()), "o1", None);
+    for (name, cwd) in [
+        ("n-abs", &wt_abs),
+        ("n-rel", &wt_rel),
+        ("n-bad", &wt_bad),
+        ("n-sub", &wt_sub),
+        ("n-bare", &wt_bare),
+    ] {
+        fake.0.lock().unwrap().force_create_error = Some("worktree not registered".to_owned());
+        let mut open = sample_open(name, name);
+        open.cwd = cwd.clone();
+        let _ = driver.open(&open).unwrap();
+    }
+
+    let registered = fake.0.lock().unwrap().registered_paths.clone();
+    let expected_repo = std::fs::canonicalize(&repo_root)
+        .unwrap_or(repo_root)
+        .display()
+        .to_string();
+    assert_eq!(
+        registered
+            .iter()
+            .filter(|entry| *entry == &format!("git:{expected_repo}"))
+            .count(),
+        2,
+        "expected both absolute and relative git worktrees to resolve to canonical repo, got: {registered:?}"
+    );
+    assert_eq!(
+        registered
+            .iter()
+            .filter(|entry| *entry == &format!("show:path:{expected_repo}"))
+            .count(),
+        2,
+        "expected external-worktree-visibility=show for both worktrees, got: {registered:?}"
+    );
+    for fallback in [&wt_bad, &wt_sub, &wt_bare] {
+        assert!(
+            registered
+                .iter()
+                .any(|entry| entry == &fallback.display().to_string()),
+            "expected {fallback:?} to fall back to folder registration, got: {registered:?}"
+        );
+    }
+    assert!(
+        !registered
+            .iter()
+            .any(|entry| entry == &wt_abs.display().to_string()),
+        "git worktree must not be registered as top-level folder: {registered:?}"
+    );
+    drop(std::fs::remove_dir_all(&base));
 }
 
 struct StubCli {

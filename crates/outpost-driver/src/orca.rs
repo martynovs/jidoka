@@ -85,6 +85,31 @@ fn shell_command(cwd: &Path, env: &BTreeMap<String, String>, argv: &[String]) ->
     parts.join(" ")
 }
 
+/// If `cwd` is a git worktree whose `.git` file points to `<repo>/.git/worktrees/<name>`,
+/// return `<repo>` so Orca registers the parent Git project once and nests all worktrees under it.
+fn parent_git_repo(cwd: &Path) -> Option<PathBuf> {
+    let dot_git = cwd.join(".git");
+    if !dot_git.is_file() {
+        return None;
+    }
+    let text = std::fs::read_to_string(&dot_git).ok()?;
+    let raw = text.lines().next()?.trim().strip_prefix("gitdir:")?.trim();
+    let gitdir = if Path::new(raw).is_absolute() {
+        PathBuf::from(raw)
+    } else {
+        cwd.join(raw)
+    };
+    let worktrees_dir = gitdir.parent()?;
+    if worktrees_dir.file_name().and_then(std::ffi::OsStr::to_str) != Some("worktrees") {
+        return None;
+    }
+    let repo_git = worktrees_dir.parent()?;
+    if repo_git.file_name().and_then(std::ffi::OsStr::to_str) != Some(".git") {
+        return None;
+    }
+    std::fs::canonicalize(repo_git.parent()?).ok()
+}
+
 /// Short, human-meaningful tab title shown in Orca's UI.
 fn tab_title(open: &Open) -> &str {
     open.labels
@@ -336,9 +361,25 @@ impl Orca {
         match self.json(&args) {
             Ok(created) => Ok(created),
             Err(Error::Driver(message)) if is_unregistered_worktree(&message) => {
-                let cwd = open.cwd.display().to_string();
-                let _ =
-                    self.json(&["repo", "add", "--path", &cwd, "--kind", "folder", "--json"])?;
+                if let Some(repo_root) = parent_git_repo(&open.cwd) {
+                    let repo = repo_root.display().to_string();
+                    // Idempotent when already registered; `repo set` immediately below verifies registration.
+                    drop(self.json(&["repo", "add", "--path", &repo, "--kind", "git", "--json"]));
+                    let selector = format!("path:{repo}");
+                    let _ = self.json(&[
+                        "repo",
+                        "set",
+                        "--repo",
+                        &selector,
+                        "--external-worktree-visibility",
+                        "show",
+                        "--json",
+                    ])?;
+                } else {
+                    let cwd = open.cwd.display().to_string();
+                    let _ =
+                        self.json(&["repo", "add", "--path", &cwd, "--kind", "folder", "--json"])?;
+                }
                 self.json(&args)
             }
             Err(other) => Err(other),

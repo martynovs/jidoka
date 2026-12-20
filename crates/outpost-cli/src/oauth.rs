@@ -285,6 +285,7 @@ impl Drop for InFlightGuard {
 struct OAuthState {
     issuer: String,
     factory_origin: String,
+    default_projects: Vec<String>,
     link: Arc<dyn ManagerLink>,
     clients: Arc<Mutex<BTreeMap<String, Vec<String>>>>,
     pending: Arc<Mutex<BTreeMap<String, PendingAuth>>>,
@@ -292,9 +293,30 @@ struct OAuthState {
 
 /// Router exposing MCP OAuth discovery, dynamic registration, authorize/poll/token, and `/manager/mcp`.
 pub fn router(issuer: &str, factory_origin: &str, link: Arc<dyn ManagerLink>) -> Router {
+    router_with_projects(issuer, factory_origin, link, &[])
+}
+
+/// [`router`] with default Project scopes advertised in protected-resource and authorization-server
+/// metadata and used when `/oauth/authorize` omits an explicit Project `scope`.
+pub fn router_with_projects(
+    issuer: &str,
+    factory_origin: &str,
+    link: Arc<dyn ManagerLink>,
+    default_projects: &[String],
+) -> Router {
+    let mut normalized = Vec::new();
+    for project in default_projects
+        .iter()
+        .flat_map(|p| parse_projects(Some(p)))
+    {
+        if !normalized.contains(&project) {
+            normalized.push(project);
+        }
+    }
     let state = OAuthState {
         issuer: issuer.trim_end_matches('/').to_owned(),
         factory_origin: factory_origin.trim_end_matches('/').to_owned(),
+        default_projects: normalized,
         link,
         clients: Arc::new(Mutex::new(BTreeMap::new())),
         pending: Arc::new(Mutex::new(BTreeMap::new())),
@@ -328,15 +350,20 @@ fn random_hex() -> Result<String, StatusCode> {
         .collect())
 }
 
-fn is_loopback_redirect(uri: &str) -> bool {
+/// MCP Authorization / RFC 8252 redirect URI check: allows HTTPS URIs and loopback HTTP URIs,
+/// rejecting userinfo, fragments, non-loopback plain HTTP, and other schemes.
+fn is_allowed_redirect(uri: &str) -> bool {
     let Ok(parsed) = Url::parse(uri) else {
         return false;
     };
-    parsed.scheme() == "http"
-        && parsed.username().is_empty()
-        && parsed.password().is_none()
-        && parsed.fragment().is_none()
-        && matches!(parsed.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"))
+    if !parsed.username().is_empty() || parsed.password().is_some() || parsed.fragment().is_some() {
+        return false;
+    }
+    match parsed.scheme() {
+        "https" => parsed.host_str().is_some(),
+        "http" => matches!(parsed.host_str(), Some("127.0.0.1" | "localhost" | "[::1]")),
+        _ => false,
+    }
 }
 
 fn build_redirect(uri: &str, code: &str, state: Option<&str>) -> Option<String> {
@@ -423,15 +450,21 @@ fn token_response(status: StatusCode, body: Value) -> Response {
 }
 
 async fn protected_resource(State(st): State<OAuthState>) -> Json<Value> {
-    Json(json!({
+    let mut body = json!({
         "resource": format!("{}/manager/mcp", st.issuer),
         "authorization_servers": [st.issuer],
         "bearer_methods_supported": ["header"],
-    }))
+    });
+    if !st.default_projects.is_empty()
+        && let Some(obj) = body.as_object_mut()
+    {
+        obj.insert("scopes_supported".to_owned(), json!(st.default_projects));
+    }
+    Json(body)
 }
 
 async fn authorization_server(State(st): State<OAuthState>) -> Json<Value> {
-    Json(json!({
+    let mut body = json!({
         "issuer": st.issuer,
         "authorization_endpoint": format!("{}/oauth/authorize", st.issuer),
         "token_endpoint": format!("{}/oauth/token", st.issuer),
@@ -440,7 +473,13 @@ async fn authorization_server(State(st): State<OAuthState>) -> Json<Value> {
         "grant_types_supported": ["authorization_code"],
         "code_challenge_methods_supported": ["S256"],
         "token_endpoint_auth_methods_supported": ["none"],
-    }))
+    });
+    if !st.default_projects.is_empty()
+        && let Some(obj) = body.as_object_mut()
+    {
+        obj.insert("scopes_supported".to_owned(), json!(st.default_projects));
+    }
+    Json(body)
 }
 
 #[derive(Deserialize)]
@@ -451,7 +490,7 @@ struct RegisterReq {
 }
 
 async fn register_client(State(st): State<OAuthState>, Json(req): Json<RegisterReq>) -> Response {
-    if req.redirect_uris.is_empty() || !req.redirect_uris.iter().all(|u| is_loopback_redirect(u)) {
+    if req.redirect_uris.is_empty() || !req.redirect_uris.iter().all(|u| is_allowed_redirect(u)) {
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({"error": "invalid_redirect_uri"})),
@@ -512,7 +551,7 @@ async fn authorize(State(st): State<OAuthState>, Query(q): Query<AuthorizeQuery>
         .unwrap_or_else(PoisonError::into_inner)
         .get(&client_id)
         .is_some_and(|uris| uris.iter().any(|u| u == &q.redirect_uri));
-    if !registered || !is_loopback_redirect(&q.redirect_uri) {
+    if !registered || !is_allowed_redirect(&q.redirect_uri) {
         return (
             StatusCode::BAD_REQUEST,
             "client_id or redirect_uri not registered",
@@ -522,7 +561,10 @@ async fn authorize(State(st): State<OAuthState>, Query(q): Query<AuthorizeQuery>
     if q.code_challenge_method.as_deref() != Some("S256") || q.code_challenge.is_empty() {
         return (StatusCode::BAD_REQUEST, "PKCE S256 is required").into_response();
     }
-    let projects = parse_projects(q.scope.as_deref());
+    let mut projects = parse_projects(q.scope.as_deref());
+    if projects.is_empty() {
+        projects.clone_from(&st.default_projects);
+    }
     if projects.is_empty() {
         return (
             StatusCode::BAD_REQUEST,
