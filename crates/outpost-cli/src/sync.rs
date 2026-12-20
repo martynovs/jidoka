@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use jidoka_domain::agent::AgentKind;
 use jidoka_domain::command::{Claim, CommandId, Outcome, WorkerId};
 use jidoka_outpost_driver::{Change, Driver, Exit, Open, Terminal, TerminalId};
-use jidoka_outpost_store::{Known, OutpostStore};
+use jidoka_outpost_store::{Known, OutpostStore, Sessions};
 use jidoka_protocol::client::Error as LinkError;
 use jidoka_protocol::client::jidoka_link::{
     Api, advertise, ask_for_manager, claim, manager_reply, read_brief, read_commands, read_held,
@@ -285,7 +285,7 @@ fn worker_of(terminal: &Terminal) -> Option<WorkerId> {
     terminal.labels.get("worker").cloned().map(WorkerId)
 }
 
-impl<A: Api, S: OutpostStore + 'static, D: Driver + 'static> Outpost<A, S, D> {
+impl<A: Api, S: OutpostStore + Sessions + 'static, D: Driver + 'static> Outpost<A, S, D> {
     /// An Outpost that talks to the Factory through `link`.
     #[must_use]
     pub fn new(link: A, store: Arc<S>, driver: Arc<D>, settings: Settings) -> Self {
@@ -517,22 +517,19 @@ impl<A: Api, S: OutpostStore + 'static, D: Driver + 'static> Outpost<A, S, D> {
             }
             return Ok(());
         };
-        let mut offset = {
-            let mut local = self.local();
-            let entry = local.watchdogs.entry(worker.clone()).or_default();
-            if entry.session_path.as_ref() != Some(&session_path) {
-                entry.session_path = Some(session_path.clone());
-                entry.session_offset = 0;
-            }
-            entry.session_offset
-        };
+        let mut offset = self.session_offset_for(worker, &session_path).await;
         if let Some(chunk) = crate::watchdogs::read_complete_jsonl_delta(&session_path, &mut offset)
         {
+            let persisted = self
+                .persist_session_chunk(worker, &session_path, offset, &chunk)
+                .await;
             let events = crate::watchdogs::parse_session_events(&chunk);
             let strip_pi = {
                 let mut local = self.local();
                 let entry = local.watchdogs.entry(worker.clone()).or_default();
-                entry.session_offset = offset;
+                if persisted {
+                    entry.session_offset = offset;
+                }
                 apply_session_events(entry, events)
             };
             if strip_pi
@@ -555,6 +552,8 @@ impl<A: Api, S: OutpostStore + 'static, D: Driver + 'static> Outpost<A, S, D> {
                             .entry(worker.clone())
                             .or_default()
                             .session_offset = new_offset;
+                        self.persist_session_chunk(worker, &session_path, new_offset, "")
+                            .await;
                     } else {
                         drop(std::fs::remove_file(&tmp_path));
                     }
@@ -658,7 +657,7 @@ impl<A: Api, S: OutpostStore + 'static, D: Driver + 'static> Outpost<A, S, D> {
                         worker_of(&terminal).filter(|worker| closing_set.contains(worker))
                     {
                         driver.close(&terminal.id)?;
-                        closed.push((terminal.id.0.clone(), worker));
+                        closed.push((terminal.id.0.clone(), worker, terminal.cwd.clone()));
                     }
                 }
                 Ok(closed)
@@ -667,7 +666,8 @@ impl<A: Api, S: OutpostStore + 'static, D: Driver + 'static> Outpost<A, S, D> {
         };
         // Its Agent has ended, which the Outpost records as it records any end: or it would open the terminal of a Worker whose start it holds
         // and whose terminal is not there.
-        for (terminal, worker) in closed {
+        for (terminal, worker, cwd) in closed {
+            self.flush_session(&worker, &cwd).await;
             let body = serde_json::json!({"worker": worker.0, "status": 0}).to_string();
             let at = clock::now_ms();
             self.revoke(&worker);
@@ -710,6 +710,71 @@ impl<A: Api, S: OutpostStore + 'static, D: Driver + 'static> Outpost<A, S, D> {
             cursor = next;
         }
         Some((cursor, refused))
+    }
+
+    async fn session_offset_for(&self, worker: &WorkerId, session_path: &std::path::Path) -> u64 {
+        let cached = {
+            let local = self.local();
+            local
+                .watchdogs
+                .get(worker)
+                .filter(|e| e.session_path.as_ref().is_some_and(|p| p == session_path))
+                .map(|e| e.session_offset)
+        };
+        if let Some(offset) = cached {
+            return offset;
+        }
+        let w = worker.clone();
+        let path_str = session_path.display().to_string();
+        let persisted = self
+            .store(move |store| store.session_offset(&w, &path_str))
+            .await
+            .unwrap_or(0);
+        let mut local = self.local();
+        let entry = local.watchdogs.entry(worker.clone()).or_default();
+        entry.session_path = Some(session_path.to_path_buf());
+        entry.session_offset = persisted;
+        persisted
+    }
+
+    async fn persist_session_chunk(
+        &self,
+        worker: &WorkerId,
+        session_path: &std::path::Path,
+        offset: u64,
+        chunk: &str,
+    ) -> bool {
+        let w = worker.clone();
+        let path_str = session_path.display().to_string();
+        let content = chunk.to_owned();
+        let at = clock::now_ms();
+        self.store(move |store| {
+            let (issue, role) = store
+                .running()
+                .ok()
+                .and_then(|list| list.into_iter().find(|k| k.worker == w))
+                .map_or_else(|| (String::new(), String::new()), |k| (k.issue, k.role));
+            store.append_session_chunk(&w, &issue, &role, &path_str, offset, &content, at)
+        })
+        .await
+        .is_ok()
+    }
+
+    async fn flush_session(&self, worker: &WorkerId, cwd: &std::path::Path) {
+        let Some(session_path) = crate::watchdogs::find_session_file(cwd) else {
+            return;
+        };
+        let w = worker.clone();
+        let path_str = session_path.display().to_string();
+        let mut offset = self
+            .store(move |store| store.session_offset(&w, &path_str))
+            .await
+            .unwrap_or(0);
+        if let Some(chunk) = crate::watchdogs::read_complete_jsonl_delta(&session_path, &mut offset)
+        {
+            self.persist_session_chunk(worker, &session_path, offset, &chunk)
+                .await;
+        }
     }
 
     /// Open the terminal of every Worker whose start is recorded, whose Agent has not ended and whose terminal is not there: a crash between the record and the open
@@ -1440,27 +1505,41 @@ impl<A: Api, S: OutpostStore + 'static, D: Driver + 'static> Outpost<A, S, D> {
         if seen.is_empty() {
             return Ok(0);
         }
-        let stopped = self
+        let seen_for_driver = seen.clone();
+        let closed = self
             .driver(move |driver| {
-                let (mut stopped, mut failure) = (0, None);
+                let (mut closed, mut failure) = (Vec::new(), None);
                 for terminal in driver.list()? {
-                    if worker_of(&terminal).is_some_and(|worker| seen.contains(&worker)) {
+                    if let Some(worker) =
+                        worker_of(&terminal).filter(|worker| seen_for_driver.contains(worker))
+                    {
                         // One terminal that will not close does not keep the others open.
                         match driver.close(&terminal.id) {
-                            Ok(()) => stopped += 1,
+                            Ok(()) => closed.push((worker, terminal.cwd.clone())),
                             Err(error) => failure = failure.or(Some(error)),
                         }
                     }
                 }
-                failure.map_or(Ok(stopped), Err)
+                Ok((closed, failure))
             })
             .await;
+        let result = match closed {
+            Ok((closed_list, failure)) => {
+                for (worker, cwd) in &closed_list {
+                    self.flush_session(worker, cwd).await;
+                }
+                failure.map_or(Ok(closed_list.len()), |error| {
+                    Err(Error::Driver(error.to_string()))
+                })
+            }
+            Err(error) => Err(error),
+        };
         if let Some(git) = &self.git {
             for binding in to_retire {
                 Self::retire_binding(Arc::clone(git), binding).await;
             }
         }
-        stopped
+        result
     }
 
     /// Record how the Agents ended as Events, each ending once: what was recorded before a restart is not recorded again.
@@ -1468,18 +1547,21 @@ impl<A: Api, S: OutpostStore + 'static, D: Driver + 'static> Outpost<A, S, D> {
         let after = self.local().observed;
         let (observations, workers) = self
             .driver(move |driver| {
-                let workers: BTreeMap<TerminalId, WorkerId> = driver
+                let workers: BTreeMap<TerminalId, (WorkerId, PathBuf)> = driver
                     .list()?
                     .into_iter()
-                    .filter_map(|terminal| Some((terminal.id.clone(), worker_of(&terminal)?)))
+                    .filter_map(|terminal| {
+                        Some((terminal.id.clone(), (worker_of(&terminal)?, terminal.cwd)))
+                    })
                     .collect();
                 Ok((driver.observe(after)?, workers))
             })
             .await?;
         for observation in observations {
-            if let (Change::Exited(exit), Some(worker)) =
+            if let (Change::Exited(exit), Some((worker, cwd))) =
                 (&observation.change, workers.get(&observation.terminal))
             {
+                self.flush_session(worker, cwd).await;
                 let status = match exit {
                     Exit::Code(code) => serde_json::json!(code),
                     Exit::Signal(signal) => serde_json::json!(signal),
@@ -1496,7 +1578,7 @@ impl<A: Api, S: OutpostStore + 'static, D: Driver + 'static> Outpost<A, S, D> {
                 self.store(move |store| store.record_exit(&terminal, &worker, &body, at))
                     .await?;
             }
-            if let (Change::Status { state, message }, Some(worker)) =
+            if let (Change::Status { state, message }, Some((worker, _))) =
                 (&observation.change, workers.get(&observation.terminal))
             {
                 self.report_status(worker, state, message).await?;

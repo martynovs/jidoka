@@ -15,6 +15,8 @@ pub mod intent;
 pub mod merge;
 pub mod message;
 pub mod pipeline;
+pub mod retrospective;
 pub mod run_watchdogs;
 pub mod silence;
 pub mod strategy;
+pub mod usage;

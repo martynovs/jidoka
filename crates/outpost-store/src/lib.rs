@@ -4,7 +4,9 @@
 
 mod port;
 mod secrets;
+mod sessions;
 
 pub use jidoka_secrets::{Error as SecretError, Sealed};
 pub use port::*;
 pub use secrets::*;
+pub use sessions::*;

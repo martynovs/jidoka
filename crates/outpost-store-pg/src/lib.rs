@@ -2,5 +2,6 @@
 
 mod engine;
 mod secrets;
+mod sessions;
 
 pub use engine::*;

@@ -59,6 +59,38 @@ pub enum AdminCommand {
         #[arg(long)]
         owner: String,
     },
+    /// Run read-only offline retrospective analyzers over the Factory's store.
+    Retro {
+        /// Which retrospective analyzer to run.
+        #[command(subcommand)]
+        action: RetroCommand,
+    },
+}
+
+/// Offline read-only retrospective analyzers for the Factory.
+#[derive(Debug, Subcommand)]
+pub enum RetroCommand {
+    /// Derive candidate missed escalations from recorded Factory Events.
+    Misses {
+        /// Lookahead window in hours after a Coordinator decision (default 24).
+        #[arg(long, default_value_t = 24)]
+        window_hours: u64,
+        /// Output machine-readable JSON instead of plain text.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Aggregate OpenTelemetry Usage by Worker, issue, Role, and Project (marking missing exports as unknown, never zero).
+    Usage {
+        /// Filter to a single Project id.
+        #[arg(long)]
+        project: Option<String>,
+        /// Filter to a single issue id (`project#number`).
+        #[arg(long)]
+        issue: Option<String>,
+        /// Output machine-readable JSON instead of plain text.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 /// What the Factory serves, and to whom. Each setting is a flag or the environment variable of the same name, `JIDOKA_` and the flag in
@@ -155,7 +187,40 @@ pub async fn run_to(
             token,
         }) => add_project(&cli.serve, &id, &forge, &url, &repo, &token, out).await,
         Some(AdminCommand::EnrolCode { owner }) => mint_enrol_code(&cli.serve, &owner, out).await,
+        Some(AdminCommand::Retro { action }) => run_retro(&cli.serve, action, out).await,
     }
+}
+
+async fn run_retro(args: &Serve, action: RetroCommand, out: &mut (dyn Write + Send)) -> Result<()> {
+    let store = open_store(args.db.as_ref(), args.postgres.as_ref()).await?;
+    let s = Arc::clone(&store);
+    let rendered = tokio::task::spawn_blocking(move || -> Result<String> {
+        match action {
+            RetroCommand::Misses { window_hours, json } => {
+                let window_ms = i64::try_from(window_hours)
+                    .unwrap_or(24)
+                    .saturating_mul(3_600_000);
+                let misses = crate::retro::derive_misses_from_store(&*s, window_ms)?;
+                Ok(crate::retro::render_misses(&misses, json))
+            }
+            RetroCommand::Usage {
+                project,
+                issue,
+                json,
+            } => {
+                let report = crate::retro::aggregate_usage_from_store(
+                    &*s,
+                    project.as_deref(),
+                    issue.as_deref(),
+                )?;
+                Ok(crate::retro::render_usage(&report, json))
+            }
+        }
+    })
+    .await??;
+    write!(out, "{rendered}")?;
+    tokio::task::spawn_blocking(move || drop(store)).await?;
+    Ok(())
 }
 
 async fn add_project(

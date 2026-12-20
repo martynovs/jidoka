@@ -487,7 +487,15 @@ async fn call<S: OutpostStore + 'static>(
         .and_then(Value::as_str)
         .unwrap_or_default();
     if !grant.tools.contains(name) {
-        return failure(id, -32602, &format!("this Agent has no tool {name}"));
+        let granted: Vec<&str> = grant.tools.iter().map(String::as_str).collect();
+        return failure(
+            id,
+            -32602,
+            &format!(
+                "this Agent has no tool {name}; granted tools: {}",
+                granted.join(", ")
+            ),
+        );
     }
     if name == "inbox" {
         return read_inbox(shared, grant, id, params).await;
@@ -654,16 +662,17 @@ fn validate_done_extras(arguments: Option<&Value>) -> Result<(), String> {
 const MAX_EVIDENCE_IDS: usize = 32;
 
 fn validate_evidence_arg(evidence: &Value) -> Result<(), String> {
-    let arr = evidence
-        .as_array()
-        .ok_or_else(|| "evidence must be an array of wrq job id strings".to_owned())?;
+    let arr = evidence.as_array().ok_or_else(|| {
+        "evidence must be a JSON array of 0..=32 ASCII wrq job id strings matching [A-Za-z0-9._-]+"
+            .to_owned()
+    })?;
     if arr.len() > MAX_EVIDENCE_IDS {
         return Err(format!("evidence exceeds {MAX_EVIDENCE_IDS} job ids"));
     }
     for item in arr {
-        let s = item
-            .as_str()
-            .ok_or_else(|| "evidence entries must be strings".to_owned())?;
+        let s = item.as_str().ok_or_else(|| {
+            "evidence entries must be ASCII wrq job id strings matching [A-Za-z0-9._-]+".to_owned()
+        })?;
         if s.is_empty()
             || s.len() > 128
             || s == "."
@@ -672,7 +681,10 @@ fn validate_evidence_arg(evidence: &Value) -> Result<(), String> {
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
         {
-            return Err("evidence entries must be non-empty ASCII wrq job ids".to_owned());
+            return Err(
+                "evidence entries must be non-empty ASCII wrq job ids (1..=128 chars, [A-Za-z0-9._-]+, not '.' or '..')"
+                    .to_owned(),
+            );
         }
     }
     Ok(())
@@ -693,9 +705,9 @@ fn validate_sha_arg(name: &str, value: &Value) -> Result<(), String> {
 
 fn validate_findings_arg(findings: &Value) -> Result<(), String> {
     use jidoka_domain::finding::{FindingReport, Severity};
-    let arr = findings
-        .as_array()
-        .ok_or_else(|| "findings must be an array".to_owned())?;
+    let arr = findings.as_array().ok_or_else(|| {
+        r#"findings must be an array of {"categories": ["<non-empty>"], "severity": "major"|"minor"|"nit", "location": "<file:line>", "problem": "<text>", "fix": "<text>"}"#.to_owned()
+    })?;
     for item in arr {
         let raw_cats = item
             .get("categories")
@@ -739,9 +751,9 @@ fn validate_findings_arg(findings: &Value) -> Result<(), String> {
 
 fn validate_answers_arg(answers: &Value) -> Result<(), String> {
     use jidoka_domain::finding::FindingAnswer;
-    let obj = answers
-        .as_object()
-        .ok_or_else(|| "answers must be an object keyed by Finding id".to_owned())?;
+    let obj = answers.as_object().ok_or_else(|| {
+        r#"answers must be an object keyed by numeric Finding id: {"<id>": "still_present"|"fixed"|"withdrawn"|{"disputed":"<reason>"}|{"out_of_scope":"<reason>"}}"#.to_owned()
+    })?;
     for (id_str, val) in obj {
         if id_str.parse::<u64>().is_err() {
             return Err("answers keys must be numeric Finding ids".to_owned());
@@ -780,9 +792,9 @@ fn validate_answers_arg(answers: &Value) -> Result<(), String> {
 
 fn validate_post_merge_arg(actions: &Value) -> Result<(), String> {
     use jidoka_domain::finding::PostMergeAction;
-    let arr = actions
-        .as_array()
-        .ok_or_else(|| "post_merge_actions must be an array".to_owned())?;
+    let arr = actions.as_array().ok_or_else(|| {
+        r#"post_merge_actions must be an array of {"action": "<non-empty>", "why_only_human": "<non-empty>"}"#.to_owned()
+    })?;
     for item in arr {
         let action = PostMergeAction {
             action: item

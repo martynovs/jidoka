@@ -13,7 +13,7 @@ use crate::outposts::Outposts;
 use crate::pipelines;
 use jidoka_domain::pipeline::{Course, Outcome, Pipeline, State, StepName};
 use jidoka_factory_store::{
-    Advance, CourseRow, Decision, Event, Failures, Findings, Fleet, Messages, People, Store,
+    Advance, CourseRow, Decision, Event, Failures, Findings, Fleet, Messages, People, Store, Usage,
     WorkerId,
 };
 use serde_json::Value;
@@ -60,7 +60,7 @@ pub struct Driver<S> {
     wrq_busy: Mutex<BTreeMap<String, usize>>,
 }
 
-impl<S: Store + Failures + Messages + Fleet + People + Findings> Driver<S> {
+impl<S: Store + Failures + Messages + Fleet + People + Findings + Usage> Driver<S> {
     /// A driver of the Courses that the Agents of `outposts` move.
     #[must_use]
     pub fn new(store: Arc<S>, outposts: Vec<String>) -> Self {
@@ -375,8 +375,60 @@ impl<S: Store + Failures + Messages + Fleet + People + Findings> Driver<S> {
                 }
                 Ok(())
             }
+            "worker_usage" => self.record_worker_usage(outpost, event),
             _ => Ok(()),
         }
+    }
+
+    fn record_worker_usage(
+        &self,
+        outpost: &str,
+        event: &Event,
+    ) -> Result<(), jidoka_factory_store::Error> {
+        let Ok(body) = serde_json::from_str::<Value>(&event.body) else {
+            return Ok(());
+        };
+        let Some(worker) = body.get("worker").and_then(Value::as_str) else {
+            return Ok(());
+        };
+        let model = body
+            .get("model")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown")
+            .to_owned();
+        let (issue, role, project) =
+            match self.store.worker_standing(&WorkerId(worker.to_owned()))? {
+                Some((key, _)) => {
+                    let proj = project_of(&key.issue).unwrap_or("").to_owned();
+                    (key.issue, key.role, proj)
+                }
+                None => (String::new(), String::new(), String::new()),
+            };
+        let rec = jidoka_domain::usage::UsageRecord {
+            worker: worker.to_owned(),
+            issue,
+            role,
+            project,
+            model,
+            input_tokens: body
+                .get("input_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+            output_tokens: body
+                .get("output_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+            cache_read_tokens: body
+                .get("cache_read_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+            cache_creation_tokens: body
+                .get("cache_creation_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+            at: event.at,
+        };
+        self.store.record_usage(outpost, event.seq, &rec)
     }
 
     /// Write what an Event changed. The rules refusing it (a Worker id that belongs to another issue) is a reason to go past the Event, not
@@ -443,9 +495,9 @@ impl<S: Store + Failures + Messages + Fleet + People + Findings> Driver<S> {
         };
         let existing = self.store.course(&key.issue)?;
         match existing {
-            None if key.role == TRIAGE => {
-                Ok(self.begin(&key.issue, outcome)?.map(|adv| (adv, None)))
-            }
+            None if key.role == TRIAGE => Ok(self
+                .begin(&worker, &key.issue, outcome)?
+                .map(|adv| (adv, None))),
             None => Err(Reaction::nothing(format!(
                 "the done of {} on an issue with no Course",
                 worker.0
@@ -465,13 +517,6 @@ impl<S: Store + Failures + Messages + Fleet + People + Findings> Driver<S> {
         outcome: &str,
         body: &Value,
     ) -> Result<Option<(Advance, Option<jidoka_factory_store::FindingsCommit>)>, Reaction> {
-        let map_err = |err: crate::findings::FindingsError| match err {
-            crate::findings::FindingsError::Store(e) => Reaction::Store(e),
-            crate::findings::FindingsError::Invalid(msg) => Reaction::nothing(msg),
-            crate::findings::FindingsError::Unanswered { missing_ids } => Reaction::nothing(
-                format!("unanswered open blocking Findings: {missing_ids:?}"),
-            ),
-        };
         let step_name = match row.course().state() {
             State::At(step) => {
                 if row.definition.role_of(step) != Some(role) {
@@ -496,23 +541,92 @@ impl<S: Store + Failures + Messages + Fleet + People + Findings> Driver<S> {
             .unwrap_or_default();
         let (computed, commit) = match &step_name {
             Some(step) => {
-                let (out, c) = crate::findings::plan_done_findings(
-                    &*self.store,
-                    issue,
-                    step,
-                    role,
-                    gate.as_ref(),
-                    &payload,
-                    crate::findings::DISPUTE_LIMIT,
-                )
-                .map_err(map_err)?;
-                (out, Some(c))
+                self.plan_step_findings(worker, issue, role, step, gate.as_ref(), &payload)?
             }
             None => (None, None),
         };
         let effective = computed.as_ref().map_or(outcome, |o| o.0.as_str());
-        let next = carry_on(issue, row, effective)?;
-        Ok(next.map(|adv| (adv, commit)))
+        match carry_on(issue, row, effective) {
+            Ok(next) => Ok(next.map(|adv| (adv, commit))),
+            Err(Reaction::Nothing(why)) => {
+                if let (Some(project), Some(step)) = (project_of(issue), &step_name) {
+                    let valid = row.definition.outcomes_of(&StepName(step.clone()));
+                    let reply = format!(
+                        "done refused: outcome `{effective}` is not valid for Step `{step}`. Valid outcomes: {}.",
+                        valid.join(", ")
+                    );
+                    self.send_done_refusal(worker, project, issue, role, &reply)?;
+                }
+                Err(Reaction::Nothing(why))
+            }
+            Err(other) => Err(other),
+        }
+    }
+
+    fn plan_step_findings(
+        &self,
+        worker: &WorkerId,
+        issue: &str,
+        role: &str,
+        step: &str,
+        gate: Option<&jidoka_domain::finding::FindingGate>,
+        payload: &crate::findings::DoneFindingsPayload,
+    ) -> Result<
+        (
+            Option<Outcome>,
+            Option<jidoka_factory_store::FindingsCommit>,
+        ),
+        Reaction,
+    > {
+        match crate::findings::plan_done_findings(
+            &*self.store,
+            issue,
+            step,
+            role,
+            gate,
+            payload,
+            crate::findings::DISPUTE_LIMIT,
+        ) {
+            Ok((out, commit)) => Ok((out, Some(commit))),
+            Err(crate::findings::FindingsError::Store(e)) => Err(Reaction::Store(e)),
+            Err(crate::findings::FindingsError::Invalid(msg)) => {
+                if let Some(project) = project_of(issue) {
+                    let reply = format!(
+                        "done refused: invalid Findings payload ({msg}). Expected findings/answers JSON matching the Step schema."
+                    );
+                    self.send_done_refusal(worker, project, issue, role, &reply)?;
+                }
+                Err(Reaction::nothing(msg))
+            }
+            Err(crate::findings::FindingsError::Unanswered { missing_ids }) => {
+                if let Some(project) = project_of(issue) {
+                    let ids: Vec<String> = missing_ids.iter().map(u64::to_string).collect();
+                    let reply = format!(
+                        r#"done refused: unanswered open blocking Findings [{}]. Provide `answers` keyed by each numeric Finding id (e.g. {{"{}": "fixed"}}) with values "still_present", "fixed", "withdrawn", {{"disputed": "<reason>"}}, or {{"out_of_scope": "<reason>"}}."#,
+                        ids.join(", "),
+                        ids.first().map_or("1", String::as_str),
+                    );
+                    self.send_done_refusal(worker, project, issue, role, &reply)?;
+                }
+                Err(Reaction::nothing(format!(
+                    "unanswered open blocking Findings: {missing_ids:?}"
+                )))
+            }
+        }
+    }
+
+    fn send_done_refusal(
+        &self,
+        worker: &WorkerId,
+        project: &str,
+        issue: &str,
+        role: &str,
+        reply: &str,
+    ) -> Result<(), Reaction> {
+        let now = clock::now_ms();
+        self.store.send_reply(project, issue, role, reply, now)?;
+        self.store.unwait(worker, now)?;
+        Ok(())
     }
 
     fn verify_step_evidence(
@@ -652,11 +766,24 @@ fn worker_of(body: &str) -> Option<String> {
         .and_then(|v| v.get("worker")?.as_str().map(str::to_owned))
 }
 
-impl<S: Store + Failures + Messages + Fleet + People + Findings> Driver<S> {
+impl<S: Store + Failures + Messages + Fleet + People + Findings + Usage> Driver<S> {
     /// Triage said which Pipeline an issue goes through, by a name: the Pipeline of that name that the layers give the issue's Project, and
     /// the Course begins at its first Step.
-    fn begin(&self, issue: &str, outcome: &str) -> Result<Option<Advance>, Reaction> {
+    fn begin(
+        &self,
+        worker: &WorkerId,
+        issue: &str,
+        outcome: &str,
+    ) -> Result<Option<Advance>, Reaction> {
         let Some(pipeline) = pipelines::resolve(&*self.store, &*self.files, issue, outcome)? else {
+            if let Some(project) = project_of(issue) {
+                let valid = pipelines::names(&*self.store, &*self.files, issue)?;
+                let reply = format!(
+                    "done refused: `{outcome}` is not a configured Pipeline. Valid Pipelines: {}.",
+                    valid.join(", ")
+                );
+                self.send_done_refusal(worker, project, issue, TRIAGE, &reply)?;
+            }
             return Err(Reaction::nothing(format!(
                 "Triage named {outcome:?}, which is not a Pipeline"
             )));

@@ -1,7 +1,8 @@
 use std::collections::BTreeSet;
 
 use jidoka_outpost_store::{
-    Claim, CommandId, Known, Outcome, OutpostStore, Sealed, SecretError, Secrets, WorkerId,
+    Claim, CommandId, Known, Outcome, OutpostStore, Sealed, SecretError, Secrets, Sessions,
+    WorkerId,
 };
 
 fn worker(name: &str) -> WorkerId {
@@ -38,7 +39,7 @@ fn kinds(store: &impl OutpostStore) -> Vec<String> {
 ///
 /// # Panics
 /// When the store answers differently from the port's contract.
-pub fn conformance<S: OutpostStore + Secrets>(make: impl Fn() -> S) {
+pub fn conformance<S: OutpostStore + Secrets + Sessions>(make: impl Fn() -> S) {
     commands_are_read_by_cursor_and_start_unapplied(&make());
     a_start_is_recorded_with_its_command_and_event(&make());
     a_repeated_grant_starts_nothing(&make());
@@ -49,6 +50,7 @@ pub fn conformance<S: OutpostStore + Secrets>(make: impl Fn() -> S) {
     what_runs_and_what_ended_is_remembered(&make());
     a_secret_is_kept_once_and_the_first_stays(&make());
     a_secret_is_sealed_again_under_the_current_key_all_together(&make());
+    sessions_are_appended_resumed_and_reconstructed(&make());
 }
 
 fn commands_are_read_by_cursor_and_start_unapplied(store: &impl OutpostStore) {
@@ -281,5 +283,53 @@ fn a_secret_is_sealed_again_under_the_current_key_all_together(store: &impl Secr
         store.secret("first").unwrap(),
         Some(sealed("k1")),
         "first was sealed again before second failed, and is as it was"
+    );
+}
+
+fn sessions_are_appended_resumed_and_reconstructed(store: &impl Sessions) {
+    let w = worker("w1");
+    assert_eq!(store.session_offset(&w, "/wt/s.jsonl").unwrap(), 0);
+    assert_eq!(store.list_sessions().unwrap(), []);
+    assert_eq!(store.session_content(&w).unwrap(), "");
+
+    let line1 = "{\"type\":\"assistant\"}\n";
+    let line2 = "{\"type\":\"tool_result\",\"is_error\":true}\n";
+    store
+        .append_session_chunk(
+            &w,
+            "p#1",
+            "developer",
+            "/wt/s.jsonl",
+            line1.len() as u64,
+            line1,
+            10,
+        )
+        .unwrap();
+    assert_eq!(
+        store.session_offset(&w, "/wt/s.jsonl").unwrap(),
+        line1.len() as u64
+    );
+    assert_eq!(store.session_offset(&w, "/wt/other.jsonl").unwrap(), 0);
+
+    store
+        .append_session_chunk(
+            &w,
+            "p#1",
+            "developer",
+            "/wt/s.jsonl",
+            (line1.len() + line2.len()) as u64,
+            line2,
+            20,
+        )
+        .unwrap();
+    let list = store.list_sessions().unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].worker, w);
+    assert_eq!(list[0].issue, "p#1");
+    assert_eq!(list[0].role, "developer");
+    assert_eq!(list[0].byte_offset, (line1.len() + line2.len()) as u64);
+    assert_eq!(
+        store.session_content(&w).unwrap(),
+        format!("{line1}{line2}")
     );
 }

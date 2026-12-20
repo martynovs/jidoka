@@ -459,6 +459,7 @@ trait Engine:
     + crate::Quotas
     + crate::Intents
     + crate::Findings
+    + crate::Usage
 {
 }
 
@@ -476,6 +477,7 @@ impl<T> Engine for T where
         + crate::Quotas
         + crate::Intents
         + crate::Findings
+        + crate::Usage
 {
 }
 
@@ -496,9 +498,37 @@ impl Dynamic {
         + crate::Quotas
         + crate::Intents
         + crate::Findings
+        + crate::Usage
         + 'static,
     ) -> Self {
         Self(Box::new(engine))
+    }
+}
+
+impl crate::Usage for Dynamic {
+    fn record_usage(
+        &self,
+        outpost: &str,
+        seq: u64,
+        record: &jidoka_domain::usage::UsageRecord,
+    ) -> Result<(), Error> {
+        self.0.record_usage(outpost, seq, record)
+    }
+
+    fn usage_records(
+        &self,
+        project: Option<&str>,
+        issue: Option<&str>,
+    ) -> Result<Vec<jidoka_domain::usage::UsageRecord>, Error> {
+        self.0.usage_records(project, issue)
+    }
+
+    fn placed_workers(
+        &self,
+        project: Option<&str>,
+        issue: Option<&str>,
+    ) -> Result<Vec<jidoka_domain::usage::WorkerMeta>, Error> {
+        self.0.placed_workers(project, issue)
     }
 }
 

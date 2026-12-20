@@ -11,7 +11,7 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use jidoka_outpost_driver::hc::Hc;
 use jidoka_outpost_driver::orca::Orca;
 use jidoka_outpost_driver::{Driver, Error as DriverError, Probe};
-use jidoka_outpost_store::{Dynamic, OutpostStore, Secrets};
+use jidoka_outpost_store::{Dynamic, OutpostStore, Secrets, Sessions};
 use jidoka_protocol::client::jidoka_link::{Api, enrol};
 use jidoka_protocol::irpc::jidoka_link::{Protocol, Remote};
 use jidoka_protocol::types as wire;
@@ -177,6 +177,18 @@ pub enum Command {
     },
     /// Dial the Factory and run Agents until interrupted.
     Run(Box<Run>),
+    /// Run read-only offline refusal-friction analysis over collected Agent Sessions.
+    Retro {
+        /// The Outpost's SQLite database path; or name `--postgres`.
+        #[arg(long, env = "JIDOKA_OUTPOST_DB")]
+        db: Option<PathBuf>,
+        /// A Postgres database URL instead of `--db`.
+        #[arg(long, env = "JIDOKA_OUTPOST_POSTGRES")]
+        postgres: Option<String>,
+        /// Output machine-readable JSON instead of plain text.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 fn write_header(file: &Path, raw: bool, out: &mut (dyn Write + Send)) -> Result<()> {
@@ -187,6 +199,24 @@ fn write_header(file: &Path, raw: bool, out: &mut (dyn Write + Send)) -> Result<
     } else {
         writeln!(out, "{}", serde_json::json!({"Authorization": value}))?;
     }
+    Ok(())
+}
+
+async fn run_retro(
+    db: Option<PathBuf>,
+    postgres: Option<String>,
+    json: bool,
+    out: &mut (dyn Write + Send),
+) -> Result<()> {
+    let rendered = tokio::task::spawn_blocking(move || -> Result<String> {
+        let store = engine::open(db.as_deref(), postgres.as_deref())?;
+        let patterns = crate::retro::mine_sessions_from_store(&store)?;
+        let text = crate::retro::render_friction(&patterns, json);
+        drop(store);
+        Ok(text)
+    })
+    .await??;
+    write!(out, "{rendered}")?;
     Ok(())
 }
 
@@ -250,6 +280,7 @@ pub async fn run_with_probe(
     let mut out = std::io::stdout();
     match cli.command {
         Command::Header { file, raw } => write_header(&file, raw, &mut out),
+        Command::Retro { db, postgres, json } => run_retro(db, postgres, json, &mut out).await,
         Command::Run(args) => {
             let (args, prepared) = prepare_run(*args, &mut out).await?;
             let probed = probe_drivers_with(&args.drivers, probe_one)?;
@@ -306,6 +337,7 @@ pub async fn run_to<D: Driver + 'static>(
 ) -> Result<()> {
     match cli.command {
         Command::Header { file, raw } => write_header(&file, raw, out)?,
+        Command::Retro { db, postgres, json } => run_retro(db, postgres, json, out).await?,
         Command::Run(args) => {
             let (args, prepared) = prepare_run(*args, out).await?;
             run_prepared(args, prepared, out, shutdown, driver).await?;
@@ -541,7 +573,7 @@ async fn serve_mcp(
 }
 
 /// Make passes until `shutdown`, or one pass when `once`; a pass that fails ends only a single pass, unless it is the only one.
-async fn passes<A: Api, S: OutpostStore + 'static, D: Driver + 'static>(
+async fn passes<A: Api, S: OutpostStore + Sessions + 'static, D: Driver + 'static>(
     outpost: &Outpost<A, S, D>,
     interval_ms: u64,
     once: bool,

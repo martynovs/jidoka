@@ -210,7 +210,7 @@ pub fn parse_session_events(jsonl: &str) -> Vec<SessionEvent> {
 }
 
 /// Locate the active JSONL Session file for `worktree` (`.jidoka-session.jsonl` first,
-/// then the most recently modified `*.jsonl` under `.pi/sessions` or `.claude`).
+/// then the most recently modified `*.jsonl` under `.pi/sessions`, `.claude`, `.codex/sessions`, or `.agy/sessions`).
 #[must_use]
 pub fn find_session_file(worktree: &Path) -> Option<PathBuf> {
     let direct = worktree.join(".jidoka-session.jsonl");
@@ -218,12 +218,30 @@ pub fn find_session_file(worktree: &Path) -> Option<PathBuf> {
         return Some(direct);
     }
     let mut best: Option<(SystemTime, PathBuf)> = None;
-    for rel in [".pi/sessions", ".claude"] {
-        let Ok(entries) = std::fs::read_dir(worktree.join(rel)) else {
+    let mut queue = VecDeque::new();
+    for rel in [
+        ".pi/sessions",
+        ".claude",
+        ".codex/sessions",
+        ".agy/sessions",
+    ] {
+        let root = worktree.join(rel);
+        if root.is_dir() {
+            queue.push_back((root, 0_usize));
+        }
+    }
+    while let Some((dir, depth)) = queue.pop_front() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
         };
         for entry in entries.flatten() {
             let path = entry.path();
+            if path.is_dir() {
+                if depth < 5 {
+                    queue.push_back((path, depth + 1));
+                }
+                continue;
+            }
             if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
                 continue;
             }

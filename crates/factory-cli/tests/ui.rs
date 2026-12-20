@@ -1215,6 +1215,31 @@ impl jidoka_factory_store::Fleet for Unwell {
     }
 }
 
+impl jidoka_factory_store::Usage for Unwell {
+    fn record_usage(
+        &self,
+        _: &str,
+        _: u64,
+        _: &jidoka_domain::usage::UsageRecord,
+    ) -> Result<(), jidoka_factory_store::Error> {
+        Err(sick())
+    }
+    fn usage_records(
+        &self,
+        _: Option<&str>,
+        _: Option<&str>,
+    ) -> Result<Vec<jidoka_domain::usage::UsageRecord>, jidoka_factory_store::Error> {
+        Err(sick())
+    }
+    fn placed_workers(
+        &self,
+        _: Option<&str>,
+        _: Option<&str>,
+    ) -> Result<Vec<jidoka_domain::usage::WorkerMeta>, jidoka_factory_store::Error> {
+        Err(sick())
+    }
+}
+
 impl jidoka_factory_store::Managers for Unwell {
     fn live_requests(
         &self,

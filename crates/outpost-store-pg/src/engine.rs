@@ -20,6 +20,12 @@ CREATE TABLE IF NOT EXISTS secrets (
 CREATE TABLE IF NOT EXISTS events (
     seq BIGINT PRIMARY KEY, at BIGINT NOT NULL, kind TEXT NOT NULL, body TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS sessions (
+    worker TEXT PRIMARY KEY, issue TEXT NOT NULL, role TEXT NOT NULL, source_path TEXT NOT NULL, byte_offset BIGINT NOT NULL, updated_at BIGINT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS session_chunks (
+    worker TEXT NOT NULL, seq BIGINT NOT NULL, at BIGINT NOT NULL, content TEXT NOT NULL, PRIMARY KEY (worker, seq)
+);
 ";
 
 #[expect(

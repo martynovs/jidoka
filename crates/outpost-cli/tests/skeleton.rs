@@ -2298,3 +2298,47 @@ async fn refused_done_keeps_terminal_open_until_second_done_succeeds() {
     );
     drop(std::fs::remove_dir_all(&world.work));
 }
+
+#[tokio::test]
+async fn outpost_collects_and_flushes_session_files_across_restart() {
+    use jidoka_outpost_store::Sessions as _;
+
+    let world = world(true).await;
+    let outpost = world.outpost().closing_after(0);
+    world
+        .factory
+        .place(&key_of("p#9"), worker("w9"), 1)
+        .unwrap();
+    outpost.pass().await.unwrap();
+    let cwd = world.driver.list().unwrap()[0].cwd.clone();
+    std::fs::create_dir_all(&cwd).unwrap();
+    let session_file = cwd.join(".jidoka-session.jsonl");
+    let line1 = "{\"role\":\"assistant\",\"content\":\"step 1\"}\n";
+    std::fs::write(&session_file, line1).unwrap();
+    outpost.pass().await.unwrap();
+    assert_eq!(
+        world
+            .outpost_store
+            .session_content(&jidoka_outpost_store::WorkerId("w9".to_owned()))
+            .unwrap(),
+        line1
+    );
+
+    // Simulate Outpost restart (fresh in-memory Local) + trailing line flushed by stop_superseded.
+    let outpost2 = world.outpost().closing_after(0);
+    let line2 = "{\"role\":\"assistant\",\"content\":\"step 2\"}\n";
+    std::fs::write(&session_file, format!("{line1}{line2}")).unwrap();
+    world
+        .factory
+        .supersede(&key_of("p#9"), worker("w9-next"), 2)
+        .unwrap();
+    outpost2.pass().await.unwrap();
+    assert_eq!(
+        world
+            .outpost_store
+            .session_content(&jidoka_outpost_store::WorkerId("w9".to_owned()))
+            .unwrap(),
+        format!("{line1}{line2}")
+    );
+    drop(std::fs::remove_dir_all(&world.work));
+}

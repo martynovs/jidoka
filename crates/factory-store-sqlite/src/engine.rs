@@ -156,6 +156,23 @@ CREATE TABLE IF NOT EXISTS post_merge_actions (
     created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS post_merge_actions_issue ON post_merge_actions (issue);
+CREATE TABLE IF NOT EXISTS worker_usage (
+    outpost TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    worker TEXT NOT NULL,
+    issue TEXT NOT NULL,
+    role TEXT NOT NULL,
+    project TEXT NOT NULL,
+    model TEXT NOT NULL,
+    input_tokens INTEGER NOT NULL,
+    output_tokens INTEGER NOT NULL,
+    cache_read_tokens INTEGER NOT NULL,
+    cache_creation_tokens INTEGER NOT NULL,
+    at INTEGER NOT NULL,
+    PRIMARY KEY (outpost, seq)
+);
+CREATE INDEX IF NOT EXISTS worker_usage_issue ON worker_usage (issue);
+CREATE INDEX IF NOT EXISTS worker_usage_project ON worker_usage (project);
 CREATE TABLE IF NOT EXISTS pipelines (
     scope TEXT NOT NULL, name TEXT NOT NULL,
     PRIMARY KEY (scope, name)

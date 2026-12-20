@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 
-use crate::{Sealed, SecretError, Secrets};
+use crate::{Sealed, SecretError, Secrets, SessionRecord, Sessions};
 
 pub use jidoka_domain::command::{Claim, CommandId, Outcome, WorkerId};
 
@@ -134,16 +134,44 @@ pub trait OutpostStore: Send + Sync {
 /// A store of any engine, chosen when the Outpost starts: it passes every call to the engine it holds.
 pub struct Dynamic(Box<dyn Engine>);
 
-/// What an engine is: an [`OutpostStore`] that also keeps the [`Secrets`].
-trait Engine: OutpostStore + Secrets {}
+/// What an engine is: an [`OutpostStore`] that also keeps [`Secrets`] and [`Sessions`].
+trait Engine: OutpostStore + Secrets + Sessions {}
 
-impl<T: OutpostStore + Secrets> Engine for T {}
+impl<T: OutpostStore + Secrets + Sessions> Engine for T {}
 
 impl Dynamic {
     /// A store that is `engine`.
     #[must_use]
-    pub fn new(engine: impl OutpostStore + Secrets + 'static) -> Self {
+    pub fn new(engine: impl OutpostStore + Secrets + Sessions + 'static) -> Self {
         Self(Box::new(engine))
+    }
+}
+
+impl Sessions for Dynamic {
+    fn append_session_chunk(
+        &self,
+        worker: &WorkerId,
+        issue: &str,
+        role: &str,
+        source_path: &str,
+        byte_offset: u64,
+        content: &str,
+        at: i64,
+    ) -> Result<(), Error> {
+        self.0
+            .append_session_chunk(worker, issue, role, source_path, byte_offset, content, at)
+    }
+
+    fn session_offset(&self, worker: &WorkerId, source_path: &str) -> Result<u64, Error> {
+        self.0.session_offset(worker, source_path)
+    }
+
+    fn list_sessions(&self) -> Result<Vec<SessionRecord>, Error> {
+        self.0.list_sessions()
+    }
+
+    fn session_content(&self, worker: &WorkerId) -> Result<String, Error> {
+        self.0.session_content(worker)
     }
 }
 

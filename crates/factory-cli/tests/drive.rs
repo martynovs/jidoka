@@ -1153,6 +1153,31 @@ impl jidoka_factory_store::Quotas for Panicking {
     }
 }
 
+impl jidoka_factory_store::Usage for Panicking {
+    fn record_usage(
+        &self,
+        _: &str,
+        _: u64,
+        _: &jidoka_domain::usage::UsageRecord,
+    ) -> Result<(), StoreError> {
+        panic!("panicking store")
+    }
+    fn usage_records(
+        &self,
+        _: Option<&str>,
+        _: Option<&str>,
+    ) -> Result<Vec<jidoka_domain::usage::UsageRecord>, StoreError> {
+        panic!("panicking store")
+    }
+    fn placed_workers(
+        &self,
+        _: Option<&str>,
+        _: Option<&str>,
+    ) -> Result<Vec<jidoka_domain::usage::WorkerMeta>, StoreError> {
+        panic!("panicking store")
+    }
+}
+
 impl jidoka_factory_store::Findings for Panicking {
     fn record_finding(
         &self,

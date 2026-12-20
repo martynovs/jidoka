@@ -64,6 +64,8 @@ pub enum EvidenceMismatch {
     MissingRequiredJob {
         /// Missing job name.
         job: String,
+        /// Expected pushed branch head tree SHA.
+        expected_tree: String,
     },
     /// The same job id was listed more than once.
     DuplicateJob {
@@ -81,6 +83,8 @@ pub enum EvidenceMismatch {
         id: String,
         /// Actual job name.
         got: String,
+        /// Required job names configured for this Step.
+        required: Vec<String>,
     },
     /// The job did not run for this Project.
     WrongProject {
@@ -136,6 +140,7 @@ fn check_record(
         mismatches.push(EvidenceMismatch::UnexpectedJobName {
             id: record.id.clone(),
             got: record.name.clone(),
+            required: required_names.iter().copied().map(str::to_owned).collect(),
         });
     }
     if record.project.as_deref() != Some(expected.project.as_str()) {
@@ -213,7 +218,10 @@ pub fn verify_evidence(
 
     for job in &req.jobs {
         if !satisfied.contains_key(job) {
-            mismatches.push(EvidenceMismatch::MissingRequiredJob { job: job.clone() });
+            mismatches.push(EvidenceMismatch::MissingRequiredJob {
+                job: job.clone(),
+                expected_tree: expected.head_tree.clone(),
+            });
         }
     }
 
@@ -234,8 +242,10 @@ pub fn format_refusal(mismatches: &[EvidenceMismatch]) -> String {
     let lines: Vec<String> = mismatches
         .iter()
         .map(|m| match m {
-            EvidenceMismatch::MissingRequiredJob { job } => {
-                format!("- missing required wrq job `{job}`")
+            EvidenceMismatch::MissingRequiredJob { job, expected_tree } => {
+                format!(
+                    "- missing required wrq job `{job}` for pushed branch head tree `{expected_tree}`"
+                )
             }
             EvidenceMismatch::DuplicateJob { id } => {
                 format!("- duplicate wrq job id `{id}`")
@@ -243,8 +253,11 @@ pub fn format_refusal(mismatches: &[EvidenceMismatch]) -> String {
             EvidenceMismatch::UnknownJob { id } => {
                 format!("- wrq job `{id}` was not found")
             }
-            EvidenceMismatch::UnexpectedJobName { id, got } => {
-                format!("- wrq job `{id}` ran `{got}`, which is not a required job for this Step")
+            EvidenceMismatch::UnexpectedJobName { id, got, required } => {
+                format!(
+                    "- wrq job `{id}` ran `{got}`, which is not a required job for this Step (expected one of: {})",
+                    required.join(", ")
+                )
             }
             EvidenceMismatch::WrongProject { id, expected, got } => {
                 format!(

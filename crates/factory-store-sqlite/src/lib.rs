@@ -13,5 +13,6 @@ mod pendings;
 mod quotas;
 mod registry;
 mod signins;
+mod usage;
 
 pub use engine::*;

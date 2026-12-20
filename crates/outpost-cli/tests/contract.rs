@@ -545,6 +545,32 @@ impl OutpostStore for FaultStore {
     }
 }
 
+impl jidoka_outpost_store::Sessions for FaultStore {
+    fn append_session_chunk(
+        &self,
+        _: &WorkerId,
+        _: &str,
+        _: &str,
+        _: &str,
+        _: u64,
+        _: &str,
+        _: i64,
+    ) -> Result<(), jidoka_outpost_store::Error> {
+        Err(fault())
+    }
+    fn session_offset(&self, _: &WorkerId, _: &str) -> Result<u64, jidoka_outpost_store::Error> {
+        Err(fault())
+    }
+    fn list_sessions(
+        &self,
+    ) -> Result<Vec<jidoka_outpost_store::SessionRecord>, jidoka_outpost_store::Error> {
+        Err(fault())
+    }
+    fn session_content(&self, _: &WorkerId) -> Result<String, jidoka_outpost_store::Error> {
+        Err(fault())
+    }
+}
+
 /// A driver that fails every call.
 struct FaultDriver;
 
@@ -693,6 +719,32 @@ impl OutpostStore for Hollow {
     }
     fn events_after(&self, _: u64, _: u32) -> Result<Vec<Event>, jidoka_outpost_store::Error> {
         Ok(Vec::new())
+    }
+}
+
+impl jidoka_outpost_store::Sessions for Hollow {
+    fn append_session_chunk(
+        &self,
+        _: &WorkerId,
+        _: &str,
+        _: &str,
+        _: &str,
+        _: u64,
+        _: &str,
+        _: i64,
+    ) -> Result<(), jidoka_outpost_store::Error> {
+        Ok(())
+    }
+    fn session_offset(&self, _: &WorkerId, _: &str) -> Result<u64, jidoka_outpost_store::Error> {
+        Ok(0)
+    }
+    fn list_sessions(
+        &self,
+    ) -> Result<Vec<jidoka_outpost_store::SessionRecord>, jidoka_outpost_store::Error> {
+        Ok(Vec::new())
+    }
+    fn session_content(&self, _: &WorkerId) -> Result<String, jidoka_outpost_store::Error> {
+        Ok(String::new())
     }
 }
 

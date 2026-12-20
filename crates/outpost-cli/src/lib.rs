@@ -12,6 +12,7 @@ pub mod mirror;
 pub mod oauth;
 pub mod otlp;
 pub mod quota;
+pub mod retro;
 pub mod sync;
 pub mod teardown;
 pub mod watchdogs;

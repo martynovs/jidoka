@@ -60,11 +60,13 @@ pub fn conformance<
         + Managers
         + Quotas
         + Intents
-        + jidoka_factory_store::Findings,
+        + jidoka_factory_store::Findings
+        + jidoka_factory_store::Usage,
 >(
     make: impl Fn() -> S,
 ) {
     findings_and_review_heads_persist(&make());
+    usage_records_and_placed_workers_persist(&make());
     placing_records_the_command_and_its_event(&make());
     a_refused_step_writes_nothing(&make());
     superseding_voids_and_refuses_the_old_claims(&make());
@@ -2782,4 +2784,34 @@ fn advance_with_findings_commits_atomically(
             .iter()
             .any(|(id, m)| *id == reply_id && m.body == "missing wrq job gate")
     );
+}
+
+fn usage_records_and_placed_workers_persist(store: &(impl Store + jidoka_factory_store::Usage)) {
+    store.place(&key("p#1"), worker("w1"), 10).unwrap();
+    store.place(&key("p#2"), worker("w2"), 11).unwrap();
+    let rec = jidoka_domain::usage::UsageRecord {
+        worker: "w1".to_owned(),
+        issue: "p#1".to_owned(),
+        role: "developer".to_owned(),
+        project: "p".to_owned(),
+        model: "claude-sonnet".to_owned(),
+        input_tokens: 120,
+        output_tokens: 45,
+        cache_read_tokens: 30,
+        cache_creation_tokens: 10,
+        at: 100,
+    };
+    store.record_usage("o1", 1, &rec).unwrap();
+    // Duplicate (outpost, seq) is idempotent.
+    store.record_usage("o1", 1, &rec).unwrap();
+    let rows = store.usage_records(Some("p"), None).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0], rec);
+    assert_eq!(store.usage_records(None, Some("p#1")).unwrap().len(), 1);
+    assert_eq!(store.usage_records(None, Some("p#2")).unwrap(), []);
+
+    let placed = store.placed_workers(Some("p"), None).unwrap();
+    assert_eq!(placed.len(), 2);
+    assert_eq!(placed[0].worker, "w1");
+    assert_eq!(placed[1].worker, "w2");
 }
