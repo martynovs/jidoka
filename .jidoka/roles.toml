@@ -1,6 +1,6 @@
 # How the Roles work on jidoka itself: the Factory reads this file from the repository for each Role, over the code's defaults and under
-# what a Factory admin sets for the Project. Claude Code does the work that builds and plans, Pi reviews it: a second opinion of another
-# Agent is what a review is for.
+# what a Factory admin sets for the Project. Claude Code does the work that builds and plans, Codex / agy reviews it: a second opinion of
+# another Agent is what a review is for.
 
 [triage]
 kind = "claude-code"
@@ -32,7 +32,7 @@ that says what changed and why, and push the branch.
 """
 
 [reviewer]
-kind = "pi"
+kind = "codex"
 section = """
 Review the change on the branch of this issue against the plan and the issue. Read `AGENTS.md`: every rule in it is a thing to check, and
 so is whether each changed line traces to the request, whether a new function has a caller outside its tests, and whether the docs say
