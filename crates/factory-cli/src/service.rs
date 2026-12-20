@@ -252,6 +252,7 @@ fn kind(body: &wire::EventBody) -> &'static str {
         wire::EventBody::WorkerUsage(_) => "worker_usage",
         wire::EventBody::HostFault(_) => "host_fault",
         wire::EventBody::HostClear(_) => "host_clear",
+        wire::EventBody::ToolsInstalled(_) => "tools_installed",
         wire::EventBody::WrqStarted(_) => "wrq_started",
         wire::EventBody::WrqFinished(_) => "wrq_finished",
     }

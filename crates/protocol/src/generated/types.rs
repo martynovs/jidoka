@@ -355,6 +355,7 @@ pub enum EventBody {
     WorkerUsage(WorkerUsage),
     HostFault(HostFault),
     HostClear(HostClear),
+    ToolsInstalled(ToolsInstalled),
     WrqStarted(WrqStarted),
     WrqFinished(WrqFinished),
 }
@@ -623,10 +624,14 @@ pub struct HostFault {
     pub host: String,
     #[serde(rename = "reason")]
     pub reason: String,
+    /// The Project whose `mise.toml` could not be installed, when that is the fault: its inboxes are told as well.
+    #[serde(rename = "project", default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
 }
 
 impl HostFault {
     pub const DESCRIPTION: &'static str = r#"One of the Outpost's Hosts has a fault, as of the time of the Event: the Factory places no new work there past a Role's fast threshold."#;
+    pub const PROJECT_DESCRIPTION: &'static str = r#"The Project whose `mise.toml` could not be installed, when that is the fault: its inboxes are told as well."#;
 }
 
 fn literal_hostfault_kind<'de, D: serde::Deserializer<'de>>(
@@ -652,6 +657,46 @@ fn literal_hostclear_kind<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<String, D::Error> {
     one_of(deserializer, &["host_clear"])
+}
+
+/// The Outpost installed tools with mise: its Agents' binaries, or the tools of a Project's `mise.toml` before an Agent started in a Worktree.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ToolsInstalled {
+    #[serde(rename = "kind", deserialize_with = "literal_toolsinstalled_kind")]
+    pub kind: String,
+    /// `agents` for the Outpost's own Toolchain, `project` for a Project's repository.
+    #[serde(rename = "scope")]
+    pub scope: String,
+    /// The Host of the Worktree, for the tools of a Project.
+    #[serde(rename = "host", default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    /// The Project whose tools these are.
+    #[serde(rename = "project", default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    /// What is installed, as `name@version`.
+    #[serde(rename = "tools")]
+    pub tools: Vec<String>,
+    /// How long the install took, in milliseconds.
+    #[serde(rename = "duration_ms")]
+    pub duration_ms: i64,
+}
+
+impl ToolsInstalled {
+    pub const DESCRIPTION: &'static str = r#"The Outpost installed tools with mise: its Agents' binaries, or the tools of a Project's `mise.toml` before an Agent started in a Worktree."#;
+    pub const SCOPE_DESCRIPTION: &'static str =
+        r#"`agents` for the Outpost's own Toolchain, `project` for a Project's repository."#;
+    pub const HOST_DESCRIPTION: &'static str =
+        r#"The Host of the Worktree, for the tools of a Project."#;
+    pub const PROJECT_DESCRIPTION: &'static str = r#"The Project whose tools these are."#;
+    pub const TOOLS_DESCRIPTION: &'static str = r#"What is installed, as `name@version`."#;
+    pub const DURATION_MS_DESCRIPTION: &'static str =
+        r#"How long the install took, in milliseconds."#;
+}
+
+fn literal_toolsinstalled_kind<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<String, D::Error> {
+    one_of(deserializer, &["tools_installed"])
 }
 
 /// A Worker started a `wrq` job via the Outpost proxy or wrapper: exempts the Worker from silence.

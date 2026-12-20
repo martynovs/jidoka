@@ -25,6 +25,7 @@ use crate::oauth;
 use crate::otlp;
 use crate::quota::{CapabilitySpec, QuotaProbeSpec};
 use crate::sync::{Mcp, Outpost, Settings};
+use crate::toolchain::{Pin, Toolchain};
 
 /// The Outpost.
 #[derive(Debug, Parser)]
@@ -119,6 +120,13 @@ pub struct Run {
     /// Optional OS user that owns Agent Worktrees; when set, Agent-side git commands run via `sudo -n -u <user> -H`.
     #[arg(long, env = "JIDOKA_OUTPOST_AGENT_USER")]
     pub agent_user: Option<String>,
+    /// The absolute path of `mise`: with it the Outpost installs its Agents' binaries into a Toolchain of its own under the work directory, and
+    /// the tools of a Project's `mise.toml` before an Agent starts in its Worktree; without it the Agents are the programs of the `PATH`.
+    #[arg(long, env = "JIDOKA_OUTPOST_MISE")]
+    pub mise: Option<PathBuf>,
+    /// The version of the tool of an Agent kind, `kind=version` (repeatable, or comma separated in the variable); the latest when none.
+    #[arg(long, env = "JIDOKA_OUTPOST_AGENT_TOOLS", value_delimiter = ',')]
+    pub agent_tool: Vec<Pin>,
     /// Maximum bundle size in bytes accepted from an Agent on `push`.
     #[arg(
         long,
@@ -432,6 +440,12 @@ async fn run_prepared<D: Driver + 'static>(
             .with_max_bundle_bytes(args.max_bundle_bytes),
     );
     let worker_git = Arc::new(WorkerGit::new(mirrors));
+    let toolchain = toolchain_of(
+        args.mise.as_deref(),
+        &args.agent_tool,
+        &work_dir,
+        args.agent_user.as_deref(),
+    )?;
     let wrq_activity = Arc::new(crate::wrq_proxy::WrqActivity::default());
     let wrq_upstream = args.wrq_url.map(|base_url| crate::wrq_proxy::WrqUpstream {
         base_url,
@@ -482,6 +496,9 @@ async fn run_prepared<D: Driver + 'static>(
         .with_wrq_activity(wrq_activity, wrq_proxy_enabled)
         .with_update_command(update_argv)
         .with_worktrees(crate::worktree::Worktrees::new(args.git));
+    if let Some(toolchain) = toolchain {
+        outpost = outpost.with_toolchain(toolchain);
+    }
     if !args.host.is_empty() {
         let least = args.min_free_mb.saturating_mul(1024 * 1024);
         outpost = outpost.with_hosts(args.host, Arc::new(DiskFree { least }));
@@ -492,6 +509,32 @@ async fn run_prepared<D: Driver + 'static>(
     }
     endpoint.close().await;
     ended
+}
+
+/// The Toolchain of an Outpost run with `--mise`, in its own directory under `work_dir`, outside every Worktree.
+fn toolchain_of(
+    mise: Option<&Path>,
+    pins: &[Pin],
+    work_dir: &Path,
+    agent_user: Option<&str>,
+) -> Result<Option<Toolchain>> {
+    let Some(mise) = mise else {
+        return Ok(None);
+    };
+    anyhow::ensure!(
+        mise.is_absolute(),
+        "--mise {} is not an absolute path",
+        mise.display()
+    );
+    Ok(Some(Toolchain {
+        mise: mise.to_path_buf(),
+        dir: work_dir.join("toolchain"),
+        pins: pins
+            .iter()
+            .map(|pin| (pin.kind, pin.version.clone()))
+            .collect(),
+        agent_user: agent_user.map(str::to_owned),
+    }))
 }
 
 /// Redeem a one-time enrolment code with the Factory; if this Outpost is already registered, continue normally.

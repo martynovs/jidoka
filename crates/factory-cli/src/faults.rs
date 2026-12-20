@@ -187,27 +187,28 @@ pub fn forge_accepted<S: Failures>(store: &S, address: &str, project: &str) -> R
 /// The kind of a Failure of a Host that an Outpost says has a fault.
 pub const HOST_FAULT: &str = "host_fault";
 
-/// The Host an Event of a Host's fault is of, and the reason it gives, if it says one.
-fn host_of(body: &str) -> Option<(String, Option<String>)> {
+/// The Host an Event of a Host's fault is of, and the reason and the Project it gives, if it says them.
+fn host_of(body: &str) -> Option<(String, Option<String>, Option<String>)> {
     let Ok(Value::Object(said)) = serde_json::from_str::<Value>(body) else {
         return None;
     };
     let host = said.get("host").and_then(Value::as_str)?;
-    let reason = said.get("reason").and_then(Value::as_str);
-    Some((host.to_owned(), reason.map(str::to_owned)))
+    let text = |key| said.get(key).and_then(Value::as_str).map(str::to_owned);
+    Some((host.to_owned(), text("reason"), text("project")))
 }
 
-fn host_subject(outpost: &str, host: &str) -> Subject {
+fn host_subject(outpost: &str, host: &str, seen_by: Option<String>) -> Subject {
     Subject {
         thing: Thing::Host,
         name: host.to_owned(),
         outpost: Some(outpost.to_owned()),
-        seen_by: None,
+        seen_by,
     }
 }
 
 /// An Outpost said one of its Hosts has a fault, as of `at`: the Host keeps the time of its first fault, and the fault is one Failure of that
-/// Host, told to the Outpost's Inbox.
+/// Host, told to the Outpost's Inbox and, when the fault is a Project's tools that cannot be installed, to that Project's inboxes too: it is
+/// the Project that sees it.
 ///
 /// # Errors
 /// [`Error`] when the store fails.
@@ -217,14 +218,14 @@ pub fn host_faulted<S: Failures + Fleet>(
     body: &str,
     at: i64,
 ) -> Result<(), Error> {
-    let Some((host, reason)) = host_of(body) else {
+    let Some((host, reason, project)) = host_of(body) else {
         return Ok(());
     };
     store.set_fault(outpost, &host, Some(at))?;
     let why = reason.map_or_else(String::new, |reason| format!(": {reason}"));
     store.report_failure(
         HOST_FAULT,
-        &host_subject(outpost, &host),
+        &host_subject(outpost, &host, project),
         &[],
         &format!("the Host {host} of {outpost} has a fault{why}"),
         at,
@@ -242,13 +243,17 @@ pub fn host_cleared<S: Failures + Fleet>(
     body: &str,
     at: i64,
 ) -> Result<(), Error> {
-    let Some((host, _)) = host_of(body) else {
+    let Some((host, _, _)) = host_of(body) else {
         return Ok(());
     };
     store.set_fault(outpost, &host, None)?;
-    let subject = host_subject(outpost, &host);
+    let subject = host_subject(outpost, &host, None);
     for (id, failure) in open_of(store, HOST_FAULT)? {
-        if failure.subject == subject {
+        let seen = Subject {
+            seen_by: None,
+            ..failure.subject.clone()
+        };
+        if seen == subject {
             store.resolve_failure(id, Resolution::Cleared, at)?;
         }
     }

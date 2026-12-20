@@ -204,12 +204,35 @@ model HostFault {
   kind: "host_fault";
   host: string;
   reason: string;
+
+  /** The Project whose `mise.toml` could not be installed, when that is the fault: its inboxes are told as well. */
+  project?: string;
 }
 
 /** One of the Outpost's Hosts has no fault. The Outpost says so when it looks at the Host first, and when its fault ends. */
 model HostClear {
   kind: "host_clear";
   host: string;
+}
+
+/** The Outpost installed tools with mise: its Agents' binaries, or the tools of a Project's `mise.toml` before an Agent started in a Worktree. */
+model ToolsInstalled {
+  kind: "tools_installed";
+
+  /** `agents` for the Outpost's own Toolchain, `project` for a Project's repository. */
+  scope: string;
+
+  /** The Host of the Worktree, for the tools of a Project. */
+  host?: string;
+
+  /** The Project whose tools these are. */
+  project?: string;
+
+  /** What is installed, as `name@version`. */
+  tools: string[];
+
+  /** How long the install took, in milliseconds. */
+  duration_ms: int64;
 }
 
 /** A Worker started a `wrq` job via the Outpost proxy or wrapper: exempts the Worker from silence. */
@@ -242,6 +265,7 @@ union EventBody {
   worker_usage: WorkerUsage,
   host_fault: HostFault,
   host_clear: HostClear,
+  tools_installed: ToolsInstalled,
   wrq_started: WrqStarted,
   wrq_finished: WrqFinished,
 }

@@ -25,6 +25,9 @@ use jidoka_protocol::client::jidoka_link::{
 use jidoka_protocol::types as wire;
 use jidoka_testkit::FakeDriver;
 
+#[path = "support/mise.rs"]
+mod mise;
+
 /// A Factory that answers each operation with a function of the test's choosing.
 struct Link {
     read_commands: fn() -> Result<read_commands::Answer, read_commands::Error>,
@@ -1728,4 +1731,276 @@ async fn advertise_reports_sampled_host_vitals() {
         )
         .with_vitals_probe(Arc::new(FixedVitals));
     outpost.pass().await.unwrap();
+}
+
+fn on_big_with_a_repository() -> wire::Brief {
+    wire::Brief {
+        host: Some("big".to_owned()),
+        repository: Some(wire::Repository {
+            url: "https://forge.example/acme/widgets.git".to_owned(),
+            branch: "jidoka/1".to_owned(),
+            fresh: None,
+        }),
+        ..brief_of("claude-code")
+    }
+}
+
+/// A `git` that makes the directory it is asked to clone into, as the Worktree of an issue and Role is made.
+fn fake_git(root: &std::path::Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt as _;
+    let program = root.join("git");
+    std::fs::write(
+        &program,
+        "#!/bin/sh\nif [ \"$1\" = clone ]; then for last; do :; done; mkdir -p \"$last/.git\"; fi\nif [ \"$3\" = worktree ]; then mkdir -p \"$8\"; fi\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    program
+}
+
+/// An Outpost in kinds mode that installs the Agents and the tools of a Project with the fake mise, and the events it recorded.
+fn toolchained(
+    link: Link,
+    fake: &mise::Fake,
+) -> (
+    Outpost<Link, Sqlite, FakeDriver>,
+    Arc<Sqlite>,
+    Arc<FakeDriver>,
+) {
+    use jidoka_outpost_cli::hosts::Host;
+    use jidoka_outpost_cli::sync::Mcp;
+    use jidoka_outpost_cli::worktree::Worktrees;
+
+    let (store, driver) = (
+        Arc::new(Sqlite::memory().unwrap()),
+        Arc::new(FakeDriver::default()),
+    );
+    let outpost = Outpost::new(
+        link,
+        Arc::clone(&store),
+        Arc::clone(&driver),
+        Settings {
+            agent: vec![],
+            work_dir: fake.root.join("work"),
+            mcp: Some(Mcp {
+                tokens: Arc::new(jidoka_outpost_cli::mcp::Tokens::default()),
+                url: "http://127.0.0.1:1/mcp".to_owned(),
+                tools: vec!["done".to_owned()],
+            }),
+            ..settings()
+        },
+    )
+    .with_agents(vec![])
+    .with_worktrees(Worktrees::new(fake_git(&fake.root)))
+    .with_hosts(
+        vec![Host {
+            name: "big".to_owned(),
+            slots: 1,
+            dir: fake.root.join("big"),
+        }],
+        Arc::new(Well),
+    )
+    .with_toolchain(fake.toolchain());
+    (outpost, store, driver)
+}
+
+/// The events an Outpost recorded of `kinds`, as their kind and body.
+fn recorded(store: &Sqlite, kinds: &[&str]) -> Vec<(String, serde_json::Value)> {
+    store
+        .events_after(0, 100)
+        .unwrap()
+        .into_iter()
+        .filter(|event| kinds.contains(&event.kind.as_str()))
+        .map(|event| (event.kind, serde_json::from_str(&event.body).unwrap()))
+        .collect()
+}
+
+#[tokio::test]
+async fn with_a_toolchain_the_outpost_advertises_what_it_installed_and_starts_the_agent_by_its_pinned_path_after_installing_the_tools_of_its_worktree()
+ {
+    use std::sync::Mutex;
+    static ADVERTISED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+    let fake = mise::Fake::new("start");
+    let mut link = granting(|| Ok(on_big_with_a_repository()));
+    link.advertise = |request| {
+        *ADVERTISED.lock().unwrap() = request
+            .body
+            .kinds
+            .iter()
+            .map(|kind| kind.0.clone())
+            .collect();
+        Ok(wire::Advertised {
+            kinds: request.body.kinds.clone(),
+            hosts: None,
+            capabilities: None,
+            quotas: None,
+            version: None,
+            build_sha: None,
+        })
+    };
+    let (outpost, store, driver) = toolchained(link, &fake);
+    outpost.pass().await.unwrap();
+
+    // Claude Code, Codex, Pi and Antigravity are what this Host advertises, though none of them is on its `PATH`.
+    assert_eq!(
+        *ADVERTISED.lock().unwrap(),
+        ["claude-code", "codex", "pi", "agy", "opencode"]
+    );
+    let terminal = driver.list().unwrap().remove(0).id;
+    let argv = driver.argv(&terminal).unwrap();
+    assert_eq!(
+        argv[0],
+        fake.binary(jidoka_domain::agent::AgentKind::ClaudeCode)
+            .display()
+            .to_string()
+    );
+
+    // The Agents were installed, then the tools of the Project in its Worktree, before the Agent was started.
+    let installed = recorded(&store, &["tools_installed"]);
+    assert_eq!(installed.len(), 2, "{installed:?}");
+    assert_eq!(installed[0].1["scope"], "agents");
+    assert_eq!(installed[1].1["scope"], "project");
+    assert_eq!(installed[1].1["host"], "big");
+    assert_eq!(installed[1].1["project"], "i1");
+    for (_, body) in &installed {
+        assert_eq!(body["tools"], serde_json::json!(["node@22.1.0"]));
+        assert!(body["duration_ms"].as_i64().unwrap() >= 0, "{body}");
+    }
+    let runs = fake.runs();
+    let project = runs.iter().rfind(|run| run.contains(":: install")).unwrap();
+    assert!(project.contains("/big/worktrees/"), "{project}");
+    assert!(
+        store
+            .events_after(0, 100)
+            .unwrap()
+            .iter()
+            .all(|event| to_wire(event).is_ok()),
+        "the Factory can read every one"
+    );
+}
+
+#[tokio::test]
+async fn a_kind_the_toolchain_could_not_provision_is_not_advertised_or_started_from_the_path_and_the_hosts_have_a_fault_until_it_is_mended()
+ {
+    use std::sync::Mutex;
+    static ADVERTISED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+    let fake = mise::Fake::new("unprovisioned");
+    fake.agent(
+        jidoka_domain::agent::AgentKind::OpenCode,
+        Some("--standalone"),
+    );
+    let mut link = granting(|| Ok(brief_of("opencode")));
+    link.advertise = |request| {
+        *ADVERTISED.lock().unwrap() = request
+            .body
+            .kinds
+            .iter()
+            .map(|kind| kind.0.clone())
+            .collect();
+        Ok(wire::Advertised {
+            kinds: request.body.kinds.clone(),
+            hosts: None,
+            capabilities: None,
+            quotas: None,
+            version: None,
+            build_sha: None,
+        })
+    };
+    let (outpost, store, driver) = toolchained(link, &fake);
+    let error = outpost.pass().await.unwrap_err();
+    assert!(
+        error.to_string().contains("opencode is not provisioned")
+            && error
+                .to_string()
+                .contains("missing read_only CLI flag(s): --standalone"),
+        "{error}"
+    );
+    assert_eq!(
+        *ADVERTISED.lock().unwrap(),
+        ["claude-code", "codex", "pi", "agy"]
+    );
+    assert_eq!(driver.started(), 0);
+    outpost.pass().await.unwrap_err();
+    let told = recorded(
+        &store,
+        &[
+            "host_fault",
+            "host_clear",
+            "worker_start_failed",
+            "tools_installed",
+        ],
+    );
+    let kinds: Vec<&str> = told.iter().map(|(kind, _)| kind.as_str()).collect();
+    assert_eq!(
+        kinds,
+        ["host_fault", "worker_start_failed"],
+        "once each, and no install is told that is not complete"
+    );
+    assert!(
+        told[0].1["reason"]
+            .as_str()
+            .unwrap()
+            .contains("--standalone"),
+        "{told:?}"
+    );
+    assert!(told[0].1["project"].is_null());
+
+    // The binary is mended: the next pass installs again, the fault ends and the Agent starts.
+    fake.agent(jidoka_domain::agent::AgentKind::OpenCode, None);
+    outpost.pass().await.unwrap();
+    assert_eq!(driver.started(), 1);
+    assert_eq!(
+        *ADVERTISED.lock().unwrap(),
+        ["claude-code", "codex", "pi", "agy", "opencode"]
+    );
+    let kinds: Vec<String> = recorded(&store, &["host_fault", "host_clear", "tools_installed"])
+        .into_iter()
+        .map(|(kind, _)| kind)
+        .collect();
+    assert_eq!(kinds, ["host_fault", "tools_installed", "host_clear"]);
+}
+
+#[tokio::test]
+async fn tools_of_a_project_that_cannot_be_installed_stop_the_start_with_a_fault_of_the_host_that_names_the_project_until_they_are()
+ {
+    let fake = mise::Fake::new("project-fault");
+    fake.fail(
+        "project",
+        "mise ERROR Failed to install node@22.1.0: download failed\nmise ERROR (mise.toml)\n",
+    );
+    let (outpost, store, driver) = toolchained(granting(|| Ok(on_big_with_a_repository())), &fake);
+    outpost.pass().await.unwrap_err();
+    outpost.pass().await.unwrap_err();
+    assert_eq!(
+        driver.started(),
+        0,
+        "no Agent starts with the tools of its Project missing"
+    );
+
+    fake.mend("project");
+    outpost.pass().await.unwrap();
+    assert_eq!(driver.started(), 1);
+    outpost.pass().await.unwrap();
+
+    let told = recorded(&store, &["host_fault", "host_clear", "worker_start_failed"]);
+    let kinds: Vec<&str> = told.iter().map(|(kind, _)| kind.as_str()).collect();
+    assert_eq!(
+        kinds,
+        [
+            "host_clear",
+            "worker_start_failed",
+            "host_fault",
+            "host_clear"
+        ]
+    );
+    let reason = told[1].1["reason"].as_str().unwrap();
+    assert!(
+        reason.starts_with("mise could not install node@22.1.0 from mise.toml: "),
+        "{reason}"
+    );
+    assert_eq!(told[2].1["host"], "big");
+    assert_eq!(told[2].1["project"], "i1");
+    assert_eq!(told[2].1["reason"].as_str().unwrap(), reason);
 }

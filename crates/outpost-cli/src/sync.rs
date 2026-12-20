@@ -22,6 +22,7 @@ use crate::agent::{self, ADVERTISED, Launch};
 use crate::hosts::{Host, Probe};
 use crate::mcp::{Tokens, WorkerBinding, WorkerGit};
 use crate::quota::{CapabilitySpec, QuotaProbeSpec, run_probe};
+use crate::toolchain::{self, Toolchain};
 use crate::worktree::Worktrees;
 use crate::{clock, events};
 
@@ -146,6 +147,13 @@ fn check_mcp_clash(kind: AgentKind, directory: &std::path::Path) -> Result<(), E
     Ok(())
 }
 
+/// The program of the Agent started by the absolute path of its pinned binary, so that no `PATH` can shadow it.
+fn pin_program(argv: &mut [String], pinned: Option<PathBuf>) {
+    if let (Some(program), Some(path)) = (argv.first_mut(), pinned) {
+        *program = path.display().to_string();
+    }
+}
+
 fn worker_binding(
     brief: &wire::Brief,
     known: Option<&Known>,
@@ -223,6 +231,14 @@ struct Local {
     /// Whether each Host had a fault when it was last looked at, as the Factory was told: a Host is told of when it is first looked at and
     /// when that changes.
     faulty: BTreeMap<String, bool>,
+    /// Whether the Toolchain installed every Agent binary and pinned it: until it did, each pass tries again.
+    provisioned: bool,
+    /// The absolute path of the binary of each kind of Agent the Toolchain pinned.
+    pinned: BTreeMap<AgentKind, PathBuf>,
+    /// What is wrong with the Toolchain, which every Host of the Outpost shares.
+    toolchain_fault: Option<String>,
+    /// Why the tools of a Project could not be installed on a Host, and the Project, until they are installed there.
+    install_faults: BTreeMap<String, (String, Option<String>)>,
     /// Last epoch millisecond when Subscription quota probes were refreshed.
     last_quota_probe_ms: Option<i64>,
     /// Cached real quota reports from the most recent probe refresh.
@@ -248,6 +264,7 @@ pub struct Outpost<A, S, D> {
     driver: Arc<D>,
     settings: Settings,
     advertised: Vec<AgentKind>,
+    toolchain: Option<Arc<Toolchain>>,
     capabilities: Vec<CapabilitySpec>,
     quota_probes: Vec<QuotaProbeSpec>,
     local: Mutex<Local>,
@@ -299,6 +316,7 @@ impl<A: Api, S: OutpostStore + Sessions + 'static, D: Driver + 'static> Outpost<
             driver,
             settings,
             advertised: ADVERTISED.to_vec(),
+            toolchain: None,
             capabilities: Vec::new(),
             quota_probes: Vec::new(),
             local: Mutex::new(Local::default()),
@@ -343,6 +361,14 @@ impl<A: Api, S: OutpostStore + Sessions + 'static, D: Driver + 'static> Outpost<
     #[must_use]
     pub fn with_agents(mut self, kinds: Vec<AgentKind>) -> Self {
         self.advertised = kinds;
+        self
+    }
+
+    /// Install the Agents' binaries with `toolchain` and start them by the path it pins, and install the tools of each Project's Worktree
+    /// before an Agent starts in it: what a Toolchain cannot install is a fault of the Hosts, and its kinds are not advertised.
+    #[must_use]
+    pub fn with_toolchain(mut self, toolchain: Toolchain) -> Self {
+        self.toolchain = Some(Arc::new(toolchain));
         self
     }
 
@@ -436,6 +462,7 @@ impl<A: Api, S: OutpostStore + Sessions + 'static, D: Driver + 'static> Outpost<
 
     async fn steps(&self, report: &mut Report, late: &mut Option<Error>) -> Result<(), Error> {
         self.check_continuity().await?;
+        self.provision().await?;
         self.advertise().await?;
         keep(late, self.check_hosts().await)?;
         // Before the supersessions are learned and any terminal is closed: an Agent that ended and was superseded since the last pass is
@@ -1080,7 +1107,9 @@ impl<A: Api, S: OutpostStore + Sessions + 'static, D: Driver + 'static> Outpost<
             .map_err(|error| link(&error))?;
         let kind = AgentKind::from_name(&brief.kind.0)
             .ok_or_else(|| Error::Driver(format!("this Outpost cannot run {}", brief.kind.0)))?;
-        let (directory, worktree) = self.directory(worker, known, Some(&brief)).await?;
+        let read_only = brief.read_only.unwrap_or(false);
+        let pinned = self.pinned_binary(kind, read_only)?;
+        let (directory, worktree) = self.tooled_directory(worker, known, &brief).await?;
         check_mcp_clash(kind, &directory)?;
         let file = self.brief_file(worker);
         std::fs::create_dir_all(&self.settings.work_dir).map_err(|error| {
@@ -1112,13 +1141,9 @@ impl<A: Api, S: OutpostStore + Sessions + 'static, D: Driver + 'static> Outpost<
             |known| terminal_name(&WorkerId(format!("{}-{}", known.issue, known.role))),
         );
         let (bearer_file, freehand_home) = (self.bearer_file(worker), self.freehand_home(worker));
-        let read_only = brief.read_only.unwrap_or(false);
-        if read_only {
-            agent::verify_read_only_support(kind).map_err(Error::Driver)?;
-        }
         let hooks_dir = self.trailer_hooks_dir(brief.repository.as_ref(), known);
         let hooks_dir = hooks_dir.await;
-        let (argv, env) = agent::command(
+        let (mut argv, env) = agent::command(
             kind,
             &Launch {
                 mcp_url: &mcp.url,
@@ -1139,6 +1164,7 @@ impl<A: Api, S: OutpostStore + Sessions + 'static, D: Driver + 'static> Outpost<
                 git_hooks_dir: hooks_dir.as_deref(),
             },
         );
+        pin_program(&mut argv, pinned);
         let binding = worker_binding(&brief, known, &directory);
         Ok(Launched {
             argv,
@@ -1376,8 +1402,8 @@ impl<A: Api, S: OutpostStore + Sessions + 'static, D: Driver + 'static> Outpost<
     async fn advertise(&self) -> Result<(), Error> {
         const QUOTA_PROBE_INTERVAL_MS: i64 = 60_000;
         let kinds = self
-            .advertised
-            .iter()
+            .advertised_kinds()
+            .into_iter()
             .map(|kind| wire::AgentKind(kind.name().to_owned()))
             .collect();
         let capabilities = (!self.capabilities.is_empty()).then(|| {
@@ -1470,6 +1496,144 @@ impl<A: Api, S: OutpostStore + Sessions + 'static, D: Driver + 'static> Outpost<
         Ok(())
     }
 
+    /// The kinds of Agent to advertise: with a Toolchain, those it pinned and the kinds it has no tool for that are on the `PATH`.
+    fn advertised_kinds(&self) -> Vec<AgentKind> {
+        if self.toolchain.is_none() {
+            return self.advertised.clone();
+        }
+        let local = self.local();
+        ADVERTISED
+            .into_iter()
+            .filter(|kind| {
+                local.pinned.contains_key(kind)
+                    || (toolchain::backend(*kind).is_none() && self.advertised.contains(kind))
+            })
+            .collect()
+    }
+
+    /// Install the Agents' binaries, until every one is installed and pinned: the Event says what was installed and how long it took, and what
+    /// could not be is a fault of every Host until the next pass mends it.
+    async fn provision(&self) -> Result<(), Error> {
+        let Some(toolchain) = self.toolchain.as_ref().map(Arc::clone) else {
+            return Ok(());
+        };
+        if self.local().provisioned {
+            return Ok(());
+        }
+        let done = tokio::task::spawn_blocking(move || toolchain.provision())
+            .await
+            .map_err(|error| Error::Driver(error.to_string()))?;
+        let fault = (!done.faults.is_empty()).then(|| done.faults.join("; "));
+        if fault.is_none() {
+            let body = serde_json::json!({
+                "scope": "agents",
+                "tools": done.tools,
+                "duration_ms": done.duration_ms,
+            })
+            .to_string();
+            let at = clock::now_ms();
+            self.store(move |store| store.record_event("tools_installed", &body, at))
+                .await?;
+        }
+        let mut local = self.local();
+        local.provisioned = fault.is_none();
+        local.pinned = done.pinned;
+        local.toolchain_fault = fault;
+        Ok(())
+    }
+
+    /// [`Self::directory`], with the tools of the Project installed when it is a Worktree.
+    async fn tooled_directory(
+        &self,
+        worker: &WorkerId,
+        known: Option<&Known>,
+        brief: &wire::Brief,
+    ) -> Result<(PathBuf, bool), Error> {
+        let (directory, worktree) = self.directory(worker, known, Some(brief)).await?;
+        if worktree {
+            let host = self
+                .known_host(brief.host.as_deref())
+                .map(|host| host.name.as_str());
+            let project = known.and_then(|known| known.issue.split(['#', '/']).next());
+            self.install_project(&directory, host, project).await?;
+        }
+        Ok((directory, worktree))
+    }
+
+    /// Install the tools of the Worktree before an Agent starts in it. What cannot be installed is told once as the start that failed, and is
+    /// a fault of the Host, with the Project, until the install succeeds.
+    async fn install_project(
+        &self,
+        directory: &std::path::Path,
+        host: Option<&str>,
+        project: Option<&str>,
+    ) -> Result<(), Error> {
+        let Some(toolchain) = self.toolchain.as_ref().map(Arc::clone) else {
+            return Ok(());
+        };
+        let worktree = directory.to_path_buf();
+        let installed = tokio::task::spawn_blocking(move || toolchain.install_project(&worktree))
+            .await
+            .map_err(|error| Error::Driver(error.to_string()))?;
+        match installed {
+            Ok(done) => {
+                let body = serde_json::json!({
+                    "scope": "project",
+                    "host": host,
+                    "project": project,
+                    "tools": done.tools,
+                    "duration_ms": done.duration_ms,
+                })
+                .to_string();
+                let at = clock::now_ms();
+                self.store(move |store| store.record_event("tools_installed", &body, at))
+                    .await?;
+                if let Some(host) = host {
+                    self.local().install_faults.remove(host);
+                }
+                Ok(())
+            }
+            Err(reason) => {
+                if let Some(host) = host {
+                    self.local().install_faults.insert(
+                        host.to_owned(),
+                        (reason.clone(), project.map(str::to_owned)),
+                    );
+                }
+                Err(Error::Driver(reason))
+            }
+        }
+    }
+
+    /// The pinned binary of `kind`, when this Outpost has a Toolchain: a kind it has a tool for that is not pinned is not started, whatever the
+    /// `PATH` holds. A kind with no pinned binary that a `read_only` Role asks for is checked on the `PATH`.
+    fn pinned_binary(&self, kind: AgentKind, read_only: bool) -> Result<Option<PathBuf>, Error> {
+        let pinned = self.pinned_path(kind)?;
+        if read_only && pinned.is_none() {
+            agent::verify_read_only_support(kind).map_err(Error::Driver)?;
+        }
+        Ok(pinned)
+    }
+
+    fn pinned_path(&self, kind: AgentKind) -> Result<Option<PathBuf>, Error> {
+        if self.toolchain.is_none() {
+            return Ok(None);
+        }
+        let local = self.local();
+        match local.pinned.get(&kind) {
+            Some(path) => Ok(Some(path.clone())),
+            None if toolchain::backend(kind).is_none() => Ok(None),
+            None => Err(Error::Driver(format!(
+                "{} is not provisioned: {}",
+                kind.name(),
+                local
+                    .toolchain_fault
+                    .as_deref()
+                    .unwrap_or("the Toolchain has not installed it yet")
+            ))),
+        }
+    }
+
     /// Look at each Host: one that has a fault it did not, or none it did, or that is looked at for the first time, is an Event, `host_fault`
     /// with the reason or `host_clear`. A restart tells the Factory again, so that a Host that was mended while the Outpost was down is open
     /// to work again.
@@ -1479,9 +1643,10 @@ impl<A: Api, S: OutpostStore + Sessions + 'static, D: Driver + 'static> Outpost<
         };
         for host in &provided.hosts {
             let (probe, looked) = (Arc::clone(&provided.probe), host.clone());
-            let fault = tokio::task::spawn_blocking(move || probe.fault(&looked))
+            let probed = tokio::task::spawn_blocking(move || probe.fault(&looked))
                 .await
                 .map_err(|error| Error::Driver(error.to_string()))?;
+            let (fault, project) = self.faulted(&host.name, probed);
             let told = self.local().faulty.get(&host.name).copied();
             if told == Some(fault.is_some()) {
                 continue;
@@ -1489,7 +1654,7 @@ impl<A: Api, S: OutpostStore + Sessions + 'static, D: Driver + 'static> Outpost<
             let (kind, body) = match &fault {
                 Some(reason) => (
                     "host_fault",
-                    serde_json::json!({"host": host.name, "reason": cut(reason, MAX_STATUS)}),
+                    serde_json::json!({"host": host.name, "reason": cut(reason, MAX_STATUS), "project": project}),
                 ),
                 None => ("host_clear", serde_json::json!({"host": host.name})),
             };
@@ -1502,6 +1667,21 @@ impl<A: Api, S: OutpostStore + Sessions + 'static, D: Driver + 'static> Outpost<
                 .insert(host.name.clone(), fault.is_some());
         }
         Ok(())
+    }
+
+    /// What is wrong with a Host: what the probe says, or else the Toolchain's fault, or else the Project whose tools could not be installed
+    /// there, which is named.
+    fn faulted(&self, host: &str, probed: Option<String>) -> (Option<String>, Option<String>) {
+        let local = self.local();
+        match probed.or_else(|| local.toolchain_fault.clone()) {
+            Some(reason) => (Some(reason), None),
+            None => local
+                .install_faults
+                .get(host)
+                .map_or((None, None), |(reason, project)| {
+                    (Some(reason.clone()), project.clone())
+                }),
+        }
     }
 
     async fn read_commands(&self) -> Result<usize, Error> {

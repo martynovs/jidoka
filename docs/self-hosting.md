@@ -83,8 +83,10 @@ curl -fsS https://<host>/api/health
 ./deploy/install-outpost.sh ./tmp/jidoka-outpost
 ```
 
-2. Ensure `orca` (or `orca-ide` on Linux) and the Agent CLIs (`claude`, `codex`, `pi`, `agy`) are
-   installed and signed in (provisioned via `mise` or on `PATH`).
+2. Ensure `orca` (or `orca-ide` on Linux) and `mise` are installed. The Outpost installs the Agent
+   CLIs (`claude`, `codex`, `pi`, `agy`, `opencode`) with `mise` when `JIDOKA_OUTPOST_MISE` is set
+   (step 5), and each Project's tools before its Agents start; sign the Agents in as their user.
+   Without it the Agent CLIs must be installed and on `PATH`.
 3. Create the Outpost state and Host directories:
 
 ```sh
@@ -106,6 +108,10 @@ JIDOKA_OUTPOST_WORK_DIR=/home/<user>/.local/share/jidoka-outpost/work
 JIDOKA_OUTPOST_MCP_BIND=127.0.0.1:47200
 JIDOKA_OUTPOST_HOSTS=agents:4:/home/<user>/.local/share/jidoka-outpost/hosts/agents
 JIDOKA_OUTPOST_DRIVERS=orca,hc
+# Absolute path of mise: the Outpost installs its Agents and each Project's tools with it
+JIDOKA_OUTPOST_MISE=/home/<user>/.local/bin/mise
+# Optional: pin an Agent's version (default: the latest, kept by the lock), `kind=version`, comma separated
+# JIDOKA_OUTPOST_AGENT_TOOLS=claude-code=2.1.0,codex=0.50.0
 # Optional: proxy wrq Evidence calls and enable Web UI self-updates
 # JIDOKA_OUTPOST_WRQ_URL=http://<wrq-host>:<port>
 # JIDOKA_OUTPOST_WRQ_TOKEN=<wrq token>

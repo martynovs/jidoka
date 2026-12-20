@@ -142,6 +142,10 @@ _Avoid_: token, invitation (that is a User's), pairing code, password
 A named share of the machine of an Outpost that Agents run on, with a directory for their Worktrees and a number of slots, one per Worker it can hold. A Host that has a fault takes no new work of a Role past that Role's fast threshold, counted from the fault, and past its slow threshold the Workers of the Role on it are replaced on another Host that has room.
 _Avoid_: server, box, node
 
+**Toolchain**:
+The mise configuration and lock that an Outpost owns outside every Worktree, which installs its Agents' binaries and pins each by absolute path. The Outpost renders it from its own arguments, never from a file of a repository, and starts each Agent by the path it pins.
+_Avoid_: environment, image
+
 **Brief**:
 The text an Agent starts with for its Role, built from Brief sections. It holds the Factory's and the Project's own instructions, the ids and means of reading what the Agent works on, and a bounded, untrusted-fenced copy of the Forge issue body when available so Agents on private repositories need no Forge credentials.
 _Avoid_: prompt, system prompt, instructions

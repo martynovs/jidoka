@@ -352,3 +352,74 @@ fn register(dir: &Dir, outpost_id: &str) {
         })
         .unwrap();
 }
+
+#[tokio::test]
+async fn an_outpost_given_mise_makes_its_toolchain_under_its_work_directory_and_one_that_is_not_given_an_absolute_path_does_not_run()
+ {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = Dir::new("toolchain");
+    let factory_id = factory_id_of(&dir);
+    let outpost_id = id_of(&dir.join("outpost.db"));
+    place(&dir);
+    let served = serve(&dir, &outpost_id);
+    // A mise that installs nothing and finds nothing: the Outpost's Toolchain is made all the same, and the Agents it cannot install are faults.
+    let mise = dir.join("mise");
+    std::fs::write(&mise, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&mise, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let driver = Arc::new(FakeDriver::default());
+    let given = Arc::clone(&driver);
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        run_with(
+            outpost_cli(
+                &dir,
+                &factory_id,
+                served.port,
+                &["--once", "--mise", &mise, "--agent-tool", "codex=1.2.3"],
+            ),
+            std::future::pending(),
+            move |_owner| given,
+        ),
+    )
+    .await
+    .expect("the pass finishes")
+    .unwrap();
+    let config = std::fs::read_to_string(dir.0.join("work/toolchain/config.toml")).unwrap();
+    assert!(
+        config.contains("\"aqua:openai/codex\" = \"1.2.3\""),
+        "{config}"
+    );
+    assert_eq!(
+        driver.started(),
+        1,
+        "the program the Outpost was given starts as before"
+    );
+
+    let given = Arc::clone(&driver);
+    let relative = tokio::time::timeout(
+        Duration::from_secs(30),
+        run_with(
+            outpost_cli(
+                &dir,
+                &factory_id,
+                served.port,
+                &["--once", "--mise", "mise"],
+            ),
+            std::future::pending(),
+            move |_owner| given,
+        ),
+    )
+    .await
+    .expect("it ends at once");
+    assert!(
+        relative
+            .unwrap_err()
+            .to_string()
+            .contains("not an absolute path"),
+    );
+
+    served.stop.send(()).unwrap();
+    served.task.await.unwrap();
+}

@@ -27,7 +27,7 @@ mv -f "$TMP" "$BIN_DIR/jidoka-outpost"
 echo "installed $BIN_DIR/jidoka-outpost"
 
 if command -v mise >/dev/null 2>&1; then
-  echo "mise detected; ensure Agent CLIs (claude, codex, pi, agy, orca) are provisioned in your mise config."
+  echo "mise detected at $(command -v mise); set JIDOKA_OUTPOST_MISE to that absolute path so the Outpost installs the Agent CLIs (claude, codex, pi, agy, opencode) and each Project's tools."
 else
-  echo "note: mise not found on PATH; install mise (https://mise.jdx.dev) or ensure Agent CLIs are on PATH."
+  echo "note: mise not found on PATH; install mise (https://mise.jdx.dev) and set JIDOKA_OUTPOST_MISE, or ensure Agent CLIs are on PATH."
 fi

@@ -1754,6 +1754,37 @@ fn a_host_that_an_outpost_says_has_a_fault_is_one_failure_and_is_open_to_work_ag
     assert_eq!(open[0].subject.name, "z");
 }
 
+#[test]
+fn a_host_fault_that_names_a_project_is_told_to_that_projects_inboxes_as_well_and_a_tools_event_is_only_recorded()
+ {
+    use jidoka_factory_store::Inbox;
+    let mut world = world();
+    world.report(
+        "tools_installed",
+        &serde_json::json!({"scope": "project", "host": "a", "project": "p", "tools": ["node@22"], "duration_ms": 5}).to_string(),
+    );
+    assert_eq!(open_failures(&world).len(), 0);
+
+    world.report(
+        "host_fault",
+        &serde_json::json!({"host": "a", "reason": "node: could not be installed from mise.toml", "project": "p"}).to_string(),
+    );
+    assert_eq!(open_failures(&world).len(), 1);
+    assert_eq!(told(&world, "p", &Inbox::Human), 1);
+    assert_eq!(told(&world, "p", &Inbox::Coordinator), 1);
+
+    world.report(
+        "host_fault",
+        &serde_json::json!({"host": "b", "reason": "disk full"}).to_string(),
+    );
+    assert_eq!(open_failures(&world).len(), 2);
+    assert_eq!(told(&world, "p", &Inbox::Human), 1);
+
+    // The Host is clear: both its Failures are over, the one a Project sees too.
+    world.report("host_clear", &serde_json::json!({"host": "a"}).to_string());
+    assert_eq!(open_failures(&world).len(), 1);
+}
+
 fn host_of(world: &World, worker: &str) -> Option<String> {
     use jidoka_factory_store::Fleet;
     world

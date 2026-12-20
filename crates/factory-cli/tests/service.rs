@@ -229,6 +229,21 @@ fn wrq_events() -> [wire::Event; 2] {
     ]
 }
 
+fn tools_installed() -> wire::Event {
+    wire::Event {
+        seq: wire::Cursor(8),
+        at: "2026-11-22T00:00:07Z".to_owned(),
+        body: wire::EventBody::ToolsInstalled(wire::ToolsInstalled {
+            kind: "tools_installed".to_owned(),
+            scope: "project".to_owned(),
+            host: Some("a".to_owned()),
+            project: Some("p".to_owned()),
+            tools: vec!["node@22.1.0".to_owned()],
+            duration_ms: 1_500,
+        }),
+    }
+}
+
 #[tokio::test]
 async fn events_are_kept_by_cursor_whatever_their_kind() {
     let (store, service) = service();
@@ -284,13 +299,14 @@ async fn events_are_kept_by_cursor_whatever_their_kind() {
             failed,
             wrq_start,
             wrq_end,
+            tools_installed(),
         ]))
         .await
         .unwrap();
-    assert_eq!(held.held, wire::Cursor(7));
+    assert_eq!(held.held, wire::Cursor(8));
     assert_eq!(
         service.read_held(read_held::Request {}).await.unwrap().held,
-        wire::Cursor(7)
+        wire::Cursor(8)
     );
     let kinds: Vec<String> = store
         .outpost_events("o1", 0, 10)
@@ -307,7 +323,8 @@ async fn events_are_kept_by_cursor_whatever_their_kind() {
             "grant_dropped",
             "worker_start_failed",
             "wrq_started",
-            "wrq_finished"
+            "wrq_finished",
+            "tools_installed"
         ]
     );
     let stored = store.outpost_events("o1", 0, 1).unwrap();
@@ -315,10 +332,10 @@ async fn events_are_kept_by_cursor_whatever_their_kind() {
     assert!(stored[0].body.contains("\"kind\":\"worker_started\""));
 
     let gap = service
-        .report_events(batch(vec![started(9)]))
+        .report_events(batch(vec![started(10)]))
         .await
         .unwrap();
-    assert_eq!(gap.held, wire::Cursor(7), "a batch after a gap is not kept");
+    assert_eq!(gap.held, wire::Cursor(8), "a batch after a gap is not kept");
 }
 
 #[tokio::test]
