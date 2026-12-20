@@ -106,6 +106,48 @@ pub struct Candidate {
     pub max_utilization_pct: u8,
 }
 
+/// How a Role's Strategy orders its candidates before quota-adaptive selection.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum CandidateOrder {
+    /// Always try candidates in their configured order.
+    #[default]
+    Ordered,
+    /// Pseudo-randomly rotate candidates per issue id (deterministic for a given issue) so complementary Roles swap Agents across issues.
+    RotateByIssue,
+}
+
+impl CandidateOrder {
+    /// Parse a candidate ordering mode from configuration (`"ordered"` or `"issue"`).
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.trim() {
+            "ordered" => Some(Self::Ordered),
+            "issue" => Some(Self::RotateByIssue),
+            _ => None,
+        }
+    }
+}
+
+/// Deterministically rotate `candidates` by a pseudo-random offset derived from `seed` (such as an issue id).
+pub fn rotate_candidates(candidates: &mut [Candidate], seed: &str) {
+    if candidates.len() <= 1 {
+        return;
+    }
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in seed.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    // SplitMix64 finalizer so sequential issue ids (#1, #2, #3...) mix evenly across rotation slots.
+    hash ^= hash >> 30;
+    hash = hash.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    hash ^= hash >> 27;
+    hash = hash.wrapping_mul(0x94d0_49bb_1331_11eb);
+    hash ^= hash >> 31;
+    let offset = usize::try_from(hash % (candidates.len() as u64)).unwrap_or(0);
+    candidates.rotate_left(offset);
+}
+
 /// Ordered candidate preferences for a Role.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Strategy {
@@ -438,5 +480,62 @@ mod tests {
             quota("sub-x", 150, None, None).effective_utilization(2_000),
             100
         );
+    }
+
+    #[test]
+    fn rotate_candidates_swaps_complementary_roles_deterministically_per_issue() {
+        assert_eq!(
+            CandidateOrder::from_name("ordered"),
+            Some(CandidateOrder::Ordered)
+        );
+        assert_eq!(
+            CandidateOrder::from_name("issue"),
+            Some(CandidateOrder::RotateByIssue)
+        );
+        assert_eq!(CandidateOrder::from_name("bogus"), None);
+
+        let agy = Candidate {
+            kind: AgentKind::Agy,
+            model: "gemini-4-neon-high".into(),
+            effort: None,
+            subscription: Some(SubscriptionId::new("agy-gemini")),
+            max_utilization_pct: 85,
+        };
+        let codex = Candidate {
+            kind: AgentKind::Codex,
+            model: "gpt-6.2-sol".into(),
+            effort: Some("high".into()),
+            subscription: Some(SubscriptionId::new("codex-pro")),
+            max_utilization_pct: 90,
+        };
+
+        let mut single = vec![agy.clone()];
+        rotate_candidates(&mut single, "jidoka#1");
+        assert_eq!(single.first().map(|c| c.kind), Some(AgentKind::Agy));
+
+        let mut agy_first = 0usize;
+        let mut codex_first = 0usize;
+        for n in 1..=40 {
+            let issue = format!("jidoka#{n}");
+            let mut dev = vec![agy.clone(), codex.clone()];
+            let mut rev = vec![codex.clone(), agy.clone()];
+            rotate_candidates(&mut dev, &issue);
+            rotate_candidates(&mut rev, &issue);
+            let dev_kind = dev.first().map(|c| c.kind);
+            let rev_kind = rev.first().map(|c| c.kind);
+            assert_ne!(
+                dev_kind, rev_kind,
+                "developer and reviewer must get opposite primary Agents on {issue}"
+            );
+            let mut dev2 = vec![agy.clone(), codex.clone()];
+            rotate_candidates(&mut dev2, &issue);
+            assert_eq!(dev, dev2);
+            if dev_kind == Some(AgentKind::Agy) {
+                agy_first += 1;
+            } else {
+                codex_first += 1;
+            }
+        }
+        assert!(agy_first > 0 && codex_first > 0);
     }
 }

@@ -4,7 +4,9 @@
 
 use jidoka_domain::agent::AgentKind;
 use jidoka_domain::pipeline::State;
-use jidoka_domain::strategy::{PlacementDecision, Strategy, choose};
+use jidoka_domain::strategy::{
+    CandidateOrder, PlacementDecision, Strategy, choose, rotate_candidates,
+};
 use jidoka_factory_store::{
     Error, Findings, Fleet, Key, ProjectRow, Quotas, Registry, Store, WorkerId,
 };
@@ -234,7 +236,7 @@ pub fn build<S: Store + Registry + Fleet + Quotas + Findings>(
     if !outcomes.is_empty() {
         sections.push(format!("## Reporting\n\n{}\n", outcomes_section(&outcomes)));
     }
-    let target = select_target(store, worker, &key.role, resolved)?;
+    let target = select_target(store, worker, &key.issue, &key.role, resolved)?;
     Ok(Some(Brief {
         kind: target.kind,
         text: sections.join("\n"),
@@ -256,6 +258,7 @@ struct Target {
 fn select_target<S: Fleet + Quotas>(
     store: &S,
     worker: &WorkerId,
+    issue: &str,
     role: &str,
     resolved: crate::layers::Resolved,
 ) -> Result<Target, Error> {
@@ -279,9 +282,13 @@ fn select_target<S: Fleet + Quotas>(
                 None => all_caps,
             };
             let quotas = store.quotas()?;
+            let mut candidates = resolved.candidates;
+            if resolved.rotation == CandidateOrder::RotateByIssue {
+                rotate_candidates(&mut candidates, issue);
+            }
             let strategy = Strategy {
                 name: role.to_owned(),
-                candidates: resolved.candidates,
+                candidates,
             };
             if let PlacementDecision::Place(chosen) =
                 choose(&strategy, &scoped, &quotas, crate::clock::now_ms())

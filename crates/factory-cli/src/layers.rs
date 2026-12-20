@@ -8,7 +8,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use jidoka_domain::agent::{AgentKind, default_kind};
-use jidoka_domain::strategy::{Candidate, DEFAULT_MAX_UTILIZATION_PCT, SubscriptionId};
+use jidoka_domain::strategy::{
+    Candidate, CandidateOrder, DEFAULT_MAX_UTILIZATION_PCT, SubscriptionId,
+};
 use jidoka_factory_store::{Error, GLOBAL, RoleCandidate, RoleSetting, Store, project_scope};
 
 use crate::poll::TRIAGE;
@@ -137,7 +139,7 @@ pub fn read_file(
 }
 
 /// Where a Project's repository says how its Roles are configured: a TOML table by Role, each with optional `section`, `kind`, `read_only`,
-/// `model`, `effort`, `subscription`, `candidates`, `silent_after`, `wait`, `fast_after` and `slow_after`.
+/// `model`, `effort`, `subscription`, `candidates`, `rotation`, `silent_after`, `wait`, `fast_after` and `slow_after`.
 pub const ROLES_FILE: &str = ".jidoka/roles.toml";
 
 /// What a Role is, once the layers are laid over each other.
@@ -157,6 +159,8 @@ pub struct Resolved {
     pub subscription: Option<String>,
     /// Ordered Strategy candidates for demand/quota-adaptive placement across Agent kinds, models, and Subscriptions.
     pub candidates: Vec<Candidate>,
+    /// How Strategy candidates are ordered (fixed order or rotated per issue).
+    pub rotation: CandidateOrder,
     /// How long, in milliseconds, a Worker of the Role may go unheard before it is silent.
     pub silent_after: i64,
     /// How long, in milliseconds, a Worker of the Role that asked for a decision waits for the answer before it can be silent.
@@ -238,9 +242,9 @@ fn parse_candidates(value: Option<&toml::Value>) -> Option<Vec<RoleCandidate>> {
 
 /// What a Project's repository says of a Role: nothing when there is no file, or it is not what it should be. A limit that is not a whole
 /// number of minutes from 1 to a week is no limit.
-fn from_file(text: &str, role: &str) -> RoleSetting {
+fn from_file(text: &str, role: &str) -> (RoleSetting, CandidateOrder) {
     let Ok(roles) = toml::from_str::<toml::Table>(text) else {
-        return RoleSetting::default();
+        return (RoleSetting::default(), CandidateOrder::Ordered);
     };
     let said = |name: &str| roles.get(role).and_then(|setting| setting.get(name));
     let text_of = |name: &str| said(name).and_then(toml::Value::as_str).map(str::to_owned);
@@ -250,7 +254,11 @@ fn from_file(text: &str, role: &str) -> RoleSetting {
             .and_then(|minutes| u32::try_from(minutes).ok())
             .filter(|minutes| (1..=MAX_MINUTES).contains(minutes))
     };
-    RoleSetting {
+    let rotation = said("rotation")
+        .and_then(toml::Value::as_str)
+        .and_then(CandidateOrder::from_name)
+        .unwrap_or_default();
+    let setting = RoleSetting {
         section: text_of("section"),
         kind: text_of("kind"),
         read_only: said("read_only").and_then(toml::Value::as_bool),
@@ -262,7 +270,8 @@ fn from_file(text: &str, role: &str) -> RoleSetting {
         wait: minutes_of("wait"),
         fast_after: minutes_of("fast_after"),
         slow_after: minutes_of("slow_after"),
-    }
+    };
+    (setting, rotation)
 }
 
 /// The configuration of a Role on an issue: each setting from the highest layer that says it.
@@ -277,12 +286,21 @@ pub fn resolve<S: Store>(
 ) -> Result<Resolved, LayerError> {
     let project = project_of(issue);
     let mut layers = Vec::new();
+    let mut rotation = CandidateOrder::Ordered;
     if let Some(project) = project {
-        layers.extend(store.role_setting(&project_scope(project), role)?);
-        layers.push(
-            read_file(files, project, ROLES_FILE)?
-                .map_or_else(RoleSetting::default, |text| from_file(&text, role)),
+        let project_override = store.role_setting(&project_scope(project), role)?;
+        let admin_overrode_candidates = project_override
+            .as_ref()
+            .is_some_and(|layer| layer.candidates.is_some());
+        layers.extend(project_override);
+        let (file_setting, file_rotation) = read_file(files, project, ROLES_FILE)?.map_or_else(
+            || (RoleSetting::default(), CandidateOrder::Ordered),
+            |text| from_file(&text, role),
         );
+        if !admin_overrode_candidates {
+            rotation = file_rotation;
+        }
+        layers.push(file_setting);
     }
     layers.extend(store.role_setting(GLOBAL, role)?);
     // A kind a layer names that the Factory does not know is no kind at all: the next layer down says.
@@ -363,5 +381,6 @@ pub fn resolve<S: Store>(
         effort: non_empty(|layer| layer.effort.as_deref()),
         subscription: non_empty(|layer| layer.subscription.as_deref()),
         candidates,
+        rotation,
     })
 }

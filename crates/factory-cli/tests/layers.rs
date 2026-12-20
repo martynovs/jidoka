@@ -481,3 +481,54 @@ subscription = "sub-agy"
     );
     assert_eq!(resolved.candidates[1].max_utilization_pct, 90);
 }
+
+#[test]
+fn project_candidates_override_disables_repository_rotation() {
+    use jidoka_domain::strategy::CandidateOrder;
+    use jidoka_factory_store::RoleCandidate;
+
+    let store = Sqlite::memory().unwrap();
+    let files = Repo(Mutex::new(Some(
+        "[developer]\nrotation = \"issue\"\n".to_owned(),
+    )));
+    // Project override without candidates preserves repository rotation.
+    store
+        .set_role_setting(
+            &project_scope("widgets"),
+            "developer",
+            &RoleSetting {
+                kind: Some("codex".to_owned()),
+                ..RoleSetting::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        resolve(&store, &files, "widgets#1", "developer")
+            .unwrap()
+            .rotation,
+        CandidateOrder::RotateByIssue
+    );
+    // Project override with explicit candidates disables repository rotation.
+    store
+        .set_role_setting(
+            &project_scope("widgets"),
+            "developer",
+            &RoleSetting {
+                candidates: Some(vec![RoleCandidate {
+                    kind: "codex".to_owned(),
+                    model: "gpt-6.2-sol".to_owned(),
+                    effort: None,
+                    subscription: None,
+                    max_utilization_pct: None,
+                }]),
+                ..RoleSetting::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        resolve(&store, &files, "widgets#1", "developer")
+            .unwrap()
+            .rotation,
+        CandidateOrder::Ordered
+    );
+}

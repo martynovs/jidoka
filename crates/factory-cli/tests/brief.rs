@@ -684,3 +684,98 @@ fn worker_brief_embeds_fenced_issue_body_and_truncates_oversized_bodies() {
         brief_huge.text
     );
 }
+
+#[test]
+fn issue_rotation_in_roles_toml_swaps_developer_and_reviewer_agents_across_issues() {
+    use jidoka_domain::strategy::{Capability, SubscriptionId};
+    use jidoka_factory_cli::layers::{Files, ROLES_FILE};
+    use jidoka_factory_store::{Key, Quotas as _};
+
+    struct RotatingRoles;
+    impl Files for RotatingRoles {
+        fn read(&self, project: &str, path: &str) -> Result<Option<String>, String> {
+            Ok((project == "widgets" && path == ROLES_FILE).then(|| {
+                r#"
+[developer]
+kind = "agy"
+rotation = "issue"
+candidates = [
+  { kind = "agy", model = "gemini-4-neon-high", subscription = "agy-gemini" },
+  { kind = "codex", model = "gpt-6.2-sol", subscription = "codex-pro" },
+]
+
+[reviewer]
+kind = "codex"
+rotation = "issue"
+candidates = [
+  { kind = "codex", model = "gpt-6.2-sol", subscription = "codex-pro" },
+  { kind = "agy", model = "gemini-4-neon-high", subscription = "agy-gemini" },
+]
+"#
+                .to_owned()
+            }))
+        }
+    }
+
+    let store = store();
+    store
+        .set_capabilities(
+            "o1",
+            &[
+                Capability {
+                    outpost: "o1".into(),
+                    host: "h1".into(),
+                    kind: AgentKind::Agy,
+                    model: "gemini-4-neon-high".into(),
+                    subscription: SubscriptionId::new("agy-gemini"),
+                },
+                Capability {
+                    outpost: "o1".into(),
+                    host: "h1".into(),
+                    kind: AgentKind::Codex,
+                    model: "gpt-6.2-sol".into(),
+                    subscription: SubscriptionId::new("codex-pro"),
+                },
+            ],
+        )
+        .unwrap();
+
+    let (mut saw_agy_dev, mut saw_codex_dev) = (false, false);
+    for n in 1..=20 {
+        let issue = format!("widgets#{n}");
+        let dev_id = WorkerId(format!("developer-widgets-{n}"));
+        let rev_id = WorkerId(format!("reviewer-widgets-{n}"));
+        store
+            .place(
+                &Key {
+                    issue: issue.clone(),
+                    role: "developer".into(),
+                },
+                dev_id.clone(),
+                n,
+            )
+            .unwrap();
+        store
+            .place(
+                &Key {
+                    issue: issue.clone(),
+                    role: "reviewer".into(),
+                },
+                rev_id.clone(),
+                n,
+            )
+            .unwrap();
+        let dev = build(&*store, &RotatingRoles, &dev_id).unwrap().unwrap();
+        let rev = build(&*store, &RotatingRoles, &rev_id).unwrap().unwrap();
+        assert_ne!(
+            dev.kind, rev.kind,
+            "developer and reviewer must swap Agents on {issue}"
+        );
+        if dev.kind == AgentKind::Agy {
+            saw_agy_dev = true;
+        } else if dev.kind == AgentKind::Codex {
+            saw_codex_dev = true;
+        }
+    }
+    assert!(saw_agy_dev && saw_codex_dev);
+}
