@@ -280,8 +280,8 @@ pub fn sweep_worktree(worktree: &Path) -> SweepReport {
 
 /// Resolve the Worktree's upstream default branch ref (e.g. `origin/main`), falling back to `"HEAD"`.
 #[must_use]
-pub fn default_ref_of(git: &Path, worktree: &Path) -> String {
-    Command::new(git)
+pub fn default_ref_of(git: &Path, worktree: &Path, agent_user: Option<&str>) -> String {
+    git_cmd(git, agent_user)
         .arg("-C")
         .arg(worktree)
         .args([
@@ -310,7 +310,7 @@ pub fn retire_worktree(
 ) -> TeardownReport {
     let cleanup_failures = run_cleanup_commands(worktree, &config.cleanup, agent_user);
     let sweep = sweep_worktree(worktree);
-    let leftovers = inspect_leftovers(git, worktree, default_ref);
+    let leftovers = inspect_leftovers_as(git, worktree, default_ref, agent_user);
     TeardownReport {
         cleanup_failures,
         sweep,
@@ -339,7 +339,16 @@ pub fn inspect_leftovers(
     worktree: &Path,
     default_ref: &str,
 ) -> Result<Leftovers, String> {
-    let status = Command::new(git)
+    inspect_leftovers_as(git, worktree, default_ref, None)
+}
+
+fn inspect_leftovers_as(
+    git: &Path,
+    worktree: &Path,
+    default_ref: &str,
+    agent_user: Option<&str>,
+) -> Result<Leftovers, String> {
+    let status = git_cmd(git, agent_user)
         .arg("-C")
         .arg(worktree)
         .args(["status", "--porcelain", "--untracked-files=all"])
@@ -356,7 +365,7 @@ pub fn inspect_leftovers(
     if !porcelain.is_empty() {
         return Ok(Leftovers::Dirty(porcelain));
     }
-    let rev_list = Command::new(git)
+    let rev_list = git_cmd(git, agent_user)
         .arg("-C")
         .arg(worktree)
         .args(["rev-list", "--count", &format!("{default_ref}..HEAD")])
@@ -376,7 +385,7 @@ pub fn inspect_leftovers(
     if ahead == 0 {
         return Ok(Leftovers::Clean);
     }
-    if is_squash_merged(git, worktree, default_ref)? {
+    if is_squash_merged_as(git, worktree, default_ref, agent_user)? {
         Ok(Leftovers::Clean)
     } else {
         Ok(Leftovers::UnpushedCommits)
@@ -389,7 +398,16 @@ pub fn inspect_leftovers(
 /// # Errors
 /// Returns an error if `git rev-parse` or `git merge-tree` fails to spawn or `default_ref` is invalid.
 pub fn is_squash_merged(git: &Path, worktree: &Path, default_ref: &str) -> Result<bool, String> {
-    let base_tree = Command::new(git)
+    is_squash_merged_as(git, worktree, default_ref, None)
+}
+
+fn is_squash_merged_as(
+    git: &Path,
+    worktree: &Path,
+    default_ref: &str,
+    agent_user: Option<&str>,
+) -> Result<bool, String> {
+    let base_tree = git_cmd(git, agent_user)
         .arg("-C")
         .arg(worktree)
         .args(["rev-parse", &format!("{default_ref}^{{tree}}")])
@@ -402,7 +420,7 @@ pub fn is_squash_merged(git: &Path, worktree: &Path, default_ref: &str) -> Resul
             String::from_utf8_lossy(&base_tree.stderr).trim()
         ));
     }
-    let merged = Command::new(git)
+    let merged = git_cmd(git, agent_user)
         .arg("-C")
         .arg(worktree)
         .args(["merge-tree", "--write-tree", default_ref, "HEAD"])
@@ -438,6 +456,197 @@ pub fn discard_leftovers(git: &Path, worktree: &Path) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Build a hardened `git` [`Command`], running under `sudo -n -u <user> -H` when `agent_user` is set.
+fn git_cmd(git: &Path, agent_user: Option<&str>) -> Command {
+    let mut cmd = if let Some(user) = agent_user {
+        let mut c = Command::new("sudo");
+        c.args(["-n", "-u", user, "-H", "--"]).arg(git);
+        c
+    } else {
+        Command::new(git)
+    };
+    cmd.args([
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "core.fsmonitor=false",
+    ]);
+    cmd
+}
+
+fn fetch_repo(git: &Path, repo: &Path, agent_user: Option<&str>) {
+    drop(
+        git_cmd(git, agent_user)
+            .arg("-C")
+            .arg(repo)
+            .args(["fetch", "--prune", "--quiet", "origin"])
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .output(),
+    );
+}
+
+/// Resolve the parent Git Clone root of a linked Worktree (`<repo>/.git/worktrees/<name>`).
+fn parent_git_repo(worktree: &Path) -> Option<PathBuf> {
+    let dot_git = worktree.join(".git");
+    if !dot_git.is_file() {
+        return None;
+    }
+    let text = std::fs::read_to_string(&dot_git).ok()?;
+    let raw = text.lines().next()?.trim().strip_prefix("gitdir:")?.trim();
+    let gitdir = if Path::new(raw).is_absolute() {
+        PathBuf::from(raw)
+    } else {
+        worktree.join(raw)
+    };
+    let worktrees_dir = gitdir.parent()?;
+    if worktrees_dir.file_name().and_then(std::ffi::OsStr::to_str) != Some("worktrees") {
+        return None;
+    }
+    let repo_git = worktrees_dir.parent()?;
+    if repo_git.file_name().and_then(std::ffi::OsStr::to_str) != Some(".git") {
+        return None;
+    }
+    std::fs::canonicalize(repo_git.parent()?).ok()
+}
+
+/// Best-effort `git fetch --prune --quiet origin` on `worktree`'s parent Clone so `default_ref`
+/// reflects recently merged work before Leftovers inspection.
+pub fn fetch_origin(git: &Path, worktree: &Path, agent_user: Option<&str>) {
+    let Some(repo) = parent_git_repo(worktree) else {
+        return;
+    };
+    fetch_repo(git, &repo, agent_user);
+}
+
+/// Remove a clean linked Worktree, its local non-default branch, and its sibling `.session`
+/// marker (and matching `.current` pointer for `fresh` Worktrees). Returns `Ok(false)` when
+/// `worktree` is not a linked Worktree or `default_ref` is missing/`"HEAD"` (fail-closed).
+///
+/// # Errors
+/// Returns an error if `git worktree remove` fails.
+pub fn remove_clean_worktree(
+    git: &Path,
+    worktree: &Path,
+    default_ref: &str,
+    agent_user: Option<&str>,
+) -> Result<bool, String> {
+    if default_ref.is_empty() || default_ref == "HEAD" {
+        return Ok(false);
+    }
+    let Some(repo) = parent_git_repo(worktree) else {
+        return Ok(false);
+    };
+    let branch = git_cmd(git, agent_user)
+        .arg("-C")
+        .arg(worktree)
+        .args(["symbolic-ref", "--short", "HEAD"])
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .and_then(|out| {
+            let name = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+            (!name.is_empty()).then_some(name)
+        });
+    // Omit `--force` so concurrent modifications in the TOCTOU window fail safely instead of wiping dirty files.
+    let removed = git_cmd(git, agent_user)
+        .arg("-C")
+        .arg(&repo)
+        .args(["worktree", "remove"])
+        .arg(worktree)
+        .output()
+        .map_err(|e| format!("git worktree remove failed: {e}"))?;
+    if !removed.status.success() {
+        return Err(format!(
+            "git worktree remove exited {}: {}",
+            removed.status,
+            String::from_utf8_lossy(&removed.stderr).trim()
+        ));
+    }
+    drop(
+        git_cmd(git, agent_user)
+            .arg("-C")
+            .arg(&repo)
+            .args(["worktree", "prune"])
+            .output(),
+    );
+    let default_branch = default_ref.strip_prefix("origin/").unwrap_or(default_ref);
+    if let Some(branch) = branch
+        && branch != "main"
+        && branch != "master"
+        && branch != default_branch
+    {
+        drop(
+            git_cmd(git, agent_user)
+                .arg("-C")
+                .arg(&repo)
+                .args(["branch", "-D", &branch])
+                .output(),
+        );
+    }
+    if let Some(name) = worktree.file_name().and_then(std::ffi::OsStr::to_str) {
+        drop(std::fs::remove_file(
+            worktree.with_file_name(format!("{name}.session")),
+        ));
+        if let Some((base, worker_suffix)) = name.split_once('.') {
+            let current_path = worktree.with_file_name(format!("{base}.current"));
+            if std::fs::read_to_string(&current_path).is_ok_and(|val| val.trim() == worker_suffix) {
+                drop(std::fs::remove_file(current_path));
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// Periodically reconcile and remove clean linked Worktrees under each `<base>/worktrees/` that
+/// are not currently in use by any running terminal or bound Worker in `active_cwds`.
+///
+/// Fetches `origin` at most once per parent Clone per sweep so `default_ref` includes newly
+/// merged work, fails closed when `default_ref` is `"HEAD"`, and removes only Worktrees where
+/// [`inspect_leftovers`] reports [`Leftovers::Clean`].
+#[must_use]
+pub fn sweep_clean_worktrees(
+    git: &Path,
+    bases: &[PathBuf],
+    active_cwds: &BTreeSet<PathBuf>,
+    agent_user: Option<&str>,
+) -> usize {
+    let mut fetched_repos = BTreeSet::new();
+    let mut removed = 0;
+    for base in bases {
+        let Ok(entries) = std::fs::read_dir(base.join("worktrees")) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let wt = entry.path();
+            if !wt.is_dir() {
+                continue;
+            }
+            let canon = std::fs::canonicalize(&wt).unwrap_or_else(|_| wt.clone());
+            if active_cwds.contains(&wt) || active_cwds.contains(&canon) {
+                continue;
+            }
+            let Some(repo) = parent_git_repo(&wt) else {
+                continue;
+            };
+            if fetched_repos.insert(repo.clone()) {
+                fetch_repo(git, &repo, agent_user);
+            }
+            let default_ref = default_ref_of(git, &wt, agent_user);
+            if default_ref.is_empty() || default_ref == "HEAD" {
+                continue;
+            }
+            if matches!(
+                inspect_leftovers_as(git, &wt, &default_ref, agent_user),
+                Ok(Leftovers::Clean)
+            ) && remove_clean_worktree(git, &wt, &default_ref, agent_user).unwrap_or(false)
+            {
+                removed += 1;
+            }
+        }
+    }
+    removed
 }
 
 const COMMIT_MSG_HOOK: &str = r#"#!/bin/sh

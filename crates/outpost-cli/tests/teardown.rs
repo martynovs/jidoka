@@ -8,7 +8,7 @@
     reason = "test assertions fail the test directly"
 )]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -17,8 +17,9 @@ use std::sync::Mutex;
 use jidoka_outpost_cli::mirror::Mirrors;
 use jidoka_outpost_cli::teardown::{
     Leftovers, ProcessInfo, SweepReport, TEARDOWN_FILE, TeardownConfig, discard_leftovers,
-    ensure_trailer_hook_dir, inspect_leftovers, is_squash_merged, parse_config, parse_proc_stat,
-    retire_worktree, run_cleanup_commands, sweep_with,
+    ensure_trailer_hook_dir, fetch_origin, inspect_leftovers, is_squash_merged, parse_config,
+    parse_proc_stat, remove_clean_worktree, retire_worktree, run_cleanup_commands,
+    sweep_clean_worktrees, sweep_with,
 };
 
 fn temp_dir(label: &str) -> PathBuf {
@@ -434,5 +435,201 @@ fn ai_trailer_hook_strips_vendor_trailers_and_chains_repo_hooks() {
         0o555
     );
     std::fs::set_permissions(&installed, std::fs::Permissions::from_mode(0o755)).unwrap();
+    drop(std::fs::remove_dir_all(&root));
+}
+
+#[test]
+fn remove_clean_worktree_deletes_worktree_branch_and_markers() {
+    let root = temp_dir("remove-clean");
+    let repo = root.join("repo");
+    let wt = root.join("worktrees").join("w-jidoka-1-dev");
+    let wt_fresh = root.join("worktrees").join("w-jidoka-1-dev.w2");
+    let wt_rel = root.join("worktrees").join("w-jidoka-2-dev");
+    let non_wt = root.join("plain");
+    let sub_wt = root.join("sub");
+    let bare_wt = root.join("bare");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::create_dir_all(&non_wt).unwrap();
+    std::fs::create_dir_all(&sub_wt).unwrap();
+    std::fs::create_dir_all(&bare_wt).unwrap();
+
+    git(&repo, &["init", "-b", "main"]);
+    std::fs::write(repo.join("README.md"), "hello\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-m", "init"]);
+    git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "ji/feature/1-dev",
+            wt.to_str().unwrap(),
+        ],
+    );
+    git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "ji/feature/1-dev-w2",
+            wt_fresh.to_str().unwrap(),
+        ],
+    );
+    let session_file = root.join("worktrees").join("w-jidoka-1-dev.session");
+    let fresh_session = root.join("worktrees").join("w-jidoka-1-dev.w2.session");
+    let current_file = root.join("worktrees").join("w-jidoka-1-dev.current");
+    std::fs::write(&session_file, "").unwrap();
+    std::fs::write(&fresh_session, "").unwrap();
+    std::fs::write(&current_file, "w2").unwrap();
+
+    // Fail-closed when default_ref is empty or "HEAD".
+    assert!(!remove_clean_worktree(Path::new("git"), &wt, "HEAD", None).unwrap());
+    assert!(!remove_clean_worktree(Path::new("git"), &wt, "", None).unwrap());
+    assert!(wt.exists());
+
+    // Non-worktree, submodule, and bare-repo .git files return Ok(false) and no-op fetch.
+    std::fs::write(sub_wt.join(".git"), "gitdir: ../repo/.git/modules/sub\n").unwrap();
+    std::fs::write(
+        bare_wt.join(".git"),
+        format!("gitdir: {}/bare.git/worktrees/w1\n", root.display()),
+    )
+    .unwrap();
+    fetch_origin(Path::new("git"), &non_wt, None);
+    assert!(!remove_clean_worktree(Path::new("git"), &non_wt, "origin/main", None).unwrap());
+    assert!(!remove_clean_worktree(Path::new("git"), &sub_wt, "origin/main", None).unwrap());
+    assert!(!remove_clean_worktree(Path::new("git"), &bare_wt, "origin/main", None).unwrap());
+
+    // Relative gitdir resolves cleanly; missing git binary and dirty worktree (non-zero exit) return Err.
+    git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "ji/feature/2-dev",
+            wt_rel.to_str().unwrap(),
+        ],
+    );
+    std::fs::write(
+        wt_rel.join(".git"),
+        "gitdir: ../../repo/.git/worktrees/w-jidoka-2-dev\n",
+    )
+    .unwrap();
+    let _ = remove_clean_worktree(
+        Path::new("/nonexistent-git-bin"),
+        &wt_rel,
+        "origin/main",
+        None,
+    )
+    .unwrap_err();
+    let _ = remove_clean_worktree(
+        Path::new("git"),
+        &wt_rel,
+        "origin/main",
+        Some("jidoka_no_such_user"),
+    )
+    .unwrap_err();
+    std::fs::write(wt_rel.join("dirty.txt"), "untracked\n").unwrap();
+    let _ = remove_clean_worktree(Path::new("git"), &wt_rel, "origin/main", None).unwrap_err();
+    std::fs::remove_file(wt_rel.join("dirty.txt")).unwrap();
+    assert!(remove_clean_worktree(Path::new("git"), &wt_rel, "origin/main", None).unwrap());
+    assert!(!wt_rel.exists());
+
+    // Retiring base worktree removes its .session without clobbering .current pointing to w2.
+    fetch_origin(Path::new("git"), &wt, None);
+    assert!(remove_clean_worktree(Path::new("git"), &wt, "origin/main", None).unwrap());
+    assert!(!wt.exists());
+    assert!(!session_file.exists());
+    assert!(
+        current_file.exists(),
+        "must preserve .current for active fresh worktree w2"
+    );
+
+    // Retiring fresh worktree w2 removes both its .session and the matching .current pointer.
+    assert!(remove_clean_worktree(Path::new("git"), &wt_fresh, "origin/main", None).unwrap());
+    assert!(!wt_fresh.exists());
+    assert!(!fresh_session.exists());
+    assert!(!current_file.exists());
+
+    let branches = git(&repo, &["branch", "--list"]);
+    assert!(branches.contains("main"), "{branches}");
+    assert!(!branches.contains("ji/feature/1-dev"), "{branches}");
+    assert!(!branches.contains("ji/feature/2-dev"), "{branches}");
+
+    drop(std::fs::remove_dir_all(&root));
+}
+
+#[test]
+fn sweep_clean_worktrees_removes_idle_clean_and_preserves_active_or_dirty() {
+    let root = temp_dir("sweep-clean");
+    let origin = root.join("origin.git");
+    let repo = root.join("repo");
+    let wt_clean = root.join("worktrees").join("w-clean");
+    let wt_active = root.join("worktrees").join("w-active");
+    let wt_dirty = root.join("worktrees").join("w-dirty");
+    std::fs::create_dir_all(&origin).unwrap();
+    git(&origin, &["init", "--bare", "-b", "main"]);
+    git(
+        &root,
+        &["clone", origin.to_str().unwrap(), repo.to_str().unwrap()],
+    );
+    std::fs::write(repo.join("README.md"), "hello\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-m", "init"]);
+    git(&repo, &["push", "-u", "origin", "main"]);
+    git(&repo, &["remote", "set-head", "origin", "main"]);
+    for (wt, branch) in [
+        (&wt_clean, "ji/feature/10-clean"),
+        (&wt_active, "ji/feature/11-active"),
+        (&wt_dirty, "ji/feature/12-dirty"),
+    ] {
+        git(
+            &repo,
+            &["worktree", "add", "-b", branch, wt.to_str().unwrap()],
+        );
+    }
+    std::fs::write(wt_dirty.join("untracked.txt"), "wip\n").unwrap();
+    // Non-directory and non-git entries under worktrees/ are safely ignored.
+    std::fs::write(root.join("worktrees").join("marker.session"), "").unwrap();
+    std::fs::create_dir_all(root.join("worktrees").join("not-a-wt")).unwrap();
+
+    // Repo without origin/HEAD fails closed (default_ref == "HEAD") and is preserved.
+    let no_origin_repo = root.join("no-origin-repo");
+    let wt_no_origin = root.join("worktrees").join("w-no-origin");
+    std::fs::create_dir_all(&no_origin_repo).unwrap();
+    git(&no_origin_repo, &["init", "-b", "main"]);
+    std::fs::write(no_origin_repo.join("README.md"), "local\n").unwrap();
+    git(&no_origin_repo, &["add", "."]);
+    git(&no_origin_repo, &["commit", "-m", "init"]);
+    git(
+        &no_origin_repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "ji/feature/13-local",
+            wt_no_origin.to_str().unwrap(),
+        ],
+    );
+
+    let active = BTreeSet::from([wt_active.clone()]);
+    let removed = sweep_clean_worktrees(
+        Path::new("git"),
+        &[root.clone(), root.join("missing-base")],
+        &active,
+        None,
+    );
+    assert_eq!(removed, 1);
+    assert!(!wt_clean.exists());
+    assert!(wt_active.exists());
+    assert!(wt_dirty.exists());
+    assert!(wt_no_origin.exists());
+    let branches = git(&repo, &["branch", "--list"]);
+    assert!(!branches.contains("ji/feature/10-clean"), "{branches}");
+    assert!(branches.contains("ji/feature/11-active"), "{branches}");
+    assert!(branches.contains("ji/feature/12-dirty"), "{branches}");
+
     drop(std::fs::remove_dir_all(&root));
 }

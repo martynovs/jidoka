@@ -227,6 +227,23 @@ impl WorkerGit {
             .get(worker)
             .cloned()
     }
+
+    pub(crate) fn is_worktree_bound(&self, worktree: &std::path::Path) -> bool {
+        self.bindings
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+            .any(|b| b.worktree == worktree)
+    }
+
+    pub(crate) fn bound_worktrees(&self) -> Vec<PathBuf> {
+        self.bindings
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+            .map(|b| b.worktree.clone())
+            .collect()
+    }
 }
 
 struct Shared<S> {

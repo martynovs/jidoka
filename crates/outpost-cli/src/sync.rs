@@ -225,6 +225,8 @@ struct Local {
     faulty: BTreeMap<String, bool>,
     /// Last epoch millisecond when Subscription quota probes were refreshed.
     last_quota_probe_ms: Option<i64>,
+    /// Last epoch millisecond when stale Worktrees were reconciled and cleaned.
+    last_worktree_sweep_ms: Option<i64>,
     /// Cached real quota reports from the most recent probe refresh.
     cached_quotas: Vec<wire::QuotaReport>,
     /// Per-Worker Run watchdog state (spin-loop detector, session offset, startup dialog flag).
@@ -468,6 +470,7 @@ impl<A: Api, S: OutpostStore + Sessions + 'static, D: Driver + 'static> Outpost<
         keep(late, self.run_watchdogs_pass().await)?;
         report.held = self.report().await?;
         keep(late, self.close_finished().await)?;
+        self.sweep_stale_worktrees().await;
         if late.is_none() {
             report.restart_requested = self.check_self_update().await?;
         }
@@ -1219,13 +1222,16 @@ impl<A: Api, S: OutpostStore + Sessions + 'static, D: Driver + 'static> Outpost<
                     .flatten()
                     .map(|raw| crate::teardown::parse_config(&raw))
                     .unwrap_or_default();
+                let git_program = git.mirrors().git_program();
+                let agent_user = git.mirrors().agent_user();
+                crate::teardown::fetch_origin(git_program, &binding.worktree, agent_user);
                 let default_ref =
-                    crate::teardown::default_ref_of(git.mirrors().git_program(), &binding.worktree);
+                    crate::teardown::default_ref_of(git_program, &binding.worktree, agent_user);
                 let report = crate::teardown::retire_worktree(
-                    git.mirrors().git_program(),
+                    git_program,
                     &binding.worktree,
                     &config,
-                    git.mirrors().agent_user(),
+                    agent_user,
                     &default_ref,
                 );
                 if report.has_warnings() {
@@ -1235,6 +1241,19 @@ impl<A: Api, S: OutpostStore + Sessions + 'static, D: Driver + 'static> Outpost<
                         sweep = ?report.sweep,
                         leftovers = ?report.leftovers,
                         "worktree teardown completed with warnings"
+                    );
+                } else if !git.is_worktree_bound(&binding.worktree)
+                    && let Err(error) = crate::teardown::remove_clean_worktree(
+                        git_program,
+                        &binding.worktree,
+                        &default_ref,
+                        agent_user,
+                    )
+                {
+                    tracing::warn!(
+                        worktree = %binding.worktree.display(),
+                        %error,
+                        "clean worktree removal failed"
                     );
                 }
             })
@@ -1676,6 +1695,7 @@ impl<A: Api, S: OutpostStore + Sessions + 'static, D: Driver + 'static> Outpost<
             Ok((closed_list, failure)) => {
                 for (worker, cwd) in &closed_list {
                     self.flush_session(worker, cwd).await;
+                    self.cleanup_worker_dir(worker, cwd);
                 }
                 failure.map_or(Ok(closed_list.len()), |error| {
                     Err(Error::Driver(error.to_string()))
@@ -1689,6 +1709,94 @@ impl<A: Api, S: OutpostStore + Sessions + 'static, D: Driver + 'static> Outpost<
             }
         }
         result
+    }
+
+    /// Remove a superseded non-Worktree Worker's dedicated directory (such as a Coordinator dir)
+    /// only when `cwd` exactly matches `<base>/<terminal_name(worker)>` under `work_dir` or a
+    /// configured Host directory and is not a Worktree or Git repository.
+    fn cleanup_worker_dir(&self, worker: &WorkerId, cwd: &std::path::Path) {
+        let expected = terminal_name(worker);
+        let mut bases = std::iter::once(self.settings.work_dir.as_path()).chain(
+            self.provided
+                .iter()
+                .flat_map(|p| p.hosts.iter().map(|h| h.dir.as_path())),
+        );
+        if !cwd.join(".git").exists() && bases.any(|base| cwd == base.join(&expected)) {
+            drop(std::fs::remove_dir_all(cwd));
+        }
+    }
+
+    /// Periodically reconcile and remove clean Worktrees left behind across restarts or completed
+    /// Courses, skipping any directory currently held by a terminal or bound Worker.
+    async fn sweep_stale_worktrees(&self) {
+        const WORKTREE_SWEEP_INTERVAL_MS: i64 = 10 * 60 * 1_000;
+        let now = clock::now_ms();
+        let should_sweep = {
+            let mut local = self.local();
+            let due = local
+                .last_worktree_sweep_ms
+                .is_none_or(|last| now.saturating_sub(last) >= WORKTREE_SWEEP_INTERVAL_MS);
+            if due {
+                local.last_worktree_sweep_ms = Some(now);
+            }
+            due
+        };
+        if !should_sweep {
+            return;
+        }
+        let Ok(mut active_cwds) = self
+            .driver(|driver| {
+                let mut active = BTreeSet::new();
+                for terminal in driver.list()? {
+                    if let Ok(canon) = std::fs::canonicalize(&terminal.cwd) {
+                        active.insert(canon);
+                    }
+                    active.insert(terminal.cwd);
+                }
+                Ok(active)
+            })
+            .await
+        else {
+            return;
+        };
+        if let Some(git) = &self.git {
+            for wt in git.bound_worktrees() {
+                if let Ok(canon) = std::fs::canonicalize(&wt) {
+                    active_cwds.insert(canon);
+                }
+                active_cwds.insert(wt);
+            }
+        }
+        let mut bases = vec![self.settings.work_dir.clone()];
+        if let Some(provided) = &self.provided {
+            for host in &provided.hosts {
+                if !bases.contains(&host.dir) {
+                    bases.push(host.dir.clone());
+                }
+            }
+        }
+        let (git_program, agent_user) = self.git.as_ref().map_or_else(
+            || (PathBuf::from("git"), None),
+            |git| {
+                (
+                    git.mirrors().git_program().to_path_buf(),
+                    git.mirrors().agent_user().map(str::to_owned),
+                )
+            },
+        );
+        let removed = tokio::task::spawn_blocking(move || {
+            crate::teardown::sweep_clean_worktrees(
+                &git_program,
+                &bases,
+                &active_cwds,
+                agent_user.as_deref(),
+            )
+        })
+        .await
+        .unwrap_or(0);
+        if removed > 0 {
+            tracing::info!(removed, "reconciled and cleaned stale worktrees");
+        }
     }
 
     /// Record how the Agents ended as Events, each ending once: what was recorded before a restart is not recorded again.
