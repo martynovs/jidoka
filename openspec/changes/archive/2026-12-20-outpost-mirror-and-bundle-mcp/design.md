@@ -1,6 +1,6 @@
 # Design: Outpost Mirror, Forge Key Isolation, and Bundle `push`/`sync` MCP Tools
 
-Tracked in GitHub issue `#4`. Implements [ADR 0017](../../../docs/adr/0017-the-outpost-holds-the-forge-keys-and-pushes-for-its-agents.md).
+Tracked in GitHub issue `#4`. Implements [ADR 0017](../../../../docs/adr/0017-the-outpost-holds-the-forge-keys-and-pushes-for-its-agents.md).
 
 ## Context
 

@@ -1,6 +1,6 @@
 # Design: One-Time Outpost Enrolment Codes and Ownership Enforcement
 
-Tracked in GitHub issue `#5`. Implements [ADR 0019](../../../docs/adr/0019-an-outpost-is-enrolled-with-a-one-time-code.md).
+Tracked in GitHub issue `#5`. Implements [ADR 0019](../../../../docs/adr/0019-an-outpost-is-enrolled-with-a-one-time-code.md).
 
 ## Context
 
