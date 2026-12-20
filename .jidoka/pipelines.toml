@@ -1,0 +1,25 @@
+[[dev.steps]]
+name = "plan"
+role = "planner"
+[dev.steps.routes]
+planned = "develop"
+
+[[dev.steps]]
+name = "develop"
+role = "developer"
+[dev.steps.routes]
+done = "review"
+
+[[dev.steps]]
+name = "review"
+role = "reviewer"
+[dev.steps.routes]
+approved = "merge"
+changes_requested = "develop"
+[dev.steps.gate]
+default = "minor"
+
+[[dev.steps]]
+name = "merge"
+role = "merger"
+ends = ["merged"]
