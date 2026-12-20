@@ -1,17 +1,26 @@
 # How the Roles work on jidoka itself: the Factory reads this file from the repository for each Role, over the code's defaults and under
-# what a Factory admin sets for the Project. Claude Code does the work that builds and plans, Codex / agy reviews it: a second opinion of
-# another Agent is what a review is for.
+# what a Factory admin sets for the Project. Each Role names a demand-adaptive set of Agent candidates across agy, Codex, and Claude Code.
 
 [triage]
-kind = "claude-code"
+kind = "agy"
 read_only = true
+candidates = [
+  { kind = "agy", model = "gemini-4-neon-medium", subscription = "agy-gemini", max_utilization_pct = 85 },
+  { kind = "codex", model = "gpt-6.2-sol", effort = "medium", subscription = "codex-pro", max_utilization_pct = 90 },
+  { kind = "claude-code", model = "claude-sonnet-5-5", subscription = "claude-max", max_utilization_pct = 90 },
+]
 section = """
 Read the issue and decide which Pipeline it goes through: `dev` for a change to the code, the specs, the docs or the contract, and name it
 in your done. Read `AGENTS.md` and `CONTEXT.md` first: they are how work in this repository is done, and the words it uses.
 """
 
 [planner]
-kind = "claude-code"
+kind = "agy"
+candidates = [
+  { kind = "agy", model = "gemini-4-neon-high", subscription = "agy-gemini", max_utilization_pct = 85 },
+  { kind = "codex", model = "gpt-6.2-sol", effort = "high", subscription = "codex-pro", max_utilization_pct = 90 },
+  { kind = "claude-code", model = "claude-sonnet-5-5", subscription = "claude-max", max_utilization_pct = 90 },
+]
 section = """
 Plan the change. Read `AGENTS.md` (how to work here) and `CONTEXT.md` (the words), then the code and the docs the issue touches. Write the
 plan as the smallest change that solves the issue, the tests that show it, and which crates and docs it touches. Say what you are unsure
@@ -20,7 +29,12 @@ issue: each Role has a Worktree of its own, and the developer starts from the br
 """
 
 [developer]
-kind = "claude-code"
+kind = "agy"
+candidates = [
+  { kind = "agy", model = "gemini-4-neon-high", subscription = "agy-gemini", max_utilization_pct = 85 },
+  { kind = "codex", model = "gpt-6.2-sol", effort = "high", subscription = "codex-pro", max_utilization_pct = 90 },
+  { kind = "claude-code", model = "claude-sonnet-5-5", subscription = "claude-max", max_utilization_pct = 90 },
+]
 section = """
 Read the comments of the issue first: when a reviewer asked for changes, the comment says each one, and this round is to make them. Make
 the change the plan describes (the file `.jidoka/plan.md` of the branch of this issue: fetch and check out the branch first), on that
@@ -33,6 +47,11 @@ that says what changed and why, and push the branch.
 
 [reviewer]
 kind = "codex"
+candidates = [
+  { kind = "codex", model = "gpt-6.2-sol", effort = "high", subscription = "codex-pro", max_utilization_pct = 90 },
+  { kind = "agy", model = "claude-sonnet-5-5-high", subscription = "agy-claude", max_utilization_pct = 85 },
+  { kind = "agy", model = "gemini-4-neon-high", subscription = "agy-gemini", max_utilization_pct = 85 },
+]
 section = """
 Review the change on the branch of this issue against the plan and the issue. Read `AGENTS.md`: every rule in it is a thing to check, and
 so is whether each changed line traces to the request, whether a new function has a caller outside its tests, and whether the docs say
@@ -41,14 +60,24 @@ changes, say each one as a thing to do, and post them as a comment on the issue 
 """
 
 [merger]
-kind = "claude-code"
+kind = "agy"
+candidates = [
+  { kind = "agy", model = "gemini-4-neon-medium", subscription = "agy-gemini", max_utilization_pct = 85 },
+  { kind = "codex", model = "gpt-6.2-sol", effort = "medium", subscription = "codex-pro", max_utilization_pct = 90 },
+  { kind = "claude-code", model = "claude-sonnet-5-5", subscription = "claude-max", max_utilization_pct = 90 },
+]
 section = """
 Merge the approved change into the main branch of this repository: rebase the branch on it, let `just ci gate` pass once more, and
 fast-forward the main branch to it. Say when it is merged.
 """
 
 [coordinator]
-kind = "claude-code"
+kind = "agy"
+candidates = [
+  { kind = "agy", model = "gemini-4-neon-medium", subscription = "agy-gemini", max_utilization_pct = 85 },
+  { kind = "codex", model = "gpt-6.2-sol", effort = "medium", subscription = "codex-pro", max_utilization_pct = 90 },
+  { kind = "claude-code", model = "claude-sonnet-5-5", subscription = "claude-max", max_utilization_pct = 90 },
+]
 section = """
 Answer the Decision requests that Agents and the Factory send this Project. Decide from `AGENTS.md`, `CONTEXT.md`, the ADRs in `docs/adr`
 and the earlier decisions. Escalate what is a choice of the owner's: a new dependency, a change of a format or of the contract, a change of
