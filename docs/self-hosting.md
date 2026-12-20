@@ -1,119 +1,141 @@
-# Jidoka develops itself
+# Self-hosting and deploying Jidoka
 
-How to run a Factory and an Outpost on this machine so that Claude Code and Pi work on the issues of this repository. It is the
-runbook of the first run; what it needs is what no test could give: a Forge, and the logins of the Agents.
+This runbook covers production packaging, installation, and end-to-end operation of a **Factory**
+and **Outpost** against a real Forge (GitHub or Forgejo) using the **Orca** terminal driver and
+**Claude Code**, **Codex**, **Pi**, and **Antigravity (`agy`)** Agents.
 
-## What it needs
+## 1. Build release binaries / container image
 
-- The two programs, `jidoka-factory` and `jidoka-outpost`, built for this machine: `cargo build --release -p jidoka-factory-cli -p
-  jidoka-outpost-cli` is the one build that Rust's rule of "wrq only" allows here, and `target/release/` then holds them.
-- `claude` and `pi` installed and logged in, `hc` on the `PATH` (the Outpost's terminal driver), and `git` with the credentials that clone and
-  push `sergey/jidoka` from this machine: the Outpost makes the Worktrees with them, and the Agents push with the remote of the clone. The
-  Factory names the Forge by its `https` address, so a machine whose credentials are for ssh sets, in the clone the Outpost makes
-  (`<host directory>/repos/<name>`), `git config url.<ssh address>.insteadOf https://git.pve.local/`, or points `JIDOKA_OUTPOST_GIT` at a
-  program that does it.
-- A work directory (`JIDOKA_OUTPOST_WORK_DIR`) and Host directories outside the repository: an Agent that has no Worktree, the Coordinator, works
-  under the directory of its Host, or in the work directory when the Factory names no Host this Outpost has, unrestricted, so a directory inside a
-  checkout is a checkout it can change.
-- A certificate for the Forge that this machine trusts. The Factory's clients use the machine's certificate store, so a Forge behind a private
-  authority works once the machine trusts the authority, and a host with no certificate store reaches no Forge at an `https` address.
-- On the Forge (`https://git.pve.local`, Forgejo): an OAuth2 application for the Factory, whose redirect address is
-  `http://localhost:8088/api/sign-in/git.pve.local/callback`, and an API token of `sergey/jidoka` that reads and writes its issues and
-  repository.
-- Issues in the repository. The Roles and the Agent of each are in `.jidoka/roles.toml`: Claude Code triages, plans, develops and merges,
-  and Pi reviews.
-
-## The Factory
+Build the release container image (which compiles both `jidoka-factory` and `jidoka-outpost` with
+the current git commit embedded as `JIDOKA_BUILD_SHA`; pass `--build-arg CARGO_FLAGS=--offline`
+when building with a pre-warmed Cargo registry volume):
 
 ```sh
-export JIDOKA_DB=self/factory.db JIDOKA_BIND=127.0.0.1:47123
-export JIDOKA_SECRET_SEED='<32 random bytes as text, kept: it opens every secret>'
-export JIDOKA_HTTP=127.0.0.1:8088 JIDOKA_ORIGIN=http://localhost:8088
-export JIDOKA_INITIAL_FORGE=https://git.pve.local JIDOKA_INITIAL_USER='<your username on it>'
-export JIDOKA_INITIAL_CLIENT_ID='<the application's id>' JIDOKA_INITIAL_CLIENT_SECRET='<its secret>'
-target/release/jidoka-factory
+podman build \
+  -f ci/factory.Dockerfile \
+  --build-arg "JIDOKA_BUILD_SHA=$(git rev-parse --short HEAD)" \
+  -t localhost/jidoka-factory:latest .
 ```
 
-It says `endpoint id <64 hex digits>` (what the Outpost dials) and `http address`. The four `JIDOKA_INITIAL_` variables are read only while
-the Factory has no sign-in Forge: they make `git.pve.local` the Forge a person signs in with, and the user its first admin.
-
-Sign in by opening `http://localhost:8088/api/sign-in/git.pve.local/start`. The answer sets the cookie `__Host-signin`; the calls below send
-it. The UI API has no screen yet, so this is `curl` with that cookie (`-H 'cookie: __Host-signin=…'`, and `-H 'content-type:
-application/json'` for a body).
-
-The token is made on the Forge, signed in as the user whose repository it is: **Settings > Applications**, **New access token**, a
-**Token name** (`jidoka`, say), **Repository and organization access** set to **All (public, private, and limited)** (the repository
-is private, so not **Public only**), **repository** and **issue** set to **Read and write** and the rest left at **No access**, then **Generate token**. It is shown
-once: copy it then, into the `"token"` below. With no permission set, the Forge makes no token: "You must select at least one
-permission to create a token". With **repository** alone it makes one, and the Factory's poll of the issues is refused: the Forge
-answers `403` with `token does not have at least one of required scope(s): [read:issue]`, and the Factory, which keeps only the status,
-says `not allowed: GET /repos/sergey/jidoka/issues?…` at each poll, in its log and as a Failure of the Forge under
-`GET /api/projects/jidoka/failures`. Make another token with both; the same `PUT` gives it to the Project.
-
-Track the repository, with the token, which is sealed at once:
+Extract `jidoka-outpost` from the built image for Host installation:
 
 ```sh
-curl -X PUT localhost:8088/api/projects/jidoka -d '{"forge":"forgejo","url":"https://git.pve.local","repo":"sergey/jidoka","token":"…"}'
+cid=$(podman create localhost/jidoka-factory:latest)
+podman cp "$cid:/usr/local/bin/jidoka-outpost" ./tmp/jidoka-outpost
+podman rm "$cid"
 ```
 
-## The Outpost
+## 2. Deploy the Factory behind TLS
+
+`__Host-signin` Sign-in cookies require `https://` (`JIDOKA_ORIGIN=https://<host>`).
+
+### Option A: Compose + Postgres 17 + Caddy TLS (`deploy/compose.yml`)
+
+Create `deploy/.env` (`chmod 600 deploy/.env`; git-ignored) with `JIDOKA_DOMAIN`,
+`JIDOKA_SECRET_SEED` (>=32 random bytes), `JIDOKA_POSTGRES_PASSWORD` (URL-safe alphanumeric), and
+initial Forge OAuth settings (`JIDOKA_INITIAL_FORGE`, `JIDOKA_INITIAL_USER`,
+`JIDOKA_INITIAL_CLIENT_ID`, `JIDOKA_INITIAL_CLIENT_SECRET`), then start:
 
 ```sh
-export JIDOKA_OUTPOST_DB=self/outpost.db JIDOKA_OUTPOST_SECRET_SEED='<another seed>'
-export JIDOKA_OUTPOST_FACTORY='<the Factory's endpoint id>' JIDOKA_OUTPOST_FACTORY_DIRECT=127.0.0.1:47123
-export JIDOKA_OUTPOST_WORK_DIR=self/work JIDOKA_OUTPOST_MCP_BIND=127.0.0.1:47200
-export JIDOKA_OUTPOST_HOSTS=mac:2:self/hosts/mac
-target/release/jidoka-outpost run
+podman compose -f deploy/compose.yml --env-file deploy/.env up -d
 ```
 
-It says its own `endpoint id`. Register it, as its owner:
+### Option B: Rootless Podman Quadlet (`deploy/quadlet/jidoka-factory.container`)
+
+1. Create the data directory and copy the Quadlet unit:
 
 ```sh
-curl -X PUT localhost:8088/api/outposts/<the Outpost's endpoint id>
+mkdir -p ~/.local/share/jidoka-factory ~/.config/containers/systemd ~/.config/jidoka
+cp deploy/quadlet/jidoka-factory.container ~/.config/containers/systemd/
 ```
 
-Within a second the Factory serves it. `JIDOKA_OUTPOST_HOSTS` is `name:slots:directory`: two Workers at once, in directories under `self/hosts/mac`.
+2. Create `~/.config/jidoka/factory.env` (`chmod 600`) with `JIDOKA_DB=/data/factory.db` (or
+   `JIDOKA_POSTGRES=...`), `JIDOKA_BIND=0.0.0.0:47123`, `JIDOKA_HTTP=0.0.0.0:8088`,
+   `JIDOKA_ORIGIN=https://<host>`, `JIDOKA_SECRET_SEED`, the initial Forge OAuth variables for
+   first sign-in (`JIDOKA_INITIAL_FORGE`, `JIDOKA_INITIAL_USER`, `JIDOKA_INITIAL_CLIENT_ID`,
+   `JIDOKA_INITIAL_CLIENT_SECRET`), and optional `JIDOKA_WRQ_URL` / `JIDOKA_WRQ_TOKEN` /
+   `JIDOKA_UPDATE_COMMAND`.
+3. Terminate TLS in your reverse proxy (Traefik / Caddy / Nginx) forwarding `https://<host>` to
+   `http://127.0.0.1:8088`, and expose UDP `47123` for the iroh Link.
+4. Reload systemd (which generates `jidoka-factory.service` from the Quadlet `[Install]` section)
+   and start it:
 
-## What happens
+```sh
+systemctl --user daemon-reload
+systemctl --user start jidoka-factory.service
+curl -fsS https://<host>/api/health
+```
 
-The Factory polls the repository every minute. An issue it has no record of is registered, and its Triage Worker is a Claude Code in a terminal
-of `hc`, which names a Pipeline; the Course goes on through the Steps of `dev` (plan, develop, review, merge), each Worker in a Worktree of
-the issue and Role, the reviewer a Pi. What stops for a person is a Message in an Inbox, read with `GET /api/projects/jidoka/inboxes/human/messages` and answered
-with `POST /api/messages/{id}/reply`; a Failure of a Worker or a Host is under `GET /api/projects/jidoka/failures`.
+## 3. Sign in, register a passkey, and adopt a Project
 
-## What the first run found
+1. Open `https://<host>/` and sign in via your configured Forge OAuth app
+   (redirect URI: `https://<host>/api/sign-in/<forge-host>/callback`).
+2. Click **Register Passkey** in the Web UI header to bind a WebAuthn passkey.
+3. Open the **Projects** tab and adopt your repository (`github`, `forgejo`, `gitea`, or `gitlab`)
+   with a Forge token granting repository + issue + merge request read/write permissions.
+   - Tokens are sealed immediately under `JIDOKA_SECRET_SEED`.
 
-A smoke run on a throwaway Factory, a fake Forge with two issues and the release binaries (2026-11-26) started real Agents, and it worked as
-designed: a Claude Code and a Pi were each started in a terminal of `hc` by the Outpost, in a Worktree on the branch of the issue, read their
-Brief, called `done` through the Outpost's MCP endpoint, and the Course went on to the next Step (Claude Code triaged issue 1 and planned it;
-Pi, as the Triage Role of issue 2, named the Pipeline). What it found that the stand-ins had hidden:
+## 4. Install and enrol an Outpost (Orca + `mise`)
 
-- **The Brief did not say where the issue is**, only its title, so an Agent went looking for its text in the surrounding checkout. An Agent has
-  access to the Forge (its own git credentials, and the address), so the Brief now gives the link to the issue and the Agent reads it there.
-- **Claude Code asked, in each new folder, whether it is trusted, and waited**, blocking the Worker until a person answered. It keys the trust on
-  the root of the git repository, and no flag skips it (`--dangerously-skip-permissions` does not, in a repository), so a Worktree that was a
-  clone of its own asked every time. The Worktrees are now git worktrees off one clone per Host, which Claude Code counts as the clone: the
-  first Worker of a Project on a Host stops at the dialog once, for `<host directory>/repos/<name>`, and you answer it (`hc attach`) or run
-  `claude` once in that directory and trust it. Pi is started with `--approve` and asks nothing; Codex with its Worktree trusted.
-- **Each Role has a Worktree of its own**, so a plan that the planner leaves in its own is not seen by the developer: the Role sections now say to
-  commit it, `.jidoka/plan.md`, and push the branch.
-- **An Agent that had said `done` stayed in its terminal**: the Outpost now closes it a little after.
-- **The Agents ask for permission**: they now run unrestricted (Claude Code `--dangerously-skip-permissions`, Codex
-  `--dangerously-bypass-approvals-and-sandbox`, Pi `--approve`).
+1. Install the binary atomically on the Agent Host:
 
-A second run (2026-11-26, the same stand-ins, with git worktrees and `.jidoka/roles.toml` served by the fake Forge) took one issue through every Step with
-real Agents: Claude Code triaged, planned, developed and merged, Pi reviewed and approved, and the change was on the main branch of the repository
-the Forge holds. The first Worker of a Host stopped at the trust dialog once and no Worker after it did. What it found:
+```sh
+./deploy/install-outpost.sh ./tmp/jidoka-outpost
+```
 
-- **A relative Host directory put the Worktree inside the clone**, since git resolves the path against the clone it is run in; the Outpost now
-  makes the directory absolute.
-- **A Worker that asked the Coordinator and ended its turn never read the answer.** The merger asked, ended its turn, and sat at its prompt until a
-  person told it to read its inbox. The Brief now tells a Worker to stay in its turn and read `inbox` until the answer is there.
-- **The merge Role said `just ci gate` for a Project that has no justfile**: the smoke served this repository's `.jidoka/roles.toml` for the
-  seed repository, and `just` walked up to the justfile of the repository that holds the Worktrees. The Coordinator caught it. For this repository
-  the Role is right, and a Project with another gate says so in its own `.jidoka/roles.toml`.
+2. Ensure `orca` (or `orca-ide` on Linux) and the Agent CLIs (`claude`, `codex`, `pi`, `agy`) are
+   installed and signed in (provisioned via `mise` or on `PATH`).
+3. Create the Outpost state and Host directories:
 
-## What has not been run
+```sh
+mkdir -p ~/.local/share/jidoka-outpost/work ~/.local/share/jidoka-outpost/hosts/agents ~/.config/systemd/user ~/.config/jidoka
+```
 
-What ran for real is above, against a fake Forge. Not yet run: a real Forgejo (its sign-in, its listing of issues, the push and the merge), a
-change to this repository itself, and Codex.
+4. In the Factory Web UI **Outposts & Enrolments** tab, click **Mint Enrolment Code** to obtain a
+   one-time `jdk_enrol_...` code.
+5. Copy `deploy/systemd/jidoka-outpost.service` to `~/.config/systemd/user/` and create
+   `~/.config/jidoka/outpost.env` (`chmod 600`):
+
+```sh
+JIDOKA_OUTPOST_DB=/home/<user>/.local/share/jidoka-outpost/outpost.db
+JIDOKA_OUTPOST_SECRET_SEED=<32+ random bytes>
+JIDOKA_OUTPOST_FACTORY=<Factory 64-hex endpoint id>
+JIDOKA_OUTPOST_FACTORY_DIRECT=<Factory LAN IP>:47123
+JIDOKA_OUTPOST_FACTORY_ORIGIN=https://<host>
+JIDOKA_OUTPOST_WORK_DIR=/home/<user>/.local/share/jidoka-outpost/work
+JIDOKA_OUTPOST_MCP_BIND=127.0.0.1:47200
+JIDOKA_OUTPOST_HOSTS=agents:4:/home/<user>/.local/share/jidoka-outpost/hosts/agents
+JIDOKA_OUTPOST_DRIVERS=orca,hc
+# Optional: proxy wrq Evidence calls and enable Web UI self-updates
+# JIDOKA_OUTPOST_WRQ_URL=http://<wrq-host>:<port>
+# JIDOKA_OUTPOST_WRQ_TOKEN=<wrq token>
+# JIDOKA_OUTPOST_UPDATE_COMMAND=/home/<user>/.local/bin/update-jidoka-outpost.sh
+```
+
+6. Enrol once on first start using `outpost.env` (keeping the enrolment code out of CLI argv),
+   then enable and start the systemd service:
+
+```sh
+(set -a; . ~/.config/jidoka/outpost.env; set +a; JIDOKA_OUTPOST_ENROL='jdk_enrol_...' jidoka-outpost run --once)
+systemctl --user daemon-reload
+systemctl --user enable --now jidoka-outpost.service
+```
+
+## 5. End-to-end Pipeline, Evidence, Self-Update, and Retrospectives
+
+- **Pipeline**: The Factory polls the adopted Forge repository and advances issues through
+  Triage -> Plan -> Develop -> Review -> Merge according to `.jidoka/pipelines.toml` and
+  `.jidoka/roles.toml`.
+- **Guarded paths & Findings**: Blocking Findings gate Step progression, and merge requests touching
+  Guarded paths hold for human approval in the **Inbox & Failures** tab.
+- **`wrq` Evidence**: Steps declaring `[*.steps.evidence]` require passing `wrq` job ids whose
+  content hash matches the pushed branch head tree SHA; missing/stale Evidence returns an actionable
+  `done refused:` Reply to the Agent without closing its terminal.
+- **Web UI Self-Update**: Factory admins can inspect Factory and Outpost versions/SHAs and trigger
+  updates from the **Overview** and **Outposts & Enrolments** tabs. Outpost updates exit cleanly
+  without closing active Agent terminals or touching Worktrees; systemd restarts the new binary
+  which re-adopts running Workers and reports completion.
+- **Offline Retrospectives**:
+  - `jidoka-factory --db <path> retro misses` — derive candidate missed Coordinator escalations.
+  - `jidoka-factory --db <path> retro usage` — aggregate OpenTelemetry Usage by Worker/issue/Role/Project.
+  - `jidoka-outpost retro --db <path>` — rank Session refusal-friction patterns across collected Sessions.

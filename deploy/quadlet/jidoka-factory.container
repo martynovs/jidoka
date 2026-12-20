@@ -1,0 +1,28 @@
+# Rootless Podman Quadlet unit for jidoka-factory.
+# Install to ~/.config/containers/systemd/jidoka-factory.container, create
+# ~/.local/share/jidoka-factory, place secrets in ~/.config/jidoka/factory.env (chmod 600),
+# then run:
+#   systemctl --user daemon-reload && systemctl --user start jidoka-factory.service
+
+[Unit]
+Description=Jidoka Factory
+After=network-online.target
+
+[Container]
+Image=localhost/jidoka-factory:latest
+ContainerName=jidoka-factory
+EnvironmentFile=%h/.config/jidoka/factory.env
+Volume=%h/.local/share/jidoka-factory:/data:Z
+PublishPort=127.0.0.1:8088:8088/tcp
+PublishPort=0.0.0.0:47123:47123/udp
+HealthCmd=curl -fsS http://127.0.0.1:8088/api/health
+HealthInterval=15s
+HealthTimeout=5s
+HealthRetries=5
+
+[Service]
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=default.target

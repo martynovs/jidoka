@@ -1,0 +1,22 @@
+# Systemd user service for jidoka-outpost.
+# Install to ~/.config/systemd/user/jidoka-outpost.service, place config in
+# ~/.config/jidoka/outpost.env (chmod 600), then run:
+#   systemctl --user daemon-reload && systemctl --user enable --now jidoka-outpost.service
+#
+# Graceful restart guarantee: exiting jidoka-outpost (e.g. after a Web UI self-update)
+# leaves running Agent terminals and Worktrees intact; the restarted Outpost re-adopts them.
+
+[Unit]
+Description=Jidoka Outpost
+After=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=%h/.config/jidoka/outpost.env
+Environment="PATH=%h/.local/bin:%h/.local/share/mise/shims:/usr/local/bin:/usr/bin:/bin"
+ExecStart=%h/.local/bin/jidoka-outpost run
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,79 @@
+# Production Compose stack for jidoka-factory + Postgres 17 behind Caddy TLS.
+#
+# Place required and optional variables in `deploy/.env` (`chmod 600`, git-ignored):
+#   JIDOKA_DOMAIN                Public HTTPS hostname (e.g. fac.example.com)
+#   JIDOKA_SECRET_SEED           >=32 random bytes used to seal Forge/wrq tokens
+#   JIDOKA_POSTGRES_PASSWORD     URL-safe (alphanumeric) Postgres password for `jidoka`
+#   JIDOKA_INITIAL_FORGE         https://github.com or https://git.example.com (first bootstrap)
+#   JIDOKA_INITIAL_USER          Forge username of the first Factory admin (first bootstrap)
+#   JIDOKA_INITIAL_CLIENT_ID     OAuth app client id (first bootstrap)
+#   JIDOKA_INITIAL_CLIENT_SECRET OAuth app client secret (first bootstrap)
+# Optional in `deploy/.env` (omit when unused; do not set to empty strings):
+#   JIDOKA_WRQ_URL, JIDOKA_WRQ_TOKEN, JIDOKA_UPDATE_COMMAND, RUST_LOG
+services:
+  postgres:
+    image: mirror.gcr.io/library/postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: jidoka
+      POSTGRES_DB: jidoka
+      POSTGRES_PASSWORD: ${JIDOKA_POSTGRES_PASSWORD:?set JIDOKA_POSTGRES_PASSWORD}
+    volumes:
+      - pg-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U jidoka -d jidoka"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  factory:
+    image: ${JIDOKA_FACTORY_IMAGE:-localhost/jidoka-factory:latest}
+    build:
+      context: ..
+      dockerfile: ci/factory.Dockerfile
+      args:
+        JIDOKA_BUILD_SHA: ${JIDOKA_BUILD_SHA:-}
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    env_file:
+      - ./.env
+    environment:
+      JIDOKA_POSTGRES: postgres://jidoka:${JIDOKA_POSTGRES_PASSWORD:?}@postgres:5432/jidoka
+      JIDOKA_BIND: 0.0.0.0:47123
+      JIDOKA_HTTP: 0.0.0.0:8088
+      JIDOKA_ORIGIN: https://${JIDOKA_DOMAIN:?set JIDOKA_DOMAIN}
+      RUST_LOG: ${RUST_LOG:-info}
+    ports:
+      - "47123:47123/udp"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8088/api/health"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+
+  proxy:
+    image: mirror.gcr.io/library/caddy:2-alpine
+    restart: unless-stopped
+    depends_on:
+      factory:
+        condition: service_healthy
+    ports:
+      - "80:80"
+      - "443:443"
+    command:
+      - caddy
+      - reverse-proxy
+      - --from
+      - https://${JIDOKA_DOMAIN:?set JIDOKA_DOMAIN}
+      - --to
+      - http://factory:8088
+    volumes:
+      - caddy-data:/data
+      - caddy-config:/config
+
+volumes:
+  pg-data:
+  caddy-data:
+  caddy-config:
