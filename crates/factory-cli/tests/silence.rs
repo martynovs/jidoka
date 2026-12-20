@@ -433,7 +433,7 @@ fn a_store_that_fails_stops_the_pass_at_the_event_that_needed_it() {
     let driver = Driver::new(Arc::clone(&store), vec!["o1".to_owned()]);
     other.execute_batch("DROP TABLE worker_heard").unwrap();
     store
-        .accept_events("o1", &[event(1, "worker_exited", r#"{"worker": "w1"}"#)])
+        .accept_events("o1", &[event(1, "worker_stopped", r#"{"worker": "w1"}"#)])
         .unwrap();
     assert!(driver.pass().1.is_some());
     assert_eq!(store.driven("o1").unwrap(), 1, "the Event was driven");
@@ -752,8 +752,8 @@ fn coordinator_restarts_on_exit_and_surfaces_alerts() {
         "expected Failure Alert in Coordinator Inbox"
     );
 
-    // Coordinator restarts automatically when its Agent exits via Driver::pass;
-    // non-Coordinator, unknown, and malformed worker_exited Events are ignored.
+    // Coordinator and active Step Workers restart automatically when their Agent exits via
+    // Driver::pass; unknown and malformed worker_exited Events are ignored.
     let driver = Driver::new(Arc::clone(&store), vec!["o1".to_owned()]);
     store
         .accept_events(
@@ -794,6 +794,12 @@ fn coordinator_restarts_on_exit_and_surfaces_alerts() {
             .any(|w| w.key == coordinator::key_of("p") && w.worker.0 == "c1-r1"),
         "expected Coordinator to be superseded to c1-r1 after worker_exited"
     );
+    assert!(
+        cur_after
+            .iter()
+            .any(|w| w.key.issue == "p#1" && w.worker.0 == "w1-r1"),
+        "expected active Step Worker to be superseded to w1-r1 after worker_exited"
+    );
     // Refusal (e.g. colliding WorkerId) returns Ok(false) without wedging Driver::drive.
     store
         .place(
@@ -824,6 +830,172 @@ fn coordinator_restarts_on_exit_and_surfaces_alerts() {
             coordinator::restart_on_exit(&*store, &WorkerId(cur_name), LIMIT * 8 + i64::from(i))
                 .unwrap(),
             expected
+        );
+    }
+}
+
+#[test]
+fn step_worker_restarts_on_unexpected_exit() {
+    use jidoka_factory_cli::silence::{DEFAULT_SILENCE_RESTARTS, restart_on_exit};
+
+    let store = store();
+    // Open a SILENT Failure on w1 so exit-restart proves it resolves SILENT as Replaced.
+    look(&store, 1);
+    look(&store, LIMIT + 2);
+    assert!(names(&silent(&store, true)).contains(&"w1"));
+
+    // Coordinator, unknown, and superseded Workers return Ok(false).
+    assert!(
+        !restart_on_exit(
+            &*store,
+            &WorkerId("c1".to_owned()),
+            DEFAULT_SILENCE_RESTARTS,
+            LIMIT + 3
+        )
+        .unwrap()
+    );
+    assert!(
+        !restart_on_exit(
+            &*store,
+            &WorkerId("ghost".to_owned()),
+            DEFAULT_SILENCE_RESTARTS,
+            LIMIT + 3
+        )
+        .unwrap()
+    );
+
+    // Active Step Worker w1 restarts to w1-r1 and resolves its open SILENT Failure as Replaced.
+    assert!(
+        restart_on_exit(
+            &*store,
+            &WorkerId("w1".to_owned()),
+            DEFAULT_SILENCE_RESTARTS,
+            LIMIT + 4
+        )
+        .unwrap()
+    );
+    assert!(
+        !restart_on_exit(
+            &*store,
+            &WorkerId("w1".to_owned()),
+            DEFAULT_SILENCE_RESTARTS,
+            LIMIT + 5
+        )
+        .unwrap()
+    );
+    assert!(!names(&silent(&store, true)).contains(&"w1"));
+    assert!(silent(&store, false).iter().any(|f| {
+        f.subject.name == "w1" && f.standing == Standing::Resolved(Resolution::Replaced)
+    }));
+
+    // Colliding replacement WorkerId returns Ok(false) without erroring.
+    store
+        .place(
+            &Key {
+                issue: "p#99".to_owned(),
+                role: "developer".to_owned(),
+            },
+            WorkerId("w1-r2".to_owned()),
+            LIMIT + 6,
+        )
+        .unwrap();
+    assert!(
+        !restart_on_exit(
+            &*store,
+            &WorkerId("w1-r1".to_owned()),
+            DEFAULT_SILENCE_RESTARTS,
+            LIMIT + 7
+        )
+        .unwrap()
+    );
+}
+
+#[test]
+fn step_worker_exit_respects_done_course_state_and_cap() {
+    use jidoka_domain::pipeline::{State, StepName, dev};
+    use jidoka_factory_cli::silence::{DEFAULT_SILENCE_RESTARTS, restart_on_exit};
+    use jidoka_factory_store::{Advance, CourseRow};
+
+    let store = store();
+    let save_course = |issue: &str, state: State, at: i64| {
+        store
+            .advance(
+                "o1",
+                0,
+                Some(&Advance {
+                    issue: issue.to_owned(),
+                    course: CourseRow {
+                        pipeline: "dev".to_owned(),
+                        definition: dev(),
+                        state,
+                        visits: Vec::new(),
+                    },
+                    next: None,
+                    close: false,
+                    decision: None,
+                }),
+                at,
+            )
+            .unwrap();
+    };
+    let place = |issue: &str, role: &str, worker: &str, at: i64| {
+        store
+            .place(
+                &Key {
+                    issue: issue.to_owned(),
+                    role: role.to_owned(),
+                },
+                WorkerId(worker.to_owned()),
+                at,
+            )
+            .unwrap();
+    };
+    let try_restart = |worker: &str, at: i64| {
+        restart_on_exit(
+            &*store,
+            &WorkerId(worker.to_owned()),
+            DEFAULT_SILENCE_RESTARTS,
+            at,
+        )
+        .unwrap()
+    };
+
+    // Step Worker that already reported done (waiting_until == FOREVER) does NOT restart.
+    place("p#2", "developer", "wd", LIMIT + 8);
+    say(&store, "wd", Said::Done, LIMIT + 9);
+    assert!(!try_restart("wd", LIMIT + 10));
+
+    // Step Worker on a Completed Course does NOT restart.
+    place("p#3", "merger", "wm", LIMIT + 11);
+    save_course("p#3", State::Completed, LIMIT + 11);
+    assert!(!try_restart("wm", LIMIT + 12));
+
+    // Earlier-Step Worker does NOT restart after the Course moved to a later Step.
+    place("p#5", "developer", "w-prev", LIMIT + 13);
+    save_course("p#5", State::At(StepName("review".to_owned())), LIMIT + 13);
+    assert!(!try_restart("w-prev", LIMIT + 14));
+
+    // Step Worker does NOT restart while its Course is Deciding an optional Step.
+    place("p#6", "developer", "w-dec", LIMIT + 15);
+    save_course(
+        "p#6",
+        State::Deciding(StepName("review".to_owned())),
+        LIMIT + 15,
+    );
+    assert!(!try_restart("w-dec", LIMIT + 16));
+
+    // Repeated exits on an active Step Worker cap at DEFAULT_SILENCE_RESTARTS.
+    place("p#4", "developer", "wc", LIMIT + 17);
+    save_course("p#4", State::At(StepName("develop".to_owned())), LIMIT + 17);
+    for i in 0..=DEFAULT_SILENCE_RESTARTS {
+        let cur_name = if i == 0 {
+            "wc".to_owned()
+        } else {
+            format!("wc-r{i}")
+        };
+        assert_eq!(
+            try_restart(&cur_name, LIMIT + 18 + i64::from(i)),
+            i < DEFAULT_SILENCE_RESTARTS
         );
     }
 }

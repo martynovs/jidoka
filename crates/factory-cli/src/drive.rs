@@ -371,7 +371,15 @@ impl<S: Store + Failures + Messages + Fleet + People + Findings + Usage> Driver<
             }
             "worker_exited" => {
                 if let Some(worker) = worker_of(&event.body) {
-                    crate::coordinator::restart_on_exit(&*self.store, &WorkerId(worker), event.at)?;
+                    let worker = WorkerId(worker);
+                    if !crate::coordinator::restart_on_exit(&*self.store, &worker, event.at)? {
+                        crate::silence::restart_on_exit(
+                            &*self.store,
+                            &worker,
+                            crate::silence::DEFAULT_SILENCE_RESTARTS,
+                            event.at,
+                        )?;
+                    }
                 }
                 Ok(())
             }

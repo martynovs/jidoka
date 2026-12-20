@@ -6,6 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use jidoka_domain::failure::{Resolution, Subject, Thing};
+use jidoka_domain::pipeline::State;
 use jidoka_domain::silence::{Watch, Watched};
 use jidoka_factory_store::{Current, Error, Failures, Fleet, Key, Messages, Store, WorkerId};
 use serde_json::Value;
@@ -426,4 +427,61 @@ pub fn respond_to_silent<S: Store + Failures>(
         }
     }
     Ok(restarted)
+}
+
+/// Restart a non-Coordinator Step Worker when its Agent exits unexpectedly before reporting
+/// `done`, up to `max_restarts` times per `(issue, role)`, resolving any open `SILENT` Failure
+/// as `Replaced`.
+///
+/// Workers that already reported `done` (`waiting_until == Some(FOREVER)`), belong to a Course
+/// whose active Step has moved on (or is `Deciding` / `Completed`), are already superseded, or
+/// are Coordinators (handled by [`coordinator::restart_on_exit`]) return `Ok(false)`.
+///
+/// # Errors
+/// [`Error`] when the store fails.
+pub fn restart_on_exit<S: Store + Failures>(
+    store: &S,
+    worker: &WorkerId,
+    max_restarts: u32,
+    at: i64,
+) -> Result<bool, Error> {
+    let Some(one) = store
+        .current_workers()?
+        .into_iter()
+        .find(|cur| cur.worker == *worker)
+    else {
+        return Ok(false);
+    };
+    if coordinator::project_of_key(&one.key).is_some() {
+        return Ok(false);
+    }
+    if one.waiting_until == Some(FOREVER) {
+        return Ok(false);
+    }
+    if let Some(course) = store.course(&one.key.issue)? {
+        let active_role = match &course.state {
+            State::At(step) => course.definition.role_of(step),
+            State::Deciding(_) | State::Completed => None,
+        };
+        if active_role != Some(one.key.role.as_str()) {
+            return Ok(false);
+        }
+    }
+    let (base, prior_restarts) = coordinator::split_restart_suffix(&one.worker.0);
+    if prior_restarts >= max_restarts {
+        return Ok(false);
+    }
+    let replacement = WorkerId(format!("{base}-r{}", prior_restarts + 1));
+    match store.supersede(&one.key, replacement, at) {
+        Ok(_) => {
+            for (failure_id, fault) in faults::open_of(store, SILENT)? {
+                if fault.subject.name == one.worker.0 {
+                    store.resolve_failure(failure_id, Resolution::Replaced, at)?;
+                }
+            }
+            Ok(true)
+        }
+        Err(Error::Refused(_)) => Ok(false),
+        Err(other) => Err(other),
+    }
 }
