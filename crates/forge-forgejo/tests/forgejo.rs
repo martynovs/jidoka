@@ -379,6 +379,82 @@ fn forgejo_conforms_to_the_port() {
 }
 
 #[test]
+fn forgejo_rejects_pull_requests_as_issues_and_unpeeled_branch_trees() {
+    let stub = Stub::start(|_, req| {
+        let body = if req.path.ends_with("/issues/8") {
+            json!({"pull_request": {}})
+        } else if req.path.ends_with("/branches/main") {
+            json!({"commit": {"id": "a".repeat(40)}})
+        } else if req.path.contains("/git/trees/") {
+            json!({"sha": "a".repeat(40)})
+        } else {
+            return Reply {
+                status: 403,
+                body: json!({}),
+            };
+        };
+        Reply { status: 200, body }
+    });
+    let forge = Forgejo::new(stub.url(), "secret");
+    let repo = Repo {
+        owner: "acme".into(),
+        name: "widgets".into(),
+    };
+    assert!(
+        matches!(forge.issue(&repo, 8), Err(Error::NotFound(reason)) if reason.contains("pull request"))
+    );
+    assert!(
+        matches!(forge.branch_revision(&repo, "main"), Err(Error::Bad(reason)) if reason.contains("peeled tree"))
+    );
+    assert!(matches!(
+        forge.branch_revision(&repo, "private"),
+        Err(Error::Denied(_))
+    ));
+}
+
+#[test]
+fn forgejo_refuses_unknown_target_repositories_and_truncated_pull_listings() {
+    let stub = Stub::start(|model, request| {
+        let body = match model.next {
+            1 => json!([{"head": {"ref": "topic"}, "base": {"repo_id": 0}}]),
+            2 => json!([{"head": {"ref": "topic"}, "base": {"repo_id": 1}}]),
+            _ => {
+                model.next_comment_id += 1;
+                let page = model.next_comment_id;
+                if page > jidoka_forge::MAX_PAGES as u64
+                    || request
+                        .path
+                        .rsplit_once("&page=")
+                        .and_then(|(_, n)| n.parse().ok())
+                        != Some(page)
+                {
+                    return missing();
+                }
+                json!([{"head": {"ref": "other"}}])
+            }
+        };
+        Reply { status: 200, body }
+    });
+    let forge = Forgejo::new(stub.url(), "secret");
+    let repo = Repo {
+        owner: "acme".into(),
+        name: "widgets".into(),
+    };
+    for (case, reason) in [
+        (1, "target repository id"),
+        (2, "/head/repo_id"),
+        (3, "exceeds page limit"),
+    ] {
+        stub.model().next = case;
+        assert!(
+            matches!(forge.find_branch_merge_request(&repo, "topic", None),
+            Err(Error::Bad(message)) if message.contains(reason))
+        );
+    }
+    assert_eq!(stub.model().next_comment_id, jidoka_forge::MAX_PAGES as u64);
+}
+
+#[test]
 fn forgejo_finds_closed_requests_from_deleted_branches_even_with_short_pages() {
     let stub = Stub::start(|model, request| {
         let Some(page) = request.path.strip_prefix(
@@ -769,6 +845,219 @@ fn forgejo_merge_request_files_lists_changed_filenames() {
 }
 
 #[test]
+fn forgejo_confirms_only_the_pull_ref_that_was_the_second_merge_parent() {
+    let stub = Stub::start(|model, req| {
+        let result = "a".repeat(40);
+        let source = "b".repeat(40);
+        let target = "c".repeat(40);
+        let body = if req.path.ends_with("/pulls/7") {
+            json!({"merged": true, "merge_commit_sha": result, "head": {"sha": target}})
+        } else if req.path.ends_with(&format!(
+            "/git/commits/{result}?files=false&verification=false"
+        )) {
+            match model.next {
+                1 => json!({"parents": [{"sha": target}]}),
+                3 | 4 => json!({"parents": [{"sha": target}, {}]}),
+                _ => json!({"parents": [{"sha": target}, {"sha": source}]}),
+            }
+        } else if req
+            .path
+            .ends_with("/git/commits/refs%2Fpull%2F7%2Fhead?files=false&verification=false")
+        {
+            match model.next {
+                2 => json!({"sha": target}),
+                3 => json!({"sha": result}),
+                _ => json!({"sha": source}),
+            }
+        } else {
+            return missing();
+        };
+        Reply { status: 200, body }
+    });
+    let forge = Forgejo::new(stub.url(), "secret");
+    let repo = Repo {
+        owner: "acme".into(),
+        name: "widgets".into(),
+    };
+    assert_eq!(
+        forge.merged_source_head(&repo, 7).unwrap(),
+        Some("b".repeat(40))
+    );
+    for case in 1..=3 {
+        stub.model().next = case;
+        assert_eq!(forge.merged_source_head(&repo, 7).unwrap(), None);
+    }
+    stub.model().next = 4;
+    assert!(matches!(
+        forge.merged_source_head(&repo, 7),
+        Err(Error::Bad(why)) if why == "expected nonempty text at /sha"
+    ));
+}
+
+#[test]
+fn forgejo_distinguishes_identical_and_behind_heads_from_an_unproven_common_ancestor() {
+    let stub = Stub::start(|model, req| {
+        let base = "a".repeat(40);
+        let head = "b".repeat(40);
+        let path = percent_decode(&req.path);
+        let body = if path.ends_with(&format!(
+            "/git/trees/{base}^{{tree}}?recursive=false&page=1&per_page=1"
+        )) {
+            if model.reject {
+                return missing();
+            }
+            json!({"sha": "c".repeat(40)})
+        } else if path.contains(&format!("/compare/{head}^{{commit}}...{base}^{{commit}}"))
+            && !model.reject
+        {
+            json!({"total_commits": 1, "commits": [{"sha": base, "parents": [{"sha": head}]}]})
+        } else if path.contains("/compare/") {
+            json!({"total_commits": 0, "commits": []})
+        } else {
+            return missing();
+        };
+        Reply { status: 200, body }
+    });
+    let forge = Forgejo::new(stub.url(), "secret");
+    let repo = Repo {
+        owner: "acme".into(),
+        name: "widgets".into(),
+    };
+    let base = "a".repeat(40);
+    let head = "b".repeat(40);
+    let same = forge.compare_for_merge(&repo, &base, &base).unwrap();
+    assert!(same.up_to_date);
+    assert_eq!(same.paths, Some(Vec::new()));
+    let behind = forge.compare_for_merge(&repo, &base, &head).unwrap();
+    assert!(!behind.up_to_date);
+    assert_eq!(behind.paths, Some(Vec::new()));
+    stub.model().reject = true;
+    assert!(matches!(
+        forge.compare_for_merge(&repo, &base, &base),
+        Err(Error::NotFound(_))
+    ));
+    assert!(matches!(
+        forge.compare_for_merge(&repo, &base, &head),
+        Err(Error::Bad(why)) if why == "Forgejo comparison cannot establish a common ancestor"
+    ));
+}
+
+#[test]
+fn forgejo_diffs_from_the_boundary_parent_that_descends_from_the_others() {
+    let stub = Stub::start(|_, req| {
+        let ancestor = "d".repeat(40);
+        let merge_base = "a".repeat(40);
+        let head = "b".repeat(40);
+        let path = percent_decode(&req.path);
+        let body = if path.contains(&format!(
+            "/compare/{merge_base}^{{commit}}...{ancestor}^{{commit}}"
+        )) {
+            json!({"total_commits": 0, "commits": []})
+        } else if path.contains(&format!("...{head}^{{commit}}")) {
+            json!({"total_commits": 1, "commits": [{
+                "sha": head, "parents": [{"sha": ancestor}, {"sha": merge_base}]
+            }]})
+        } else if path.contains(&format!("/git/trees/{merge_base}^{{tree}}")) {
+            json!({"sha": "c".repeat(40), "page": 1, "total_count": 0, "tree": []})
+        } else if path.contains(&format!("/git/trees/{head}^{{tree}}")) {
+            json!({"sha": "e".repeat(40), "page": 1, "total_count": 1,
+                "tree": [{"path": "deploy", "mode": "100755", "sha": "f".repeat(40)}]})
+        } else {
+            return missing();
+        };
+        Reply { status: 200, body }
+    });
+    let forge = Forgejo::new(stub.url(), "secret");
+    let repo = Repo {
+        owner: "acme".into(),
+        name: "widgets".into(),
+    };
+    for (base, up_to_date) in [("1", false), ("a", true)] {
+        let files = forge
+            .compare_for_merge(&repo, &base.repeat(40), &"b".repeat(40))
+            .unwrap();
+        assert_eq!(files.up_to_date, up_to_date);
+        assert_eq!(files.paths.unwrap(), ["deploy"]);
+    }
+}
+
+#[test]
+fn forgejo_rejects_an_incomplete_or_inconsistent_commit_listing_before_diffing_trees() {
+    let stub = Stub::start(|model, _| {
+        let head = "b".repeat(40);
+        let body = match model.next {
+            0 => json!({"total_commits": 1, "commits": []}),
+            1 => json!({"total_commits": 2, "commits": [{"sha": head}, {"sha": head}]}),
+            2 => json!({"total_commits": 1, "commits": [{"sha": "c".repeat(40)}]}),
+            _ => json!({"total_commits": 1, "commits": [{"sha": head, "parents": []}]}),
+        };
+        Reply { status: 200, body }
+    });
+    let forge = Forgejo::new(stub.url(), "secret");
+    let repo = Repo {
+        owner: "acme".into(),
+        name: "widgets".into(),
+    };
+    for (case, expected) in [
+        (0, "Forgejo comparison is incomplete"),
+        (1, "duplicate Forgejo comparison commit"),
+        (2, "Forgejo comparison returned a different head"),
+        (3, "Forgejo comparison has no merge base boundary"),
+    ] {
+        stub.model().next = case;
+        assert!(matches!(
+            forge.compare_for_merge(&repo, &"a".repeat(40), &"b".repeat(40)),
+            Err(Error::Bad(why)) if why == expected
+        ));
+    }
+}
+
+#[test]
+fn forgejo_counts_directories_but_only_reports_files_from_one_complete_tree() {
+    let stub = Stub::start(|model, req| {
+        let base = "a".repeat(40);
+        let head = "b".repeat(40);
+        let path = percent_decode(&req.path);
+        let body = if path.contains("/compare/") {
+            json!({"total_commits": 1, "commits": [{"sha": head, "parents": [{"sha": base}]}]})
+        } else if path.contains(&format!("/git/trees/{base}^{{tree}}")) {
+            json!({"sha": "c".repeat(40), "page": 1, "total_count": 0, "tree": []})
+        } else if path.contains("&page=1&") {
+            json!({"sha": "d".repeat(40), "page": 1, "total_count": 3,
+                "tree": [{"path": "src", "mode": "040000"},
+                    {"path": "src/lib.rs", "mode": "100644", "sha": "e".repeat(40)}]})
+        } else {
+            let path = match model.next {
+                2 => "src/lib.rs",
+                3 => "src/\u{fffd}",
+                _ => "src/main.rs",
+            };
+            json!({"sha": if model.next == 1 { "f".repeat(40) } else { "d".repeat(40) },
+                "page": 2, "total_count": 3,
+                "tree": [{"path": path, "mode": "100644", "sha": "e".repeat(40)}]})
+        };
+        Reply { status: 200, body }
+    });
+    let forge = Forgejo::new(stub.url(), "secret");
+    let repo = Repo {
+        owner: "acme".into(),
+        name: "widgets".into(),
+    };
+    let compare = || {
+        forge
+            .compare_for_merge(&repo, &"a".repeat(40), &"b".repeat(40))
+            .unwrap()
+    };
+    assert_eq!(compare().paths.unwrap(), ["src/lib.rs", "src/main.rs"]);
+    for case in 1..=3 {
+        stub.model().next = case;
+        let files = compare();
+        assert!(files.up_to_date);
+        assert_eq!(files.paths, None);
+    }
+}
+
+#[test]
 fn forgejo_checks_rename_sides_from_complete_trees_not_per_commit_files() {
     let stub = Stub::start(|model, req| {
         let base = "a".repeat(40);
@@ -846,6 +1135,12 @@ fn forgejo_uses_effective_protection_and_never_ignores_outdated_branch_rules() {
                     7 => protection["enable_merge_whitelist"] = json!(true),
                     8 => protection["protected_file_patterns"] = json!("deploy/**"),
                     9 => protection["required_approvals"] = Value::Null,
+                    10 => protection["protected_file_patterns"] = Value::Null,
+                    12 => protection["block_on_outdated_branch"] = json!("false"),
+                    11 => {
+                        protection["enable_status_check"] = json!(true);
+                        protection["status_check_contexts"] = json!(["ci", ""]);
+                    }
                     _ => {}
                 }
                 protection
@@ -876,6 +1171,9 @@ fn forgejo_uses_effective_protection_and_never_ignores_outdated_branch_rules() {
         (7, "enable_merge_whitelist"),
         (8, "protected_file_patterns"),
         (9, "required_approvals"),
+        (10, "protected_file_patterns"),
+        (11, "lacks its context name"),
+        (12, "block_on_outdated_branch"),
     ] {
         stub.model().next = state;
         assert!(matches!(
@@ -963,6 +1261,59 @@ fn forgejo_requires_published_rest_review_states() {
             !stub.model().reject,
             "queried inline comments after unknown review state"
         );
+    }
+}
+
+#[test]
+fn forgejo_keeps_diff_sides_separate_and_rejects_ambiguous_code_threads() {
+    let stub = Stub::start(|model, req| {
+        let body = if req.path.ends_with("/reviews/4/comments") {
+            let mut old = json!({"id": 5, "path": "file", "original_position": 8, "position": 0,
+                "user": {"id": 22}, "body": "removed", "resolver": null});
+            let new = json!({"id": 6, "path": "file", "original_position": 0, "position": 8,
+                "user": {"id": 26}, "body": "added", "resolver": {"id": 26}});
+            match model.next {
+                1 => old["position"] = json!(8),
+                2 => {
+                    old["original_position"] = json!(0);
+                    old["position"] = json!(8);
+                    old["extra_lines_count"] = json!(2);
+                }
+                3 => old["resolver"] = json!({"id": 0}),
+                _ => {}
+            }
+            json!([old, new])
+        } else if req.path.contains("/reviews?") && req.path.ends_with("page=1") {
+            json!([{"id": 4, "state": "COMMENT", "body": ""}])
+        } else {
+            json!([])
+        };
+        Reply { status: 200, body }
+    });
+    let forge = Forgejo::new(stub.url(), "secret");
+    let repo = Repo {
+        owner: "acme".into(),
+        name: "widgets".into(),
+    };
+    let threads = forge.input_threads(&repo, 10, Some(11)).unwrap();
+    let states: Vec<_> = threads
+        .iter()
+        .map(|thread| (thread.id, thread.resolved))
+        .collect();
+    assert_eq!(states, [(6, true), (5, false)]);
+    for (case, expected) in [
+        (1, "Forgejo review comment position unavailable"),
+        (
+            2,
+            "Forgejo review comment ranges cannot be ordered reliably",
+        ),
+        (3, "Forgejo code conversation resolver unavailable"),
+    ] {
+        stub.model().next = case;
+        assert!(matches!(
+            forge.input_threads(&repo, 10, Some(11)),
+            Err(Error::Bad(why)) if why == expected
+        ));
     }
 }
 

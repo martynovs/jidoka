@@ -304,21 +304,13 @@ impl Forge for Forgejo {
             return Ok(None);
         };
         require_commit_sha(result)?;
-        let commit = self.client.call(
-            "GET",
-            &format!("{prefix}/git/commits/{result}?files=false&verification=false"),
-            None,
-        )?;
+        let commit = self.git_commit(&prefix, result)?;
         let parents = required_array(&commit, "/parents")?;
         let [_, second] = parents else {
             return Ok(None);
         };
         let ref_name = path_segments(&format!("refs/pull/{number}/head")).replace('/', "%2F");
-        let pull_ref = self.client.call(
-            "GET",
-            &format!("{prefix}/git/commits/{ref_name}?files=false&verification=false"),
-            None,
-        )?;
+        let pull_ref = self.git_commit(&prefix, &ref_name)?;
         let source = required_text(&pull_ref, "/sha")?;
         Ok(
             (result != source && required_text(second, "/sha")? == source)
@@ -602,33 +594,13 @@ impl Forge for Forgejo {
                 up_to_date: true,
             });
         }
-        let mut boundary = self.compare_boundary(repo, base_sha, head_sha)?;
-        let Some(mut merge_base) = boundary.pop() else {
-            if self.compare_boundary(repo, head_sha, base_sha)?.is_empty() {
-                return Err(Error::Bad(
-                    "Forgejo comparison cannot establish a common ancestor".to_owned(),
-                ));
-            }
+        let Some(merge_base) = self.merge_base(repo, base_sha, head_sha)? else {
             // No commits are unique to the candidate side: the candidate is an ancestor.
             return Ok(MergeFiles {
                 paths: Some(Vec::new()),
                 up_to_date: false,
             });
         };
-        // All boundary parents are ancestors of the server's chosen merge base,
-        // and one is that merge base. Keep the candidate unless the next dominates it.
-        for candidate in boundary {
-            if candidate == base_sha {
-                merge_base = candidate;
-                break;
-            }
-            if self
-                .compare_boundary(repo, &candidate, &merge_base)?
-                .is_empty()
-            {
-                merge_base = candidate;
-            }
-        }
         let paths = self
             .tree_files(repo, &merge_base)
             .and_then(|base| {
@@ -709,45 +681,7 @@ impl Forgejo {
             &format!("{prefix}/branch_protections/{encoded}"),
             None,
         )?;
-        let approvals = rule
-            .get("required_approvals")
-            .and_then(Value::as_u64)
-            .ok_or_else(|| {
-                Error::Bad(
-                    "Forgejo branch protection field `required_approvals` is unavailable"
-                        .to_owned(),
-                )
-            })?;
-        if approvals != 0 {
-            return Err(Error::Bad(
-                "Forgejo branch protection `required_approvals` is not supported".to_owned(),
-            ));
-        }
-        for flag in [
-            "block_on_rejected_reviews",
-            "block_on_official_review_requests",
-            "enable_merge_whitelist",
-        ] {
-            if protection_flag(&rule, flag)? {
-                return Err(Error::Bad(format!(
-                    "Forgejo branch protection `{flag}` is not supported"
-                )));
-            }
-        }
-        let protected_files = rule
-            .get("protected_file_patterns")
-            .and_then(Value::as_str)
-            .ok_or_else(|| {
-                Error::Bad(
-                    "Forgejo branch protection field `protected_file_patterns` is unavailable"
-                        .to_owned(),
-                )
-            })?;
-        if !protected_files.is_empty() {
-            return Err(Error::Bad(
-                "Forgejo branch protection `protected_file_patterns` is not supported".to_owned(),
-            ));
-        }
+        check_supported_protection(&rule)?;
         rules.require_up_to_date = protection_flag(&rule, "block_on_outdated_branch")?;
         rules.require_signed_commits = protection_flag(&rule, "require_signed_commits")?;
         if rules.require_signed_commits {
@@ -814,19 +748,7 @@ impl Forgejo {
         )?;
         let mut at_line = BTreeMap::<_, Vec<&Value>>::new();
         for item in json_array(&listing, "Forgejo review comments")? {
-            let path = required_text(item, "/path")?;
-            let old = item.get("original_position").and_then(Value::as_u64);
-            let new = item.get("position").and_then(Value::as_u64);
-            let location = match (old, new) {
-                (Some(0), Some(line)) if line > 0 => (false, line),
-                (Some(line), Some(0)) if line > 0 => (true, line),
-                _ => {
-                    return Err(Error::Bad(
-                        "Forgejo review comment position unavailable".to_owned(),
-                    ));
-                }
-            };
-            let items = at_line.entry((path, location)).or_default();
+            let items = at_line.entry(review_location(item)?).or_default();
             if items.first().is_some_and(|first| {
                 first.get("extra_lines_count") != item.get("extra_lines_count")
             }) {
@@ -841,23 +763,7 @@ impl Forgejo {
             let Some(first) = items.first() else {
                 continue;
             };
-            let resolver_id = match first.get("resolver") {
-                Some(Value::Null) => None,
-                Some(user) => Some(
-                    user.get("id")
-                        .and_then(Value::as_u64)
-                        .filter(|id| *id > 0)
-                        .ok_or_else(|| {
-                            Error::Bad("Forgejo code conversation resolver unavailable".to_owned())
-                        })?
-                        .to_string(),
-                ),
-                None => {
-                    return Err(Error::Bad(
-                        "Forgejo code conversation resolution unavailable".to_owned(),
-                    ));
-                }
-            };
+            let resolver_id = code_resolver(first)?;
             let resolved = resolver_id.is_some();
             let mut comments = Vec::with_capacity(items.len());
             let mut author_ids = BTreeMap::new();
@@ -885,6 +791,14 @@ impl Forgejo {
             }
         }
         Ok(())
+    }
+
+    fn git_commit(&self, prefix: &str, revision: &str) -> Result<Value, Error> {
+        self.client.call(
+            "GET",
+            &format!("{prefix}/git/commits/{revision}?files=false&verification=false"),
+            None,
+        )
     }
 
     fn tree_page(
@@ -928,26 +842,7 @@ impl Forgejo {
             let items = required_array(&tree, "/tree")?;
             consumed +=
                 u64::try_from(items.len()).map_err(|error| Error::Bad(error.to_string()))?;
-            for item in items {
-                let file = required_text(item, "/path")?;
-                if file.contains(['\0', '\u{fffd}']) {
-                    return Err(Error::Bad(
-                        "Forgejo tree path is not a lossless Git path".to_owned(),
-                    ));
-                }
-                let mode = required_text(item, "/mode")?;
-                if mode == "040000" {
-                    continue;
-                }
-                let id = required_text(item, "/sha")?;
-                require_commit_sha(id)?;
-                if entries
-                    .insert(file.to_owned(), (id.to_owned(), mode.to_owned()))
-                    .is_some()
-                {
-                    return Err(Error::Bad("duplicate Forgejo tree entry".to_owned()));
-                }
-            }
+            append_tree_files(&mut entries, items)?;
             if consumed == count {
                 return Ok(entries);
             }
@@ -956,6 +851,32 @@ impl Forgejo {
             }
         }
         Err(Error::Bad("Forgejo tree listing is incomplete".to_owned()))
+    }
+
+    fn merge_base(&self, repo: &Repo, base: &str, head: &str) -> Result<Option<String>, Error> {
+        let mut boundary = self.compare_boundary(repo, base, head)?;
+        let Some(mut merge_base) = boundary.pop() else {
+            if self.compare_boundary(repo, head, base)?.is_empty() {
+                return Err(Error::Bad(
+                    "Forgejo comparison cannot establish a common ancestor".to_owned(),
+                ));
+            }
+            return Ok(None);
+        };
+        // All boundary parents are ancestors of the server's chosen merge base,
+        // and one is that merge base. Keep the candidate unless the next dominates it.
+        for candidate in boundary {
+            if candidate == base {
+                return Ok(Some(candidate));
+            }
+            if self
+                .compare_boundary(repo, &candidate, &merge_base)?
+                .is_empty()
+            {
+                merge_base = candidate;
+            }
+        }
+        Ok(Some(merge_base))
     }
 
     fn compare_boundary(&self, repo: &Repo, base: &str, head: &str) -> Result<Vec<String>, Error> {
@@ -989,23 +910,93 @@ impl Forgejo {
                 "Forgejo comparison returned a different head".to_owned(),
             ));
         }
-        let mut boundary = BTreeSet::new();
-        for commit in commits {
-            for parent in required_array(commit, "/parents")? {
-                let parent = required_text(parent, "/sha")?;
-                require_commit_sha(parent)?;
-                if !inside.contains(parent) {
-                    boundary.insert(parent);
-                }
+        boundary_parents(commits, &inside)
+    }
+}
+
+fn boundary_parents(commits: &[Value], inside: &BTreeSet<&str>) -> Result<Vec<String>, Error> {
+    let mut boundary = BTreeSet::new();
+    for commit in commits {
+        for parent in required_array(commit, "/parents")? {
+            let parent = required_text(parent, "/sha")?;
+            require_commit_sha(parent)?;
+            if !inside.contains(parent) {
+                boundary.insert(parent);
             }
         }
-        if boundary.is_empty() {
+    }
+    if boundary.is_empty() {
+        return Err(Error::Bad(
+            "Forgejo comparison has no merge base boundary".to_owned(),
+        ));
+    }
+    Ok(boundary.into_iter().map(str::to_owned).collect())
+}
+
+fn append_tree_files(entries: &mut TreeFiles, items: &[Value]) -> Result<(), Error> {
+    for item in items {
+        let file = required_text(item, "/path")?;
+        if file.contains(['\0', '\u{fffd}']) {
             return Err(Error::Bad(
-                "Forgejo comparison has no merge base boundary".to_owned(),
+                "Forgejo tree path is not a lossless Git path".to_owned(),
             ));
         }
-        Ok(boundary.into_iter().map(str::to_owned).collect())
+        let mode = required_text(item, "/mode")?;
+        if mode == "040000" {
+            continue;
+        }
+        let id = required_text(item, "/sha")?;
+        require_commit_sha(id)?;
+        if entries
+            .insert(file.to_owned(), (id.to_owned(), mode.to_owned()))
+            .is_some()
+        {
+            return Err(Error::Bad("duplicate Forgejo tree entry".to_owned()));
+        }
     }
+    Ok(())
+}
+
+fn check_supported_protection(rule: &Value) -> Result<(), Error> {
+    let approvals = rule
+        .get("required_approvals")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| {
+            Error::Bad(
+                "Forgejo branch protection field `required_approvals` is unavailable".to_owned(),
+            )
+        })?;
+    if approvals != 0 {
+        return Err(Error::Bad(
+            "Forgejo branch protection `required_approvals` is not supported".to_owned(),
+        ));
+    }
+    for flag in [
+        "block_on_rejected_reviews",
+        "block_on_official_review_requests",
+        "enable_merge_whitelist",
+    ] {
+        if protection_flag(rule, flag)? {
+            return Err(Error::Bad(format!(
+                "Forgejo branch protection `{flag}` is not supported"
+            )));
+        }
+    }
+    let protected_files = rule
+        .get("protected_file_patterns")
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            Error::Bad(
+                "Forgejo branch protection field `protected_file_patterns` is unavailable"
+                    .to_owned(),
+            )
+        })?;
+    if !protected_files.is_empty() {
+        return Err(Error::Bad(
+            "Forgejo branch protection `protected_file_patterns` is not supported".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 fn protection_flag(value: &Value, flag: &str) -> Result<bool, Error> {
@@ -1014,6 +1005,38 @@ fn protection_flag(value: &Value, flag: &str) -> Result<bool, Error> {
             "Forgejo branch protection field `{flag}` is unavailable"
         ))
     })
+}
+
+fn review_location(item: &Value) -> Result<(&str, bool, u64), Error> {
+    let path = required_text(item, "/path")?;
+    let old = item.get("original_position").and_then(Value::as_u64);
+    let new = item.get("position").and_then(Value::as_u64);
+    match (old, new) {
+        (Some(0), Some(line)) if line > 0 => Ok((path, false, line)),
+        (Some(line), Some(0)) if line > 0 => Ok((path, true, line)),
+        _ => Err(Error::Bad(
+            "Forgejo review comment position unavailable".to_owned(),
+        )),
+    }
+}
+
+fn code_resolver(first: &Value) -> Result<Option<String>, Error> {
+    match first.get("resolver") {
+        Some(Value::Null) => Ok(None),
+        Some(user) => {
+            let id = user
+                .get("id")
+                .and_then(Value::as_u64)
+                .filter(|id| *id > 0)
+                .ok_or_else(|| {
+                    Error::Bad("Forgejo code conversation resolver unavailable".to_owned())
+                })?;
+            Ok(Some(id.to_string()))
+        }
+        None => Err(Error::Bad(
+            "Forgejo code conversation resolution unavailable".to_owned(),
+        )),
+    }
 }
 
 fn single_comment_thread(source: &str, item: &Value, body: &str) -> Result<InputThread, Error> {
