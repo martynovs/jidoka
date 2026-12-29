@@ -411,6 +411,34 @@ fn github_conforms_to_the_port() {
 }
 
 #[test]
+fn github_distinguishes_pull_requests_and_denied_contents_from_missing_files() {
+    let stub = Stub::start(|_, req| match req.path.as_str() {
+        "/repos/acme/widgets/issues/8" => Reply {
+            status: 200,
+            body: json!({"pull_request": {}}),
+        },
+        "/repos/acme/widgets/contents/private" => Reply {
+            status: 403,
+            body: json!({}),
+        },
+        _ => missing(),
+    });
+    let forge = Github::new(stub.url(), "secret");
+    let repo = Repo {
+        owner: "acme".into(),
+        name: "widgets".into(),
+    };
+    assert!(
+        matches!(forge.issue(&repo, 8), Err(Error::NotFound(reason)) if reason.contains("pull request"))
+    );
+    assert!(matches!(
+        forge.read_file(&repo, "private"),
+        Err(Error::Denied(_))
+    ));
+    assert_eq!(forge.read_file(&repo, "missing").unwrap(), None);
+}
+
+#[test]
 fn github_finds_a_closed_branch_request_only_after_reading_all_pages() {
     let stub = Stub::start(|model, request| {
         let Some(page) = request.path.strip_prefix(
@@ -418,6 +446,12 @@ fn github_finds_a_closed_branch_request_only_after_reading_all_pages() {
         ) else {
             return missing();
         };
+        if model.next == 10 {
+            model.next_comment_id += 1;
+            if model.next_comment_id > 10 || page.parse::<u64>() != Ok(model.next_comment_id) {
+                return missing();
+            }
+        }
         let body = match page {
             "1" => {
                 let mut pulls = vec![json!({"head": {"ref": "different"}}); 100];
@@ -429,6 +463,7 @@ fn github_finds_a_closed_branch_request_only_after_reading_all_pages() {
                 });
                 Value::Array(pulls)
             }
+            _ if model.next == 10 => Value::Array(vec![json!({"head": {"ref": "different"}}); 100]),
             "2" if model.reject => json!({"unexpected": "page"}),
             "2" => json!([]),
             _ => return missing(),
@@ -452,6 +487,12 @@ fn github_finds_a_closed_branch_request_only_after_reading_all_pages() {
         forge.find_branch_merge_request(&repo, "ji/feat/closed", None),
         Err(Error::Bad(_))
     ));
+    stub.model().next = 10;
+    assert!(matches!(
+       forge.find_branch_merge_request(&repo, "ji/feat/closed", None),
+        Err(Error::Bad(message)) if message.contains("exceeds 10 pages")
+    ));
+    assert_eq!(stub.model().next_comment_id, 10);
 }
 
 #[test]
@@ -1532,6 +1573,40 @@ fn github_comparison_confirms_behind_even_with_capped_changed_paths() {
 }
 
 #[test]
+fn github_comparison_uses_the_merge_base_as_head_only_for_zero_commits() {
+    let stub = Stub::start(|model, _| {
+        let head = "b".repeat(40);
+        let commits = if model.next == 0 {
+            json!([])
+        } else {
+            json!([{"sha": head}])
+        };
+        Reply {
+            status: 200,
+            body: json!({
+                "base_commit": {"sha": "a".repeat(40)}, "merge_base_commit": {"sha": head},
+                "total_commits": model.next, "commits": commits, "files": []
+            }),
+        }
+    });
+    let forge = Github::new(stub.url(), "secret");
+    let repo = Repo {
+        owner: "acme".into(),
+        name: "widgets".into(),
+    };
+    let base = "a".repeat(40);
+    let head = "b".repeat(40);
+    let files = forge.compare_for_merge(&repo, &base, &head).unwrap();
+    assert!(!files.up_to_date);
+    assert_eq!(files.paths, Some(Vec::new()));
+    stub.model().next = 1;
+    assert!(matches!(
+        forge.compare_for_merge(&repo, &base, &head),
+        Err(Error::Bad(message)) if message.contains("contradicts its ancestry")
+    ));
+}
+
+#[test]
 fn github_distinguishes_comment_surfaces_and_requires_code_resolution_data() {
     let stub = Stub::start(|model, req| {
         let body = if req.path == "/graphql" {
@@ -1771,6 +1846,43 @@ fn github_validates_published_inline_bodies_across_pages() {
 }
 
 #[test]
+fn github_refuses_incomplete_code_threads() {
+    let stub = Stub::start(|model, req| {
+        let body = if req.path == "/graphql" {
+            let comments = match model.next {
+                1 => json!({"nodes": [], "pageInfo": {"hasNextPage": false}}),
+                2 => json!({"nodes": [], "pageInfo": {"hasNextPage": null}}),
+                _ => json!({"nodes": [{"state": "SUBMITTED", "pullRequestReview": null,
+                     "fullDatabaseId": "invalid", "author": {"login": "dev", "databaseId": 20},
+                     "body": "Review comment"}], "pageInfo": {"hasNextPage": false}}),
+            };
+            json!({"data": {"repository": {"pullRequest": {"reviewThreads": {
+                "pageInfo": {"hasNextPage": false}, "nodes": [{
+                    "id": "T", "isResolved": false, "comments": comments
+                }]
+            }}}}})
+        } else {
+            json!([])
+        };
+        Reply { status: 200, body }
+    });
+    let forge = Github::new(stub.url(), "secret");
+    let repo = Repo {
+        owner: "acme".into(),
+        name: "widgets".into(),
+    };
+    for (case, reason) in [
+        (1, "no visible comments"),
+        (2, "pagination unavailable"),
+        (3, "comment id unavailable"),
+    ] {
+        stub.model().next = case;
+        assert!(matches!(forge.input_threads(&repo, 10, Some(11)),
+            Err(Error::Bad(message)) if message.contains(reason)));
+    }
+}
+
+#[test]
 fn github_rejects_unverified_inline_comment_publication_without_showing_text() {
     let stub = Stub::start(|model, req| {
         let body = if req.path == "/graphql" {
@@ -1809,6 +1921,46 @@ fn github_rejects_unverified_inline_comment_publication_without_showing_text() {
             forge.input_threads(&repo, 10, Some(11)),
             Err(Error::Bad(why)) if why == "GitHub code comment publication unavailable"
         ));
+    }
+}
+
+#[test]
+fn github_requires_a_source_for_every_classic_check_context() {
+    let stub = Stub::start(|model, req| {
+        let body = match req.path.as_str() {
+            "/repos/acme/widgets" => json!({"default_branch": "main",
+                "allow_merge_commit": true, "allow_squash_merge": true, "allow_rebase_merge": true}),
+            "/repos/acme/widgets/branches/main/protection" => {
+                let mut checks = json!({"strict": true, "contexts": ["ci"],
+                    "checks": [{"context": "ci", "app_id": null}]});
+                match model.next {
+                    1 => checks["checks"][0] = json!({"context": "ci"}),
+                    2 => checks["contexts"] = json!([""]),
+                    _ => checks["contexts"] = json!(["ci", "deploy"]),
+                }
+                json!({"restrictions": null, "required_status_checks": checks})
+            }
+            "/repos/acme/widgets/branches/main/protection/required_signatures" => {
+                json!({"enabled": false})
+            }
+            _ => return missing(),
+        };
+        Reply { status: 200, body }
+    });
+    let forge = Github::new(stub.url(), "secret");
+    let repo = Repo {
+        owner: "acme".into(),
+        name: "widgets".into(),
+    };
+    for (case, reason) in [
+        (1, "required status check lacks its source"),
+        (2, "lacks its context name"),
+        (3, "`deploy` lacks its source"),
+    ] {
+        stub.model().next = case;
+        assert!(
+            matches!(forge.repo_rules(&repo), Err(Error::Bad(message)) if message.contains(reason))
+        );
     }
 }
 
@@ -1888,6 +2040,121 @@ fn github_reads_classic_protection_and_effective_rulesets() {
             Err(Error::Bad(message)) if message.contains("restricts who can update the branch")
         ));
     }
+}
+
+#[test]
+fn github_intersects_pull_request_rules_with_classic_merge_restrictions() {
+    let stub = Stub::start(|model, req| {
+        let body = match req.path.split('?').next().unwrap() {
+            "/repos/acme/widgets" => json!({"default_branch": "main",
+                "allow_merge_commit": true, "allow_squash_merge": true, "allow_rebase_merge": true}),
+            "/repos/acme/widgets/branches/main/protection" => json!({
+                "required_signatures": {"enabled": false},
+                "required_linear_history": {"enabled": true},
+                "lock_branch": {"enabled": model.next == 1}
+            }),
+            "/repos/acme/widgets/rules/branches/main" => {
+                let parameters = match model.next {
+                    2 => json!({"require_code_owner_review": true}),
+                    3 => json!({"require_last_push_approval": true}),
+                    4 => json!({"required_approving_review_count": 1}),
+                    5 => json!({"required_review_thread_resolution": true}),
+                    6 => json!({"required_reviewers": [{"id": 1}]}),
+                    7 => json!({"allowed_merge_methods": "merge"}),
+                    _ => {
+                        json!({"allowed_merge_methods": ["merge", "squash"], "required_reviewers": []})
+                    }
+                };
+                json!([{"type": "non_fast_forward"}, {"type": "pull_request", "parameters": parameters}])
+            }
+            _ => return missing(),
+        };
+        Reply { status: 200, body }
+    });
+    let forge = Github::new(stub.url(), "secret");
+    let repo = Repo {
+        owner: "acme".into(),
+        name: "widgets".into(),
+    };
+    assert_eq!(
+        forge.repo_rules(&repo).unwrap().allowed_merge_methods,
+        [jidoka_forge::MergeMethod::Squash]
+    );
+    stub.model().next = 1;
+    assert_eq!(
+        forge.repo_rules(&repo).unwrap().allowed_merge_methods,
+        Vec::<jidoka_forge::MergeMethod>::new()
+    );
+    for case in 2..=7 {
+        stub.model().next = case;
+        assert!(
+            matches!(forge.repo_rules(&repo), Err(Error::Bad(_))),
+            "case {case}"
+        );
+    }
+}
+
+fn classic_protection_reply(model: &mut Model, req: &Request) -> Reply {
+    let body = match req.path.split('?').next().unwrap() {
+        "/repos/acme/widgets" => json!({"default_branch": "main", "allow_merge_commit": true}),
+        "/repos/acme/widgets/branches/main/protection" => match model.next {
+            0..=2 => return missing(),
+            3 => json!([]),
+            4 => json!({"required_pull_request_reviews": {"require_code_owner_reviews": true}}),
+            5 => json!({"required_conversation_resolution": {"enabled": true}}),
+            6 => json!({"required_signatures": {"enabled": true}}),
+            _ => json!({}),
+        },
+        "/repos/acme/widgets/branches/main" => match model.next {
+            0 => json!({"protected": false}),
+            1 => json!({"protection": {"enabled": false}}),
+            _ => json!({"protected": true}),
+        },
+        "/repos/acme/widgets/rules/branches/main" => json!([]),
+        _ => return missing(),
+    };
+    Reply { status: 200, body }
+}
+
+#[test]
+fn github_requires_proof_that_missing_classic_protection_is_disabled() {
+    let stub = Stub::start(classic_protection_reply);
+    let forge = Github::new(stub.url(), "secret");
+    let repo = Repo {
+        owner: "acme".into(),
+        name: "widgets".into(),
+    };
+    for case in [0, 1, 7] {
+        stub.model().next = case;
+        let rules = forge.repo_rules(&repo).unwrap();
+        assert!(!rules.require_signed_commits);
+        assert_eq!(
+            rules.allowed_merge_methods,
+            [jidoka_forge::MergeMethod::Merge]
+        );
+    }
+    for (case, reason) in [
+        (2, "not visible"),
+        (3, "invalid GitHub branch protection"),
+        (4, "native review requirements"),
+        (5, "native conversation requirements"),
+    ] {
+        stub.model().next = case;
+        assert!(
+            matches!(
+                forge.repo_rules(&repo),
+                Err(Error::Bad(message)) if message.contains(reason)
+            ),
+            "case {case}"
+        );
+    }
+    stub.model().next = 6;
+    let rules = forge.repo_rules(&repo).unwrap();
+    assert!(rules.require_signed_commits);
+    assert_eq!(
+        rules.allowed_merge_methods,
+        Vec::<jidoka_forge::MergeMethod>::new()
+    );
 }
 
 #[test]
@@ -1990,6 +2257,26 @@ fn github_requires_native_merge_acceptance_even_with_passing_checks() {
 }
 
 #[test]
+fn github_requires_confirmation_that_a_pull_request_left_draft() {
+    let stub = Stub::start(|_, req| {
+        let body = if req.path == "/graphql" {
+            assert_eq!(req.body["variables"]["id"], "PR1");
+            json!({"data": {"markPullRequestReadyForReview": {"pullRequest": {"isDraft": true}}}})
+        } else {
+            json!({"node_id": "PR1"})
+        };
+        Reply { status: 200, body }
+    });
+    let forge = Github::new(stub.url(), "secret");
+    let repo = Repo {
+        owner: "acme".into(),
+        name: "widgets".into(),
+    };
+    assert!(matches!(forge.mark_ready(&repo, 1),
+        Err(Error::Bad(message)) if message.contains("isDraft was not confirmed false")));
+}
+
+#[test]
 fn github_mark_ready_keeps_private_pull_request_data_out_of_errors() {
     const PRIVATE: &str = "private-pull-request-sentinel";
     let stub = Stub::start(|model, req| {
@@ -2029,6 +2316,7 @@ fn github_requires_a_successful_merge_answer_and_recovers_a_proven_source() {
                 }}}})
             }
             "PUT" => {
+                model.next += 1;
                 assert_eq!(req.body["sha"], head);
                 json!({"merged": false, "message": "not merged"})
             }
@@ -2050,6 +2338,17 @@ fn github_requires_a_successful_merge_answer_and_recovers_a_proven_source() {
         forge.merge(&repo, 1, &"b".repeat(40), jidoka_forge::MergeMethod::Merge),
         Err(Error::Bad(message)) if message.contains("did not confirm the merge")
     ));
+    assert_eq!(stub.model().next, 1);
+    assert!(matches!(
+        forge.merge(&repo, 1, "", jidoka_forge::MergeMethod::Merge),
+        Err(Error::Conflict(message)) if message.contains("expected source head")
+    ));
+    assert_eq!(stub.model().next, 1);
+    assert!(matches!(
+        forge.merge(&repo, 1, CHECK_HEAD, jidoka_forge::MergeMethod::FastForward),
+        Err(Error::Bad(message)) if message.contains("fast-forward")
+    ));
+    assert_eq!(stub.model().next, 1);
     assert_eq!(
         forge.merged_source_head(&repo, 1).unwrap(),
         Some("b".repeat(40))

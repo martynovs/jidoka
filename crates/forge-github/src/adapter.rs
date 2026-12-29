@@ -790,17 +790,7 @@ impl Forge for Github {
             ),
             None,
         )?;
-        if required_text(&response, "/base_commit/sha")? != base_sha {
-            return Err(Error::Bad(
-                "GitHub comparison returned a different base".to_owned(),
-            ));
-        }
-        let merge_base = required_text(&response, "/merge_base_commit/sha")?;
-        require_commit_sha(merge_base)?;
-        let count = response
-            .get("total_commits")
-            .and_then(Value::as_u64)
-            .ok_or_else(|| Error::Bad("GitHub comparison commit count unavailable".to_owned()))?;
+        let (merge_base, count) = comparison_ancestry(&response, base_sha)?;
         let last_page;
         let observed_head = match count {
             0 => merge_base,
@@ -814,13 +804,7 @@ impl Forge for Github {
                     ),
                     None,
                 )?;
-                if required_text(&last_page, "/base_commit/sha")? != base_sha
-                    || required_text(&last_page, "/merge_base_commit/sha")? != merge_base
-                    || last_page.get("total_commits").and_then(Value::as_u64) != Some(count)
-                {
-                    return Err(Error::Bad("GitHub comparison pages disagree".to_owned()));
-                }
-                required_text(&last_page, "/commits/0/sha")?
+                comparison_last_head(&last_page, base_sha, merge_base, count)?
             }
         };
         if observed_head != head_sha {
@@ -957,58 +941,9 @@ impl Github {
             }
             Err(error) => return Err(error),
         };
-        if !protection.is_object() {
-            return Err(Error::Bad("invalid GitHub branch protection".to_owned()));
-        }
-        if protection
-            .get("restrictions")
-            .is_some_and(|value| !value.is_null())
-        {
-            return Err(Error::Bad(
-                "GitHub classic branch protection restricts who can update the branch; these restrictions are not supported"
-                    .to_owned(),
-            ));
-        }
-        if let Some(checks) = protection
-            .get("required_status_checks")
-            .filter(|v| !v.is_null())
-        {
-            apply_classic_status_checks(checks, rules)?;
-        }
-        if let Some(review) = protection
-            .get("required_pull_request_reviews")
-            .filter(|v| !v.is_null())
-        {
-            ensure_review_supported(
-                review,
-                "/require_code_owner_reviews",
-                "/require_last_push_approval",
-            )?;
-        }
-        if protection
-            .pointer("/required_conversation_resolution/enabled")
-            .and_then(Value::as_bool)
-            == Some(true)
-        {
-            return Err(Error::Bad(
-                "GitHub native conversation requirements are not supported".to_owned(),
-            ));
-        }
-        rules.require_signed_commits = match protection.pointer("/required_signatures/enabled") {
-            Some(value) => bool_rule(value, "required_signatures.enabled")?,
-            None => match self.client.call(
-                "GET",
-                &format!("{protection_url}/required_signatures"),
-                None,
-            ) {
-                Ok(value) => bool_rule(
-                    required_value(&value, "/enabled")?,
-                    "required_signatures.enabled",
-                )?,
-                Err(Error::NotFound(_)) => false,
-                Err(error) => return Err(error),
-            },
-        };
+        apply_classic_requirements(&protection, rules)?;
+        rules.require_signed_commits =
+            self.classic_signatures_required(&protection_url, &protection)?;
         if protection
             .pointer("/required_linear_history/enabled")
             .and_then(Value::as_bool)
@@ -1028,6 +963,27 @@ impl Github {
         Ok(())
     }
 
+    fn classic_signatures_required(
+        &self,
+        protection_url: &str,
+        protection: &Value,
+    ) -> Result<bool, Error> {
+        if let Some(value) = protection.pointer("/required_signatures/enabled") {
+            return bool_rule(value, "required_signatures.enabled");
+        }
+        match self.client.call(
+            "GET",
+            &format!("{protection_url}/required_signatures"),
+            None,
+        ) {
+            Ok(value) => bool_rule(
+                required_value(&value, "/enabled")?,
+                "required_signatures.enabled",
+            ),
+            Err(Error::NotFound(_)) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
     fn visit_pages(
         &self,
         query: &str,
@@ -1251,6 +1207,46 @@ fn apply_classic_status_checks(value: &Value, rules: &mut RepoRules) -> Result<(
     Ok(())
 }
 
+fn apply_classic_requirements(protection: &Value, rules: &mut RepoRules) -> Result<(), Error> {
+    if !protection.is_object() {
+        return Err(Error::Bad("invalid GitHub branch protection".to_owned()));
+    }
+    if protection
+        .get("restrictions")
+        .is_some_and(|value| !value.is_null())
+    {
+        return Err(Error::Bad(
+            "GitHub classic branch protection restricts who can update the branch; these restrictions are not supported"
+                .to_owned(),
+        ));
+    }
+    if let Some(checks) = protection
+        .get("required_status_checks")
+        .filter(|v| !v.is_null())
+    {
+        apply_classic_status_checks(checks, rules)?;
+    }
+    if let Some(review) = protection
+        .get("required_pull_request_reviews")
+        .filter(|v| !v.is_null())
+    {
+        ensure_review_supported(
+            review,
+            "/require_code_owner_reviews",
+            "/require_last_push_approval",
+        )?;
+    }
+    if protection
+        .pointer("/required_conversation_resolution/enabled")
+        .and_then(Value::as_bool)
+        == Some(true)
+    {
+        return Err(Error::Bad(
+            "GitHub native conversation requirements are not supported".to_owned(),
+        ));
+    }
+    Ok(())
+}
 fn apply_ruleset_status_checks(value: &Value, rules: &mut RepoRules) -> Result<(), Error> {
     let checks = required_array(value, "/required_status_checks")?;
     for check in checks {
@@ -1307,33 +1303,7 @@ fn apply_ruleset_rule(rule: &Value, rules: &mut RepoRules) -> Result<(), Error> 
             .allowed_merge_methods
             .retain(|method| *method != MergeMethod::Merge),
         "pull_request" => {
-            let parameters = required_value(rule, "/parameters")?;
-            ensure_review_supported(
-                parameters,
-                "/require_code_owner_review",
-                "/require_last_push_approval",
-            )?;
-            if parameters
-                .pointer("/required_review_thread_resolution")
-                .and_then(Value::as_bool)
-                == Some(true)
-                || parameters
-                    .get("required_reviewers")
-                    .and_then(Value::as_array)
-                    .is_some_and(|reviewers| !reviewers.is_empty())
-            {
-                return Err(Error::Bad(
-                    "unsupported GitHub pull request ruleset requirements".to_owned(),
-                ));
-            }
-            if let Some(methods) = parameters.get("allowed_merge_methods") {
-                let methods = json_array(methods, "GitHub ruleset merge methods")?;
-                rules.allowed_merge_methods.retain(|method| {
-                    methods
-                        .iter()
-                        .any(|allowed| allowed.as_str() == Some(method.as_str()))
-                });
-            }
+            apply_pull_request_rule(required_value(rule, "/parameters")?, rules)?;
         }
         "creation" | "deletion" | "non_fast_forward" => {}
         kind => {
@@ -1345,6 +1315,35 @@ fn apply_ruleset_rule(rule: &Value, rules: &mut RepoRules) -> Result<(), Error> 
     Ok(())
 }
 
+fn apply_pull_request_rule(parameters: &Value, rules: &mut RepoRules) -> Result<(), Error> {
+    ensure_review_supported(
+        parameters,
+        "/require_code_owner_review",
+        "/require_last_push_approval",
+    )?;
+    if parameters
+        .pointer("/required_review_thread_resolution")
+        .and_then(Value::as_bool)
+        == Some(true)
+        || parameters
+            .get("required_reviewers")
+            .and_then(Value::as_array)
+            .is_some_and(|reviewers| !reviewers.is_empty())
+    {
+        return Err(Error::Bad(
+            "unsupported GitHub pull request ruleset requirements".to_owned(),
+        ));
+    }
+    if let Some(methods) = parameters.get("allowed_merge_methods") {
+        let methods = json_array(methods, "GitHub ruleset merge methods")?;
+        rules.allowed_merge_methods.retain(|method| {
+            methods
+                .iter()
+                .any(|allowed| allowed.as_str() == Some(method.as_str()))
+        });
+    }
+    Ok(())
+}
 fn single_comment_thread(source: &str, item: &Value, body: &str) -> Result<InputThread, Error> {
     let comment = comment_of(item, body)?;
     let mut author_ids = BTreeMap::new();
@@ -1365,6 +1364,35 @@ fn single_comment_thread(source: &str, item: &Value, body: &str) -> Result<Input
     })
 }
 
+fn comparison_ancestry<'a>(response: &'a Value, base_sha: &str) -> Result<(&'a str, u64), Error> {
+    if required_text(response, "/base_commit/sha")? != base_sha {
+        return Err(Error::Bad(
+            "GitHub comparison returned a different base".to_owned(),
+        ));
+    }
+    let merge_base = required_text(response, "/merge_base_commit/sha")?;
+    require_commit_sha(merge_base)?;
+    let count = response
+        .get("total_commits")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| Error::Bad("GitHub comparison commit count unavailable".to_owned()))?;
+    Ok((merge_base, count))
+}
+
+fn comparison_last_head<'a>(
+    page: &'a Value,
+    base_sha: &str,
+    merge_base: &str,
+    count: u64,
+) -> Result<&'a str, Error> {
+    if required_text(page, "/base_commit/sha")? != base_sha
+        || required_text(page, "/merge_base_commit/sha")? != merge_base
+        || page.get("total_commits").and_then(Value::as_u64) != Some(count)
+    {
+        return Err(Error::Bad("GitHub comparison pages disagree".to_owned()));
+    }
+    required_text(page, "/commits/0/sha")
+}
 fn compare_paths(response: &Value) -> Option<Vec<String>> {
     let files = response.get("files")?.as_array()?;
     // GitHub only returns files on page one, capped at 300.
