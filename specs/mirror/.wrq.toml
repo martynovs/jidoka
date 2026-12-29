@@ -1,0 +1,8 @@
+[jobs.mirror]
+kind = "quint"
+model = "mirror.qnt"
+module = "mirror"
+init = "coldStart"
+step = "step"
+invariants = ["GitRequiresFactoryConfirmation", "GitRequiresLiveBinding", "PublishUsesWorkerLease", "StartRequiresVerifiedHistory", "SweepRequiresVerifiedTip", "SweepPreservesHeldWorktree", "SweepPreservesLeftovers"]
+size = "small"

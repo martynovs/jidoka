@@ -20,6 +20,9 @@ use jidoka_outpost_store_sqlite::Sqlite;
 use jidoka_protocol::types::MirrorRoute;
 use serde_json::{Value, json};
 
+#[path = "mirror/lease_replay.rs"]
+mod lease_replay;
+
 fn git(dir: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
         .arg("-C")

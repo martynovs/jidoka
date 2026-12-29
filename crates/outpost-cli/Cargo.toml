@@ -46,6 +46,7 @@ jidoka-factory-cli = { path = "../factory-cli" }
 jidoka-factory-store = { path = "../factory-store" }
 jidoka-factory-store-sqlite = { path = "../factory-store-sqlite" }
 jidoka-testkit = { path = "../testkit" }
+quint-connect = "0.1.2"
 
 [lints]
 workspace = true

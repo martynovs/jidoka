@@ -2445,6 +2445,7 @@ dependencies = [
  "jidoka-secrets",
  "jidoka-testkit",
  "jidoka-transport",
+ "quint-connect",
  "rustix",
  "serde",
  "serde_json",

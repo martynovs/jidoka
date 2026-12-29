@@ -1,0 +1,27 @@
+{
+  "spec": "mirror.qnt",
+  "scenarios": "mirror_scenarios.qnt",
+  "max_steps": 36,
+  "samples": 15000,
+  "invariants": [
+    "GitRequiresFactoryConfirmation",
+    "GitRequiresLiveBinding",
+    "PublishUsesWorkerLease",
+    "StartRequiresVerifiedHistory",
+    "SweepRequiresVerifiedTip",
+    "SweepPreservesHeldWorktree",
+    "SweepPreservesLeftovers"
+  ],
+  "witnesses": ["NeverRevokedWhileDisconnected", "NeverPublished"],
+  "mutants": [
+    { "knob": "FACTORY_RECHECKED", "to": "false", "violates": "GitRequiresFactoryConfirmation" },
+    { "knob": "WORKER_RECHECKED", "to": "false", "violates": "GitRequiresLiveBinding" },
+    { "knob": "USES_WORKER_LEASE", "to": "false", "violates": "PublishUsesWorkerLease" },
+    { "knob": "VERIFIED_START", "to": "false", "violates": "StartRequiresVerifiedHistory" },
+    { "knob": "VERIFIED_SWEEP", "to": "false", "violates": "SweepRequiresVerifiedTip" },
+    { "knob": "HOLDS_RECHECKED", "to": "false", "violates": "SweepPreservesHeldWorktree" },
+    { "knob": "LEFTOVERS_RECHECKED", "to": "false", "violates": "SweepPreservesLeftovers" }
+  ],
+  "crate": "jidoka-outpost-cli",
+  "replay": "mirror"
+}
