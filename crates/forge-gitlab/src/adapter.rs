@@ -996,12 +996,10 @@ fn root_tree_id(sha_len: usize, entries: TreeFiles) -> Result<String, Error> {
     }
 }
 
-fn discussion_of(
-    item: &Value,
-    source: &str,
+fn discussion_notes<'a>(
+    item: &'a Value,
     note_ids: &mut BTreeSet<u64>,
-) -> Result<Option<InputThread>, Error> {
-    let native_id = required_text(item, "/id")?;
+) -> Result<(Vec<&'a Value>, bool), Error> {
     let notes = required_array(item, "/notes")?;
     if notes.is_empty() {
         return Err(Error::Bad("GitLab discussion has no notes".to_owned()));
@@ -1023,6 +1021,16 @@ fn discussion_of(
             user_notes.push(note);
         }
     }
+    Ok((user_notes, has_private_notes))
+}
+
+fn discussion_of(
+    item: &Value,
+    source: &str,
+    note_ids: &mut BTreeSet<u64>,
+) -> Result<Option<InputThread>, Error> {
+    let native_id = required_text(item, "/id")?;
+    let (user_notes, has_private_notes) = discussion_notes(item, note_ids)?;
     let Some(first) = user_notes.first() else {
         return Ok(None);
     };

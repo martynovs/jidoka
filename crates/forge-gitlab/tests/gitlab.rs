@@ -938,6 +938,249 @@ fn gitlab_merge_request_files_collects_new_and_old_paths() {
     ));
 }
 
+fn widgets() -> Repo {
+    Repo {
+        owner: "acme".into(),
+        name: "widgets".into(),
+    }
+}
+
+#[test]
+fn gitlab_reconstructs_root_trees_in_git_order_for_both_object_formats() {
+    // The blob a.c precedes the directory a/ even though "a" sorts before "a.c".
+    for (width, expected) in [
+        (40, "16b94d4decc5f08bf3910e25408fbe4f129969e5"),
+        (
+            64,
+            "ba876292403151f2284af70e17c720b539e122d6c69ee6b9d0797c03d9626a96",
+        ),
+    ] {
+        let stub = Stub::start(move |_, req| {
+            let body = if req.path.ends_with("/branches/main") {
+                json!({"commit": {"id": "a".repeat(width)}})
+            } else if req.path.ends_with("&page=1") {
+                json!([{"path": "a", "mode": "040000", "type": "tree", "id": "2".repeat(width)}])
+            } else if req.path.ends_with("&page=2") {
+                json!([{"path": "a.c", "mode": "100644", "type": "blob", "id": "1".repeat(width)}])
+            } else {
+                json!([])
+            };
+            Reply { status: 200, body }
+        });
+        let forge = Gitlab::new(stub.url(), "secret");
+        assert_eq!(
+            forge
+                .branch_head_tree(&widgets(), "main")
+                .unwrap()
+                .as_deref(),
+            Some(expected)
+        );
+    }
+}
+
+#[test]
+fn gitlab_rejects_ambiguous_root_tree_entries() {
+    for (path, width, duplicate, reason) in [
+        ("dir/file", 40, false, "lossless Git path"),
+        ("file", 40, true, "duplicate GitLab tree entry"),
+        ("file", 64, false, "different object formats"),
+    ] {
+        let stub = Stub::start(move |_, req| {
+            let body = if req.path.ends_with("/branches/main") {
+                json!({"commit": {"id": "a".repeat(40)}})
+            } else if req.path.ends_with("&page=1") || duplicate {
+                json!([{"path": path, "mode": "100755", "type": "blob", "id": "b".repeat(width)}])
+            } else {
+                json!([])
+            };
+            Reply { status: 200, body }
+        });
+        assert!(matches!(
+            Gitlab::new(stub.url(), "secret").branch_revision(&widgets(), "main"),
+            Err(Error::Bad(message)) if message.contains(reason)
+        ));
+    }
+}
+
+#[test]
+fn gitlab_rejects_a_file_from_another_commit_and_malformed_changes() {
+    let stub = Stub::start(|_, req| {
+        let body = if req.path.contains("/repository/files/") {
+            json!({"commit_id": "b".repeat(40), "encoding": "base64", "content": "YQ=="})
+        } else if req.path.ends_with("/changes") {
+            json!({"changes": null})
+        } else {
+            return missing();
+        };
+        Reply { status: 200, body }
+    });
+    let forge = Gitlab::new(stub.url(), "secret");
+    let repo = widgets();
+    assert!(matches!(
+        forge.read_file_at(&repo, &"a".repeat(40), "README"),
+        Err(Error::Bad(message)) if message.contains("different commit")
+    ));
+    assert!(matches!(
+        forge.merge_request_files(&repo, 11),
+        Err(Error::Bad(message)) if message.contains("changes array")
+    ));
+    assert!(matches!(
+        forge.merged_source_head(&repo, 11),
+        Err(Error::NotFound(_))
+    ));
+}
+
+#[test]
+fn gitlab_requires_project_ids_only_for_matching_branches_and_bounds_the_search() {
+    let stub = Stub::start(|model, request| {
+        let body = match model.next {
+            1 => json!([{"source_branch": "topic", "target_project_id": 0}]),
+            2 => {
+                json!([{"source_branch": "topic", "target_project_id": 1, "source_project_id": "1"}])
+            }
+            _ => {
+                model.next_comment_id += 1;
+                let page = model.next_comment_id;
+                if page > jidoka_forge::MAX_PAGES as u64
+                    || request
+                        .path
+                        .rsplit_once("&page=")
+                        .and_then(|(_, n)| n.parse().ok())
+                        != Some(page)
+                {
+                    return missing();
+                }
+                json!([{"source_branch": "other"}])
+            }
+        };
+        Reply { status: 200, body }
+    });
+    let forge = Gitlab::new(stub.url(), "secret");
+    for (case, reason) in [
+        (1, "target Project id"),
+        (2, "source Project id"),
+        (3, "page limit"),
+    ] {
+        stub.model().next = case;
+        assert!(matches!(
+            forge.find_merge_request(&widgets(), "topic"),
+            Err(Error::Bad(message)) if message.contains(reason)
+        ));
+    }
+    assert_eq!(stub.model().next_comment_id, jidoka_forge::MAX_PAGES as u64);
+}
+
+#[test]
+fn gitlab_rejects_unknown_merge_and_squash_rules() {
+    for (method, squash, reason) in [
+        ("custom", "never", "merge method"),
+        ("merge", "custom", "squash option"),
+        ("merge", "never", "pipeline requirement"),
+    ] {
+        let stub = Stub::start(move |_, _| Reply {
+            status: 200,
+            body: json!({"default_branch": "main", "merge_method": method, "squash_option": squash}),
+        });
+        assert!(matches!(
+            Gitlab::new(stub.url(), "secret").repo_rules(&widgets()),
+            Err(Error::Bad(message)) if message.contains(reason)
+        ));
+    }
+}
+
+#[test]
+fn gitlab_requires_a_bound_head_and_confirmation_of_the_exact_merge() {
+    let stub = Stub::start(|model, req| {
+        if req.method == "GET" {
+            return Reply {
+                status: 200,
+                body: json!({"sha": "live", "detailed_merge_status": "mergeable"}),
+            };
+        }
+        model.reject = true;
+        match model.next {
+            1 => Reply {
+                status: 422,
+                body: json!({}),
+            },
+            2 => Reply {
+                status: 200,
+                body: json!({"state": "merged", "sha": "other"}),
+            },
+            _ => Reply {
+                status: 200,
+                body: json!({"state": "opened", "sha": "live"}),
+            },
+        }
+    });
+    let forge = Gitlab::new(stub.url(), "secret");
+    let repo = widgets();
+    assert!(matches!(
+        forge.merge(&repo, 11, "", MergeMethod::Squash),
+        Err(Error::Conflict(message)) if message.contains("requires an expected source head")
+    ));
+    assert!(matches!(
+        forge.merge(&repo, 11, "live", MergeMethod::Merge),
+        Err(Error::Bad(message)) if message.contains("will not squash")
+    ));
+    assert!(matches!(
+        forge.merge_if(&repo, 11, "live", MergeMethod::Squash, &mut || Err(Error::Conflict("cancelled".into()))),
+        Err(Error::Conflict(message)) if message == "cancelled"
+    ));
+    assert!(!stub.model().reject);
+    for (case, reason) in [(1, "HTTP 422"), (2, "different source")] {
+        stub.model().next = case;
+        assert!(matches!(
+            forge.merge(&repo, 11, "live", MergeMethod::Squash),
+            Err(Error::Conflict(message)) if message.contains(reason)
+        ));
+    }
+    stub.model().next = 3;
+    assert!(matches!(
+        forge.merge(&repo, 11, "live", MergeMethod::Squash),
+        Err(Error::Bad(message)) if message.contains("not confirmed")
+    ));
+}
+
+#[test]
+fn gitlab_distinguishes_open_legacy_notes_from_unknown_resolution() {
+    let stub = Stub::start(|model, req| {
+        let body = if req.path == format!("{PROJECT}/10") {
+            json!({"iid": 10, "confidential": false})
+        } else if req.path.ends_with("&page=1") {
+            let mut item = json!({"id": "thread", "notes": [{
+                "id": 1, "type": null, "system": false, "confidential": false,
+                "author": {"id": 17, "username": "writer"}, "body": "open",
+                "resolvable": true, "resolved": false
+            }]});
+            match model.next {
+                1 => item["notes"][0]["resolvable"] = json!(false),
+                2 => item["notes"][0]["resolved"] = Value::Null,
+                3 => item["resolvable"] = json!("true"),
+                4 => item["resolvable"] = json!(true),
+                _ => {}
+            }
+            json!([item])
+        } else {
+            json!([])
+        };
+        Reply { status: 200, body }
+    });
+    let forge = Gitlab::new(stub.url(), "secret");
+    for case in 0..=1 {
+        stub.model().next = case;
+        let threads = forge.input_threads(&widgets(), 10, None).unwrap();
+        assert!(!threads[0].resolved);
+    }
+    for case in 2..=4 {
+        stub.model().next = case;
+        assert!(matches!(
+            forge.input_threads(&widgets(), 10, None),
+            Err(Error::Bad(message)) if message.contains("resolution unavailable")
+        ));
+    }
+}
+
 #[test]
 fn gitlab_tree_keeps_private_entry_data_out_of_errors() {
     const PRIVATE: &str = "private-tree-entry-sentinel";
@@ -1527,6 +1770,75 @@ fn gitlab_observes_conflict_with_manual_or_failed_ci_without_allowing_merge_writ
         !stub.model().reject,
         "unexpected merge write or commit status read"
     );
+}
+
+fn merged_source_request(case: u64, head: &str, base: &str, result: &str) -> Value {
+    let mut mr = json!({"state": "merged", "merge_commit_sha": result,
+        "squash_commit_sha": null, "diff_refs": {"head_sha": head}});
+    match case {
+        1 => mr["state"] = json!("opened"),
+        2 => mr["squash_commit_sha"] = json!(base),
+        3 => mr["merge_commit_sha"] = Value::Null,
+        4 => mr["diff_refs"] = Value::Null,
+        5 => mr["merge_commit_sha"] = json!(head),
+        8 => mr["merge_commit_sha"] = json!("../main"),
+        _ => {}
+    }
+    mr
+}
+
+#[test]
+fn gitlab_confirms_only_an_unsquashed_source_proven_by_the_merge_parents() {
+    const HEAD: &str = "1111111111111111111111111111111111111111";
+    const BASE: &str = "2222222222222222222222222222222222222222";
+    const RESULT: &str = "3333333333333333333333333333333333333333";
+    let stub = Stub::start(|model, req| {
+        let body = if req.path.ends_with("/merge_requests/11") {
+            merged_source_request(model.next, HEAD, BASE, RESULT)
+        } else if req.path.ends_with(&format!("/repository/commits/{RESULT}")) {
+            match model.next {
+                6 => json!({"parent_ids": [HEAD, BASE]}),
+                7 => json!({"parent_ids": [HEAD]}),
+                9 => json!({}),
+                10 => return missing(),
+                _ => json!({"parent_ids": [BASE, HEAD]}),
+            }
+        } else if req.path.ends_with(&format!("/repository/commits/{HEAD}")) {
+            json!({"parent_ids": [BASE, HEAD]})
+        } else {
+            return missing();
+        };
+        Reply { status: 200, body }
+    });
+    let forge = Gitlab::new(stub.url(), "secret");
+    let repo = Repo {
+        owner: "acme".into(),
+        name: "widgets".into(),
+    };
+    assert_eq!(
+        forge.merged_source_head(&repo, 11).unwrap().as_deref(),
+        Some(HEAD)
+    );
+    for case in 1..=7 {
+        stub.model().next = case;
+        assert_eq!(
+            forge.merged_source_head(&repo, 11).unwrap(),
+            None,
+            "case {case}"
+        );
+    }
+    for case in [8, 9] {
+        stub.model().next = case;
+        assert!(matches!(
+            forge.merged_source_head(&repo, 11),
+            Err(Error::Bad(_))
+        ));
+    }
+    stub.model().next = 10;
+    assert!(matches!(
+        forge.merged_source_head(&repo, 11),
+        Err(Error::NotFound(_))
+    ));
 }
 
 fn merged_result_request(case: u64, head: &str, result: &str) -> Value {
