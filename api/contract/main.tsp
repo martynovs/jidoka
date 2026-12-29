@@ -756,6 +756,12 @@ op setGlobalPipeline(@path name: string, @body pipeline: PipelineBody): Pipeline
 @delete
 op clearGlobalPipeline(@path name: string): Removed | NotSignedIn | Forbidden | PipelineNotFound;
 
+/** The SSH endpoint and the host keys a Factory admin has confirmed for a Project. */
+model ForgeSshSetting {
+  url: string;
+  hostKeys: string[];
+}
+
 /** A Project the Factory tracks. Its token is never shown, only the last four characters of it. */
 model ProjectView {
   /** The Factory's id of the Project. */
@@ -775,6 +781,8 @@ model ProjectView {
 
   /** The last four characters of the token, or nothing when the Project has none or it is too short to show any of. */
   tokenLastFour: string;
+
+  forgeSsh?: ForgeSshSetting;
 }
 
 /** What a Project is told to be. */
@@ -793,6 +801,12 @@ model ProjectSetting {
 
   /** The token the Factory works on the repository with. It is kept sealed and never read back; left out, the token the Project has is kept. */
   token?: string;
+
+  /** Confirm this SSH endpoint and these host keys. Omit to keep the current confirmation. */
+  forgeSsh?: ForgeSshSetting;
+
+  /** Withdraw the SSH confirmation and retire its Forge keys. Mutually exclusive with forgeSsh. */
+  clearForgeSsh?: boolean;
 }
 
 /** The Projects the Factory tracks. */
@@ -825,7 +839,7 @@ op setProject(@path project: string, @body setting: ProjectSetting): ProjectView
 /** The Factory tracks the Project no more, and forgets its token; for a Factory admin. */
 @route("/api/projects/{project}")
 @delete
-op removeProject(@path project: string): Removed | NotSignedIn | Forbidden | ProjectNotFound;
+op removeProject(@path project: string): Removed | NotSignedIn | Forbidden | ProjectNotFound | ConfigRefused;
 
 /** A Forge a person may sign in with, as a Factory admin sees it. The secret of its application is never shown, only the last four characters. */
 model SignInForgeView {

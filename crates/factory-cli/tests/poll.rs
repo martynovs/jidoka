@@ -17,7 +17,7 @@ use jidoka_factory_store_sqlite::Sqlite;
 use jidoka_forge_conformance::{Model, ModelIssue, Reply, Request, Stub};
 use serde_json::{Value, json};
 
-/// A stand-in Forgejo that lists the open issues of `acme/widgets` and nothing else.
+/// A stand-in Forgejo with open issues and no repository overlays.
 fn forgejo(model: &mut Model, request: &Request) -> Reply {
     // The token in the file, trimmed, is what the Forge is shown.
     if model.reject
@@ -25,6 +25,15 @@ fn forgejo(model: &mut Model, request: &Request) -> Reply {
     {
         return Reply {
             status: 401,
+            body: json!({}),
+        };
+    }
+    if request
+        .path
+        .starts_with("/api/v1/repos/acme/widgets/contents/.jidoka/")
+    {
+        return Reply {
+            status: 404,
             body: json!({}),
         };
     }
@@ -255,8 +264,9 @@ fn each_kind_of_forge_is_reached_and_what_cannot_be_is_refused() {
 #[tokio::test]
 async fn serve_polls_the_projects_its_store_holds_and_a_project_it_cannot_reach_stops_no_other() {
     use clap::Parser as _;
+    use jidoka_auth::{Access, Account, ProjectId};
     use jidoka_factory_cli::app::{Cli, run};
-    use jidoka_factory_store::Registry as _;
+    use jidoka_factory_store::{Fleet as _, People as _, Registry as _};
     use jidoka_secrets::{Secret, Seed, Vault};
 
     const SEED: &str = "q9ZtwP3xV7mK2dLr8HcBn5YaGfU1eJs4";
@@ -287,6 +297,33 @@ async fn serve_polls_the_projects_its_store_holds_and_a_project_it_cannot_reach_
         store
             .set_project(&project("tokenless", "https://t.example"), None)
             .unwrap();
+        let now = jidoka_factory_cli::clock::now_ms();
+        store
+            .change_directory(
+                &[("forgejo".to_owned(), "root".to_owned())],
+                now,
+                "enrol a writer's Outpost",
+                &mut |directory| {
+                    let account = |name: &str| Account {
+                        forge: "forgejo".to_owned(),
+                        id: name.to_owned(),
+                        username: name.to_owned(),
+                    };
+                    let root = directory.forge_sign_in(&account("root"), now)?;
+                    directory.invite(root, "forgejo", "writer", now.saturating_add(1000))?;
+                    let writer = directory.forge_sign_in(&account("writer"), now)?;
+                    let project = ProjectId("widgets".to_owned());
+                    directory.adopt(root, &project)?;
+                    directory.grant(root, &project, writer, Access::Write)?;
+                    directory.register_outpost(writer, "o1")
+                },
+            )
+            .unwrap();
+        store.set_kinds("o1", &["claude-code".to_owned()]).unwrap();
+        store.set_hosts("o1", &[("host".to_owned(), 1)]).unwrap();
+        store
+            .touch_outpost("o1", now, jidoka_factory_cli::silence::LINK)
+            .unwrap();
     }
     let arguments = vec![
         "jidoka-factory".to_owned(),
@@ -296,6 +333,8 @@ async fn serve_polls_the_projects_its_store_holds_and_a_project_it_cannot_reach_
         "127.0.0.1:0".to_owned(),
         "--secret-seed".to_owned(),
         SEED.to_owned(),
+        "--admin".to_owned(),
+        "forgejo:root".to_owned(),
     ];
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let serving = tokio::spawn(async move {
@@ -1724,6 +1763,33 @@ fn an_issue_numbered_zero_is_no_issue_of_the_project_whose_own_number_it_is() {
 }
 
 #[test]
+fn existing_forge_issues_wait_for_a_registered_host_before_creating_a_worker() {
+    let dir = Dir::new("waiting-for-enrolment");
+    let stub = Stub::start(forgejo);
+    stub.model().add(issue("already open", true));
+    let store = Arc::new(Sqlite::memory().unwrap());
+    let list = json!([config(
+        &dir,
+        "forgejo",
+        stub.url(),
+        "acme/widgets",
+        "widgets"
+    )])
+    .to_string();
+    let outposts = jidoka_factory_cli::outposts::Outposts::default();
+    let poller = Poller::new(Arc::clone(&store), projects(&list).unwrap()).registered_by(outposts);
+    let (registered, troubles) = poller.poll();
+    assert_eq!(registered, []);
+    assert_eq!(store.commands_after(0, 100).unwrap(), Vec::new());
+    assert!(
+        troubles
+            .iter()
+            .any(|trouble| trouble.what.contains("no Host")),
+        "{troubles:?}"
+    );
+}
+
+#[test]
 fn pressured_host_holds_triage_registration_with_typed_wait() {
     use jidoka_factory_store::Fleet as _;
     let dir = Dir::new("pressured-host");
@@ -1860,7 +1926,14 @@ fn a_store_that_cannot_say_which_projects_are_tracked_is_a_trouble_and_tracks_no
     let (projects, troubles) = tracked.projects();
     assert_eq!(projects.len(), 0);
     assert_eq!(troubles.len(), 1);
-    assert!(troubles[0].what.contains("the database is gone"));
+    assert!(
+        troubles
+            .first()
+            .unwrap()
+            .trouble
+            .what
+            .contains("the database is gone")
+    );
     assert!(tracked.project("widgets").is_none());
 }
 
@@ -2079,4 +2152,407 @@ fn poller_from_store_reuses_github_etag_cache_until_row_or_token_changes() {
 
     let headers = seen.lock().unwrap().clone();
     assert_eq!(headers, vec![None, Some("W/\"v1\"".to_owned()), None]);
+}
+
+const DEPLOY_KEY: &str =
+    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIC";
+const MIRROR_URL: &str = "ssh://git@forge.example/acme/widgets.git";
+const MIRROR_HOST_KEY: &str =
+    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB";
+
+struct DeployKeys {
+    native: Option<Value>,
+    create_status: u16,
+    delete_status: u16,
+    seen: Vec<&'static str>,
+}
+
+impl DeployKeys {
+    fn answer(&mut self, model: &mut Model, request: &Request) -> Reply {
+        assert_eq!(
+            request.headers.get("authorization").map(String::as_str),
+            Some("token secret")
+        );
+        let (status, body) = match (request.method.as_str(), request.path.as_str()) {
+            ("GET", "/api/v1/repos/acme/widgets/keys?limit=50&page=1") => {
+                self.seen.push("find");
+                let body = match &self.native {
+                    Some(key) => json!([key]),
+                    None => json!([]),
+                };
+                (200, body)
+            }
+            ("GET", "/api/v1/repos/acme/widgets/keys?limit=50&page=2") => (200, json!([])),
+            ("POST", "/api/v1/repos/acme/widgets/keys") => {
+                self.seen.push("create");
+                assert_eq!(
+                    request.body.get("key").and_then(Value::as_str),
+                    Some(DEPLOY_KEY)
+                );
+                assert_eq!(
+                    request.body.get("read_only").and_then(Value::as_bool),
+                    Some(false)
+                );
+                assert!(
+                    request
+                        .body
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .is_some_and(|title| title.starts_with("jidoka-"))
+                );
+                if matches!(self.create_status, 201 | 502) {
+                    assert!(self.native.is_none(), "a deploy key was created twice");
+                    let mut created = request.body.clone();
+                    created
+                        .as_object_mut()
+                        .unwrap()
+                        .insert("id".to_owned(), json!(17));
+                    self.native = Some(created);
+                }
+                let body = match self.create_status {
+                    201 => self.native.clone().unwrap(),
+                    403 => json!({"message": "refused token secret"}),
+                    _ => json!({}),
+                };
+                (self.create_status, body)
+            }
+            ("DELETE", "/api/v1/repos/acme/widgets/keys/17") => {
+                self.seen.push("delete");
+                let status = if self.native.is_none() {
+                    404
+                } else {
+                    if matches!(self.delete_status, 204 | 502) {
+                        self.native = None;
+                    }
+                    self.delete_status
+                };
+                (status, json!({}))
+            }
+            _ => {
+                self.seen.push("issues");
+                return forgejo(model, request);
+            }
+        };
+        Reply { status, body }
+    }
+}
+
+struct ForgeKeyPoll {
+    store: Arc<Sqlite>,
+    poller: Poller<Sqlite>,
+    forge: Arc<std::sync::Mutex<DeployKeys>>,
+    vault: Arc<jidoka_secrets::Vault>,
+    stub: Stub,
+}
+
+impl ForgeKeyPoll {
+    fn new() -> Self {
+        Self::configured(true)
+    }
+
+    fn configured(has_credential: bool) -> Self {
+        use jidoka_auth::{Access, Account, ProjectId};
+        use jidoka_factory_store::{ForgeSsh, People as _, Registry as _};
+        use jidoka_secrets::{Secret, Seed, Vault};
+
+        let forge = Arc::new(std::sync::Mutex::new(DeployKeys {
+            native: None,
+            create_status: 201,
+            delete_status: 204,
+            seen: Vec::new(),
+        }));
+        let serving = Arc::clone(&forge);
+        let stub =
+            Stub::start(move |model, request| serving.lock().unwrap().answer(model, request));
+        let store = Arc::new(Sqlite::memory().unwrap());
+        let vault = Arc::new(Vault::new(Arc::new(
+            Seed::new(&[Secret::new("q9ZtwP3xV7mK2dLr8HcBn5YaGfU1eJs4")]).unwrap(),
+        )));
+        let token = has_credential.then(|| Self::credential(&vault));
+        store
+            .set_project_with_ssh(
+                &ProjectRow {
+                    id: "widgets".to_owned(),
+                    forge: "forgejo".to_owned(),
+                    url: stub.url().to_owned(),
+                    repo: "acme/widgets".to_owned(),
+                    close_on_completion: true,
+                    token_last_four: String::new(),
+                },
+                token.as_ref(),
+                Some(&ForgeSsh {
+                    url: MIRROR_URL.to_owned(),
+                    host_keys: vec![MIRROR_HOST_KEY.to_owned()],
+                }),
+            )
+            .unwrap();
+        store
+            .change_directory(
+                &[("forgejo".to_owned(), "root".to_owned())],
+                1,
+                "enrol a writer's Outpost",
+                &mut |directory| {
+                    let account = |name: &str| Account {
+                        forge: "forgejo".to_owned(),
+                        id: name.to_owned(),
+                        username: name.to_owned(),
+                    };
+                    let root = directory.forge_sign_in(&account("root"), 1)?;
+                    directory.invite(root, "forgejo", "writer", 1_000)?;
+                    let writer = directory.forge_sign_in(&account("writer"), 2)?;
+                    let widgets = ProjectId("widgets".to_owned());
+                    directory.adopt(root, &widgets)?;
+                    directory.grant(root, &widgets, writer, Access::Write)?;
+                    directory.register_outpost(writer, "o1")
+                },
+            )
+            .unwrap();
+        let poller = Poller::from_store(Arc::clone(&store), Some(Arc::clone(&vault)));
+        Self {
+            store,
+            poller,
+            forge,
+            vault,
+            stub,
+        }
+    }
+
+    fn credential(vault: &jidoka_secrets::Vault) -> jidoka_factory_store::Sealed {
+        vault
+            .seal(
+                "project/widgets/token",
+                &jidoka_secrets::Secret::new("secret"),
+            )
+            .unwrap()
+    }
+
+    fn withdraw(&self, unregister: bool) {
+        use jidoka_auth::{Access, ProjectId, UserId};
+        use jidoka_factory_store::People as _;
+
+        self.store
+            .change_directory(&[], 3, "withdraw routing", &mut |directory| {
+                let writer = UserId(2);
+                if unregister {
+                    directory.remove_outpost(writer, "o1")
+                } else {
+                    directory.grant(
+                        UserId(1),
+                        &ProjectId("widgets".to_owned()),
+                        writer,
+                        Access::Read,
+                    )
+                }
+            })
+            .unwrap();
+    }
+
+    async fn offer(&self) -> jidoka_protocol::types::ForgeKeyStatus {
+        use jidoka_factory_cli::service::Service;
+        use jidoka_protocol::client::jidoka_link::{Api, offer_forge_key};
+        use jidoka_protocol::types::ForgeKeyOffer;
+
+        Service::new(Arc::clone(&self.store), "o1".to_owned())
+            .offer_forge_key(offer_forge_key::Request {
+                project: "widgets".to_owned(),
+                body: ForgeKeyOffer {
+                    public_key: DEPLOY_KEY.to_owned(),
+                },
+            })
+            .await
+            .unwrap()
+    }
+
+    fn take_seen(&self) -> Vec<&'static str> {
+        std::mem::take(&mut self.forge.lock().unwrap().seen)
+    }
+}
+
+#[tokio::test]
+async fn deploy_key_failure_is_recovered_by_finding_the_key_after_a_lost_create_reply() {
+    use jidoka_factory_store::{FailureId, Failures, Registry as _, Thing};
+
+    let world = ForgeKeyPoll::new();
+    assert!(!world.offer().await.ready);
+    world.forge.lock().unwrap().create_status = 403;
+    let (_, troubles) = world.poller.poll();
+    assert_eq!(world.take_seen(), ["find", "create", "issues"]);
+    assert_eq!(troubles.len(), 1, "{troubles:?}");
+    let why = &troubles.first().unwrap().what;
+    assert!(why.contains("deploy keys"), "{troubles:?}");
+    assert!(!why.contains("secret"), "{troubles:?}");
+    let open = || world.store.failures(None, true, FailureId(0), 10).unwrap();
+    let failures = open();
+    assert_eq!(failures.len(), 1, "{failures:?}");
+    assert_eq!(failures[0].1.kind, "forge_key_registration");
+    assert_eq!(failures[0].1.subject.thing, Thing::Forge);
+    assert_eq!(failures[0].1.subject.seen_by.as_deref(), Some("widgets"));
+    assert!(!world.offer().await.ready);
+
+    // The Forge committed the write, but the gateway did not return its receipt.
+    world.forge.lock().unwrap().create_status = 502;
+    let (_, troubles) = world.poller.poll();
+    assert_eq!(world.take_seen(), ["find", "create", "issues"]);
+    assert_eq!(troubles.len(), 1, "{troubles:?}");
+    assert_eq!(open().len(), 1);
+    assert_eq!(world.store.forge_keys("widgets").unwrap()[0].forge_id, None);
+    assert!(!world.offer().await.ready);
+
+    let (_, troubles) = world.poller.poll();
+    assert!(troubles.is_empty(), "{troubles:?}");
+    assert_eq!(world.take_seen(), ["find", "issues"]);
+    let ready = world.offer().await;
+    assert!(ready.ready);
+    assert_eq!(ready.route.ssh_url, MIRROR_URL);
+    assert_eq!(
+        ready.route.known_hosts,
+        format!("forge.example {MIRROR_HOST_KEY}\n")
+    );
+    assert_eq!(
+        world.store.forge_keys("widgets").unwrap()[0].forge_id,
+        Some(17)
+    );
+    assert_eq!(open(), Vec::new());
+}
+
+#[tokio::test]
+async fn a_disconnected_outposts_key_is_revoked_after_unregistration_or_loss_of_write_access() {
+    use jidoka_factory_store::Registry as _;
+
+    for unregister in [false, true] {
+        let world = ForgeKeyPoll::new();
+        assert!(!world.offer().await.ready);
+        let (_, troubles) = world.poller.poll();
+        assert!(troubles.is_empty(), "{troubles:?}");
+        assert!(world.offer().await.ready);
+        assert_eq!(world.take_seen(), ["find", "create", "issues"]);
+
+        let keys = || world.store.forge_keys("widgets").unwrap();
+        // A saved native id does not establish which key the Forge now serves at that id.
+        world
+            .store
+            .record_forge_key(keys().first().unwrap(), 99)
+            .unwrap();
+        world.withdraw(unregister);
+
+        // A Forge can hide denied deletion as 404. The matching key is still present.
+        world.forge.lock().unwrap().delete_status = 404;
+        let (_, troubles) = world.poller.poll();
+        assert_eq!(troubles.len(), 1, "{troubles:?}");
+        assert_eq!(world.take_seen(), ["find", "delete", "find", "issues"]);
+        assert!(world.forge.lock().unwrap().native.is_some());
+        assert_eq!(keys().len(), 1);
+        assert!(keys().first().unwrap().revoking);
+
+        world.forge.lock().unwrap().delete_status = 502;
+        let (_, troubles) = world.poller.poll();
+        assert_eq!(troubles.len(), 1, "{troubles:?}");
+        assert_eq!(world.take_seen(), ["find", "delete", "issues"]);
+        assert!(world.forge.lock().unwrap().native.is_none());
+        assert_eq!(keys().len(), 1);
+
+        let (_, troubles) = world.poller.poll();
+        assert!(troubles.is_empty(), "{troubles:?}");
+        assert_eq!(world.take_seen(), ["find", "issues"]);
+        assert_eq!(keys(), Vec::new());
+    }
+}
+
+#[tokio::test]
+async fn revocation_finds_a_read_only_key_whose_creation_was_not_confirmed() {
+    use jidoka_factory_store::{FailureId, Failures as _, Registry as _};
+
+    let world = ForgeKeyPoll::new();
+    assert!(!world.offer().await.ready);
+    world.forge.lock().unwrap().create_status = 502;
+    let (_, troubles) = world.poller.poll();
+    assert_eq!(troubles.len(), 1, "{troubles:?}");
+    let keys = || world.store.forge_keys("widgets").unwrap();
+    assert_eq!(keys().first().unwrap().forge_id, None);
+    world.forge.lock().unwrap().native.as_mut().unwrap()["read_only"] = json!(true);
+
+    let (_, troubles) = world.poller.poll();
+    assert!(
+        troubles.first().unwrap().what.contains("read-only"),
+        "{troubles:?}"
+    );
+    assert!(!world.offer().await.ready);
+    world.withdraw(true);
+
+    let (_, troubles) = world.poller.poll();
+    assert!(troubles.is_empty(), "{troubles:?}");
+    assert!(world.forge.lock().unwrap().native.is_none());
+    assert_eq!(keys(), Vec::new());
+    assert_eq!(
+        world
+            .store
+            .failures(Some("forge_key_registration"), true, FailureId(0), 10)
+            .unwrap(),
+        Vec::new()
+    );
+}
+
+#[tokio::test]
+async fn a_registration_failure_clears_after_the_last_key_was_forgotten() {
+    use jidoka_factory_store::{FailureId, Failures as _, Registry as _};
+
+    let world = ForgeKeyPoll::new();
+    assert!(!world.offer().await.ready);
+    world.forge.lock().unwrap().create_status = 403;
+    let (_, troubles) = world.poller.poll();
+    assert_eq!(troubles.len(), 1, "{troubles:?}");
+    let open = || {
+        world
+            .store
+            .failures(Some("forge_key_registration"), true, FailureId(0), 10)
+            .unwrap()
+    };
+    assert_eq!(open().len(), 1);
+
+    world.withdraw(true);
+    let keys = world.store.forge_keys("widgets").unwrap();
+    world.store.forget_forge_key(keys.first().unwrap()).unwrap();
+
+    let (_, troubles) = world.poller.poll();
+    assert!(troubles.is_empty(), "{troubles:?}");
+    assert_eq!(open(), Vec::new());
+}
+
+#[tokio::test]
+async fn a_project_without_a_credential_reports_why_its_forge_key_is_pending() {
+    use jidoka_factory_store::{FailureId, Failures as _, Registry as _, Thing};
+
+    let world = ForgeKeyPoll::configured(false);
+    assert!(!world.offer().await.ready);
+    let (_, troubles) = world.poller.poll();
+    assert_eq!(troubles.len(), 1, "{troubles:?}");
+    assert!(troubles.first().unwrap().what.contains("no token"));
+    assert_eq!(world.take_seen(), Vec::<&str>::new());
+
+    let open = || {
+        world
+            .store
+            .project_failures("widgets", true, FailureId(0), 10)
+            .unwrap()
+    };
+    let failures = open();
+    assert_eq!(failures.len(), 1, "{failures:?}");
+    let failure = &failures.first().unwrap().1;
+    assert_eq!(failure.kind, "forge_key_registration");
+    assert_eq!(failure.subject.thing, Thing::Forge);
+    assert_eq!(failure.subject.name, world.stub.url());
+    assert_eq!(failure.subject.seen_by.as_deref(), Some("widgets"));
+
+    let rows = world.store.projects().unwrap();
+    world
+        .store
+        .set_project(
+            rows.first().unwrap(),
+            Some(&ForgeKeyPoll::credential(&world.vault)),
+        )
+        .unwrap();
+    let (_, troubles) = world.poller.poll();
+    assert!(troubles.is_empty(), "{troubles:?}");
+    assert!(world.offer().await.ready);
+    assert_eq!(open(), Vec::new());
 }

@@ -97,9 +97,12 @@ enum RefusalReason {
 
   /** The Factory has no such Command for this Outpost. */
   not_found,
+
+  /** The Project Worker cannot claim until this Outpost has a Host with room. */
+  no_host,
 }
 
-/** The Factory refuses the claim and records the refusal as an Event. The Outpost applies nothing. */
+/** The Factory refuses the claim. The Outpost applies nothing and retries if the Host is unavailable. */
 @error
 model ClaimRefused {
   @statusCode _: 409;
@@ -232,6 +235,19 @@ model WrqFinished {
   outcome?: string;
 }
 
+/** An Outpost refused a Project's SSH host key while serving a Worker. */
+model ForgeHostKeyMismatch {
+  kind: "forge_host_key_mismatch";
+  worker: WorkerId;
+  reason: string;
+}
+
+/** A Worker operation verified the Project's configured Forge SSH identity. */
+model ForgeHostKeyVerified {
+  kind: "forge_host_key_verified";
+  worker: WorkerId;
+}
+
 /** What happened. */
 union EventBody {
   worker_started: WorkerStarted,
@@ -247,6 +263,8 @@ union EventBody {
   host_clear: HostClear,
   wrq_started: WrqStarted,
   wrq_finished: WrqFinished,
+  forge_host_key_mismatch: ForgeHostKeyMismatch,
+  forge_host_key_verified: ForgeHostKeyVerified,
 }
 
 /** A recorded change the Outpost observed, with the time it happened on the Host. */
@@ -426,6 +444,36 @@ model BriefNotFound {
 @route("/workers/{id}/brief")
 @get
 op readBrief(@path id: WorkerId): Brief | BriefNotFound;
+
+/** The confirmed SSH destination and known hosts for the Mirror of one Project. */
+model MirrorRoute {
+  sshUrl: string;
+  knownHosts: string;
+}
+
+/** A Project's Mirror route is not configured or is not available to this Outpost. */
+@error
+model MirrorRouteUnavailable {
+  @statusCode _: 404;
+}
+
+@route("/mirror-routes/{project}")
+@get
+op readMirrorRoute(@path project: string): MirrorRoute | MirrorRouteUnavailable;
+
+model ForgeKeyOffer {
+  publicKey: string;
+}
+
+/** The current route, and whether the offered Forge key was registered for it. */
+model ForgeKeyStatus {
+  route: MirrorRoute;
+  ready: boolean;
+}
+
+@route("/mirror-routes/{project}/key")
+@put
+op offerForgeKey(@path project: string, @body offer: ForgeKeyOffer): ForgeKeyStatus | MirrorRouteUnavailable;
 
 /** A Reply delivered to the Inbox of an Agent: the answer to a Decision request it sent. */
 model ReplyView {
@@ -725,7 +773,7 @@ op readPendingUpdate(): UpdateCheck;
 @post
 op reportUpdateStatus(@body report: UpdateStatusReport): UpdateAck;
 
-// The generated irpc variants are ordered by operation id; keep new ids after the existing ones.
+// The generated irpc variants are ordered by operation id. Changing existing ids' positions requires a new Link ALPN.
 /** Approve or decline a Guarded-path Handoff for the current open merge request head. */
 @route("/manager/messages/{message}/guarded-handoff-decision")
 @post

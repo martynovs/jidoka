@@ -11,7 +11,7 @@ fi
 
 REPO="${JIDOKA_RELEASE_REPO:-martynovs/jidoka}"
 TAG="${JIDOKA_TARGET_VERSION:-outpost-latest}"
-BIN_PATH="${JIDOKA_OUTPOST_BIN:-$HOME/.local/bin/jidoka-outpost}"
+BIN_PATH="${JIDOKA_OUTPOST_BIN:-/usr/local/bin/jidoka-outpost}"
 
 if [[ ! "$REPO" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]]; then
   echo "update-outpost-github: invalid release repo: $REPO" >&2

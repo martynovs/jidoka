@@ -1499,6 +1499,178 @@ pub mod jidoka_link {
         }
     }
 
+    pub mod read_mirror_route {
+        use super::*;
+
+        /// What the operation is called with: its parameters, as text, and its body.
+        #[derive(Debug, serde::Serialize, serde::Deserialize)]
+        pub struct Request {
+            pub project: String,
+        }
+
+        pub type Answer = crate::types::MirrorRoute;
+
+        /// The refusals this operation lists, by status, with the body each carries.
+        #[derive(Debug, serde::Serialize, serde::Deserialize)]
+        pub enum Refusal {
+            Status404,
+        }
+
+        pub type Error = super::super::Error<Refusal>;
+
+        /// The HTTP request for this operation, to send as it is or to change first (sign it, say).
+        pub fn request(base: &str, input: &Request) -> Result<http::Request<Bytes>, Error> {
+            if base.contains(['?', '#']) {
+                return Err(Error::Request(
+                    "the base address has a query or a fragment: give it as scheme://host[/prefix]"
+                        .to_owned(),
+                ));
+            }
+            let mut uri = String::from(base.trim_end_matches('/'));
+            uri.push_str("/mirror-routes");
+            push_segment(&mut uri, &input.project).map_err(Error::Request)?;
+            let mut query = String::new();
+
+            if !query.is_empty() {
+                uri.push('?');
+                uri.push_str(&query);
+            }
+            let mut builder = http::Request::builder()
+                .method(http::Method::GET)
+                .uri(uri)
+                .header(http::header::ACCEPT, "application/json");
+
+            let payload = Bytes::new();
+            builder
+                .body(payload)
+                .map_err(|error| Error::Request(error.to_string()))
+        }
+
+        /// Reads the response to this operation into its answer, or the way it failed.
+        pub async fn response(response: http::Response<ByteStream>) -> Result<Answer, Error> {
+            let (parts, body) = response.into_parts();
+            match parts.status.as_u16() {
+                200 => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    let value = serde_json::from_slice::<crate::types::MirrorRoute>(&bytes)
+                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
+                    Ok(value)
+                }
+                404 => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    Err(Error::Refused(Refusal::Status404))
+                }
+                _ => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    Err(Error::Unlisted {
+                        status: parts.status,
+                        body: bytes,
+                    })
+                }
+            }
+        }
+
+        /// Sends the request through the transport and reads the response.
+        pub async fn send<T: Transport>(
+            transport: &T,
+            base: &str,
+            input: &Request,
+        ) -> Result<Answer, Error> {
+            let request = request(base, input)?;
+            let response = transport.send(request).await.map_err(Error::Transport)?;
+            self::response(response).await
+        }
+    }
+
+    pub mod offer_forge_key {
+        use super::*;
+
+        /// What the operation is called with: its parameters, as text, and its body.
+        #[derive(Debug, serde::Serialize, serde::Deserialize)]
+        pub struct Request {
+            pub project: String,
+            pub body: crate::types::ForgeKeyOffer,
+        }
+
+        pub type Answer = crate::types::ForgeKeyStatus;
+
+        /// The refusals this operation lists, by status, with the body each carries.
+        #[derive(Debug, serde::Serialize, serde::Deserialize)]
+        pub enum Refusal {
+            Status404,
+        }
+
+        pub type Error = super::super::Error<Refusal>;
+
+        /// The HTTP request for this operation, to send as it is or to change first (sign it, say).
+        pub fn request(base: &str, input: &Request) -> Result<http::Request<Bytes>, Error> {
+            if base.contains(['?', '#']) {
+                return Err(Error::Request(
+                    "the base address has a query or a fragment: give it as scheme://host[/prefix]"
+                        .to_owned(),
+                ));
+            }
+            let mut uri = String::from(base.trim_end_matches('/'));
+            uri.push_str("/mirror-routes");
+            push_segment(&mut uri, &input.project).map_err(Error::Request)?;
+            uri.push_str("/key");
+            let mut query = String::new();
+
+            if !query.is_empty() {
+                uri.push('?');
+                uri.push_str(&query);
+            }
+            let mut builder = http::Request::builder()
+                .method(http::Method::PUT)
+                .uri(uri)
+                .header(http::header::ACCEPT, "application/json");
+
+            let body = &input.body;
+            builder = builder.header(http::header::CONTENT_TYPE, "application/json");
+            let payload = Bytes::from(
+                serde_json::to_vec(body).map_err(|error| Error::Request(error.to_string()))?,
+            );
+            builder
+                .body(payload)
+                .map_err(|error| Error::Request(error.to_string()))
+        }
+
+        /// Reads the response to this operation into its answer, or the way it failed.
+        pub async fn response(response: http::Response<ByteStream>) -> Result<Answer, Error> {
+            let (parts, body) = response.into_parts();
+            match parts.status.as_u16() {
+                200 => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    let value = serde_json::from_slice::<crate::types::ForgeKeyStatus>(&bytes)
+                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
+                    Ok(value)
+                }
+                404 => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    Err(Error::Refused(Refusal::Status404))
+                }
+                _ => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    Err(Error::Unlisted {
+                        status: parts.status,
+                        body: bytes,
+                    })
+                }
+            }
+        }
+
+        /// Sends the request through the transport and reads the response.
+        pub async fn send<T: Transport>(
+            transport: &T,
+            base: &str,
+            input: &Request,
+        ) -> Result<Answer, Error> {
+            let request = request(base, input)?;
+            let response = transport.send(request).await.map_err(Error::Transport)?;
+            self::response(response).await
+        }
+    }
+
     pub mod read_superseded {
         use super::*;
 
@@ -2446,6 +2618,14 @@ pub mod jidoka_link {
             &self,
             request: take_manager_token::Request,
         ) -> impl Future<Output = Result<take_manager_token::Answer, take_manager_token::Error>> + Send;
+        fn read_mirror_route(
+            &self,
+            request: read_mirror_route::Request,
+        ) -> impl Future<Output = Result<read_mirror_route::Answer, read_mirror_route::Error>> + Send;
+        fn offer_forge_key(
+            &self,
+            request: offer_forge_key::Request,
+        ) -> impl Future<Output = Result<offer_forge_key::Answer, offer_forge_key::Error>> + Send;
         fn read_superseded(
             &self,
             request: read_superseded::Request,
@@ -2582,6 +2762,20 @@ pub mod jidoka_link {
         ) -> impl Future<Output = Result<take_manager_token::Answer, take_manager_token::Error>> + Send
         {
             async move { take_manager_token::send(&self.transport, &self.base, &request).await }
+        }
+        fn read_mirror_route(
+            &self,
+            request: read_mirror_route::Request,
+        ) -> impl Future<Output = Result<read_mirror_route::Answer, read_mirror_route::Error>> + Send
+        {
+            async move { read_mirror_route::send(&self.transport, &self.base, &request).await }
+        }
+        fn offer_forge_key(
+            &self,
+            request: offer_forge_key::Request,
+        ) -> impl Future<Output = Result<offer_forge_key::Answer, offer_forge_key::Error>> + Send
+        {
+            async move { offer_forge_key::send(&self.transport, &self.base, &request).await }
         }
         fn read_superseded(
             &self,
@@ -2759,6 +2953,20 @@ pub mod jidoka_link {
             request: take_manager_token::Request,
         ) -> Result<take_manager_token::Answer, take_manager_token::Error> {
             take_manager_token::send(&self.transport, &self.base, &request).await
+        }
+
+        pub async fn read_mirror_route(
+            &self,
+            request: read_mirror_route::Request,
+        ) -> Result<read_mirror_route::Answer, read_mirror_route::Error> {
+            read_mirror_route::send(&self.transport, &self.base, &request).await
+        }
+
+        pub async fn offer_forge_key(
+            &self,
+            request: offer_forge_key::Request,
+        ) -> Result<offer_forge_key::Answer, offer_forge_key::Error> {
+            offer_forge_key::send(&self.transport, &self.base, &request).await
         }
 
         pub async fn read_superseded(

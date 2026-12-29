@@ -7,7 +7,7 @@ use std::sync::Mutex;
 
 use serde_json::Value;
 
-use crate::cli::Program;
+use crate::cli::CommandLine;
 pub use crate::cli::{Cli, CliError, Output};
 use crate::{
     Change, Driver, Error, Exit, Input, Key, Observation, Open, Probe, State, Terminal, TerminalId,
@@ -18,7 +18,7 @@ const OWNER: &str = "jidoka-outpost";
 
 /// The `hc` driver of one Outpost.
 pub struct Hc {
-    cli: Box<dyn Cli>,
+    cli: CommandLine,
     owner: String,
     observed: Mutex<Observed>,
 }
@@ -53,12 +53,23 @@ impl Hc {
     /// The driver that runs `program` (`hc`), for the terminals marked as `owner`'s.
     #[must_use]
     pub fn new(program: impl Into<PathBuf>, owner: &str) -> Self {
-        Self::with(Box::new(Program(program.into())), owner)
+        Self::from_cli(CommandLine::new(program.into()), owner)
     }
 
     /// The driver that calls `hc` through `cli`.
     #[must_use]
     pub fn with(cli: Box<dyn Cli>, owner: &str) -> Self {
+        Self::from_cli(CommandLine::Injected(cli), owner)
+    }
+
+    /// Run the real CLI noninteractively as the Agents' OS user.
+    #[must_use]
+    pub fn with_agent_user(mut self, user: &str) -> Self {
+        self.cli.set_agent_user(user);
+        self
+    }
+
+    fn from_cli(cli: CommandLine, owner: &str) -> Self {
         Self {
             cli,
             owner: owner.to_owned(),
@@ -95,11 +106,11 @@ impl Hc {
     fn terminals(&self) -> Result<Vec<Value>, Error> {
         let mine = self.mine();
         let listing = self.json(&["ls", "--all", "--json", "--label", &mine])?;
-        Ok(listing
+        listing
             .get("terminals")
             .and_then(Value::as_array)
             .cloned()
-            .unwrap_or_default())
+            .ok_or_else(|| driver("hc listed terminals without a terminal array"))
     }
 
     fn terminal(&self, summary: &Value) -> Result<Terminal, Error> {
@@ -181,6 +192,13 @@ fn state_of(detail: &Value) -> State {
 impl Driver for Hc {
     fn probe(&self) -> Result<Probe, Error> {
         let text = self.run(&["--version"])?;
+        if let Some(user) = self.cli.agent_user() {
+            self.terminals().map_err(|error| {
+                driver(format!(
+                    "start the hc runtime for Agents’ OS user {user:?}: {error}"
+                ))
+            })?;
+        }
         Ok(Probe {
             driver: "hc".to_owned(),
             version: text.trim().trim_start_matches("hc ").to_owned(),
@@ -352,9 +370,10 @@ impl Driver for Hc {
 fn missing(terminal: &TerminalId, error: Error) -> Error {
     match error {
         Error::Driver(message)
-            if message.contains("not_found")
-                || message.contains("no terminal")
-                || message.contains(r#""kind":"finished""#) =>
+            if message.starts_with("hc ")
+                && (message.contains("not_found")
+                    || message.contains("no terminal")
+                    || message.contains(r#""kind":"finished""#)) =>
         {
             Error::NoTerminal(terminal.0.clone())
         }

@@ -8,7 +8,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use jidoka_domain::failure::{Resolution, Subject, Thing};
 use jidoka_domain::pipeline::State;
 use jidoka_domain::silence::{Watch, Watched};
-use jidoka_factory_store::{Current, Error, Failures, Fleet, Key, Messages, Store, WorkerId};
+use jidoka_factory_store::{
+    Bound, Current, Error, Failures, Fleet, Key, Messages, Registry, Store, WorkerId,
+};
 use serde_json::Value;
 
 use crate::coordinator;
@@ -309,7 +311,7 @@ fn on_faulty_hosts<S: Fleet>(store: &S) -> Result<BTreeSet<String>, Error> {
 ///
 /// # Errors
 /// [`Error`] when the store fails.
-pub fn sweep<S: Store + Failures + Messages + Fleet>(
+pub fn sweep<S: Store + Failures + Messages + Fleet + Registry>(
     store: &S,
     files: &dyn Files,
     outposts: &[String],
@@ -323,22 +325,23 @@ pub fn sweep<S: Store + Failures + Messages + Fleet>(
 ///
 /// # Errors
 /// [`Error`] when the store fails.
-pub fn sweep_with_wrq_busy<S: Store + Failures + Messages + Fleet>(
+pub fn sweep_with_wrq_busy<S: Store + Failures + Messages + Fleet + Registry>(
     store: &S,
     files: &dyn Files,
     outposts: &[String],
     wrq_busy: &BTreeSet<String>,
     now: i64,
 ) -> Result<(), Error> {
-    let current = store.current_workers()?;
+    let mut current = store.current_workers()?;
+    self::outposts(store, outposts, &current, now)?;
+    let bindings = store.bound()?;
+    omit_host_waits(store, &mut current, &bindings, now)?;
     let links = Links::of(store, outposts, now)?;
-    let routes: BTreeMap<String, String> = store
-        .bound()?
+    let routes: BTreeMap<String, String> = bindings
         .into_iter()
         .map(|bound| (bound.worker.0, bound.outpost))
         .collect();
     let outpost_of = |one: &Current| routes.get(&one.worker.0).map(String::as_str);
-    self::outposts(store, outposts, &current, now)?;
     let names = |kind: &str| -> Result<BTreeSet<String>, Error> {
         Ok(faults::open_of(store, kind)?
             .into_iter()
@@ -374,6 +377,61 @@ pub fn sweep_with_wrq_busy<S: Store + Failures + Messages + Fleet>(
             }
         }
     }
+    Ok(())
+}
+
+fn omit_host_waits<S: Store + Fleet + Registry>(
+    store: &S,
+    current: &mut Vec<Current>,
+    bindings: &[Bound],
+    now: i64,
+) -> Result<(), Error> {
+    let hosts = store.hosts()?;
+    let present: BTreeSet<_> = hosts
+        .iter()
+        .map(|host| (host.outpost.as_str(), host.name.as_str()))
+        .collect();
+    let mut waiting: BTreeSet<_> = store
+        .pending_project_commands_through(u64::MAX)?
+        .into_iter()
+        .map(|offer| offer.worker)
+        .collect();
+    waiting.extend(
+        bindings
+            .iter()
+            .filter(|binding| {
+                binding
+                    .host
+                    .as_deref()
+                    .is_some_and(|host| !present.contains(&(binding.outpost.as_str(), host)))
+            })
+            .map(|binding| binding.worker.clone()),
+    );
+    let mut mirrored = BTreeMap::new();
+    for one in current.iter() {
+        if !waiting.contains(&one.worker) {
+            continue;
+        }
+        let needed = if let Some(project) = project_of(&one.key.issue)
+            && coordinator::project_of_key(&one.key).is_none()
+        {
+            match mirrored.entry(project) {
+                std::collections::btree_map::Entry::Occupied(entry) => *entry.get(),
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    *entry.insert(store.project_ssh(project)?.is_some())
+                }
+            }
+        } else {
+            false
+        };
+        if !needed {
+            waiting.remove(&one.worker);
+        } else if one.heard.is_some_and(|heard| heard < now) && one.waiting_until != Some(FOREVER) {
+            // Time spent without a Host must not count against the Worker when its Host returns.
+            store.hear(&one.worker, now, None)?;
+        }
+    }
+    current.retain(|one| !waiting.contains(&one.worker));
     Ok(())
 }
 

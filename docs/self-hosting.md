@@ -74,6 +74,22 @@ curl -fsS https://<host>/api/health
 3. Open the **Projects** tab and adopt your repository (`github`, `forgejo`, `gitea`, or `gitlab`)
    with a Forge token granting repository + issue + merge request read/write permissions.
    - Tokens are sealed immediately under `JIDOKA_SECRET_SEED`.
+4. In **Forge SSH for Workers**, enter the repository's `ssh://git@host[:port]/owner/repo.git`
+   URL and the Forge's public SSH host keys, one OpenSSH key per line, without the hostname.
+   Verify the keys against the Forge operator's published fingerprints or a trusted copy from
+   the server. Do not trust a key just because an unverified SSH connection presents it.
+5. The Project token must also be able to list, add and delete **write-enabled deploy keys**
+   for this repository. On GitHub grant fine-grained **Administration: Read and write**;
+   on Forgejo/Gitea grant repository write scope and repository admin access; on GitLab use
+   `api` scope and a role allowed to manage Project deploy keys. Keep the token valid until
+   revocation finishes.
+
+An Outpost can request the SSH route only while its owner has write Access to the Project.
+The Factory registers one active Forge key for each authorized Outpost and Project, and
+retries revocation after loss of Access, unregistration, or withdrawal of Forge SSH even if
+the Outpost is offline. If the Forge refuses registration or revocation, check the Project's
+Forge Failure. To remove an adopted Project, first withdraw Forge SSH and let revocation
+finish.
 
 A Project id stays bound to its repository even after you remove the Project. You can rotate
 its token or change whether the Factory closes completed issues. Use a new Project id for a
@@ -88,16 +104,23 @@ does not free its name for a different instance: existing User accounts still re
 1. Install the binary atomically on the Agent Host:
 
 ```sh
-./deploy/install-outpost.sh ./tmp/jidoka-outpost
+sudo ./deploy/install-outpost.sh ./tmp/jidoka-outpost
 ```
 
-2. Ensure `orca` (or `orca-ide` on Linux) and the Agent CLIs (`claude`, `codex`, `pi`, `agy`) are
-   installed and signed in (provisioned via `mise` or on `PATH`).
-3. Create the Outpost state and Host directories:
-
-```sh
-mkdir -p ~/.local/share/jidoka-outpost/work ~/.local/share/jidoka-outpost/hosts/agents ~/.config/systemd/user ~/.config/jidoka
-```
+2. Create a separate non-root account for Agents. Install the terminal driver (`orca-ide` on
+   Linux, `orca` on macOS, or `hc`) and the Agent CLIs in that account's `~/.local/bin` or a
+   system location. Start the driver runtime in that account before the Outpost starts.
+   For a headless Linux machine, install the [Orca server](https://orca.dev/docs/remote-servers#install-only-the-server-on-linux)
+   and run `ORCA_SERVE_RUNTIME=orcad orca-ide serve --bind 127.0.0.1 --no-pairing` as the Agents'
+   user with its own `XDG_RUNTIME_DIR`. Sign the Agent CLIs into their providers as that user.
+   Do not copy Forge credentials or an SSH agent socket into the account.
+3. Give only the Outpost account passwordless `sudo` **to the Agents' account**, not the
+   reverse. For example, edit a dedicated sudoers file with `visudo`:
+   `jidoka-outpost ALL=(jidoka-agents) NOPASSWD: ALL`.
+   Keep the Outpost state directory and database parent private (`0700`) and the environment
+   file private (`0600`). Create a separate Host directory owned by the Agents' account,
+   readable and traversable by the Outpost (e.g. `/srv/jidoka/agents`, Agents-owned, `2750`,
+   with a group shared only by both accounts). Keep that Host outside the private Outpost state.
 
 4. In the Factory Web UI **Outposts & Enrolments** tab, click **Mint Enrolment Code** to obtain a
    one-time `jdk_enrol_...` code.
@@ -112,12 +135,13 @@ JIDOKA_OUTPOST_FACTORY_DIRECT=<Factory LAN IP>:47123
 JIDOKA_OUTPOST_FACTORY_ORIGIN=https://<host>
 JIDOKA_OUTPOST_WORK_DIR=/home/<user>/.local/share/jidoka-outpost/work
 JIDOKA_OUTPOST_MCP_BIND=127.0.0.1:47200
-JIDOKA_OUTPOST_HOSTS=agents:4:/home/<user>/.local/share/jidoka-outpost/hosts/agents
+JIDOKA_OUTPOST_AGENT_USER=jidoka-agents
+JIDOKA_OUTPOST_HOSTS=agents:4:/srv/jidoka/agents
 JIDOKA_OUTPOST_DRIVERS=orca,hc
 # Optional: proxy wrq Evidence calls and enable Web UI self-updates
 # JIDOKA_OUTPOST_WRQ_URL=http://<wrq-host>:<port>
 # JIDOKA_OUTPOST_WRQ_TOKEN=<wrq token>
-# JIDOKA_OUTPOST_UPDATE_COMMAND=/home/<user>/.local/bin/update-jidoka-outpost.sh
+# JIDOKA_OUTPOST_UPDATE_COMMAND=/home/<user>/.local/bin/update-outpost-github.sh
 ```
 
 6. Enrol once on first start using `outpost.env` (keeping the enrolment code out of CLI argv),
@@ -128,6 +152,44 @@ JIDOKA_OUTPOST_DRIVERS=orca,hc
 systemctl --user daemon-reload
 systemctl --user enable --now jidoka-outpost.service
 ```
+
+The Factory waits for an eligible Host before placing an open issue's Triage Worker. A
+Project adopted before the first Outpost is enrolled therefore does not receive a Worker
+without a Host.
+
+The optional `deploy/update-outpost-github.sh` updater replaces `/usr/local/bin/jidoka-outpost`
+by default. To enable automatic updates, choose a dedicated executable directory writable by
+the Outpost and readable and traversable by the Agents' user. Set `JIDOKA_OUTPOST_BIN` and the
+systemd service's `ExecStart` to that same binary path. Do not make a system-wide executable
+directory writable for automatic updates.
+
+### Upgrade existing Hosts
+
+Upgrade the Factory and the Outpost together: this release uses a new Link protocol version.
+Use one shared `jidoka-outpost` binary readable and executable by the Agents' user. The
+Agents use that executable for MCP authorization; they do not get access to Outpost state.
+
+Stop the Outpost and finish or stop its running Workers before moving a Host to the Agents'
+account. If `hosts/agents` sits under the old state directory, keep the Host at its existing
+absolute path. Back up the Outpost, move its SQLite database (including any `-wal` and `-shm`
+files) and Outpost-owned state to a separate `0700` directory, and point `--db` and `--work-dir`
+there. Keep the existing Outpost seed and ownership. Only the old Host's ancestors need to
+be traversable by the Agents' account. Preserve linked Worktree metadata and copy the Agent's
+Session files to the Agents' account where its CLI can resume them.
+After confirming Forge SSH, the Outpost converts an inactive Clone in place when its
+origin identifies the repository and a linked Worktree or existing registration identifies
+the Project. It removes the Git remotes, then imports the Forge refs from the Mirror
+without discarding local branches, Worktrees or Leftovers. A Clone that is active, ambiguous,
+or borrows objects from another repository is left in place rather than adopted.
+For a Clone with Git alternates, back up the Clone and keep its reference repository available.
+Run `git repack -a -d` in the stopped Clone to copy the borrowed objects. Move the alternates
+file out of `.git/objects/info/`, then run `git fsck --full` and verify the local branch tips and
+linked Worktrees before retrying. Restore the alternates file if verification fails.
+
+To roll back the rollout, stop Worker starts and preserve the Host and Outpost state. Use
+`--manager-only` if the Outpost still needs Manager access, or restore a pre-rollout
+backup for inspection. Do not add a remote or give the Agents Forge credentials to keep
+an older Outpost starting Workers.
 
 ## 5. End-to-end Pipeline, Evidence, Self-Update, and Retrospectives
 

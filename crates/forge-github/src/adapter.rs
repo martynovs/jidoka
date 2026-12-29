@@ -2,7 +2,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use jidoka_forge::http::{Client, Conditional, ConditionalCache, FULL_SWEEP_EVERY};
+use jidoka_forge::http::{
+    Client, Conditional, ConditionalCache, DeployKeyApi, DeployKeys, FULL_SWEEP_EVERY,
+};
 use jidoka_forge::{
     CheckConclusion, CheckRun, Comment, Error, Forge, InputThread, Issue, MergeFiles, MergeMethod,
     MergeRequest, MergeRequestLookup, MergeRequestState, Repo, RepoRules, Revision, json_array,
@@ -226,6 +228,38 @@ fn issue_of(value: &Value) -> Result<Issue, Error> {
 }
 
 impl Forge for Github {
+    fn find_deploy_key(
+        &self,
+        repo: &Repo,
+        title: &str,
+        public_key: &str,
+    ) -> Result<Option<u64>, Error> {
+        DeployKeys::new(&self.client, repo, DeployKeyApi::Github)?.find(title, public_key)
+    }
+
+    fn find_deploy_key_for_revocation(
+        &self,
+        repo: &Repo,
+        title: &str,
+        public_key: &str,
+    ) -> Result<Option<u64>, Error> {
+        DeployKeys::new(&self.client, repo, DeployKeyApi::Github)?
+            .find_for_revocation(title, public_key)
+    }
+
+    fn register_deploy_key(
+        &self,
+        repo: &Repo,
+        title: &str,
+        public_key: &str,
+    ) -> Result<u64, Error> {
+        DeployKeys::new(&self.client, repo, DeployKeyApi::Github)?.register(title, public_key)
+    }
+
+    fn revoke_deploy_key(&self, repo: &Repo, id: u64) -> Result<(), Error> {
+        DeployKeys::new(&self.client, repo, DeployKeyApi::Github)?.revoke(id)
+    }
+
     fn open_issues(&self, repo: &Repo) -> Result<Vec<Issue>, Error> {
         match self.list_open_issues(repo) {
             Ok(issues) => Ok(issues),

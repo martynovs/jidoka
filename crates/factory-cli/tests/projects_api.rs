@@ -262,11 +262,65 @@ async fn a_token_is_sealed_when_it_is_given_and_never_shown_but_its_last_four_ch
         .collect();
     assert_eq!(events.len(), 2);
     let first: Value = serde_json::from_str(&events[0].body).unwrap();
-    assert_eq!(
-        first,
-        json!({"project": "widgets", "by": ROOT, "set": true, "token": true})
-    );
+    assert_eq!(first["project"], "widgets");
+    assert_eq!(first["by"], ROOT);
+    assert_eq!(first["set"], true);
+    assert_eq!(first["token"], true);
     assert!(events.iter().all(|event| !event.body.contains("glpat")));
+}
+
+#[tokio::test]
+async fn forge_ssh_confirmation_requires_pinned_host_keys_and_the_projects_repository() {
+    const URL: &str = "ssh://git@forge.example:2222/acme/widgets.git";
+    const KEY: &str =
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB";
+
+    let served = serve(true).await;
+    let path = "/api/projects/widgets";
+    let put = |body| call(&served.base, "PUT", path, Some(ROOT), Some(body));
+    let read = || call(&served.base, "GET", path, Some(ROOT), None);
+
+    let (status, unconfirmed) = put(setting(Some(TOKEN))).await;
+    assert_eq!(status, 200);
+    assert!(unconfirmed.get("forgeSsh").is_none());
+
+    let confirmed = json!({"url": URL, "hostKeys": [KEY]});
+    let mut conflicting = setting(None);
+    conflicting["forgeSsh"] = confirmed.clone();
+    conflicting["clearForgeSsh"] = json!(true);
+    for wrong in [
+        json!({"url": URL, "hostKeys": []}),
+        json!({"url": URL, "hostKeys": ["ssh-ed25519 AAAA"]}),
+        json!({"url": URL, "hostKeys": [format!("forge.example {KEY}")]}),
+        json!({"url": "https://forge.example/acme/widgets.git", "hostKeys": [KEY]}),
+        json!({"url": "ssh://git:secret@forge.example/acme/widgets.git", "hostKeys": [KEY]}),
+        json!({"url": "ssh://git@forge.example/acme/gadgets.git", "hostKeys": [KEY]}),
+    ] {
+        let mut body = setting(None);
+        body["forgeSsh"] = wrong;
+        let (status, refused) = put(body).await;
+        assert_eq!(status, 422, "{refused}");
+    }
+    assert_eq!(put(conflicting).await.0, 422);
+    assert_eq!(read().await, (200, unconfirmed.clone()));
+
+    let mut body = setting(None);
+    body["forgeSsh"] = confirmed.clone();
+    let (status, shown) = put(body).await;
+    assert_eq!(status, 200, "{shown}");
+    assert_eq!(shown["forgeSsh"], confirmed);
+    assert_eq!(shown["tokenLastFour"], "WXYZ");
+    assert_eq!(read().await, (200, shown.clone()));
+    assert_eq!(
+        call(&served.base, "GET", "/api/projects", Some(ROOT), None).await,
+        (200, json!({"projects": [shown.clone()]}))
+    );
+    assert_eq!(put(setting(None)).await, (200, shown));
+
+    let mut clear = setting(None);
+    clear["clearForgeSsh"] = json!(true);
+    assert_eq!(put(clear).await, (200, unconfirmed.clone()));
+    assert_eq!(read().await, (200, unconfirmed));
 }
 
 #[tokio::test]

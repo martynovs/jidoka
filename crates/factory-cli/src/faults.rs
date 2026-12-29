@@ -25,6 +25,58 @@ pub const STRANDED_COURSE: &str = "stranded_course";
 pub const WRQ_UNAVAILABLE: &str = "wrq_unavailable";
 
 const MERGE_RULES: &str = "merge_rules_mismatch";
+const FORGE_HOST_KEY: &str = "forge_host_key_mismatch";
+
+pub(crate) fn forge_host_key<S: Store + Failures>(
+    store: &S,
+    outpost: &str,
+    event: &jidoka_factory_store::Event,
+) -> Result<(), Error> {
+    let Ok(body) = serde_json::from_str::<Value>(&event.body) else {
+        return Ok(());
+    };
+    let Some(worker) = body
+        .get("worker")
+        .and_then(Value::as_str)
+        .map(|id| WorkerId(id.to_owned()))
+    else {
+        return Ok(());
+    };
+    if store.worker_outpost(&worker)?.as_deref() != Some(outpost) {
+        return Ok(());
+    }
+    let Some((key, _)) = store.worker_standing(&worker)? else {
+        return Ok(());
+    };
+    let Some(project) = project_of(&key.issue) else {
+        return Ok(());
+    };
+    let subject = Subject {
+        thing: Thing::Forge,
+        name: project.to_owned(),
+        outpost: Some(outpost.to_owned()),
+        seen_by: Some(project.to_owned()),
+    };
+    if event.kind == FORGE_HOST_KEY {
+        let Some(reason) = body.get("reason").and_then(Value::as_str) else {
+            return Ok(());
+        };
+        store.report_failure(
+            FORGE_HOST_KEY,
+            &subject,
+            &[project.to_owned()],
+            reason,
+            event.at,
+        )?;
+    } else {
+        for (id, failure) in open_of(store, FORGE_HOST_KEY)? {
+            if failure.subject == subject {
+                store.resolve_failure(id, Resolution::Cleared, event.at)?;
+            }
+        }
+    }
+    Ok(())
+}
 
 pub(crate) fn forge_rules_mismatch<S: Failures>(
     store: &S,

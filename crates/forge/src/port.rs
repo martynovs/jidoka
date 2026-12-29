@@ -148,7 +148,7 @@ pub enum Error {
     /// The issue is confidential; the Project cannot preserve the Forge's visibility.
     #[error("the Forge issue is confidential")]
     ConfidentialIssue,
-    /// There is no such repository or issue.
+    /// The Forge returned not found; it may hide a resource the credential cannot access.
     #[error("not found: {0}")]
     NotFound(String),
     /// The merge or write conflicted with current Forge state (such as a head SHA mismatch or merge conflict).
@@ -161,6 +161,61 @@ pub enum Error {
 
 /// A repository's Forge.
 pub trait Forge: Send + Sync {
+    /// Find a unique write-capable deploy key with this exact title and public key.
+    /// `None` means neither identity was present in the complete repository listing.
+    ///
+    /// # Errors
+    /// [`Error`] if deploy keys are unsupported, the listing is incomplete, or either identity conflicts.
+    fn find_deploy_key(
+        &self,
+        _repo: &Repo,
+        _title: &str,
+        _public_key: &str,
+    ) -> Result<Option<u64>, Error> {
+        Err(Error::Bad("deploy key lookup is unsupported".to_owned()))
+    }
+
+    /// Find a unique deploy key by the exact title and public key, regardless of its write access.
+    /// `None` means neither identity was present in the complete repository listing.
+    ///
+    /// # Errors
+    /// [`Error`] if deploy keys are unsupported, the listing is incomplete, or either identity conflicts.
+    fn find_deploy_key_for_revocation(
+        &self,
+        _repo: &Repo,
+        _title: &str,
+        _public_key: &str,
+    ) -> Result<Option<u64>, Error> {
+        Err(Error::Bad("deploy key lookup is unsupported".to_owned()))
+    }
+
+    /// Create a write-capable deploy key on this repository. After an uncertain reply,
+    /// reconcile with [`Self::find_deploy_key`] before trying to create it again.
+    ///
+    /// # Errors
+    /// [`Error`] if the Forge refuses the write or does not confirm the requested key.
+    fn register_deploy_key(
+        &self,
+        _repo: &Repo,
+        _title: &str,
+        _public_key: &str,
+    ) -> Result<u64, Error> {
+        Err(Error::Bad(
+            "deploy key registration is unsupported".to_owned(),
+        ))
+    }
+
+    /// Remove a deploy key by an id established for this repository.
+    ///
+    /// # Errors
+    /// [`Error`] if revocation is unsupported or unconfirmed. Reconcile [`Error::NotFound`]
+    /// with [`Self::find_deploy_key_for_revocation`]; the Forge may hide a refusal as 404.
+    fn revoke_deploy_key(&self, _repo: &Repo, _id: u64) -> Result<(), Error> {
+        Err(Error::Bad(
+            "deploy key revocation is unsupported".to_owned(),
+        ))
+    }
+
     /// The open issues of a repository: not its merge requests.
     ///
     /// # Errors

@@ -1590,6 +1590,9 @@ pub struct ProjectView {
     /// The last four characters of the token, or nothing when the Project has none or it is too short to show any of.
     #[serde(rename = "tokenLastFour")]
     pub token_last_four: String,
+    #[schema(value_type = ForgeSshSetting, required = false)]
+    #[serde(rename = "forgeSsh", default, skip_serializing_if = "Option::is_none")]
+    pub forge_ssh: Option<ForgeSshSetting>,
 }
 
 impl ProjectView {
@@ -1602,6 +1605,20 @@ impl ProjectView {
         r#"The repository, `owner/name`; on GitLab the group path may have slashes."#;
     pub const CLOSE_ON_COMPLETION_DESCRIPTION: &'static str = r#"Whether the Factory closes an issue on the Forge when its Pipeline completes; the issue is labelled either way."#;
     pub const TOKEN_LAST_FOUR_DESCRIPTION: &'static str = r#"The last four characters of the token, or nothing when the Project has none or it is too short to show any of."#;
+}
+
+/// The SSH endpoint and the host keys a Factory admin has confirmed for a Project.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct ForgeSshSetting {
+    #[serde(rename = "url")]
+    pub url: String,
+    #[serde(rename = "hostKeys")]
+    pub host_keys: Vec<String>,
+}
+
+impl ForgeSshSetting {
+    pub const DESCRIPTION: &'static str =
+        r#"The SSH endpoint and the host keys a Factory admin has confirmed for a Project."#;
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
@@ -1676,6 +1693,18 @@ pub struct ProjectSetting {
     #[schema(value_type = String, required = false)]
     #[serde(rename = "token", default, skip_serializing_if = "Option::is_none")]
     pub token: Option<String>,
+    /// Confirm this SSH endpoint and these host keys. Omit to keep the current confirmation.
+    #[schema(value_type = ForgeSshSetting, required = false)]
+    #[serde(rename = "forgeSsh", default, skip_serializing_if = "Option::is_none")]
+    pub forge_ssh: Option<ForgeSshSetting>,
+    /// Withdraw the SSH confirmation and retire its Forge keys. Mutually exclusive with forgeSsh.
+    #[schema(value_type = bool, required = false)]
+    #[serde(
+        rename = "clearForgeSsh",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub clear_forge_ssh: Option<bool>,
 }
 
 impl ProjectSetting {
@@ -1687,6 +1716,9 @@ impl ProjectSetting {
     pub const REPO_DESCRIPTION: &'static str = r#"The repository, `owner/name`."#;
     pub const CLOSE_ON_COMPLETION_DESCRIPTION: &'static str = r#"Whether the Factory closes an issue on the Forge when its Pipeline completes. True when left out."#;
     pub const TOKEN_DESCRIPTION: &'static str = r#"The token the Factory works on the repository with. It is kept sealed and never read back; left out, the token the Project has is kept."#;
+    pub const FORGE_SSH_DESCRIPTION: &'static str =
+        r#"Confirm this SSH endpoint and these host keys. Omit to keep the current confirmation."#;
+    pub const CLEAR_FORGE_SSH_DESCRIPTION: &'static str = r#"Withdraw the SSH confirmation and retire its Forge keys. Mutually exclusive with forgeSsh."#;
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
@@ -1703,6 +1735,12 @@ pub struct Anon91 {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct Anon92 {
+    #[serde(rename = "message")]
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Anon93 {
     #[serde(rename = "message")]
     pub message: String,
 }
@@ -1766,12 +1804,6 @@ impl SignInForgeView {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
-pub struct Anon93 {
-    #[serde(rename = "message")]
-    pub message: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct Anon94 {
     #[serde(rename = "message")]
     pub message: String,
@@ -1809,6 +1841,12 @@ pub struct Anon99 {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct Anon100 {
+    #[serde(rename = "message")]
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Anon101 {
     #[serde(rename = "message")]
     pub message: String,
 }
@@ -1863,12 +1901,6 @@ impl SignInForgeSetting {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
-pub struct Anon101 {
-    #[serde(rename = "message")]
-    pub message: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct Anon102 {
     #[serde(rename = "message")]
     pub message: String,
@@ -1876,6 +1908,12 @@ pub struct Anon102 {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct Anon103 {
+    #[serde(rename = "message")]
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Anon104 {
     #[serde(rename = "message")]
     pub message: String,
 }
@@ -1892,12 +1930,6 @@ impl FactorySettings {
     pub const DESCRIPTION: &'static str = r#"What the Factory is set to do."#;
     pub const POLL_SECS_DESCRIPTION: &'static str =
         r#"Seconds between two polls of the Forges, from 1 to a day."#;
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
-pub struct Anon104 {
-    #[serde(rename = "message")]
-    pub message: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
@@ -1924,6 +1956,12 @@ pub struct Anon108 {
     pub message: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Anon109 {
+    #[serde(rename = "message")]
+    pub message: String,
+}
+
 /// The Worker that took the place of the one a person replaced.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct WorkerReplaced {
@@ -1939,12 +1977,6 @@ impl WorkerReplaced {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
-pub struct Anon109 {
-    #[serde(rename = "message")]
-    pub message: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct Anon110 {
     #[serde(rename = "message")]
     pub message: String,
@@ -1952,6 +1984,12 @@ pub struct Anon110 {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct Anon111 {
+    #[serde(rename = "message")]
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Anon112 {
     #[serde(rename = "message")]
     pub message: String,
 }
@@ -1984,13 +2022,13 @@ impl ManagerRequestView {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
-pub struct Anon112 {
+pub struct Anon113 {
     #[serde(rename = "message")]
     pub message: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
-pub struct Anon113 {
+pub struct Anon114 {
     #[serde(rename = "publicKey")]
     pub public_key: PasskeyRequestOptions,
     /// `conditional`, if the sign-in is offered in a form.
@@ -1999,15 +2037,9 @@ pub struct Anon113 {
     pub mediation: Option<String>,
 }
 
-impl Anon113 {
+impl Anon114 {
     pub const MEDIATION_DESCRIPTION: &'static str =
         r#"`conditional`, if the sign-in is offered in a form."#;
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
-pub struct Anon114 {
-    #[serde(rename = "message")]
-    pub message: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
@@ -2052,6 +2084,12 @@ pub struct Anon121 {
     pub message: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Anon122 {
+    #[serde(rename = "message")]
+    pub message: String,
+}
+
 /// An authorization of a Manager that the owner approved and that has neither run out nor been ended.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct ManagerAuthorizationView {
@@ -2072,12 +2110,6 @@ impl ManagerAuthorizationView {
     pub const PROJECTS_DESCRIPTION: &'static str = r#"The Projects the Manager may act on."#;
     pub const UNTIL_DESCRIPTION: &'static str =
         r#"When it runs out, in milliseconds since the epoch."#;
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
-pub struct Anon122 {
-    #[serde(rename = "message")]
-    pub message: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
@@ -2142,6 +2174,12 @@ pub struct Anon132 {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct Anon133 {
+    #[serde(rename = "message")]
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Anon134 {
     #[serde(rename = "id")]
     pub id: String,
     #[serde(rename = "code")]
@@ -2151,7 +2189,7 @@ pub struct Anon133 {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
-pub struct Anon134 {
+pub struct Anon135 {
     #[serde(rename = "message")]
     pub message: String,
 }
@@ -2192,12 +2230,6 @@ impl EnrolmentView {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
-pub struct Anon135 {
-    #[serde(rename = "message")]
-    pub message: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct Anon136 {
     #[serde(rename = "message")]
     pub message: String,
@@ -2205,6 +2237,12 @@ pub struct Anon136 {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct Anon137 {
+    #[serde(rename = "message")]
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Anon138 {
     #[serde(rename = "message")]
     pub message: String,
 }
@@ -2326,12 +2364,6 @@ impl OutpostVersionView {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
-pub struct Anon138 {
-    #[serde(rename = "message")]
-    pub message: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct Anon139 {
     #[serde(rename = "message")]
     pub message: String,
@@ -2355,6 +2387,12 @@ pub struct Anon142 {
     pub message: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Anon143 {
+    #[serde(rename = "message")]
+    pub message: String,
+}
+
 /// Optional body when triggering a Factory or Outpost self-update.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct UpdateTriggerBody {
@@ -2373,12 +2411,6 @@ impl UpdateTriggerBody {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
-pub struct Anon143 {
-    #[serde(rename = "message")]
-    pub message: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct Anon144 {
     #[serde(rename = "message")]
     pub message: String,
@@ -2392,6 +2424,12 @@ pub struct Anon145 {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct Anon146 {
+    #[serde(rename = "message")]
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Anon147 {
     #[serde(rename = "message")]
     pub message: String,
 }

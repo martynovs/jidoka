@@ -16,10 +16,7 @@ pub fn to_wire(event: &Event) -> Result<wire::Event, String> {
     let fields = body
         .as_object_mut()
         .ok_or_else(|| format!("Event {}: body is not an object", event.seq))?;
-    if matches!(
-        event.kind.as_str(),
-        "push_refused" | "sync_refused" | "forge_host_key_mismatch"
-    ) {
+    if matches!(event.kind.as_str(), "push_refused" | "sync_refused") {
         let worker = fields
             .get("worker")
             .and_then(Value::as_str)

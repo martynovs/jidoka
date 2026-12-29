@@ -11,6 +11,7 @@ use jidoka_secrets::Secret;
 use super::config::{Shared, factory_admin, name_ok, refused};
 use super::{Backing, Ui, blocking, failure, kept, refuse};
 use crate::clock;
+use crate::poll::forge_keys;
 
 /// The kinds of Forge a Project may be on.
 const KINDS: [&str; 4] = ["forgejo", "gitea", "github", "gitlab"];
@@ -18,7 +19,7 @@ const KINDS: [&str; 4] = ["forgejo", "gitea", "github", "gitlab"];
 /// The longest token that is a token.
 const MAX_TOKEN: usize = 4096;
 
-fn view(row: ProjectRow) -> wire::ProjectView {
+fn view(row: ProjectRow, ssh: Option<jidoka_factory_store::ForgeSsh>) -> wire::ProjectView {
     wire::ProjectView {
         id: row.id,
         forge: row.forge,
@@ -26,6 +27,10 @@ fn view(row: ProjectRow) -> wire::ProjectView {
         repo: row.repo,
         close_on_completion: row.close_on_completion,
         token_last_four: row.token_last_four,
+        forge_ssh: ssh.map(|ssh| wire::ForgeSshSetting {
+            url: ssh.url,
+            host_keys: ssh.host_keys,
+        }),
     }
 }
 
@@ -81,21 +86,31 @@ fn sealed_token<S>(
 }
 
 async fn list<S: Backing + 'static>(ui: &Shared<S>) -> Result<wire::ProjectList, Refused> {
-    let rows = blocking(&ui.store, S::projects).await?;
-    Ok(wire::ProjectList {
-        projects: rows.into_iter().map(view).collect(),
+    let projects = blocking(&ui.store, |store| {
+        store
+            .projects()?
+            .into_iter()
+            .map(|row| {
+                let ssh = store.project_ssh(&row.id)?;
+                Ok(view(row, ssh))
+            })
+            .collect()
     })
+    .await?;
+    Ok(wire::ProjectList { projects })
 }
 
 async fn read<S: Backing + 'static>(
     ui: &Shared<S>,
     id: String,
 ) -> Result<wire::ProjectView, Refused> {
-    let rows = blocking(&ui.store, S::projects).await?;
-    rows.into_iter()
-        .find(|row| row.id == id)
-        .map(view)
-        .ok_or_else(|| refuse(StatusCode::NOT_FOUND, "the Factory tracks no such Project"))
+    blocking(&ui.store, move |store| {
+        let row = store.projects()?.into_iter().find(|row| row.id == id);
+        row.map(|row| Ok(view(row, store.project_ssh(&id)?)))
+            .transpose()
+    })
+    .await?
+    .ok_or_else(|| refuse(StatusCode::NOT_FOUND, "the Factory tracks no such Project"))
 }
 
 async fn set<S: Backing + 'static>(
@@ -106,6 +121,18 @@ async fn set<S: Backing + 'static>(
 ) -> Result<wire::ProjectView, Refused> {
     name_ok(&id)?;
     let row = row_of(&id, &setting)?;
+    let clear_ssh = setting.clear_forge_ssh == Some(true);
+    if clear_ssh && setting.forge_ssh.is_some() {
+        return Err(refused(
+            "confirm or withdraw the Forge's SSH host keys, not both",
+        ));
+    }
+    let ssh = setting
+        .forge_ssh
+        .as_ref()
+        .map(|ssh| forge_keys::confirm(&ssh.url, &ssh.host_keys, &row.repo))
+        .transpose()
+        .map_err(refused)?;
     let sealed = sealed_token(ui, &id, setting.token.as_deref())?;
     let others = blocking(&ui.store, S::projects).await?;
     if let Some(other) = others
@@ -117,23 +144,29 @@ async fn set<S: Backing + 'static>(
             other.id
         )));
     }
-    let changed =
-        serde_json::json!({"project": id, "by": user.0, "set": true, "token": sealed.is_some()});
+    let changed = serde_json::json!({"project": id, "by": user.0, "set": true,
+        "token": sealed.is_some(), "forge_ssh_changed": ssh.is_some() || clear_ssh});
     let saved = kept(&ui.store, move |store| {
-        store.set_project(&row, sealed.as_ref())?;
+        if clear_ssh || ssh.is_some() {
+            store.set_project_with_ssh(&row, sealed.as_ref(), ssh.as_ref())?;
+        } else {
+            store.set_project(&row, sealed.as_ref())?;
+        }
         store.record_change("project_changed", &changed.to_string(), clock::now_ms())?;
-        store.projects()
+        let saved = store
+            .projects()?
+            .into_iter()
+            .find(|saved| saved.id == row.id);
+        saved
+            .map(|saved| Ok(view(saved, store.project_ssh(&row.id)?)))
+            .transpose()
     })
     .await?
     .map_err(|error| match error {
         Error::ProjectRepository => refused(&error.to_string()),
         _ => failure(&error.to_string()),
     })?;
-    saved
-        .into_iter()
-        .find(|row| row.id == id)
-        .map(view)
-        .ok_or_else(|| failure("the Project was not kept"))
+    saved.ok_or_else(|| failure("the Project was not kept"))
 }
 
 async fn remove<S: Backing + 'static>(
@@ -142,14 +175,18 @@ async fn remove<S: Backing + 'static>(
     id: String,
 ) -> Result<(), Refused> {
     let changed = serde_json::json!({"project": id, "by": user.0, "set": false});
-    let removed = blocking(&ui.store, move |store| {
+    let removed = kept(&ui.store, move |store| {
         let removed = store.remove_project(&id)?;
         if removed {
             store.record_change("project_changed", &changed.to_string(), clock::now_ms())?;
         }
         Ok(removed)
     })
-    .await?;
+    .await?
+    .map_err(|error| match error {
+        Error::ProjectForgeKeys => refused(&error.to_string()),
+        _ => failure(&error.to_string()),
+    })?;
     if removed {
         Ok(())
     } else {

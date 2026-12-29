@@ -439,7 +439,25 @@ pub fn write_wrq_wrapper(
     bearer_file: &Path,
     proxy_enabled: bool,
 ) -> std::io::Result<PathBuf> {
-    std::fs::create_dir_all(bin_dir)?;
+    write_wrq_wrapper_as(
+        None,
+        bin_dir,
+        real_wrq,
+        notify_base_url,
+        bearer_file,
+        proxy_enabled,
+    )
+}
+
+fn write_wrq_wrapper_as(
+    user: Option<&str>,
+    bin_dir: &Path,
+    real_wrq: &Path,
+    notify_base_url: &str,
+    bearer_file: &Path,
+    proxy_enabled: bool,
+) -> std::io::Result<PathBuf> {
+    crate::agent_files::create_dir_all(user, bin_dir)?;
     let wrapper = bin_dir.join("wrq");
     let base = notify_base_url.trim_end_matches('/');
     let q_bearer = sh_quote(&bearer_file.display().to_string());
@@ -454,12 +472,7 @@ pub fn write_wrq_wrapper(
     let script = format!(
         "#!/bin/sh\nset -eu\nBEARER=\"$(cat {q_bearer})\"\n{export_token}curl -fsS -X POST -H \"Authorization: Bearer $BEARER\" -H 'Content-Type: application/json' -d '{{}}' {q_start} >/dev/null 2>&1 || true\nfinish() {{\n  code=$?\n  out=passed\n  [ \"$code\" -eq 0 ] || out=failed\n  curl -fsS -X POST -H \"Authorization: Bearer $BEARER\" -H 'Content-Type: application/json' -d \"{{\\\"outcome\\\":\\\"$out\\\"}}\" {q_finish} >/dev/null 2>&1 || true\n  exit \"$code\"\n}}\ntrap finish EXIT\n{q_real} \"$@\"\n"
     );
-    std::fs::write(&wrapper, script)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755))?;
-    }
+    crate::agent_files::write(user, &wrapper, script.as_bytes(), true)?;
     Ok(wrapper)
 }
 
@@ -473,18 +486,35 @@ pub fn install_wrq_env(
     real_wrq: Option<&Path>,
     proxy_enabled: bool,
 ) {
+    install_wrq_env_as(
+        None,
+        env,
+        bin_dir,
+        loopback_base,
+        bearer_file,
+        real_wrq,
+        proxy_enabled,
+    );
+}
+
+pub(crate) fn install_wrq_env_as(
+    user: Option<&str>,
+    env: &mut BTreeMap<String, String>,
+    bin_dir: &Path,
+    loopback_base: &str,
+    bearer_file: &Path,
+    real_wrq: Option<&Path>,
+    proxy_enabled: bool,
+) {
     let base = loopback_base.trim_end_matches('/');
     if let Some(real) = real_wrq
-        && write_wrq_wrapper(bin_dir, real, base, bearer_file, proxy_enabled).is_ok()
+        && let Ok(path) = crate::agent_files::path(user)
+        && write_wrq_wrapper_as(user, bin_dir, real, base, bearer_file, proxy_enabled).is_ok()
     {
         if proxy_enabled {
             env.insert("WRQ_URL".to_owned(), format!("{base}/wrq"));
         }
-        let current = env
-            .get("PATH")
-            .cloned()
-            .or_else(|| std::env::var("PATH").ok())
-            .unwrap_or_default();
+        let current = env.get("PATH").map_or(path.as_str(), String::as_str);
         let next = if current.is_empty() {
             bin_dir.display().to_string()
         } else {

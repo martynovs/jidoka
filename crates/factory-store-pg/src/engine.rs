@@ -287,6 +287,13 @@ CREATE TABLE IF NOT EXISTS projects (
     id TEXT PRIMARY KEY, forge TEXT NOT NULL, url TEXT NOT NULL, repo TEXT NOT NULL, close_on_completion BOOLEAN NOT NULL,
     UNIQUE (url, repo)
 );
+CREATE TABLE IF NOT EXISTS project_ssh (
+    project TEXT PRIMARY KEY, url TEXT NOT NULL, host_keys TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS forge_keys (
+    project TEXT NOT NULL, outpost TEXT NOT NULL, public_key TEXT NOT NULL, forge_id TEXT,
+    revoking BOOLEAN NOT NULL DEFAULT FALSE, PRIMARY KEY (project, outpost, public_key), UNIQUE (public_key)
+);
 CREATE TABLE IF NOT EXISTS project_repositories (
     id TEXT PRIMARY KEY, forge TEXT NOT NULL, url TEXT NOT NULL, repo TEXT NOT NULL
 );
@@ -603,6 +610,48 @@ fn claim_routed(
     }
 }
 
+fn claim_mirror_host(
+    tx: &mut Transaction<'_>,
+    outpost: &str,
+    key: &Key,
+    worker: &WorkerId,
+    hosted: Option<bool>,
+    at: i64,
+) -> Result<bool, Error> {
+    let Some((project, number)) = key.issue.rsplit_once('#') else {
+        return Ok(true);
+    };
+    if number == "0" && key.role == jidoka_domain::agent::COORDINATOR {
+        return Ok(true);
+    }
+    let mirrored: bool = tx
+        .query_one(
+            "SELECT EXISTS (SELECT 1 FROM project_ssh WHERE project = $1)",
+            &[&project],
+        )
+        .map_err(storage)?
+        .get(0);
+    if !mirrored {
+        return Ok(true);
+    }
+    if !directory::directory_of(directory::load(tx)?, &[])?
+        .routes(outpost, &ProjectId(project.to_owned()))
+    {
+        return Ok(false);
+    }
+    if let Some(available) = hosted {
+        return if available {
+            Ok(true)
+        } else {
+            Err(Error::NoHost)
+        };
+    }
+    if !crate::fleet::place_next_worker(tx, worker, outpost, -1, at)? {
+        return Err(Error::NoHost);
+    }
+    Ok(true)
+}
+
 impl Store for Postgres {
     fn place(&self, key: &Key, worker: WorkerId, at: i64) -> Result<CommandId, Error> {
         self.transact(|transaction| place_in(transaction, key, &worker, at))
@@ -619,7 +668,28 @@ impl Store for Postgres {
     }
 
     fn supersede(&self, key: &Key, worker: WorkerId, at: i64) -> Result<CommandId, Error> {
-        self.transact(|transaction| supersede_in(transaction, key, &worker, at))
+        self.transact(|transaction| {
+            let previous = transaction.query_opt(
+                "SELECT h.outpost FROM ledgers l JOIN worker_hosts h ON h.worker = l.current
+                 JOIN hosts available ON available.outpost = h.outpost AND available.name = h.host
+                 WHERE l.issue = $1 AND l.role = $2",
+                &[&key.issue, &key.role],
+            ).map_err(storage)?;
+            if let Some(row) = previous
+                && claim_routed(transaction, row.get(0), &key.issue, None, false)?
+            {
+                transaction
+                .execute(
+                    "INSERT INTO worker_hosts (worker, outpost, host)
+                 SELECT $1, h.outpost, h.host FROM ledgers l JOIN worker_hosts h ON h.worker = l.current
+                 WHERE l.issue = $2 AND l.role = $3 AND h.host IS NOT NULL
+                 ON CONFLICT (worker) DO NOTHING",
+                    &[&worker.0, &key.issue, &key.role],
+                )
+                .map_err(storage)?;
+            }
+            supersede_in(transaction, key, &worker, at)
+        })
     }
 
     fn claim(&self, outpost: &str, command: CommandId, at: i64) -> Result<Option<Answer>, Error> {
@@ -627,8 +697,10 @@ impl Store for Postgres {
             let id = signed(command.0)?;
             let found = transaction
                 .query_opt(
-                    "SELECT c.issue, c.role, COALESCE(b.outpost, c.claimed_outpost), c.status = 'claimed'
+                    "SELECT c.issue, c.role, COALESCE(b.outpost, c.claimed_outpost), c.status = 'claimed',
+                            CASE WHEN b.host IS NOT NULL THEN h.name IS NOT NULL END
                      FROM commands c LEFT JOIN worker_hosts b ON b.worker = c.worker
+                     LEFT JOIN hosts h ON h.outpost = b.outpost AND h.name = b.host
                      WHERE c.id = $1 AND (c.claimed_outpost IS NULL OR c.claimed_outpost = $2)",
                     &[&id, &outpost],
                 )
@@ -648,6 +720,9 @@ impl Store for Postgres {
             let Some(claim) = after.claim(command) else {
                 return Ok(None);
             };
+            if claim.granted && !claim_mirror_host(transaction, outpost, &key, &claim.worker, found.get(4), at)? {
+                return Ok(None);
+            }
             let kind = if claim.granted {
                 "claim_granted"
             } else {

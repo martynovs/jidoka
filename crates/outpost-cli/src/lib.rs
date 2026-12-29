@@ -1,8 +1,10 @@
 //! The Outpost: it dials the Factory, applies the Commands it is granted and runs the Agents.
 
 pub mod agent;
+mod agent_files;
 pub mod app;
 pub mod clock;
+mod clone_routes;
 pub mod engine;
 pub mod events;
 pub mod hosts;

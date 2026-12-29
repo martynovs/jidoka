@@ -15,7 +15,7 @@ use crate::pipelines;
 use jidoka_domain::pipeline::{Course, MergeOutcome, Outcome, State, StepName};
 use jidoka_factory_store::{
     AcceptedHead, Advance, CourseRow, Decision, Event, Failures, Findings, Fleet, Messages,
-    OutpostPlacement, People, Store, Usage, WorkerId,
+    OutpostPlacement, People, Registry, Store, Usage, WorkerId,
 };
 use serde_json::Value;
 
@@ -135,7 +135,10 @@ impl<S: Store + Failures + Messages + Fleet + People + Findings + Usage> Driver<
 
     /// Look at every Event of every Outpost that has not been looked at, and move what they move. Returns the Events that moved nothing,
     /// with the reason, and the first failure of the store: the next pass goes on from where this one stopped.
-    pub fn pass(&self) -> (Vec<Skipped>, Option<jidoka_factory_store::Error>) {
+    pub fn pass(&self) -> (Vec<Skipped>, Option<jidoka_factory_store::Error>)
+    where
+        S: Registry,
+    {
         let mut skipped = Vec::new();
         self.waiting_issues
             .lock()
@@ -428,6 +431,9 @@ impl<S: Store + Failures + Messages + Fleet + People + Findings + Usage> Driver<
         self.track_wrq_busy(&event.kind, &event.body);
         match event.kind.as_str() {
             "worker_start_failed" => faults::start_failed(&*self.store, &event.body),
+            "forge_host_key_mismatch" | "forge_host_key_verified" => {
+                faults::forge_host_key(&*self.store, outpost, event)
+            }
             "host_fault" => faults::host_faulted(&*self.store, outpost, &event.body, event.at),
             "host_clear" => faults::host_cleared(&*self.store, outpost, &event.body, event.at),
             "agent_asked" => {

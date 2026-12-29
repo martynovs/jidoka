@@ -4,7 +4,6 @@
 //! token counts.
 
 use std::path::PathBuf;
-use std::process::Command;
 use std::str::FromStr;
 
 use jidoka_domain::agent::AgentKind;
@@ -321,7 +320,15 @@ pub fn parse_generic_quota(subscription: &str, json: &str, now_ms: i64) -> Optio
 /// Execute one configured quota probe and parse its real quota report.
 #[must_use]
 pub fn run_probe(spec: &QuotaProbeSpec, now_ms: i64) -> Option<QuotaReport> {
-    run_probe_with_bin(spec, now_ms, "agy")
+    run_probe_as(spec, now_ms, None)
+}
+
+pub(crate) fn run_probe_as(
+    spec: &QuotaProbeSpec,
+    now_ms: i64,
+    user: Option<&str>,
+) -> Option<QuotaReport> {
+    run_probe_with_bin_as(spec, now_ms, "agy", user)
 }
 
 /// Execute one configured quota probe using `agy_bin` as the `agy` executable.
@@ -331,10 +338,20 @@ pub fn run_probe_with_bin(
     now_ms: i64,
     agy_bin: &str,
 ) -> Option<QuotaReport> {
+    run_probe_with_bin_as(spec, now_ms, agy_bin, None)
+}
+
+fn run_probe_with_bin_as(
+    spec: &QuotaProbeSpec,
+    now_ms: i64,
+    agy_bin: &str,
+    user: Option<&str>,
+) -> Option<QuotaReport> {
     match &spec.kind {
         QuotaProbeKind::Agy { group } => {
-            let output = Command::new(agy_bin)
-                .args(["usage", "--json"])
+            let output = crate::agent_files::shell_with_path(user, "exec \"$1\" usage --json")
+                .ok()?
+                .arg(agy_bin)
                 .output()
                 .ok()?;
             if !output.status.success() {
@@ -457,7 +474,7 @@ mod tests {
         let fake_agy = dir.join("fake-agy");
         std::fs::write(
             &fake_agy,
-            "#!/bin/sh\necho '{\"command\":{\"data\":{\"groups\":[{\"name\":\"Gemini Models\",\"buckets\":[{\"window\":\"5h\",\"remaining_fraction\":0.3,\"reset_time\":\"2026-12-19T18:00:00Z\"}]}]}}}'\n",
+            "#!/bin/sh\n[ \"$#:$1:$2\" = '2:usage:--json' ] || exit 2\necho '{\"command\":{\"data\":{\"groups\":[{\"name\":\"Gemini Models\",\"buckets\":[{\"window\":\"5h\",\"remaining_fraction\":0.3,\"reset_time\":\"2026-12-19T18:00:00Z\"}]}]}}}'\n",
         )
         .unwrap();
         #[cfg(unix)]

@@ -7,8 +7,8 @@ use std::sync::{Mutex, PoisonError};
 
 use serde_json::{Value, json};
 
-use crate::cli::Program;
 pub use crate::cli::{Cli, CliError, Output};
+use crate::cli::{CommandLine, call_program};
 use crate::{
     Change, Driver, Error, Exit, Input, Key, Observation, Open, Probe, State, Terminal, TerminalId,
 };
@@ -33,7 +33,7 @@ struct OrcaState {
 
 /// The `orca` terminal driver of one Outpost.
 pub struct Orca {
-    cli: Box<dyn Cli>,
+    cli: CommandLine,
     owner: String,
     state_path: Option<PathBuf>,
     state: Mutex<OrcaState>,
@@ -189,9 +189,15 @@ fn save_tracked(
 }
 
 fn is_missing(message: &str) -> bool {
+    let Some(message) = message
+        .strip_prefix("orca terminal: ")
+        .or_else(|| message.strip_prefix("orca error: "))
+    else {
+        return false;
+    };
     let lower = message.to_lowercase();
-    lower.contains("not_found")
-        || lower.contains("not found")
+    lower.contains("terminal_not_found")
+        || (lower.contains("terminal") && lower.contains("not found"))
         || lower.contains("no terminal")
         || lower.contains("no live terminal")
         || lower.contains("unknown terminal")
@@ -279,12 +285,23 @@ impl Orca {
     /// The driver that runs `program` (`orca` or `orca-ide`), scoping tracked terminals to `owner` and optionally persisting metadata at `state_path`.
     #[must_use]
     pub fn new(program: impl Into<PathBuf>, owner: &str, state_path: Option<PathBuf>) -> Self {
-        Self::with(Box::new(Program(program.into())), owner, state_path)
+        Self::from_cli(CommandLine::new(program.into()), owner, state_path)
     }
 
     /// The driver that calls `orca` through `cli`.
     #[must_use]
     pub fn with(cli: Box<dyn Cli>, owner: &str, state_path: Option<PathBuf>) -> Self {
+        Self::from_cli(CommandLine::Injected(cli), owner, state_path)
+    }
+
+    /// Run the real CLI noninteractively as the Agents' OS user.
+    #[must_use]
+    pub fn with_agent_user(mut self, user: &str) -> Self {
+        self.cli.set_agent_user(user);
+        self
+    }
+
+    fn from_cli(cli: CommandLine, owner: &str, state_path: Option<PathBuf>) -> Self {
         let tracked = state_path
             .as_deref()
             .map_or_else(BTreeMap::new, |path| load_tracked(path, owner));
@@ -343,11 +360,11 @@ impl Orca {
 
     fn live_entries(&self) -> Result<Vec<Value>, Error> {
         let listing = self.json(&["terminal", "list", "--limit", "500", "--json"])?;
-        Ok(listing
+        listing
             .pointer("/result/terminals")
             .and_then(Value::as_array)
             .cloned()
-            .unwrap_or_default())
+            .ok_or_else(|| driver("Orca listed terminals without a terminal array"))
     }
 
     fn probe_tracked(&self, handle: &str) -> Result<State, Error> {
@@ -433,7 +450,7 @@ impl Orca {
         match self.request_create(&args) {
             Ok(created) => Ok(created),
             Err(Error::Driver(message)) if is_unregistered_worktree(&message) => {
-                if let Some(repo_root) = parent_git_repo(&open.cwd) {
+                if let Some(repo_root) = self.parent_git_repo(&open.cwd)? {
                     let repo = repo_root.display().to_string();
                     // Idempotent when already registered; `repo set` immediately below verifies registration.
                     drop(self.json(&["repo", "add", "--path", &repo, "--kind", "git", "--json"]));
@@ -457,6 +474,48 @@ impl Orca {
             Err(other) => Err(other),
         }
     }
+
+    fn parent_git_repo(&self, cwd: &Path) -> Result<Option<PathBuf>, Error> {
+        let Some(user) = self.cli.agent_user() else {
+            return Ok(parent_git_repo(cwd));
+        };
+        let cwd = cwd
+            .to_str()
+            .ok_or_else(|| driver("Orca needs a UTF-8 Worktree path"))?;
+        let output = call_program(
+            Path::new("git"),
+            Some(user),
+            &[
+                "-C",
+                cwd,
+                "rev-parse",
+                "--path-format=absolute",
+                "--git-dir",
+                "--git-common-dir",
+            ],
+        )
+        .map_err(driver)?;
+        if !output.success {
+            if output.stderr.contains("not a git repository") {
+                return Ok(None);
+            }
+            return Err(driver(format!(
+                "find the Orca Worktree’s Git directory: {}",
+                output.stderr.trim()
+            )));
+        }
+        let mut dirs = output.stdout.lines();
+        let (Some(git_dir), Some(common_dir)) = (dirs.next(), dirs.next()) else {
+            return Err(driver(
+                "Git did not identify the Orca Worktree’s Git directory",
+            ));
+        };
+        let common = Path::new(common_dir);
+        if git_dir == common_dir || !common.ends_with(".git") {
+            return Ok(None);
+        }
+        Ok(common.parent().map(Path::to_path_buf))
+    }
 }
 
 impl Driver for Orca {
@@ -467,7 +526,22 @@ impl Driver for Orca {
             .and_then(Value::as_bool)
             .unwrap_or(false);
         if !reachable {
-            return Err(driver("orca runtime is not reachable"));
+            let message = self.cli.agent_user().map_or_else(
+                || "orca runtime is not reachable".to_owned(),
+                |user| {
+                    format!(
+                        "start Orca or orca serve for Agents’ OS user {user:?}; its runtime is not reachable"
+                    )
+                },
+            );
+            return Err(driver(message));
+        }
+        if let Some(user) = self.cli.agent_user() {
+            self.live_entries().map_err(|error| {
+                driver(format!(
+                    "cannot list Orca terminals as Agents’ OS user {user:?}: {error}"
+                ))
+            })?;
         }
         let version = match status
             .pointer("/result/runtime/appVersion")

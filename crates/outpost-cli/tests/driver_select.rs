@@ -92,7 +92,11 @@ async fn app_run_probes_drivers_and_selects_preferred() {
     if let Command::Run(options) = &default_cli.command {
         assert_eq!(options.drivers, [DriverKind::Orca, DriverKind::Hc]);
     }
-    assert!(run(default_cli, std::future::pending()).await.is_err());
+    let error = run(default_cli, std::future::pending()).await.unwrap_err();
+    assert!(
+        error.to_string().contains("configure --agent-user"),
+        "{error}"
+    );
 
     // Both Orca and Hc preferred branches construct their driver through run_with_probe.
     for (flag, expected) in [("orca,hc", DriverKind::Orca), ("hc,orca", DriverKind::Hc)] {

@@ -257,21 +257,7 @@ async fn agents_read_forge_inputs_as_untrusted_text_and_the_coordinator_cannot_r
     assert_eq!(replies.replies.len(), 1);
     assert_fenced_input(&replies.replies[0].body, "INPUT", body);
 
-    desk.store
-        .set_hosts("o1", &[("host".to_owned(), 2)])
-        .unwrap();
-    for worker in [desk.worker.as_str(), "triage-p-1"] {
-        desk.store
-            .bind(&WorkerId(worker.to_owned()), "o1", "host")
-            .unwrap();
-    }
-    desk.store
-        .change_directory(&[], 7, "change Access", &mut |directory| {
-            let project = ProjectId("p".to_owned());
-            directory.grant(UserId(1), &project, UserId(2), Access::Read)?;
-            directory.grant(UserId(1), &project, UserId(3), Access::Write)
-        })
-        .unwrap();
+    transfer_access_after_claim(&desk);
     assert!(matches!(
         read(&other, &desk.worker, after).await,
         Err(Error::Refused(read_requests::Refusal::Status404))
@@ -303,6 +289,39 @@ async fn agents_read_forge_inputs_as_untrusted_text_and_the_coordinator_cannot_r
     let replies = triage_replies(&desk.service).await.unwrap();
     assert_eq!(replies.replies.len(), 1);
     assert_fenced_input(&replies.replies[0].body, "CLOSED INPUT", body);
+}
+
+fn transfer_access_after_claim(desk: &Desk) {
+    desk.store
+        .set_hosts("o1", &[("host".to_owned(), 2)])
+        .unwrap();
+    for worker in [desk.worker.as_str(), "triage-p-1"] {
+        desk.store
+            .bind(&WorkerId(worker.to_owned()), "o1", "host")
+            .unwrap();
+    }
+    let triage = desk
+        .store
+        .commands_after(0, 100)
+        .unwrap()
+        .into_iter()
+        .find(|command| command.worker.0 == "triage-p-1")
+        .unwrap();
+    assert!(
+        desk.store
+            .claim("o1", triage.id, 7)
+            .unwrap()
+            .unwrap()
+            .claim
+            .granted
+    );
+    desk.store
+        .change_directory(&[], 7, "change Access", &mut |directory| {
+            let project = ProjectId("p".to_owned());
+            directory.grant(UserId(1), &project, UserId(2), Access::Read)?;
+            directory.grant(UserId(1), &project, UserId(3), Access::Write)
+        })
+        .unwrap();
 }
 
 fn assert_fenced_input(actual: &str, status: &str, body: &str) {

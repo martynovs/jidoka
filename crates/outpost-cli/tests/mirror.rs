@@ -5,7 +5,8 @@
     reason = "test helpers: a failed step is a failed test"
 )]
 
-use std::path::Path;
+use std::os::unix::fs::{PermissionsExt as _, symlink};
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 
@@ -13,11 +14,10 @@ use jidoka_domain::command::WorkerId;
 use jidoka_outpost_cli::mcp::{
     Read, ReadFuture, Replies, Tokens, WorkerBinding, WorkerGit, router, router_with_git,
 };
-use jidoka_outpost_cli::mirror::{
-    MirrorError, Mirrors, classify_git_error, ensure_ssh_key, ssh_command,
-};
+use jidoka_outpost_cli::mirror::{MirrorError, Mirrors, classify_git_error, ssh_command};
 use jidoka_outpost_store::OutpostStore as _;
 use jidoka_outpost_store_sqlite::Sqlite;
+use jidoka_protocol::types::MirrorRoute;
 use serde_json::{Value, json};
 
 fn git(dir: &Path, args: &[&str]) -> String {
@@ -39,7 +39,7 @@ fn git(dir: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&out.stdout).trim().to_owned()
 }
 
-fn init_upstream(root: &Path) -> (std::path::PathBuf, String) {
+fn init_upstream(root: &Path) -> (PathBuf, String) {
     let upstream = root.join("upstream.git");
     let seed = root.join("seed");
     std::fs::create_dir_all(&upstream).unwrap();
@@ -56,6 +56,40 @@ fn init_upstream(root: &Path) -> (std::path::PathBuf, String) {
     git(&seed, &["push", "origin", "main"]);
     let url = format!("file://{}", upstream.display());
     (upstream, url)
+}
+
+fn start_clone(mirrors: &Mirrors, url: &str, clone: &Path, branch: &str) {
+    mirrors
+        .prepare_clone("p", url, clone, branch, false)
+        .unwrap();
+    git(
+        clone,
+        &["checkout", "--quiet", "-b", branch, "refs/jidoka/default"],
+    );
+}
+
+fn project_dir(root: &Path, project: &str) -> PathBuf {
+    std::fs::read_dir(root)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|dir| {
+            std::fs::read_to_string(dir.join("project-id"))
+                .as_deref()
+                .is_ok_and(|id| id == project)
+        })
+        .unwrap()
+}
+
+fn git_wrapper(path: &Path, body: &str) {
+    std::fs::write(path, body).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+fn ssh_route(host: &str) -> MirrorRoute {
+    MirrorRoute {
+        ssh_url: format!("ssh://git@{host}/o/r.git"),
+        known_hosts: format!("{host} ssh-ed25519 fixture\n"),
+    }
 }
 
 #[test]
@@ -87,18 +121,54 @@ fn ssh_command_error_classification_and_key_generation() {
 
     let dir = std::env::temp_dir().join(format!("jidoka-ssh-key-{}", std::process::id()));
     drop(std::fs::remove_dir_all(&dir));
-    let (key, pub_key) = ensure_ssh_key(&dir).unwrap();
-    assert!(key.exists());
+    let mirrors = Arc::new(Mirrors::new("git", &dir));
+    let git_reg = WorkerGit::new(Arc::clone(&mirrors));
+    let route = ssh_route("forge.example");
+    let pub_key = mirrors.forge_public_key("p/1").unwrap();
     assert!(pub_key.starts_with("ssh-ed25519 "), "{pub_key}");
-    // Second call reuses existing keypair.
-    let (key2, pub_key2) = ensure_ssh_key(&dir).unwrap();
-    assert_eq!(key, key2);
-    assert_eq!(pub_key, pub_key2);
+    let other_key = mirrors.forge_public_key("p_1").unwrap();
+    assert_ne!(pub_key, other_key);
+    let project = project_dir(&dir, "p/1");
+    let pinned = project.join("known_hosts");
+    assert!(!pinned.exists());
+    git_reg.confirm_route("p/1", &route).unwrap();
+    assert_eq!(
+        std::fs::metadata(&project).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    let key = project.join("id_ed25519");
+    assert_eq!(
+        std::fs::metadata(&key).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let public = project.join("id_ed25519.pub");
+    std::fs::remove_file(&public).unwrap();
+    assert_eq!(mirrors.forge_public_key("p/1").unwrap(), pub_key);
+    assert_eq!(std::fs::read_to_string(&pinned).unwrap(), route.known_hosts);
+    std::fs::write(&public, other_key).unwrap();
+    assert!(
+        mirrors
+            .forge_public_key("p/1")
+            .unwrap_err()
+            .to_string()
+            .contains("do not match")
+    );
+    std::fs::remove_file(&pinned).unwrap();
+    let outside = dir.join("outside");
+    std::fs::write(&outside, "unchanged").unwrap();
+    symlink(&outside, pinned).unwrap();
+    assert!(
+        git_reg
+            .confirm_route("p/1", &ssh_route("new.example"))
+            .is_err()
+    );
+    assert!(!git_reg.route_is_current("p/1", &route));
+    assert_eq!(std::fs::read_to_string(outside).unwrap(), "unchanged");
     drop(std::fs::remove_dir_all(&dir));
 }
 
 #[test]
-fn mirror_bootstrap_push_cap_lease_and_sync_round_trip() {
+fn mirror_preparation_push_cap_lease_and_sync_round_trip() {
     let root = std::env::temp_dir().join(format!("jidoka-mirror-rt-{}", std::process::id()));
     drop(std::fs::remove_dir_all(&root));
     std::fs::create_dir_all(&root).unwrap();
@@ -107,7 +177,15 @@ fn mirror_bootstrap_push_cap_lease_and_sync_round_trip() {
     let mirrors = Mirrors::new("git", root.join("mirrors"));
     let wt = root.join("agent-wt");
     let branch = "ji/feat/1-demo";
-    mirrors.bootstrap_clone("p", &url, &wt, branch).unwrap();
+    let worker = WorkerId("w-round-trip".to_owned());
+    start_clone(&mirrors, &url, &wt, branch);
+    assert!(matches!(
+        mirrors.push("p", &url, &worker, &wt, branch),
+        Err(MirrorError::MissingWorkerLease)
+    ));
+    mirrors
+        .record_initial_lease("p", &worker, &wt, branch, None)
+        .unwrap();
 
     // Agent Clone has NO configured remote.
     assert_eq!(git(&wt, &["remote"]), "");
@@ -116,14 +194,14 @@ fn mirror_bootstrap_push_cap_lease_and_sync_round_trip() {
     std::fs::write(wt.join("a.txt"), "one\n").unwrap();
     git(&wt, &["add", "a.txt"]);
     git(&wt, &["commit", "-m", "one"]);
-    let head1 = mirrors.push("p", &url, &wt, branch).unwrap();
+    let head1 = mirrors.push("p", &url, &worker, &wt, branch).unwrap();
     assert_eq!(
         git(&upstream, &["rev-parse", &format!("refs/heads/{branch}")]),
         head1
     );
 
     // Pushing again with no new commits succeeds as a no-op.
-    let head_noop = mirrors.push("p", &url, &wt, branch).unwrap();
+    let head_noop = mirrors.push("p", &url, &worker, &wt, branch).unwrap();
     assert_eq!(head_noop, head1);
 
     // Oversized bundle is refused before touching the Mirror.
@@ -132,7 +210,7 @@ fn mirror_bootstrap_push_cap_lease_and_sync_round_trip() {
     git(&wt, &["add", "b.txt"]);
     git(&wt, &["commit", "-m", "two"]);
     assert!(matches!(
-        tiny.push("p", &url, &wt, branch),
+        tiny.push("p", &url, &worker, &wt, branch),
         Err(MirrorError::BundleTooLarge { limit: 16 })
     ));
 
@@ -147,42 +225,384 @@ fn mirror_bootstrap_push_cap_lease_and_sync_round_trip() {
     git(&other, &["push", "--quiet", "origin", branch]);
     let upstream_tip = git(&other, &["rev-parse", "HEAD"]);
 
+    let local = git(&wt, &["rev-parse", "HEAD"]);
+    git(&wt, &["reset", "--hard", &head1]);
+    assert!(
+        matches!(
+            mirrors.push("p", &url, &worker, &wt, branch),
+            Err(MirrorError::LeaseRejected(_))
+        ),
+        "an unchanged Worktree still has to confirm its commit on the Forge"
+    );
+    git(&wt, &["reset", "--hard", &local]);
+
     assert!(matches!(
-        mirrors.push("p", &url, &wt, branch),
+        mirrors.push("p", &url, &worker, &wt, branch),
         Err(MirrorError::LeaseRejected(_))
     ));
 
+    // A refused push must not replace the lease, even if the Forge tip changes back.
+    let published = format!("refs/heads/{branch}");
+    git(
+        &upstream,
+        &["update-ref", &published, &head1, &upstream_tip],
+    );
+    git(&wt, &["reset", "--hard", &head1]);
+    assert_eq!(
+        mirrors.push("p", &url, &worker, &wt, branch).unwrap(),
+        head1
+    );
+    git(
+        &upstream,
+        &["update-ref", &published, &upstream_tip, &head1],
+    );
+    git(&wt, &["reset", "--hard", &local]);
+
     // Sync brings upstream commit into refs/forge/<branch>; second sync is a no-op.
-    assert!(mirrors.sync("p", &url, &wt).unwrap() >= 1);
+    assert!(mirrors.sync("p", &url, &worker, &wt, branch).unwrap() >= 1);
     assert_eq!(
         git(&wt, &["rev-parse", &format!("refs/forge/{branch}")]),
         upstream_tip
     );
-    assert_eq!(mirrors.sync("p", &url, &wt).unwrap(), 0);
+    assert_eq!(mirrors.sync("p", &url, &worker, &wt, branch).unwrap(), 0);
 
     // SSH protocol path & agent_user sudo path fail cleanly without host/sudo setup.
     let _ = mirrors
-        .push("ssh-p", "ssh://127.0.0.1:1/repo.git", &wt, branch)
+        .push("ssh-p", "ssh://127.0.0.1:1/repo.git", &worker, &wt, branch)
         .unwrap_err();
     let sudo_mirrors = Mirrors::new("git", root.join("mirrors"))
         .with_agent_user(Some("jidoka-no-such-user".to_owned()));
-    let _ = sudo_mirrors.push("p", &url, &wt, branch).unwrap_err();
+    let _ = sudo_mirrors
+        .push("p", &url, &worker, &wt, branch)
+        .unwrap_err();
 
     drop(std::fs::remove_dir_all(&root));
 }
 
 #[test]
-fn mirror_publishes_the_sampled_commit_when_head_advances_during_bundling() {
-    use std::os::unix::fs::PermissionsExt as _;
+fn workers_sharing_a_clone_keep_distinct_leases_across_restart() {
+    let root = std::env::temp_dir().join(format!("jidoka-worker-lease-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let (upstream, url) = init_upstream(&root);
+    let branch = "issue";
+    let published = "refs/heads/issue";
+    let tracked = "refs/forge/issue";
+    git(&root.join("seed"), &["push", "origin", "HEAD:issue"]);
+    let initial = git(&upstream, &["rev-parse", published]);
+    let mirror_root = root.join("mirrors");
+    let mirrors = Mirrors::new("git", &mirror_root);
+    let clone = root.join("clone");
+    mirrors
+        .prepare_clone("p", &url, &clone, branch, false)
+        .unwrap();
 
+    let alice = WorkerId("lease-a".to_owned());
+    let bob = WorkerId("lease-b".to_owned());
+    let a = root.join("a");
+    let b = root.join("b");
+    for (worker, tree) in [(&alice, &a), (&bob, &b)] {
+        git(
+            &clone,
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                tree.to_str().unwrap(),
+                tracked,
+            ],
+        );
+        mirrors
+            .record_initial_lease("p", worker, tree, branch, Some(&initial))
+            .unwrap();
+    }
+    git(&a, &["commit", "--allow-empty", "-m", "Unpublished A"]);
+    let head_a = git(&a, &["rev-parse", "HEAD"]);
+    git(&b, &["commit", "--allow-empty", "-m", "Forge advances"]);
+    let advanced = git(&b, &["rev-parse", "HEAD"]);
+    git(&b, &["push", &url, "HEAD:issue"]);
+
+    git(&a, &["update-ref", tracked, &advanced]);
+    assert!(matches!(
+        mirrors.push("p", &url, &alice, &a, branch),
+        Err(MirrorError::LeaseRejected(_))
+    ));
+    git(&a, &["update-ref", "-d", tracked]);
+    assert!(matches!(
+        mirrors.push("p", &url, &alice, &a, branch),
+        Err(MirrorError::LeaseRejected(_))
+    ));
+
+    assert_eq!(mirrors.sync("p", &url, &bob, &b, branch).unwrap(), 1);
+    assert_eq!(mirrors.push("p", &url, &bob, &b, branch).unwrap(), advanced);
+    drop(mirrors);
+
+    let restarted = Mirrors::new("git", &mirror_root);
+    restarted.require_lease("p", &alice, &a, branch).unwrap();
+    restarted
+        .record_initial_lease("p", &alice, &a, branch, Some(&advanced))
+        .unwrap();
+    assert!(matches!(
+        restarted.push("p", &url, &alice, &a, branch),
+        Err(MirrorError::LeaseRejected(_))
+    ));
+    assert_eq!(git(&upstream, &["rev-parse", published]), advanced);
+
+    // A Worker can refresh its lease even when the shared Clone already has every ref.
+    assert_eq!(restarted.sync("p", &url, &alice, &a, branch).unwrap(), 0);
+    assert_eq!(
+        restarted.push("p", &url, &alice, &a, branch).unwrap(),
+        head_a
+    );
+    assert_eq!(git(&upstream, &["rev-parse", published]), head_a);
+
+    let moved = root.join("a-previous");
+    git(
+        &clone,
+        &[
+            "worktree",
+            "move",
+            a.to_str().unwrap(),
+            moved.to_str().unwrap(),
+        ],
+    );
+    git(
+        &clone,
+        &["worktree", "add", "--detach", a.to_str().unwrap(), tracked],
+    );
+    assert!(restarted.require_lease("p", &alice, &a, branch).is_err());
+    drop(std::fs::remove_dir_all(&root));
+}
+
+#[test]
+fn mirror_refresh_reconciles_known_and_deleted_refs_without_accepting_a_stale_default() {
+    let root = std::env::temp_dir().join(format!("jidoka-mirror-refs-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let (upstream, url) = init_upstream(&root);
+    let seed = root.join("seed");
+    let clone = root.join("clone");
+    git(&seed, &["checkout", "-b", "trunk"]);
+    std::fs::write(seed.join("README.md"), "new default\n").unwrap();
+    git(&seed, &["commit", "-am", "default"]);
+    let default = git(&seed, &["rev-parse", "HEAD"]);
+    let first = git(&upstream, &["rev-parse", "HEAD"]);
+    let worker = WorkerId("w-refresh".to_owned());
+    git(&seed, &["push", "origin", "trunk", "main:issue"]);
+    git(&upstream, &["symbolic-ref", "HEAD", "refs/heads/trunk"]);
+    let mirrors = Mirrors::new("git", root.join("mirrors"));
+    mirrors
+        .prepare_clone("p", "https://forge.example/unsafe", &clone, "issue", false)
+        .unwrap_err();
+    assert!(!clone.exists());
+    mirrors
+        .prepare_clone("p", &url, &clone, "issue", false)
+        .unwrap();
+    assert_eq!(git(&clone, &["rev-parse", "refs/forge/issue"]), first);
+    assert_eq!(git(&clone, &["rev-parse", "refs/jidoka/default"]), default);
+    assert!(mirrors.isolated_clone("p", &clone).unwrap());
+    assert!(!mirrors.isolated_clone("another-project", &clone).unwrap());
+    mirrors
+        .record_initial_lease("p", &worker, &clone, "issue", Some(&first))
+        .unwrap();
+
+    git(&seed, &["push", "origin", "trunk:issue", ":main"]);
+    assert_eq!(
+        mirrors.sync("p", &url, &worker, &clone, "issue").unwrap(),
+        2
+    );
+    assert_eq!(git(&clone, &["rev-parse", "refs/forge/issue"]), default);
+    assert_eq!(
+        git(
+            &clone,
+            &["for-each-ref", "--format=%(refname)", "refs/forge/main"]
+        ),
+        ""
+    );
+
+    git(&upstream, &["symbolic-ref", "HEAD", "refs/heads/missing"]);
+    git(&seed, &["push", "origin", ":issue"]);
+    mirrors
+        .prepare_clone("p", &url, &clone, "issue", false)
+        .unwrap_err();
+    mirrors
+        .read_default_branch_file("p", &url, "README.md")
+        .unwrap_err();
+    assert_eq!(git(&clone, &["rev-parse", "refs/forge/issue"]), default);
+    assert_eq!(
+        mirrors
+            .read_snapshot_file("p", &default, "README.md")
+            .unwrap()
+            .as_deref(),
+        Some("new default\n")
+    );
+    assert!(mirrors.isolated_clone("p", &clone).unwrap());
+    drop(std::fs::remove_dir_all(&root));
+}
+
+#[test]
+fn first_clone_preparation_recovers_before_and_after_publication() {
+    let root =
+        std::env::temp_dir().join(format!("jidoka-mirror-first-clone-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let (_, url) = init_upstream(&root);
+    let clone = root.join("clone");
+    let fake_git = root.join("fake-git");
+    git_wrapper(
+        &fake_git,
+        r#"#!/bin/sh
+root=${0%/*}
+previous=''
+for arg do
+    if [ "$previous" = init ] && [ "$arg" = --quiet ]; then
+        git "$@" || exit $?
+        if [ -f "$root/stop-init" ]; then exit 1; fi
+        if [ -f "$root/race-init" ]; then mkdir "$root/clone"; fi
+        exit $?
+    fi
+    if [ "$previous" = update-ref ] && [ "$arg" = --stdin ] && [ -f "$root/stop-import" ]; then
+        exit 1
+    fi
+    previous="$arg"
+done
+exec git "$@"
+"#,
+    );
+    let mirrors = Mirrors::new(&fake_git, root.join("mirrors"));
+    let prepare = || mirrors.prepare_clone("p", &url, &clone, "issue", false);
+    std::fs::write(root.join("stop-init"), "").unwrap();
+    prepare().unwrap_err();
+    assert!(!clone.exists());
+    std::fs::remove_file(root.join("stop-init")).unwrap();
+
+    std::fs::write(root.join("race-init"), "").unwrap();
+    prepare().unwrap_err();
+    assert!(clone.is_dir());
+    assert!(!clone.join(".git").exists());
+    std::fs::remove_dir(&clone).unwrap();
+    std::fs::remove_file(root.join("race-init")).unwrap();
+
+    std::fs::write(root.join("stop-import"), "").unwrap();
+    prepare().unwrap_err();
+    assert!(clone.join(".git").is_dir());
+    assert!(!mirrors.isolated_clone("p", &clone).unwrap());
+    std::fs::remove_file(root.join("stop-import")).unwrap();
+    prepare().unwrap();
+    assert!(mirrors.isolated_clone("p", &clone).unwrap());
+    drop(std::fs::remove_dir_all(&root));
+}
+
+#[test]
+fn a_legacy_clone_requires_authorization_even_after_an_interrupted_conversion() {
+    let root = std::env::temp_dir().join(format!("jidoka-mirror-legacy-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let (upstream, url) = init_upstream(&root);
+    let clone = root.join("clone");
+    let tree = root.join("worker");
+    git(&root, &["clone", &url, clone.to_str().unwrap()]);
+    git(
+        &clone,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "local-worker",
+            tree.to_str().unwrap(),
+            "HEAD",
+        ],
+    );
+    git(
+        &clone,
+        &[
+            "config",
+            "--add",
+            "remote.origin.fetch",
+            "+refs/heads/*:refs/heads/*",
+        ],
+    );
+    git(
+        &tree,
+        &["commit", "--allow-empty", "-m", "preserve local work"],
+    );
+    let local = git(&tree, &["rev-parse", "HEAD"]);
+    std::fs::write(tree.join("leftover"), "preserve this too").unwrap();
+    let mirrors_dir = root.join("mirrors");
+    let mirrors = Mirrors::new("git", &mirrors_dir);
+    mirrors
+        .prepare_clone("p", &url, &clone, "issue", false)
+        .unwrap_err();
+    let alternates = clone.join(".git/objects/info/alternates");
+    std::fs::write(&alternates, format!("{}/objects\n", upstream.display())).unwrap();
+    mirrors
+        .prepare_clone("p", &url, &clone, "issue", true)
+        .unwrap_err();
+    assert_eq!(git(&clone, &["remote"]), "origin");
+    std::fs::remove_file(alternates).unwrap();
+
+    let wrapper = root.join("git");
+    git_wrapper(
+        &wrapper,
+        r#"#!/bin/sh
+previous=''
+for arg do
+    if [ "$previous" = update-ref ] && [ "$arg" = --stdin ]; then exit 1; fi
+    previous="$arg"
+done
+exec git "$@"
+"#,
+    );
+    let interrupted = Mirrors::new(&wrapper, &mirrors_dir);
+    interrupted
+        .prepare_clone("p", &url, &clone, "issue", true)
+        .unwrap_err();
+    assert_eq!(git(&clone, &["remote"]), "");
+    assert!(!mirrors.isolated_clone("p", &clone).unwrap());
+    mirrors
+        .prepare_clone("p", &url, &clone, "issue", false)
+        .unwrap_err();
+
+    mirrors
+        .prepare_clone("p", &url, &clone, "issue", true)
+        .unwrap();
+    mirrors
+        .prepare_clone("p", &url, &clone, "issue", false)
+        .unwrap();
+    assert!(mirrors.isolated_clone("p", &clone).unwrap());
+    assert_eq!(
+        git(
+            &clone,
+            &["for-each-ref", "--format=%(refname)", "refs/remotes/"]
+        ),
+        ""
+    );
+    assert_eq!(
+        git(&clone, &["rev-parse", "refs/heads/local-worker"]),
+        local
+    );
+    assert_eq!(git(&tree, &["rev-parse", "HEAD"]), local);
+    assert_eq!(
+        std::fs::read_to_string(tree.join("leftover")).unwrap(),
+        "preserve this too"
+    );
+    let git_dir = git(&tree, &["rev-parse", "--absolute-git-dir"]);
+    let tip = mirrors
+        .refresh_default("p", &url, &tree, Path::new(&git_dir))
+        .unwrap();
+    assert_eq!(git(&tree, &["rev-parse", "refs/jidoka/default"]), tip);
+    drop(std::fs::remove_dir_all(&root));
+}
+
+#[test]
+fn mirror_publishes_the_sampled_commit_when_head_advances_during_bundling() {
     let root =
         std::env::temp_dir().join(format!("jidoka-mirror-moving-head-{}", std::process::id()));
     std::fs::create_dir_all(&root).unwrap();
     let (upstream, url) = init_upstream(&root);
     let worktree = root.join("worktree");
     let branch = "jidoka/1";
-    Mirrors::new("git", root.join("mirrors"))
-        .bootstrap_clone("p", &url, &worktree, branch)
+    let worker = WorkerId("w-moving-head".to_owned());
+    let mirrors = Mirrors::new("git", root.join("mirrors"));
+    start_clone(&mirrors, &url, &worktree, branch);
+    mirrors
+        .record_initial_lease("p", &worker, &worktree, branch, None)
         .unwrap();
     git(&worktree, &["commit", "--allow-empty", "-m", "Sampled"]);
     let sampled = git(&worktree, &["rev-parse", "HEAD"]);
@@ -192,10 +612,20 @@ fn mirror_publishes_the_sampled_commit_when_head_advances_during_bundling() {
     git(&worktree, &["reset", "--quiet", "--hard", &sampled]);
 
     let wrapper = root.join("git");
-    std::fs::write(&wrapper, "#!/bin/sh\nif [ \"$1\" = -C ] && [ \"$3\" = bundle ]; then git -C \"$2\" reset --quiet --hard later || exit; fi\nexec git \"$@\"\n").unwrap();
-    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    git_wrapper(
+        &wrapper,
+        r#"#!/bin/sh
+previous=''
+for arg do
+    if [ "$previous" = '-C' ]; then tree="$arg"; fi
+    if [ "$arg" = bundle ]; then git -C "$tree" reset --quiet --hard later || exit; fi
+    previous="$arg"
+done
+exec git "$@"
+"#,
+    );
     let pushed = Mirrors::new(wrapper, root.join("mirrors"))
-        .push("p", &url, &worktree, branch)
+        .push("p", &url, &worker, &worktree, branch)
         .unwrap();
     assert_eq!(git(&worktree, &["rev-parse", "HEAD"]), later);
     assert_eq!(pushed, sampled);
@@ -272,6 +702,45 @@ async fn rejects_done_for_a_different_published_head(
     );
 }
 
+async fn rejects_publish_without_a_binding(url: &str, bearer: &str, store: &Sqlite) {
+    for (name, arguments) in [("push", json!({})), ("done", json!({"outcome": "ready"}))] {
+        let reply = mcp_call(
+            url,
+            bearer,
+            "tools/call",
+            json!({"name": name, "arguments": arguments}),
+        )
+        .await;
+        assert_eq!(
+            reply.pointer("/result/isError").and_then(Value::as_bool),
+            Some(true),
+            "{reply}"
+        );
+        assert!(
+            reply
+                .pointer("/result/content/0/text")
+                .and_then(Value::as_str)
+                .is_some_and(|text| text.contains("no active Worktree binding")),
+            "{reply}"
+        );
+    }
+    let events = store.events_after(0, 50).unwrap();
+    assert!(events.iter().any(|e| e.kind == "push_refused"));
+    for event in events {
+        assert_ne!(event.kind, "agent_done");
+        jidoka_outpost_cli::events::to_wire(&event).unwrap();
+    }
+}
+
+fn done_after(store: &Sqlite, seq: u64) -> jidoka_outpost_store::Event {
+    store
+        .events_after(seq, 50)
+        .unwrap()
+        .into_iter()
+        .find(|e| e.kind == "agent_done")
+        .unwrap()
+}
+
 async fn assert_mcp_git_tools(url: &str, bearer: &str) {
     let listed = mcp_call(url, bearer, "tools/list", json!({})).await;
     let names: Vec<&str> = listed
@@ -297,7 +766,10 @@ async fn mcp_push_sync_and_auto_push_on_done() {
     let mirrors = Arc::new(Mirrors::new("git", root.join("mirrors")));
     let wt = root.join("wt");
     let branch = "ji/feat/2-mcp";
-    mirrors.bootstrap_clone("p", &url, &wt, branch).unwrap();
+    let seed = root.join("seed");
+    git(&seed, &["push", "origin", &format!("HEAD:{branch}")]);
+    let initial = git(&seed, &["rev-parse", "HEAD"]);
+    start_clone(&mirrors, &url, &wt, branch);
 
     let git_reg = Arc::new(WorkerGit::new(Arc::clone(&mirrors)));
     let tokens = Arc::new(Tokens::default());
@@ -320,8 +792,8 @@ async fn mcp_push_sync_and_auto_push_on_done() {
     });
 
     assert_mcp_git_tools(&mcp_url, &bearer).await;
+    rejects_publish_without_a_binding(&mcp_url, &bearer, &store).await;
 
-    // push without a binding returns isError and records push_refused.
     let call_tool = |name: &str, args: Value| {
         mcp_call(
             &mcp_url,
@@ -330,20 +802,10 @@ async fn mcp_push_sync_and_auto_push_on_done() {
             json!({"name": name, "arguments": args}),
         )
     };
-    let refused = call_tool("push", json!({})).await;
-    assert_eq!(refused["result"]["isError"], json!(true));
-    assert!(
-        store
-            .events_after(0, 50)
-            .unwrap()
-            .iter()
-            .any(|e| e.kind == "push_refused")
-    );
-    for event in store.events_after(0, 50).unwrap() {
-        jidoka_outpost_cli::events::to_wire(&event).unwrap();
-    }
-
     // Bind the Worker, push an unchanged branch (empty bundle avoided), then commit, push, sync, and call done (auto-push!).
+    mirrors
+        .record_initial_lease("p", &worker, &wt, branch, Some(&initial))
+        .unwrap();
     git_reg.bind(
         worker.clone(),
         WorkerBinding {
@@ -367,6 +829,12 @@ async fn mcp_push_sync_and_auto_push_on_done() {
     assert_eq!(synced["result"]["isError"], json!(false), "{synced}");
 
     rejects_done_for_a_different_published_head(&mcp_url, &bearer, &store, &wt).await;
+    let unchanged_head = git(&wt, &["rev-parse", "HEAD"]);
+    let unchanged = call_tool("done", json!({"outcome": "ready"})).await;
+    assert_eq!(unchanged["result"]["isError"], json!(false), "{unchanged}");
+    let unchanged_event = done_after(&store, 0);
+    let unchanged_body: Value = serde_json::from_str(&unchanged_event.body).unwrap();
+    assert_eq!(unchanged_body["pushed_head_sha"], unchanged_head);
 
     std::fs::write(wt.join("f2.txt"), "v2\n").unwrap();
     git(&wt, &["add", "f2.txt"]);
@@ -378,12 +846,7 @@ async fn mcp_push_sync_and_auto_push_on_done() {
         git(&upstream, &["rev-parse", &format!("refs/heads/{branch}")]),
         expected_head
     );
-    let event = store
-        .events_after(0, 50)
-        .unwrap()
-        .into_iter()
-        .find(|e| e.kind == "agent_done")
-        .unwrap();
+    let event = done_after(&store, unchanged_event.seq);
     let body: Value = serde_json::from_str(&event.body).unwrap();
     assert_eq!(body["pushed_head_sha"], expected_head);
     assert!(
@@ -571,18 +1034,28 @@ async fn mcp_git_error_paths_record_refusals() {
     assert_eq!(no_mirror["result"]["isError"], json!(true));
     no_git_task.abort();
 
-    // Broken upstream triggers push_refused and sync_refused Events.
-    let broken_git = Arc::new(WorkerGit::new(Arc::new(
-        Mirrors::new("git", root.join("broken-mirrors")).with_max_bundle_bytes(8),
-    )));
+    // Losing the Forge after preparation triggers push_refused and sync_refused Events.
+    let (upstream, url) = init_upstream(&root);
+    let mirrors = Arc::new(Mirrors::new("git", root.join("broken-mirrors")));
+    let worktree = root.join("worktree");
+    let branch = "ji/feat/3-err";
+    let seed = root.join("seed");
+    git(&seed, &["push", "origin", &format!("HEAD:{branch}")]);
+    let initial = git(&seed, &["rev-parse", "HEAD"]);
+    start_clone(&mirrors, &url, &worktree, branch);
+    mirrors
+        .record_initial_lease("p", &worker, &worktree, branch, Some(&initial))
+        .unwrap();
+    std::fs::rename(upstream, root.join("unavailable")).unwrap();
+    let broken_git = Arc::new(WorkerGit::new(mirrors));
     broken_git.bind(
         worker,
         WorkerBinding {
-            project: "broken".to_owned(),
-            issue: "broken#3".to_owned(),
-            url: "file:///nonexistent-jidoka-upstream".to_owned(),
-            worktree: root.clone(),
-            branch: "ji/feat/3-err".to_owned(),
+            project: "p".to_owned(),
+            issue: "p#3".to_owned(),
+            url,
+            worktree,
+            branch: branch.to_owned(),
         },
     );
     let err_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -612,14 +1085,135 @@ async fn mcp_git_error_paths_record_refusals() {
     )
     .await;
     assert_eq!(bad_sync["result"]["isError"], json!(true));
+    let events = store.events_after(0, 100).unwrap();
+    assert!(events.iter().any(|e| e.kind == "push_refused"));
+    assert!(events.iter().any(|e| e.kind == "sync_refused"));
+    err_task.abort();
+    drop(std::fs::remove_dir_all(&root));
+}
+
+fn pin_checking_forge_git(path: &Path) {
+    git_wrapper(
+        path,
+        r#"#!/bin/sh
+root=${0%/*}
+for arg do
+    shift
+    case "$arg" in
+        ssh://git@*.example/o/r.git)
+            host=${arg#ssh://git@}
+            host=${host%/o/r.git}
+            printf '%s\n' "$host" >> "$root/contacts"
+            grep -qx "$host ssh-ed25519 fixture" "$root"/mirrors/.project-*/known_hosts ||
+                exit 1
+            export GIT_ALLOW_PROTOCOL=file
+            set -- "$@" "$root/upstream.git"
+            ;;
+        *) set -- "$@" "$arg" ;;
+    esac
+done
+exec git "$@"
+"#,
+    );
+}
+
+#[tokio::test]
+async fn active_mcp_tools_use_rotated_forge_route_and_refuse_withdrawal() {
+    let root = std::env::temp_dir().join(format!("jidoka-mcp-rotate-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let (upstream, fixture) = init_upstream(&root);
+    let branch = "ji/feat/rotate";
+    let seed = root.join("seed");
+    git(&seed, &["push", "origin", &format!("HEAD:{branch}")]);
+    let initial = git(&seed, &["rev-parse", "HEAD"]);
+    let mirrors_dir = root.join("mirrors");
+    let mirrors = Mirrors::new("git", &mirrors_dir);
+    let worker = WorkerId("w-rotate".to_owned());
+    let worktree = root.join("worktree");
+    start_clone(&mirrors, &fixture, &worktree, branch);
+    mirrors
+        .record_initial_lease("p", &worker, &worktree, branch, Some(&initial))
+        .unwrap();
+    mirrors.forge_public_key("p").unwrap();
+
+    let fake_git = root.join("fake-git");
+    pin_checking_forge_git(&fake_git);
+    let git_reg = Arc::new(WorkerGit::new(Arc::new(Mirrors::new(
+        &fake_git,
+        &mirrors_dir,
+    ))));
+    let old = ssh_route("old.example");
+    let new = ssh_route("new.example");
+    git_reg.confirm_route("p", &old).unwrap();
+    git_reg.bind(
+        worker.clone(),
+        WorkerBinding {
+            project: "p".to_owned(),
+            issue: "p#1".to_owned(),
+            url: old.ssh_url,
+            worktree,
+            branch: branch.to_owned(),
+        },
+    );
+    let tokens = Arc::new(Tokens::default());
+    let bearer = tokens.mint(&worker, &["push", "sync", "done"]).unwrap();
+    let store = Arc::new(Sqlite::memory().unwrap());
+    let app = router_with_git(
+        tokens,
+        Arc::clone(&store),
+        Arc::new(EmptyReplies),
+        Arc::clone(&git_reg),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    let task = tokio::spawn(async move {
+        drop(axum::serve(listener, app).await);
+    });
+    let call_tool = |name| {
+        mcp_call(
+            &url,
+            &bearer,
+            "tools/call",
+            json!({"name": name, "arguments": {"outcome": "ready"}}),
+        )
+    };
+    git_reg.confirm_route("p", &new).unwrap();
+    for tool in ["push", "sync"] {
+        let reply = call_tool(tool).await;
+        assert_eq!(reply["result"]["isError"], false, "{reply}");
+    }
+    let contacts = root.join("contacts");
+    let rotated = std::fs::read_to_string(&contacts).unwrap();
+    assert_eq!(rotated, "new.example\nnew.example\n");
+
+    git_reg.block_route("p");
+    for tool in ["push", "done", "sync"] {
+        let reply = call_tool(tool).await;
+        assert_eq!(reply["result"]["isError"], true, "{reply}");
+        assert!(
+            reply["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("no currently confirmed Forge SSH route"),
+            "{reply}"
+        );
+    }
+    assert_eq!(std::fs::read_to_string(contacts).unwrap(), rotated);
+    assert_eq!(
+        git(&upstream, &["rev-parse", &format!("refs/heads/{branch}")]),
+        initial
+    );
     assert!(
         store
             .events_after(0, 100)
             .unwrap()
             .iter()
-            .any(|e| e.kind == "sync_refused")
+            .all(|event| event.kind != "agent_done")
     );
-    err_task.abort();
+    git_reg.confirm_route("p", &new).unwrap();
+    let done = call_tool("done").await;
+    assert_eq!(done["result"]["isError"], false, "{done}");
+    task.abort();
     drop(std::fs::remove_dir_all(&root));
 }
 
@@ -634,29 +1228,40 @@ async fn mcp_host_key_mismatch_records_event() {
     let worker = WorkerId("w-hk".to_owned());
     let bearer = tokens.mint(&worker, &["sync"]).unwrap();
 
-    // Fake git emitting SSH host key verification failure records `forge_host_key_mismatch`.
+    let worktree = root.join("worktree");
+    let (_, fixture) = init_upstream(&root);
+    let mirrors_dir = root.join("hk-mirrors");
+    let mirrors = Mirrors::new("git", &mirrors_dir);
+    start_clone(&mirrors, &fixture, &worktree, "ji/feat/4-hk");
+    mirrors
+        .record_initial_lease("p", &worker, &worktree, "ji/feat/4-hk", None)
+        .unwrap();
+    mirrors.forge_public_key("p").unwrap();
+
+    // Only the Forge transport fails; preparing the local Mirror and inspecting the Clone still work.
     let fake_git = root.join("fake-git.sh");
-    std::fs::write(
+    git_wrapper(
         &fake_git,
-        "#!/bin/sh\necho 'Host key verification failed.' >&2\nexit 128\n",
-    )
-    .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(&fake_git, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+        r#"#!/bin/sh
+for arg do
+    if [ "$arg" = fetch ]; then echo 'Host key verification failed.' >&2; exit 128; fi
+done
+exec git "$@"
+"#,
+    );
     let hk_git = Arc::new(WorkerGit::new(Arc::new(Mirrors::new(
         &fake_git,
-        root.join("hk-mirrors"),
+        &mirrors_dir,
     ))));
+    let route = ssh_route("example.com");
+    hk_git.confirm_route("p", &route).unwrap();
     hk_git.bind(
         worker,
         WorkerBinding {
-            project: "hk".to_owned(),
-            issue: "hk#4".to_owned(),
-            url: "ssh://git@example.com/o/r.git".to_owned(),
-            worktree: root.clone(),
+            project: "p".to_owned(),
+            issue: "p#4".to_owned(),
+            url: route.ssh_url,
+            worktree,
             branch: "ji/feat/4-hk".to_owned(),
         },
     );

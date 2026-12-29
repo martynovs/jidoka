@@ -1,12 +1,12 @@
 //! The HTTP all three adapters share: JSON in, JSON out, a token in a header, and every failure as one of the port's.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
-use crate::{Error, from_status};
+use crate::{Error, MAX_PAGES, Repo, from_status, json_array, path_segments, required_text};
 
 /// Number of conditional cache hits per path before forcing an unconditional full-sweep GET.
 pub const FULL_SWEEP_EVERY: u32 = 10;
@@ -19,6 +19,245 @@ pub struct Client {
     agent: ureq::Agent,
     base: String,
     header: (&'static str, String),
+}
+
+/// The repository deploy-key API the client speaks.
+#[derive(Clone, Copy)]
+pub enum DeployKeyApi {
+    /// GitHub's repository keys.
+    Github,
+    /// Forgejo and Gitea's repository keys.
+    Forgejo,
+    /// GitLab's project deploy keys.
+    Gitlab,
+}
+
+impl DeployKeyApi {
+    fn write_flag(self) -> (&'static str, bool) {
+        match self {
+            Self::Github | Self::Forgejo => ("read_only", false),
+            Self::Gitlab => ("can_push", true),
+        }
+    }
+
+    fn scope(self) -> &'static str {
+        match self {
+            Self::Github => "repository Administration write access (or classic token repo scope)",
+            Self::Forgejo => "repository admin access and write:repository scope",
+            Self::Gitlab => "project admin access and api scope",
+        }
+    }
+}
+
+/// Manage deploy keys only within one Forge repository.
+pub struct DeployKeys<'a> {
+    client: &'a Client,
+    path: String,
+    api: DeployKeyApi,
+}
+
+impl<'a> DeployKeys<'a> {
+    /// Scope all operations to `repo`; key ids are not portable across repositories.
+    ///
+    /// # Errors
+    /// [`Error::Bad`] if the repository cannot be expressed as a scoped API path.
+    pub fn new(client: &'a Client, repo: &Repo, api: DeployKeyApi) -> Result<Self, Error> {
+        let invalid = |part| matches!(part, "" | "." | "..");
+        if invalid(repo.name.as_str())
+            || repo.name.contains('/')
+            || repo.owner.split('/').any(invalid)
+            || (!matches!(api, DeployKeyApi::Gitlab) && repo.owner.contains('/'))
+        {
+            return Err(Error::Bad("invalid deploy key repository path".to_owned()));
+        }
+        let owner = path_segments(&repo.owner);
+        let name = path_segments(&repo.name);
+        let path = match api {
+            DeployKeyApi::Github | DeployKeyApi::Forgejo => format!("/repos/{owner}/{name}/keys"),
+            DeployKeyApi::Gitlab => {
+                format!(
+                    "/projects/{}%2F{name}/deploy_keys",
+                    owner.replace('/', "%2F")
+                )
+            }
+        };
+        Ok(Self { client, path, api })
+    }
+
+    /// Find a managed key with write access only after scanning the whole repository listing.
+    ///
+    /// # Errors
+    /// [`Error`] on an incomplete listing, conflicting identity, or unconfirmed write access.
+    pub fn find(&self, title: &str, public_key: &str) -> Result<Option<u64>, Error> {
+        self.find_matching(title, public_key, true)
+    }
+
+    /// Find a managed key without checking its write access, so it can still be removed.
+    ///
+    /// # Errors
+    /// [`Error`] on an incomplete listing or conflicting identity.
+    pub fn find_for_revocation(&self, title: &str, public_key: &str) -> Result<Option<u64>, Error> {
+        self.find_matching(title, public_key, false)
+    }
+
+    fn find_matching(
+        &self,
+        title: &str,
+        public_key: &str,
+        require_write: bool,
+    ) -> Result<Option<u64>, Error> {
+        let identity = ssh_key_identity(public_key)?;
+        let pagination = match self.api {
+            DeployKeyApi::Forgejo => "limit=50",
+            DeployKeyApi::Github | DeployKeyApi::Gitlab => "per_page=100",
+        };
+        let mut found = None;
+        let mut ids = BTreeSet::new();
+        // A Forge may clamp the page size. A short page does not prove that the listing is complete.
+        for page in 1..=MAX_PAGES {
+            let path = format!("{}?{pagination}&page={page}", self.path);
+            let listing = self.call("GET", &path, None, 200)?;
+            let keys = json_array(&listing, "deploy key listing")?;
+            if keys.is_empty() {
+                return Ok(found);
+            }
+            for key in keys {
+                let id = deploy_key_id(key)?;
+                if !ids.insert(id) {
+                    return Err(Error::Bad("duplicate deploy key id in listing".to_owned()));
+                }
+                if self.matches_key(key, title, identity)? {
+                    if require_write {
+                        self.require_write(key)?;
+                    }
+                    if found.replace(id).is_some() {
+                        return Err(Error::Conflict("multiple matching deploy keys".to_owned()));
+                    }
+                }
+            }
+        }
+        Err(Error::Bad(
+            "deploy key listing exceeds page limit".to_owned(),
+        ))
+    }
+
+    /// Create a key without adopting a different identity returned by the Forge.
+    ///
+    /// # Errors
+    /// [`Error`] on refusal or unconfirmed creation.
+    pub fn register(&self, title: &str, public_key: &str) -> Result<u64, Error> {
+        let identity = ssh_key_identity(public_key)?;
+        let (flag, value) = self.api.write_flag();
+        let body = json!({"title": title, "key": public_key, (flag): value});
+        let key = self.call("POST", &self.path, Some(&body), 201)?;
+        if !self.matches_key(&key, title, identity)? {
+            return Err(Error::Bad(
+                "the Forge returned a different deploy key".to_owned(),
+            ));
+        }
+        self.require_write(&key)?;
+        deploy_key_id(&key)
+    }
+
+    /// Revoke a key without treating a potentially masked denial as absence.
+    ///
+    /// # Errors
+    /// [`Error`] when the Forge does not confirm revocation.
+    pub fn revoke(&self, id: u64) -> Result<(), Error> {
+        let path = format!("{}/{id}", self.path);
+        self.call("DELETE", &path, None, 204).map(|_| ())
+    }
+
+    fn matches_key(
+        &self,
+        item: &Value,
+        title: &str,
+        identity: (&str, &str),
+    ) -> Result<bool, Error> {
+        let same_title = required_text(item, "/title")? == title;
+        let same_key = if matches!(self.api, DeployKeyApi::Forgejo) {
+            match item.get("key_type") {
+                Some(kind) if kind.as_str() == Some("token") => false,
+                Some(kind) if kind.as_str() != Some("ssh") => {
+                    return Err(Error::Bad("unknown repository deploy key type".to_owned()));
+                }
+                _ => ssh_key_identity(required_text(item, "/key")?)? == identity,
+            }
+        } else {
+            ssh_key_identity(required_text(item, "/key")?)? == identity
+        };
+        if same_title != same_key {
+            return Err(Error::Conflict(
+                "deploy key title or public key already in use".to_owned(),
+            ));
+        }
+        Ok(same_title)
+    }
+
+    fn require_write(&self, item: &Value) -> Result<(), Error> {
+        let (flag, expected) = self.api.write_flag();
+        match item.get(flag).and_then(Value::as_bool) {
+            Some(value) if value == expected => Ok(()),
+            Some(_) => Err(Error::Conflict(
+                "matching deploy key is read-only".to_owned(),
+            )),
+            None => Err(Error::Bad(
+                "matching deploy key has unknown write access".to_owned(),
+            )),
+        }
+    }
+
+    fn call(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+        expected: u16,
+    ) -> Result<Value, Error> {
+        let (status, body) = self
+            .client
+            .call_with_status(method, path, body)
+            .map_err(|error| {
+                let scope = self.api.scope();
+                match error {
+                    Error::Denied(reason) => {
+                        Error::Denied(format!("{reason}; deploy keys require {scope}"))
+                    }
+                    Error::NotFound(reason) => Error::NotFound(format!(
+                        "{reason}; check repository identity and deploy key access ({scope})"
+                    )),
+                    other => other,
+                }
+            })?;
+        if status != expected {
+            return Err(Error::Bad(format!(
+                "{method} {path}: expected HTTP {expected}, got {status}"
+            )));
+        }
+        Ok(body)
+    }
+}
+
+fn ssh_key_identity(key: &str) -> Result<(&str, &str), Error> {
+    let mut fields = key.split_ascii_whitespace();
+    if let (Some(algorithm), Some(encoded)) = (fields.next(), fields.next()) {
+        let bytes = encoded.trim_end_matches('=');
+        if !bytes.is_empty()
+            && bytes
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/'))
+        {
+            return Ok((algorithm, encoded));
+        }
+    }
+    Err(Error::Bad("invalid SSH public key identity".to_owned()))
+}
+
+fn deploy_key_id(key: &Value) -> Result<u64, Error> {
+    key.get("id")
+        .and_then(Value::as_u64)
+        .filter(|&id| id != 0)
+        .ok_or_else(|| Error::Bad("deploy key has no valid id".to_owned()))
 }
 
 /// What a conditional `GET` answered.

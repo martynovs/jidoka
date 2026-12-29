@@ -5,9 +5,9 @@ use jidoka_domain::pipeline::{
 };
 use jidoka_domain::strategy::{Capability, QuotaReport, SubscriptionId};
 use jidoka_factory_store::{
-    AccessRefusal, Bound, Consent, Directory, Fleet, ForgeIntent, ForgeRow, HostRow, Intents,
-    ManagerRequest, Managers, Pendings, People, ProjectRow, Quotas, Registry, RoleCandidate,
-    Sealed, SecretError, Settings, SignIns,
+    AccessRefusal, Bound, Consent, Directory, Fleet, ForgeIntent, ForgeKey, ForgeKeyReceipt,
+    ForgeRow, ForgeSsh, HostRow, Intents, ManagerRequest, Managers, Pendings, People, ProjectRow,
+    Quotas, Registry, RoleCandidate, Sealed, SecretError, Settings, SignIns,
 };
 use jidoka_factory_store::{
     Advance, CommandId, CourseRow, Error, Event, FailureId, FailureRefusal, Failures,
@@ -88,6 +88,9 @@ pub fn conformance<
     a_layer_says_of_a_role_what_it_was_last_told(&make());
     a_layer_holds_pipelines_by_name(&make());
     the_projects_are_kept_with_their_sealed_tokens_and_a_key_is_rotated_all_together(&make());
+    forge_key_rotation_is_scoped_and_keeps_late_forge_ids(&make());
+    a_project_worker_claim_waits_for_an_authorized_named_host(&make());
+    forge_keys_retire_with_routing_and_guard_project_removal(&make());
     a_project_with_work_and_no_known_repository_cannot_be_bound(&make());
     the_forges_to_sign_in_with_are_kept_with_their_sealed_secrets(&make());
     what_the_factory_is_set_to_do_is_the_default_until_it_is_set(&make());
@@ -955,6 +958,301 @@ fn a_layer_holds_pipelines_by_name(store: &impl Store) {
     assert_eq!(store.pipeline_names("global").unwrap(), ["docs"]);
     store.set_pipeline("global", "missing", None).unwrap();
     assert_eq!(store.pipeline("project/p", "dev").unwrap(), Some(docs));
+}
+
+fn ssh_project(id: &str) -> ProjectRow {
+    ProjectRow {
+        id: id.to_owned(),
+        forge: "forgejo".to_owned(),
+        url: "https://forge.example".to_owned(),
+        repo: format!("acme/{id}"),
+        close_on_completion: false,
+        token_last_four: String::new(),
+    }
+}
+
+fn ssh_route(id: &str) -> ForgeSsh {
+    ForgeSsh {
+        url: format!("ssh://git@forge.example/acme/{id}"),
+        host_keys: vec!["first host key".to_owned(), "second host key".to_owned()],
+    }
+}
+
+fn a_project_worker_claim_waits_for_an_authorized_named_host(
+    store: &(impl Registry + People + Store + Fleet),
+) {
+    use jidoka_auth::Access;
+    store
+        .set_project_with_ssh(&ssh_project("widgets"), None, Some(&ssh_route("widgets")))
+        .unwrap();
+    let (admin, writer, project) = merge_access(store);
+    let first = key("widgets#1");
+    let command = store.place(&first, worker("original"), 3).unwrap();
+    assert!(matches!(store.claim("o1", command, 4), Err(Error::NoHost)));
+    store.set_hosts("o1", &[("first".to_owned(), 1)]).unwrap();
+    assert!(
+        store
+            .claim("o1", command, 5)
+            .unwrap()
+            .unwrap()
+            .claim
+            .granted
+    );
+    assert_eq!(
+        store.bound().unwrap().first().unwrap().host.as_deref(),
+        Some("first")
+    );
+
+    store
+        .set_hosts("o1", &[("alternate".to_owned(), 1)])
+        .unwrap();
+    assert!(matches!(store.claim("o1", command, 6), Err(Error::NoHost)));
+    store
+        .set_hosts(
+            "o1",
+            &[("alternate".to_owned(), 1), ("first".to_owned(), 1)],
+        )
+        .unwrap();
+    assert!(
+        store
+            .claim("o1", command, 7)
+            .unwrap()
+            .unwrap()
+            .claim
+            .granted
+    );
+    let retry = worker("retry");
+    let next = store.supersede(&first, retry.clone(), 8).unwrap();
+    assert_eq!(store.routed_to(next).unwrap().as_deref(), Some("o1"));
+    let admins = [("forge".to_owned(), "root".to_owned())];
+    store
+        .change_directory(
+            &admins,
+            9,
+            "withdraw the first Outpost's access",
+            &mut |directory| {
+                directory.grant(admin, &project, writer, Access::Read)?;
+                directory.register_outpost(admin, "o2")
+            },
+        )
+        .unwrap();
+    assert_eq!(store.routed_to(next).unwrap(), None);
+    assert_eq!(store.claim("o1", next, 10).unwrap(), None);
+    assert!(matches!(store.claim("o2", next, 11), Err(Error::NoHost)));
+    store
+        .set_hosts("o2", &[("replacement".to_owned(), 1)])
+        .unwrap();
+    assert!(store.claim("o2", next, 12).unwrap().unwrap().claim.granted);
+    assert!(store.bound().unwrap().contains(&Bound {
+        worker: retry,
+        outpost: "o2".to_owned(),
+        host: Some("replacement".to_owned()),
+    }));
+}
+
+fn forge_key_rotation_is_scoped_and_keeps_late_forge_ids(store: &(impl Registry + People)) {
+    use jidoka_auth::{Access, ProjectId};
+
+    let admins = [("forge".to_owned(), "root".to_owned())];
+    let other = ProjectId("gadgets".to_owned());
+    for id in ["widgets", &other.0] {
+        store
+            .set_project_with_ssh(&ssh_project(id), None, Some(&ssh_route(id)))
+            .unwrap();
+    }
+    let (admin, writer, project) = merge_access(store);
+    store
+        .change_directory(&admins, 2, "enable more routes", &mut |directory| {
+            directory.adopt(admin, &other)?;
+            directory.grant(admin, &other, writer, Access::Write)?;
+            directory.register_outpost(writer, "o2")
+        })
+        .unwrap();
+
+    let key = |project: &str, outpost: &str, public_key: &str| ForgeKey {
+        project: project.to_owned(),
+        outpost: outpost.to_owned(),
+        public_key: public_key.to_owned(),
+        forge_id: None,
+        revoking: false,
+    };
+    let offer = |project: &str, outpost: &str, key: &str| {
+        store
+            .offer_forge_key(project, outpost, key, &admins)
+            .unwrap()
+    };
+    let pending = |key: &ForgeKey| {
+        assert_eq!(
+            offer(&key.project, &key.outpost, &key.public_key),
+            Some(ForgeKeyReceipt {
+                route: ssh_route(&key.project),
+                ready: false,
+            })
+        );
+    };
+    let old = key(&project.0, "o1", "original public key");
+    pending(&old);
+    let another_outpost = key(&project.0, "o2", "other Outpost public key");
+    pending(&another_outpost);
+    let another_project = key(&other.0, "o1", "other Project public key");
+    pending(&another_project);
+    assert_eq!(offer(&project.0, "o2", &old.public_key), None);
+    assert_eq!(offer(&other.0, "o1", &old.public_key), None);
+    let new = key(&project.0, "o1", "replacement public key");
+    pending(&new);
+    assert_eq!(offer(&project.0, "o1", &old.public_key), None);
+    assert_eq!(offer(&project.0, "o2", &old.public_key), None);
+    pending(&new);
+
+    store.forget_forge_key(&new).unwrap();
+    store.record_forge_key(&old, u64::MAX).unwrap();
+    assert_eq!(offer(&project.0, "o1", &old.public_key), None);
+    let revoked = ForgeKey {
+        revoking: true,
+        forge_id: Some(u64::MAX),
+        ..old.clone()
+    };
+    assert_eq!(
+        store.forge_keys(&project.0).unwrap(),
+        [revoked.clone(), new.clone(), another_outpost.clone()]
+    );
+    assert_eq!(store.forge_keys(&other.0).unwrap(), [another_project]);
+
+    store.forget_forge_key(&revoked).unwrap();
+    store.record_forge_key(&old, 42).unwrap();
+    store.record_forge_key(&new, 42).unwrap();
+    assert_eq!(
+        offer(&project.0, "o1", &new.public_key),
+        Some(ForgeKeyReceipt {
+            route: ssh_route(&project.0),
+            ready: true,
+        })
+    );
+    store.retire_forge_key(&another_outpost).unwrap();
+    assert_eq!(offer(&project.0, "o2", &another_outpost.public_key), None);
+    assert_eq!(
+        store.forge_keys(&project.0).unwrap(),
+        [
+            ForgeKey {
+                forge_id: Some(42),
+                ..new
+            },
+            ForgeKey {
+                revoking: true,
+                ..another_outpost
+            },
+        ]
+    );
+}
+
+fn project_removal_waits_for_revocation(store: &impl Registry, id: &str) {
+    assert!(matches!(
+        store.remove_project(id),
+        Err(Error::ProjectForgeKeys)
+    ));
+}
+
+fn forge_keys_retire_with_routing_and_guard_project_removal(store: &(impl Registry + People)) {
+    use jidoka_auth::Access;
+
+    let admins = [("forge".to_owned(), "root".to_owned())];
+    let mut row = ssh_project("widgets");
+    store.set_project(&row, None).unwrap();
+    let (admin, writer, project) = merge_access(store);
+    let id = &project.0;
+    let ssh = ssh_route(id);
+    let token = Sealed {
+        key: "wrapping key".to_owned(),
+        wrapped: vec![1],
+        nonce: vec![0; 12],
+        ciphertext: vec![2],
+        last_four: "WXYZ".to_owned(),
+    };
+    let read = || store.project_ssh_for_outpost(id, "o1", &admins).unwrap();
+    let offer = |key: &str| store.offer_forge_key(id, "o1", key, &admins).unwrap();
+    assert_eq!(read(), None);
+    assert_eq!(offer("before route"), None);
+    store
+        .set_project_with_ssh(&row, Some(&token), Some(&ssh))
+        .unwrap();
+    row.close_on_completion = true;
+    store.set_project(&row, None).unwrap();
+    assert_eq!(read(), Some(ssh.clone()));
+    assert_eq!(
+        store
+            .project_ssh_for_outpost(id, "unknown", &admins)
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        offer("first public key"),
+        Some(ForgeKeyReceipt {
+            route: ssh.clone(),
+            ready: false,
+        })
+    );
+    let keys = store.forge_keys(id).unwrap();
+
+    let mut wrong = row.clone();
+    "acme/other".clone_into(&mut wrong.repo);
+    assert!(matches!(
+        store.set_project_with_ssh(&wrong, None, None),
+        Err(Error::ProjectRepository)
+    ));
+    assert_eq!(read(), Some(ssh.clone()));
+    assert_eq!(store.forge_keys(id).unwrap(), keys);
+    project_removal_waits_for_revocation(store, id);
+    let token_name = jidoka_factory_store::project_token(id);
+    let stored_token = || store.secret(&token_name).unwrap();
+    assert_eq!(stored_token(), Some(token.clone()));
+
+    let change_access = |access| {
+        store
+            .change_directory(&admins, 2, "change Access", &mut |directory| {
+                directory.grant(admin, &project, writer, access)
+            })
+            .unwrap();
+    };
+    change_access(Access::Read);
+    assert_eq!(read(), None);
+    assert_eq!(offer("not a writer"), None);
+    assert!(store.forge_keys(id).unwrap()[0].revoking);
+    change_access(Access::Write);
+    assert_eq!(offer("first public key"), None);
+    offer("second public key").unwrap();
+    store
+        .change_directory(&admins, 3, "unregister Outpost", &mut |directory| {
+            directory.remove_outpost(writer, "o1")
+        })
+        .unwrap();
+    assert_eq!(read(), None);
+    assert!(
+        store
+            .forge_keys(id)
+            .unwrap()
+            .into_iter()
+            .all(|key| key.revoking)
+    );
+
+    store
+        .change_directory(&admins, 4, "register Outpost", &mut |directory| {
+            directory.register_outpost(writer, "o1")
+        })
+        .unwrap();
+    offer("third public key").unwrap();
+    store.set_project_with_ssh(&row, None, None).unwrap();
+    assert_eq!(store.project_ssh(id).unwrap(), None);
+    assert_eq!(offer("no route"), None);
+    store.set_project_with_ssh(&row, None, Some(&ssh)).unwrap();
+    assert_eq!(offer("third public key"), None);
+    project_removal_waits_for_revocation(store, id);
+    assert_eq!(stored_token(), Some(token));
+    for key in store.forge_keys(id).unwrap() {
+        assert!(key.revoking);
+        store.forget_forge_key(&key).unwrap();
+    }
+    assert!(store.remove_project(id).unwrap());
+    assert_eq!(stored_token(), None);
 }
 
 fn the_projects_are_kept_with_their_sealed_tokens_and_a_key_is_rotated_all_together(
@@ -2519,6 +2817,17 @@ fn a_command_is_read_by_the_outpost_of_its_worker_and_by_any_when_the_worker_is_
     assert_eq!(store.routed_to(second).unwrap().as_deref(), Some("o2"));
     assert_eq!(store.routed_to(third).unwrap(), None);
     assert_eq!(store.routed_to(CommandId(99)).unwrap(), None);
+
+    let retry = worker("retry");
+    let replacement = store.supersede(&key("i2"), retry.clone(), 4).unwrap();
+    assert_eq!(store.routed_to(replacement).unwrap().as_deref(), Some("o2"));
+    assert_eq!(ids("o2", third.0, 10), [replacement]);
+    assert_eq!(ids("o1", third.0, 10), []);
+    assert!(store.bound().unwrap().contains(&Bound {
+        worker: retry,
+        outpost: "o2".to_owned(),
+        host: Some("a".to_owned()),
+    }));
 }
 
 fn a_manager_is_authorized_by_an_owner_who_approves_and_the_token_is_taken_once_and_runs_out(

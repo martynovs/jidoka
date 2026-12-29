@@ -10,6 +10,11 @@ use std::time::Duration;
 
 use serde::Deserialize;
 
+use crate::{
+    agent_files,
+    worktree::{AGENT_GIT_CONFIG, Worktrees, agent_git_env},
+};
+
 /// Path of the teardown configuration file on the repository's default branch.
 pub const TEARDOWN_FILE: &str = ".jidoka/teardown.toml";
 
@@ -66,17 +71,13 @@ pub fn run_cleanup_commands(
         if cmd_text.is_empty() {
             continue;
         }
-        let mut cmd = if let Some(user) = agent_user {
-            let mut sudo = Command::new("sudo");
-            sudo.args(["-n", "-u", user, "-H", "--", "sh", "-c", cmd_text]);
-            sudo
-        } else {
-            let mut sh = Command::new("sh");
-            sh.args(["-c", cmd_text]);
-            sh
-        };
-        cmd.current_dir(worktree);
-        match cmd.output() {
+        match agent_files::command(agent_user, "/bin/sh")
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+            .current_dir(worktree)
+            .args(["-c", cmd_text])
+            .output()
+        {
             Ok(out) if out.status.success() => {}
             Ok(out) => failures.push(format!(
                 "cleanup `{cmd_text}` exited with {}: {}",
@@ -186,10 +187,13 @@ fn os_birth_of(pid: u32) -> Option<String> {
 }
 
 #[cfg(target_os = "linux")]
-fn os_holders(worktree: &Path) -> Result<Vec<ProcessInfo>, String> {
+fn os_holders(worktree: &Path, agent_user: Option<&str>) -> Result<Vec<ProcessInfo>, String> {
     let root = worktree
         .canonicalize()
         .map_err(|e| format!("canonicalize {}: {e}", worktree.display()))?;
+    if let Some(user) = agent_user {
+        return agent_holders(&root, user);
+    }
     let entries = std::fs::read_dir("/proc").map_err(|e| format!("read /proc: {e}"))?;
     let mut found = Vec::new();
     for entry in entries.flatten() {
@@ -213,6 +217,91 @@ fn os_holders(worktree: &Path) -> Result<Vec<ProcessInfo>, String> {
     Ok(found)
 }
 
+#[cfg(target_os = "linux")]
+fn agent_holders(root: &Path, user: &str) -> Result<Vec<ProcessInfo>, String> {
+    // Outpost cannot inspect other users' procfs links even on a normally configured Host.
+    let scan = r#"
+        set -efu
+        root=$1
+        process_stat() {
+            if stat=$(/bin/cat "$proc/stat" 2>/dev/null); then
+                set -- ${stat##*) }
+                case "$1" in Z|X|x) return 1;; esac
+                birth=${20}
+            elif [ ! -d "$proc" ]; then
+                return 1
+            else
+                echo "cannot inspect $proc/stat" >&2
+                exit 2
+            fi
+        }
+        check_link() {
+            if dest=$(/usr/bin/readlink -n -- "$1" 2>/dev/null && printf .); then
+                dest=${dest%.}
+                dest=${dest% (deleted)}
+                case "$dest" in "$root"|"$root"/*) holding=yes;; esac
+            elif [ -L "$1" ]; then
+                unknown=yes
+            fi
+        }
+
+        uid=$(/usr/bin/id -u)
+        pids=$(/bin/ps -u "$uid" -o pid=)
+        for pid in $pids; do
+            proc=/proc/$pid
+            process_stat || continue
+            before=$birth
+            holding=no
+            unknown=no
+            check_link "$proc/cwd"
+            if [ "$holding" = no ]; then
+                if fds=$(/bin/ls -1 -- "$proc/fd" 2>/dev/null); then
+                    for fd in $fds; do
+                        check_link "$proc/fd/$fd"
+                        [ "$holding" = no ] || break
+                    done
+                else
+                    unknown=yes
+                fi
+            fi
+            process_stat || continue
+            if [ "$before" != "$birth" ]; then
+                echo "Agent process $pid changed identity during Worktree inspection" >&2
+                exit 2
+            fi
+            if [ "$holding" = yes ]; then
+                printf '%s %s\n' "$pid" "$birth"
+            elif [ "$unknown" = yes ]; then
+                echo "cannot inspect Agent process $pid for Worktree activity" >&2
+                exit 2
+            fi
+        done
+    "#;
+    let out = agent_files::shell(Some(user), scan)
+        .arg(root)
+        .output()
+        .map_err(|why| why.to_string())?;
+    if !out.status.success() {
+        return Err(format!(
+            "Agent process inspection exited {}: {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    let text = std::str::from_utf8(&out.stdout).map_err(|why| why.to_string())?;
+    text.lines()
+        .map(|line| {
+            let (pid, birth) = line
+                .split_once(' ')
+                .ok_or("invalid Agent process identity")?;
+            Ok(ProcessInfo {
+                pid: pid.parse::<u32>().map_err(|why| why.to_string())?,
+                birth_id: birth.to_owned(),
+            })
+        })
+        .collect()
+}
+
 #[cfg(not(target_os = "linux"))]
 fn os_parent_of(pid: u32) -> Option<u32> {
     let out = Command::new("ps")
@@ -233,14 +322,14 @@ fn os_birth_of(pid: u32) -> Option<String> {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn os_holders(worktree: &Path) -> Result<Vec<ProcessInfo>, String> {
-    let out = Command::new("lsof")
+fn os_holders(worktree: &Path, agent_user: Option<&str>) -> Result<Vec<ProcessInfo>, String> {
+    let out = agent_files::command(agent_user, "lsof")
         .args(["-t", "+D"])
         .arg(worktree)
         .output()
         .map_err(|e| format!("lsof failed: {e}"))?;
     let stderr = String::from_utf8_lossy(&out.stderr);
-    if !out.status.success() && !stderr.trim().is_empty() {
+    if !stderr.trim().is_empty() || (!out.status.success() && out.status.code() != Some(1)) {
         return Err(format!("lsof exited {}: {}", out.status, stderr.trim()));
     }
     let mut found = Vec::new();
@@ -254,8 +343,20 @@ fn os_holders(worktree: &Path) -> Result<Vec<ProcessInfo>, String> {
     Ok(found)
 }
 
-fn os_signal(pid: u32, sig: i32) -> bool {
-    Command::new("kill")
+fn os_birth_as(pid: u32, agent_user: Option<&str>) -> Option<String> {
+    #[cfg(target_os = "linux")]
+    if let Some(user) = agent_user {
+        let path = PathBuf::from(format!("/proc/{pid}/stat"));
+        let stat = agent_files::read(Some(user), &path, METADATA_LIMIT).ok()?;
+        return parse_proc_stat(std::str::from_utf8(&stat).ok()?).map(|(_, birth)| birth);
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = agent_user;
+    os_birth_of(pid)
+}
+
+fn os_signal(pid: u32, sig: i32, agent_user: Option<&str>) -> bool {
+    agent_files::command(agent_user, "kill")
         .args([&format!("-{sig}"), &pid.to_string()])
         .output()
         .is_ok_and(|o| o.status.success())
@@ -263,41 +364,22 @@ fn os_signal(pid: u32, sig: i32) -> bool {
 
 /// Sweep lingering OS processes holding open files or `cwd` inside `worktree` using OS primitives.
 #[must_use]
+pub fn sweep_worktree(worktree: &Path) -> SweepReport {
+    sweep_worktree_as(worktree, None)
+}
 #[expect(
     clippy::disallowed_methods,
     reason = "synchronous SIGTERM-to-SIGKILL grace period inside blocking teardown"
 )]
-pub fn sweep_worktree(worktree: &Path) -> SweepReport {
+fn sweep_worktree_as(worktree: &Path, agent_user: Option<&str>) -> SweepReport {
     sweep_with(
-        os_holders(worktree),
+        os_holders(worktree, agent_user),
         std::process::id(),
         os_parent_of,
-        os_birth_of,
-        os_signal,
+        |pid| os_birth_as(pid, agent_user),
+        |pid, sig| os_signal(pid, sig, agent_user),
         || std::thread::sleep(Duration::from_millis(200)),
     )
-}
-
-/// Resolve the Worktree's upstream default branch ref (e.g. `origin/main`), falling back to `"HEAD"`.
-pub(crate) fn default_ref_in(
-    git: &Path,
-    worktree: &Path,
-    agent_user: Option<&str>,
-    git_dir: Option<&Path>,
-) -> String {
-    git_at(git, worktree, agent_user, git_dir)
-        .args([
-            "symbolic-ref",
-            "--quiet",
-            "--short",
-            "refs/remotes/origin/HEAD",
-        ])
-        .output()
-        .ok()
-        .filter(|out| out.status.success())
-        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "HEAD".to_owned())
 }
 
 /// Run the full Worktree retirement pipeline: project cleanup commands (as `agent_user`),
@@ -308,9 +390,9 @@ pub fn retire_worktree(
     worktree: &Path,
     config: &TeardownConfig,
     agent_user: Option<&str>,
-    default_ref: &str,
+    default_oid: &str,
 ) -> TeardownReport {
-    retire_in(git, worktree, config, agent_user, default_ref, None)
+    retire_in(git, worktree, config, agent_user, default_oid, None)
 }
 
 pub(crate) fn retire_in(
@@ -318,12 +400,16 @@ pub(crate) fn retire_in(
     worktree: &Path,
     config: &TeardownConfig,
     agent_user: Option<&str>,
-    default_ref: &str,
+    default_oid: &str,
     git_dir: Option<&Path>,
 ) -> TeardownReport {
     let cleanup_failures = run_cleanup_commands(worktree, &config.cleanup, agent_user);
-    let sweep = sweep_worktree(worktree);
-    let leftovers = inspect_leftovers_as(git, worktree, default_ref, agent_user, git_dir);
+    let sweep = sweep_worktree_as(worktree, agent_user);
+    let leftovers = if is_oid(default_oid) {
+        inspect_leftovers_as(git, worktree, default_oid, agent_user, git_dir)
+    } else {
+        Err("no verified Mirror default commit".to_owned())
+    };
     TeardownReport {
         cleanup_failures,
         sweep,
@@ -355,7 +441,7 @@ pub fn inspect_leftovers(
     inspect_leftovers_as(git, worktree, default_ref, None, None)
 }
 
-fn inspect_leftovers_as(
+pub(crate) fn inspect_leftovers_as(
     git: &Path,
     worktree: &Path,
     default_ref: &str,
@@ -363,7 +449,12 @@ fn inspect_leftovers_as(
     git_dir: Option<&Path>,
 ) -> Result<Leftovers, String> {
     let status = git_at(git, worktree, agent_user, git_dir)
-        .args(["status", "--porcelain", "--untracked-files=all"])
+        .args([
+            "status",
+            "--porcelain",
+            "--untracked-files=all",
+            "--ignore-submodules=none",
+        ])
         .output()
         .map_err(|e| format!("git status failed: {e}"))?;
     if !status.status.success() {
@@ -447,9 +538,7 @@ fn is_squash_merged_as(
 /// Returns an error if `git reset --hard` or `git clean -ffdq` fails.
 pub fn discard_leftovers(git: &Path, worktree: &Path) -> Result<(), String> {
     for args in [&["reset", "--hard", "HEAD"][..], &["clean", "-ffdq"][..]] {
-        let out = Command::new(git)
-            .arg("-C")
-            .arg(worktree)
+        let out = git_at(git, worktree, None, None)
             .args(args)
             .output()
             .map_err(|e| format!("git {} failed: {e}", args.join(" ")))?;
@@ -467,19 +556,11 @@ pub fn discard_leftovers(git: &Path, worktree: &Path) -> Result<(), String> {
 
 /// Build a hardened `git` [`Command`], running under `sudo -n -u <user> -H` when `agent_user` is set.
 fn git_cmd(git: &Path, agent_user: Option<&str>) -> Command {
-    let mut cmd = if let Some(user) = agent_user {
-        let mut c = Command::new("sudo");
-        c.args(["-n", "-u", user, "-H", "--"]).arg(git);
-        c
-    } else {
-        Command::new(git)
-    };
-    cmd.args([
-        "-c",
-        "core.hooksPath=/dev/null",
-        "-c",
-        "core.fsmonitor=false",
-    ]);
+    let mut cmd = agent_git_env(agent_user);
+    cmd.args(["GIT_NO_LAZY_FETCH=1", "GIT_GRAFT_FILE=/dev/null"])
+        .arg(git)
+        .arg("--no-optional-locks")
+        .args(AGENT_GIT_CONFIG);
     cmd
 }
 
@@ -493,101 +574,191 @@ fn git_at(
     command.arg("-C").arg(worktree);
     if let Some(git_dir) = git_dir {
         command
-            .env_remove("GIT_COMMON_DIR")
             .arg("--git-dir")
-            .arg(git_dir);
+            .arg(git_dir)
+            .arg("--work-tree")
+            .arg(worktree);
     }
     command
 }
 
-pub(crate) fn fetch_repo(git: &Path, repo: &Path, agent_user: Option<&str>) {
-    drop(
-        git_cmd(git, agent_user)
-            .arg("-C")
-            .arg(repo)
-            .args(["fetch", "--prune", "--quiet", "origin"])
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .output(),
-    );
+const METADATA_LIMIT: usize = 4096;
+
+fn metadata_path(bytes: &[u8]) -> Option<&Path> {
+    let value = std::str::from_utf8(bytes).ok()?;
+    let value = value.strip_suffix('\n').unwrap_or(value);
+    (!value.is_empty() && !value.contains(['\0', '\n', '\r'])).then(|| Path::new(value))
 }
 
-/// Resolve the parent Git Clone root of a linked Worktree (`<repo>/.git/worktrees/<name>`).
-fn parent_git_repo(worktree: &Path) -> Option<PathBuf> {
+/// Resolve only a linked Worktree whose Git metadata points back to its own checkout.
+pub(crate) fn parent_git_repo(worktree: &Path, agent_user: Option<&str>) -> Option<PathBuf> {
+    if !std::fs::symlink_metadata(worktree).ok()?.is_dir() {
+        return None;
+    }
     let dot_git = worktree.join(".git");
-    if !dot_git.is_file() {
+    if !std::fs::symlink_metadata(&dot_git).ok()?.is_file() {
         return None;
     }
-    let text = std::fs::read_to_string(&dot_git).ok()?;
-    let raw = text.strip_prefix("gitdir: ")?;
-    let raw = raw.strip_suffix('\n').unwrap_or(raw);
-    let gitdir = if Path::new(raw).is_absolute() {
-        PathBuf::from(raw)
-    } else {
-        worktree.join(raw)
-    };
-    let worktrees_dir = gitdir.parent()?;
-    if worktrees_dir.file_name().and_then(std::ffi::OsStr::to_str) != Some("worktrees") {
-        return None;
-    }
+    let text = agent_files::read(agent_user, &dot_git, METADATA_LIMIT).ok()?;
+    let metadata = worktree.join(metadata_path(text.strip_prefix(b"gitdir: ")?)?);
+    let metadata = std::fs::canonicalize(metadata).ok()?;
+    let worktrees_dir = metadata.parent()?;
     let repo_git = worktrees_dir.parent()?;
-    if repo_git.file_name().and_then(std::ffi::OsStr::to_str) != Some(".git") {
+    if !worktrees_dir.ends_with("worktrees") || !repo_git.ends_with(".git") {
         return None;
     }
-    std::fs::canonicalize(repo_git.parent()?).ok()
+    let backlink = agent_files::read(agent_user, &metadata.join("gitdir"), METADATA_LIMIT).ok()?;
+    let backlink = metadata.join(metadata_path(&backlink)?);
+    let common = agent_files::read(agent_user, &metadata.join("commondir"), METADATA_LIMIT).ok()?;
+    if !backlink.ends_with(".git")
+        || std::fs::canonicalize(backlink.parent()?).ok()?
+            != std::fs::canonicalize(worktree).ok()?
+        || std::fs::canonicalize(metadata.join(metadata_path(&common)?)).ok()? != repo_git
+    {
+        return None;
+    }
+    Some(repo_git.parent()?.to_path_buf())
 }
 
-/// Best-effort `git fetch --prune --quiet origin` on `worktree`'s parent Clone so `default_ref`
-/// reflects recently merged work before Leftovers inspection.
-pub fn fetch_origin(git: &Path, worktree: &Path, agent_user: Option<&str>) {
-    let Some(repo) = parent_git_repo(worktree) else {
-        return;
-    };
-    fetch_repo(git, &repo, agent_user);
+/// Enumerate inactive linked Worktrees without inspecting or changing their Git history.
+pub(crate) fn sweep_candidates(
+    bases: &[PathBuf],
+    active_cwds: &BTreeSet<PathBuf>,
+    agent_user: Option<&str>,
+) -> Vec<(PathBuf, PathBuf)> {
+    let canonical_active: BTreeSet<_> = active_cwds
+        .iter()
+        .filter_map(|path| std::fs::canonicalize(path).ok())
+        .collect();
+    let mut candidates = Vec::new();
+    for base in bases {
+        let trees = base.join("worktrees");
+        let repos = base.join("repos");
+        if ![&trees, &repos]
+            .into_iter()
+            .all(|path| std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir()))
+        {
+            continue;
+        }
+        let (Ok(entries), Ok(repos)) = (std::fs::read_dir(trees), std::fs::canonicalize(repos))
+        else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                continue;
+            }
+            let worktree = entry.path();
+            let Ok(canonical) = std::fs::canonicalize(&worktree) else {
+                continue;
+            };
+            if active_cwds.iter().any(|cwd| cwd.starts_with(&worktree))
+                || canonical_active
+                    .iter()
+                    .any(|cwd| cwd.starts_with(&canonical))
+            {
+                continue;
+            }
+            if let Some(repo) = parent_git_repo(&worktree, agent_user)
+                .filter(|repo| repo.parent() == Some(repos.as_path()))
+            {
+                candidates.push((worktree, repo));
+            }
+        }
+    }
+    candidates
 }
 
-/// Remove a clean linked Worktree, its local non-default branch, and its sibling `.session`
-/// marker (and matching `.current` pointer for `fresh` Worktrees). Returns `Ok(false)` when
-/// `worktree` is not a linked Worktree or `default_ref` is missing/`"HEAD"` (fail-closed).
+pub(crate) fn worktree_has_holders(
+    worktree: &Path,
+    agent_user: Option<&str>,
+) -> Result<bool, String> {
+    os_holders(worktree, agent_user).map(|holders| !holders.is_empty())
+}
+
+fn is_oid(oid: &str) -> bool {
+    matches!(oid.len(), 40 | 64) && oid.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+/// Remove a clean linked Worktree using a verified Mirror default OID, preserving local refs.
 ///
 /// # Errors
-/// Returns an error if `git worktree remove` fails.
+/// Returns an error when Git metadata or clean state cannot be verified or removal fails.
 pub fn remove_clean_worktree(
     git: &Path,
     worktree: &Path,
-    default_ref: &str,
+    default_oid: &str,
     agent_user: Option<&str>,
 ) -> Result<bool, String> {
-    let Some(repo) = parent_git_repo(worktree) else {
+    let Some(repo) = parent_git_repo(worktree, agent_user) else {
         return Ok(false);
     };
-    remove_from_repo(git, &repo, worktree, default_ref, agent_user, None)
+    remove_from_repo(git, &repo, worktree, default_oid, agent_user, None, None)
 }
 
 pub(crate) fn remove_from_repo(
     git: &Path,
     repo: &Path,
     worktree: &Path,
-    default_ref: &str,
+    default_oid: &str,
     agent_user: Option<&str>,
     git_dir: Option<&Path>,
+    expected_branch: Option<&str>,
 ) -> Result<bool, String> {
-    if default_ref.is_empty() || default_ref == "HEAD" {
+    if !is_oid(default_oid) {
         return Ok(false);
     }
-    let branch = git_at(git, worktree, agent_user, git_dir)
-        .args(["symbolic-ref", "--short", "HEAD"])
-        .output()
-        .ok()
-        .filter(|out| out.status.success())
-        .and_then(|out| {
-            let name = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-            (!name.is_empty()).then_some(name)
+    let trees = Worktrees::new(git).with_agent_user(agent_user.map(str::to_owned));
+    let Some(metadata) = trees.checkout_metadata(repo, worktree)? else {
+        return Ok(false);
+    };
+    if git_dir.is_some_and(|expected| expected != metadata.as_path()) {
+        return Ok(false);
+    }
+    let at_checkout = || git_at(git, worktree, agent_user, Some(&metadata));
+    let at_clone = || {
+        let mut command = git_cmd(git, agent_user);
+        command.arg("-C").arg(repo).arg("--git-dir=.git");
+        command
+    };
+    let checkout_head = || {
+        let out = at_checkout()
+            .args(["rev-parse", "--verify", "HEAD^{commit}"])
+            .output()
+            .map_err(|why| why.to_string())?;
+        let head = String::from_utf8(out.stdout).map_err(|why| why.to_string())?;
+        if !out.status.success() || !is_oid(head.trim()) {
+            return Err("cannot verify the Worktree's HEAD".to_owned());
+        }
+        Ok(head)
+    };
+    let head = checkout_head()?;
+    let branch = expected_branch
+        .filter(|name| !matches!(*name, "main" | "master"))
+        .map(|name| format!("refs/heads/{name}"))
+        .filter(|reference| {
+            at_checkout()
+                .args(["symbolic-ref", "--quiet", "--no-recurse", "HEAD"])
+                .output()
+                .is_ok_and(|out| {
+                    out.status.success()
+                        && out.stdout.strip_suffix(b"\n") == Some(reference.as_bytes())
+                })
         });
-    // Omit `--force` so concurrent modifications in the TOCTOU window fail safely instead of wiping dirty files.
-    let removed = git_cmd(git, agent_user)
-        .arg("-C")
-        .arg(repo)
-        .args(["worktree", "remove"])
+    if inspect_leftovers_as(git, worktree, default_oid, agent_user, Some(&metadata))?
+        != Leftovers::Clean
+        || trees.checkout_metadata(repo, worktree)?.as_ref() != Some(&metadata)
+        || checkout_head()? != head
+    {
+        return Ok(false);
+    }
+
+    if agent_user.is_some() && !os_holders(worktree, agent_user)?.is_empty() {
+        return Ok(false);
+    }
+    // No --force: Git must also confirm the Worktree is unlocked and still clean.
+    let removed = at_clone()
+        .args(["worktree", "remove", "--"])
         .arg(worktree)
         .output()
         .map_err(|e| format!("git worktree remove failed: {e}"))?;
@@ -598,105 +769,71 @@ pub(crate) fn remove_from_repo(
             String::from_utf8_lossy(&removed.stderr).trim()
         ));
     }
-    drop(
-        git_cmd(git, agent_user)
-            .arg("-C")
-            .arg(repo)
-            .args(["worktree", "prune"])
-            .output(),
-    );
-    let default_branch = default_ref.strip_prefix("origin/").unwrap_or(default_ref);
-    if let Some(branch) = branch
-        && branch != "main"
-        && branch != "master"
-        && branch != default_branch
-    {
-        drop(
-            git_cmd(git, agent_user)
-                .arg("-C")
-                .arg(repo)
-                .args(["branch", "-D", &branch])
-                .output(),
-        );
+    if !matches!(
+        std::fs::symlink_metadata(worktree),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound
+    ) {
+        return Ok(false);
     }
-    if let Some(name) = worktree.file_name().and_then(std::ffi::OsStr::to_str) {
-        drop(std::fs::remove_file(
-            worktree.with_file_name(format!("{name}.session")),
-        ));
-        drop(std::fs::remove_file(
-            crate::worktree::Worktrees::review_note(worktree),
-        ));
-        if let Some((base, worker_suffix)) = name.split_once('.') {
-            let current_path = worktree.with_file_name(format!("{base}.current"));
-            if std::fs::read_to_string(&current_path).is_ok_and(|val| val.trim() == worker_suffix) {
-                drop(std::fs::remove_file(current_path));
-            }
-        }
+
+    if let Some(branch) = branch {
+        delete_unused_branch(at_clone, &branch, head.trim());
     }
+    remove_worktree_notes(worktree, agent_user);
     Ok(true)
 }
 
-/// Periodically reconcile and remove clean linked Worktrees under each `<base>/worktrees/` that
-/// are not currently in use by any running terminal or bound Worker in `active_cwds`.
-///
-/// Fetches `origin` at most once per parent Clone per sweep so `default_ref` includes newly
-/// merged work, fails closed when `default_ref` is `"HEAD"`, and removes only Worktrees where
-/// [`inspect_leftovers`] reports [`Leftovers::Clean`].
-#[must_use]
-pub fn sweep_clean_worktrees(
-    git: &Path,
-    bases: &[PathBuf],
-    active_cwds: &BTreeSet<PathBuf>,
-    agent_user: Option<&str>,
-) -> usize {
-    let mut fetched_repos = BTreeSet::new();
-    let mut removed = 0;
-    let trees = crate::worktree::Worktrees::new(git).with_agent_user(agent_user.map(str::to_owned));
-    for base in bases {
-        let (Ok(entries), Ok(repos)) = (
-            std::fs::read_dir(base.join("worktrees")),
-            std::fs::canonicalize(base.join("repos")),
-        ) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let wt = entry.path();
-            if !wt.is_dir() {
-                continue;
-            }
-            let canon = std::fs::canonicalize(&wt).unwrap_or_else(|_| wt.clone());
-            if active_cwds.contains(&wt) || active_cwds.contains(&canon) {
-                continue;
-            }
-            let Some(repo) =
-                parent_git_repo(&wt).filter(|repo| repo.parent() == Some(repos.as_path()))
-            else {
-                continue;
-            };
-            let Ok(Some(git_dir)) = trees.checkout_metadata(&repo, &wt) else {
-                continue;
-            };
-            if fetched_repos.insert(repo.clone()) {
-                fetch_repo(git, &repo, agent_user);
-            }
-            let default_ref = default_ref_in(git, &wt, agent_user, Some(&git_dir));
-            if default_ref.is_empty() || default_ref == "HEAD" {
-                continue;
-            }
-            if matches!(
-                inspect_leftovers_as(git, &wt, &default_ref, agent_user, Some(&git_dir)),
-                Ok(Leftovers::Clean)
-            ) && trees
-                .checkout_metadata(&repo, &wt)
-                .is_ok_and(|current| current.as_ref() == Some(&git_dir))
-                && remove_from_repo(git, &repo, &wt, &default_ref, agent_user, Some(&git_dir))
-                    .unwrap_or(false)
+fn delete_unused_branch(at_clone: impl Fn() -> Command, branch: &str, head: &str) {
+    let Ok(list) = at_clone()
+        .args(["worktree", "list", "--porcelain", "-z"])
+        .output()
+    else {
+        return;
+    };
+    if !list.status.success()
+        || list
+            .stdout
+            .split(|byte| *byte == 0)
+            .any(|field| field.strip_prefix(b"branch ") == Some(branch.as_bytes()))
+    {
+        return;
+    }
+    drop(
+        at_clone()
+            .args(["update-ref", "--no-deref", "-d", branch, head])
+            .output(),
+    );
+}
+
+fn remove_worktree_notes(worktree: &Path, agent_user: Option<&str>) {
+    if let Some(name) = worktree.file_name().and_then(std::ffi::OsStr::to_str) {
+        drop(agent_files::remove(
+            agent_user,
+            &worktree.with_file_name(format!("{name}.session")),
+        ));
+        drop(agent_files::remove(
+            agent_user,
+            &Worktrees::review_note(worktree),
+        ));
+        let (base, suffix) = name.split_once('.').unwrap_or((name, ""));
+        if !suffix.is_empty() {
+            let current = worktree.with_file_name(format!("{base}.current"));
+            if agent_files::read(agent_user, &current, METADATA_LIMIT)
+                .is_ok_and(|value| value.strip_suffix(b"\n").unwrap_or(&value) == suffix.as_bytes())
             {
-                removed += 1;
+                drop(agent_files::remove(agent_user, &current));
             }
         }
+        let read_only = worktree.with_file_name(format!("{base}.read-only-current"));
+        if agent_files::read(agent_user, &read_only, METADATA_LIMIT).is_ok_and(|value| {
+            std::str::from_utf8(&value)
+                .ok()
+                .and_then(|text| text.split_once('\n'))
+                .is_some_and(|(_, selected)| selected == suffix)
+        }) {
+            drop(agent_files::remove(agent_user, &read_only));
+        }
     }
-    removed
 }
 
 const COMMIT_MSG_HOOK: &str = r#"#!/bin/sh
@@ -758,6 +895,13 @@ fi
 /// # Errors
 /// Returns an error if the directory or hook scripts cannot be written.
 pub fn ensure_trailer_hook_dir(dir: &Path) -> Result<PathBuf, String> {
+    ensure_trailer_hook_dir_as(dir, None)
+}
+
+pub(crate) fn ensure_trailer_hook_dir_as(
+    dir: &Path,
+    agent_user: Option<&str>,
+) -> Result<PathBuf, String> {
     let hooks: [(&str, &str); 8] = [
         ("commit-msg", COMMIT_MSG_HOOK),
         ("pre-commit", CHAIN_HOOK),
@@ -769,38 +913,133 @@ pub fn ensure_trailer_hook_dir(dir: &Path) -> Result<PathBuf, String> {
         ("post-merge", CHAIN_HOOK),
     ];
     let up_to_date = hooks.iter().all(|(name, body)| {
-        std::fs::read_to_string(dir.join(name)).is_ok_and(|existing| existing == *body)
+        agent_files::read(agent_user, &dir.join(name), body.len())
+            .is_ok_and(|existing| existing == body.as_bytes())
     });
     if up_to_date {
         return Ok(dir.to_path_buf());
     }
-    if dir.exists() {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755))
-                .map_err(|e| format!("{}: {e}", dir.display()))?;
+    let chmod = |mode: &str| {
+        let output = agent_files::command(agent_user, "chmod")
+            .arg(mode)
+            .arg(dir)
+            .output()
+            .map_err(|e| format!("{}: {e}", dir.display()))?;
+        if output.status.success() {
+            Ok(())
+        } else {
+            Err(format!("{}: chmod exited {}", dir.display(), output.status))
         }
-    } else {
-        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    }
+    };
+    agent_files::create_dir_all(agent_user, dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    chmod("0755")?;
     for (name, body) in hooks {
         let path = dir.join(name);
-        let tmp = dir.join(format!(".{name}.tmp.{}", std::process::id()));
-        std::fs::write(&tmp, body).map_err(|e| format!("{}: {e}", tmp.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o555))
-                .map_err(|e| format!("{}: {e}", tmp.display()))?;
-        }
-        std::fs::rename(&tmp, &path).map_err(|e| format!("{}: {e}", path.display()))?;
+        agent_files::write(agent_user, &path, body.as_bytes(), true)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o555))
-            .map_err(|e| format!("{}: {e}", dir.display()))?;
-    }
+    chmod("0555")?;
     Ok(dir.to_path_buf())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{METADATA_LIMIT, delete_unused_branch, git_cmd, sweep_candidates};
+    use std::{
+        collections::BTreeSet,
+        fs,
+        path::{Path, PathBuf},
+    };
+
+    fn temp_dir() -> PathBuf {
+        let mut random = [0; 8];
+        getrandom::fill(&mut random).unwrap();
+        let path =
+            std::env::temp_dir().join(format!("jidoka-teardown-{:x}", u64::from_ne_bytes(random)));
+        fs::create_dir(&path).unwrap();
+        path
+    }
+
+    #[test]
+    fn candidates_require_host_clone_and_reciprocal_metadata_and_skip_active_cwds() {
+        let base = temp_dir();
+        let repo = base.join("repos/project");
+        let outside = base.join("outside/project");
+        let worktrees = base.join("worktrees");
+        let link = |name: &str, clone: &Path| {
+            let path = worktrees.join(name);
+            let metadata = clone.join(".git/worktrees").join(name);
+            fs::create_dir_all(&path).unwrap();
+            fs::create_dir_all(&metadata).unwrap();
+            fs::write(
+                path.join(".git"),
+                format!("gitdir: {}\n", metadata.display()),
+            )
+            .unwrap();
+            fs::write(metadata.join("commondir"), "../..\n").unwrap();
+            fs::write(
+                metadata.join("gitdir"),
+                format!("{}\n", path.join(".git").display()),
+            )
+            .unwrap();
+            path
+        };
+        let idle = link("idle", &repo);
+        let active = link("active", &repo);
+        let forged = link("forged", &repo);
+        let oversized = link("oversized", &repo);
+        let misplaced = link("misplaced", &outside);
+        let nested = active.join("nested");
+        fs::create_dir(&nested).unwrap();
+        fs::copy(active.join(".git"), forged.join(".git")).unwrap();
+        fs::write(oversized.join(".git"), vec![b'x'; METADATA_LIMIT + 1]).unwrap();
+        fs::write(worktrees.join("marker.session"), "").unwrap();
+        fs::write(
+            idle.join("local-changes"),
+            "must not be inspected or modified",
+        )
+        .unwrap();
+        assert_eq!(
+            sweep_candidates(std::slice::from_ref(&base), &BTreeSet::from([nested]), None),
+            vec![(idle.clone(), fs::canonicalize(repo).unwrap())]
+        );
+        assert!(idle.join("local-changes").exists());
+        assert!(misplaced.exists());
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn branch_deletion_requires_the_expected_oid_and_no_checkout() {
+        let base = temp_dir();
+        let at_clone = || {
+            let mut command = git_cmd(Path::new("git"), None);
+            command.current_dir(&base).args([
+                "-c",
+                "user.name=Jidoka",
+                "-c",
+                "user.email=jidoka@example.com",
+            ]);
+            command
+        };
+        let git = |args: &[&str]| {
+            let out = at_clone().args(args).output().unwrap();
+            assert!(out.status.success(), "git {args:?}: {:?}", out.stderr);
+            String::from_utf8(out.stdout).unwrap()
+        };
+        git(&["init", "-b", "main"]);
+        git(&["commit", "--allow-empty", "-m", "first"]);
+        git(&["branch", "candidate"]);
+        let first = git(&["rev-parse", "HEAD"]);
+        git(&["commit", "--allow-empty", "-m", "second"]);
+        let second = git(&["rev-parse", "HEAD"]);
+
+        delete_unused_branch(at_clone, "refs/heads/main", second.trim());
+        delete_unused_branch(at_clone, "refs/heads/candidate", second.trim());
+        assert_eq!(git(&["rev-parse", "refs/heads/main"]), second);
+        assert_eq!(git(&["rev-parse", "refs/heads/candidate"]), first);
+        delete_unused_branch(at_clone, "refs/heads/candidate", first.trim());
+        assert_eq!(git(&["branch", "--list", "candidate"]), "");
+
+        fs::remove_dir_all(base).unwrap();
+    }
 }

@@ -1206,10 +1206,14 @@ async fn pending_project_commands_are_reoffered_when_the_outpost_gains_write_acc
 /// A Factory with `root`, `bob` (2, who owns the Outpost `o1` and the Project `widgets`) and `eve` (3, who may read it), the services for
 /// the Outposts `o1` and `o2`.
 fn manager_world() -> (Arc<Sqlite>, Service<Sqlite>, Service<Sqlite>) {
+    manager_world_with(Sqlite::memory().unwrap())
+}
+
+fn manager_world_with(store: Sqlite) -> (Arc<Sqlite>, Service<Sqlite>, Service<Sqlite>) {
     use jidoka_auth::{Access, Account, ProjectId};
     use jidoka_factory_store::People as _;
 
-    let store = Arc::new(Sqlite::memory().unwrap());
+    let store = Arc::new(store);
     let admins = Arc::new(vec![("gitlab".to_owned(), "root".to_owned())]);
     let made = |outpost: &str| {
         Service::new(Arc::clone(&store), outpost.to_owned()).with_admins(Arc::clone(&admins))
@@ -1234,6 +1238,124 @@ fn manager_world() -> (Arc<Sqlite>, Service<Sqlite>, Service<Sqlite>) {
         })
         .unwrap();
     (store, service, other)
+}
+
+async fn assert_mirror_denied(
+    link: &jidoka_protocol::irpc::jidoka_link::Remote,
+    read: jidoka_protocol::client::jidoka_link::read_mirror_route::Request,
+    offer: jidoka_protocol::client::jidoka_link::offer_forge_key::Request,
+) {
+    use jidoka_protocol::client::jidoka_link::{offer_forge_key, read_mirror_route};
+    assert!(matches!(
+        link.read_mirror_route(read).await,
+        Err(Error::Refused(read_mirror_route::Refusal::Status404))
+    ));
+    assert!(matches!(
+        link.offer_forge_key(offer).await,
+        Err(Error::Refused(offer_forge_key::Refusal::Status404))
+    ));
+}
+
+#[tokio::test]
+async fn an_authenticated_outpost_has_a_mirror_route_only_with_confirmed_ssh_and_write_access() {
+    use jidoka_auth::{Access, ProjectId, UserId};
+    use jidoka_factory_cli::{layers::NoFiles, outposts::Outposts, service::serve_with};
+    use jidoka_factory_store::{ForgeSsh, People as _, ProjectRow, Registry as _};
+    use jidoka_protocol::client::jidoka_link::{offer_forge_key, read_mirror_route};
+    use jidoka_protocol::irpc::jidoka_link::{Protocol, Remote};
+    use jidoka_transport::{ALPN, Config, bind, client};
+
+    const HOST_KEY: &str =
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB";
+    const FORGE_KEY: &str =
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIC";
+
+    let row = |id: &str| ProjectRow {
+        id: id.to_owned(),
+        forge: "forgejo".to_owned(),
+        url: "https://forge.example".to_owned(),
+        repo: format!("acme/{id}"),
+        close_on_completion: true,
+        token_last_four: String::new(),
+    };
+    let ssh = |id: &str| ForgeSsh {
+        url: format!("ssh://git@forge.example:2222/acme/{id}.git"),
+        host_keys: vec![HOST_KEY.to_owned()],
+    };
+    let store = Sqlite::memory().unwrap();
+    store.set_project(&row("widgets"), None).unwrap();
+    store
+        .set_project_with_ssh(&row("gadgets"), None, Some(&ssh("gadgets")))
+        .unwrap();
+    let (store, _, _) = manager_world_with(store);
+    let config = || Config {
+        alpn: ALPN.to_vec(),
+        bind: Some("127.0.0.1:0".to_owned()),
+        ..Config::default()
+    };
+    let factory = bind(config()).await.unwrap();
+    let endpoint = bind(config()).await.unwrap();
+    let outpost = endpoint.id().to_string();
+    let widgets = ProjectId("widgets".to_owned());
+    let owner = UserId(2);
+    let writer = UserId(3);
+    store
+        .change_directory(&[], 3, "register a writer's Outpost", &mut |directory| {
+            directory.adopt(owner, &ProjectId("gadgets".to_owned()))?;
+            directory.grant(owner, &widgets, writer, Access::Write)?;
+            directory.register_outpost(writer, &outpost)
+        })
+        .unwrap();
+
+    let server = tokio::spawn(serve_with(
+        factory.clone(),
+        Arc::clone(&store),
+        Outposts::fixed([outpost]),
+        Arc::new(NoFiles),
+    ));
+    let link = Remote(client::<Protocol>(endpoint, factory.addr(), ALPN));
+    let read = |project: &str| read_mirror_route::Request {
+        project: project.to_owned(),
+    };
+    let offer = |project: &str| offer_forge_key::Request {
+        project: project.to_owned(),
+        body: wire::ForgeKeyOffer {
+            public_key: FORGE_KEY.to_owned(),
+        },
+    };
+
+    for id in ["widgets", "gadgets"] {
+        assert_mirror_denied(&link, read(id), offer(id)).await;
+    }
+    store
+        .set_project_with_ssh(&row("widgets"), None, Some(&ssh("widgets")))
+        .unwrap();
+    let route = link.read_mirror_route(read("widgets")).await.unwrap();
+    assert_eq!(
+        route.ssh_url,
+        "ssh://git@forge.example:2222/acme/widgets.git"
+    );
+    assert_eq!(
+        route.known_hosts,
+        format!("[forge.example]:2222 {HOST_KEY}\n")
+    );
+    let pending = link.offer_forge_key(offer("widgets")).await.unwrap();
+    assert_eq!(pending.route, route);
+    assert!(!pending.ready);
+
+    let [key] = store.forge_keys("widgets").unwrap().try_into().unwrap();
+    store.record_forge_key(&key, 42).unwrap();
+    let ready = link.offer_forge_key(offer("widgets")).await.unwrap();
+    assert_eq!(ready.route, route);
+    assert!(ready.ready);
+
+    store
+        .change_directory(&[], 4, "withdraw write Access", &mut |directory| {
+            directory.grant(owner, &widgets, writer, Access::Read)
+        })
+        .unwrap();
+    assert_mirror_denied(&link, read("widgets"), offer("widgets")).await;
+    server.abort();
 }
 
 fn ask_of(

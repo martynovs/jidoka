@@ -3,10 +3,57 @@
 //! commit without losing Leftovers. That it is a worktree of one clone matters to the Agents:
 //! Claude Code keys the trust it asks for on the root of the clone, so the one clone is trusted once and every Worktree of it is.
 
+use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+use crate::agent_files;
+
+/// Clear credentials from Git commands, including same-user fixture and Mirror commands.
+pub(crate) fn agent_command(user: Option<&str>, program: &OsStr) -> Command {
+    let mut command = agent_files::command(user, program);
+    if user.is_none() {
+        command
+            .env_clear()
+            .envs(std::env::var_os("PATH").map(|path| ("PATH", path)));
+    }
+    command
+}
+
+pub(crate) const AGENT_GIT_CONFIG: [&str; 6] = [
+    "-c",
+    "core.hooksPath=/dev/null",
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    "submodule.recurse=false",
+];
+
+pub(crate) fn agent_git_env(user: Option<&str>) -> Command {
+    // The Host gates access; Git metadata inside it must remain traversable for Outpost checks.
+    let mut command = agent_command(user, OsStr::new("/bin/sh"));
+    command.args([
+        "-c",
+        "umask 022; exec /usr/bin/env \"$@\"",
+        "jidoka-agent-git",
+    ]);
+    command.args([
+        "GIT_CONFIG_NOSYSTEM=1",
+        "GIT_CONFIG_GLOBAL=/dev/null",
+        "GIT_TERMINAL_PROMPT=0",
+        "GIT_NO_REPLACE_OBJECTS=1",
+        "GIT_ALLOW_PROTOCOL=",
+    ]);
+    command
+}
+
+pub(crate) fn agent_git(user: Option<&str>, program: &OsStr) -> Command {
+    let mut command = agent_git_env(user);
+    command.arg(program).args(AGENT_GIT_CONFIG);
+    command
+}
 
 /// The arguments of a command run in the clone at `clone`.
 fn in_clone<'a>(clone: &'a OsStr, args: &[&'a OsStr]) -> Vec<&'a OsStr> {
@@ -31,6 +78,10 @@ pub(crate) struct CheckedWorktree {
 }
 
 impl CheckedWorktree {
+    pub(crate) fn clone_dir(&self) -> &Path {
+        &self.clone
+    }
+
     pub(crate) fn git_dir(&self) -> Result<&Path, String> {
         if self
             .trees
@@ -67,22 +118,7 @@ impl Worktrees {
     }
 
     fn checkout_git(&self) -> Command {
-        let mut command = if let Some(user) = &self.agent_user {
-            let mut command = Command::new("sudo");
-            command
-                .args(["-n", "-u", user, "-H", "--"])
-                .arg(&self.program);
-            command
-        } else {
-            Command::new(&self.program)
-        };
-        command.args([
-            "-c",
-            "core.hooksPath=/dev/null",
-            "-c",
-            "core.fsmonitor=false",
-        ]);
-        command
+        agent_git(self.agent_user.as_deref(), self.program.as_os_str())
     }
 
     /// Run the program, and say what it said of itself when it fails: the code it ended with and its error output.
@@ -91,7 +127,7 @@ impl Worktrees {
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
-        Command::new(&self.program)
+        self.checkout_git()
             .args(args)
             .output()
             .map_err(|error| format!("{}: {error}", self.program.display()))
@@ -158,8 +194,6 @@ impl Worktrees {
         };
         let checkout = self
             .checkout_git()
-            .env_clear()
-            .envs(std::env::var_os("PATH").map(|path| ("PATH", path)))
             .arg("-C")
             .arg(worktree)
             .args(["--git-dir=.git", "rev-parse", "--absolute-git-dir"])
@@ -174,18 +208,32 @@ impl Worktrees {
         if metadata.parent() != Some(assigned.join("worktrees").as_path()) {
             return Ok(None);
         }
-        let common =
-            std::fs::read_to_string(metadata.join("commondir")).map_err(|why| why.to_string())?;
+        let user = self.agent_user.as_deref();
+        if user.is_some()
+            && !agent_command(user, OsStr::new("/bin/sh"))
+                .args([
+                    "-c",
+                    r#"test -O "$1" && test -O "$1/.git" && test -O "$2""#,
+                    "jidoka-owner",
+                ])
+                .arg(worktree)
+                .arg(&metadata)
+                .status()
+                .map_err(|why| why.to_string())?
+                .success()
+        {
+            return Ok(None);
+        }
+        let common = Self::read_note(user, &metadata.join("commondir"))?
+            .ok_or("linked Worktree has no Clone metadata")?;
         if !std::fs::canonicalize(metadata.join(common.strip_suffix('\n').unwrap_or(&common)))
             .is_ok_and(|common| common == assigned)
         {
             return Ok(None);
         }
         // Git follows the checkout's pointer even if it resolves to another linked Worktree in the Clone.
-        let backlink = match std::fs::read_to_string(metadata.join("gitdir")) {
-            Ok(backlink) => backlink,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error.to_string()),
+        let Some(backlink) = Self::read_note(user, &metadata.join("gitdir"))? else {
+            return Ok(None);
         };
         let registered = metadata.join(backlink.strip_suffix('\n').unwrap_or(&backlink));
         let expected = std::fs::canonicalize(worktree).map_err(|why| why.to_string())?;
@@ -203,8 +251,6 @@ impl Worktrees {
     fn commit_in(&self, dir: &Path, git_dir: &Path, reference: &str) -> Result<String, String> {
         let output = self
             .checkout_git()
-            .env_clear()
-            .envs(std::env::var_os("PATH").map(|path| ("PATH", path)))
             .arg("-C")
             .arg(dir)
             .arg("--git-dir")
@@ -227,50 +273,48 @@ impl Worktrees {
         ))
     }
 
-    /// Make the Worktree of an issue and a Role ready for a Worker, and say where it is. The clone of `url` at `repo` is made if it is not
-    /// there, or brought up to date. The Worktree is at `dir`, or, when `<name>.current` beside it names the Worker whose Worktree is the
-    /// current one, at `<name>.<worker>` on the branch `<local>-<worker>`. It is made off the clone, from the branch of the Forge if it has
-    /// one and from the Forge's default branch if it has not; and one that is there has its branch brought forward when it can be, and is
-    /// left as it is when it cannot, since a Forge that cannot be reached does not take away what the Worktree holds.
-    ///
-    /// A Worker that is to start `fresh`, named by it, starts from the branch as the Forge has it: the clone must be brought up to date, and
-    /// the Worker has a Worktree of its own, made beside any that is there and leaving it as it is, which is the current one from then on.
+    /// Prepare a Worktree in an isolated Clone from an already verified `published` tip.
+    /// A fresh Worker gets a sibling Worktree. Without a verified tip only an existing
+    /// Worktree with a Session can be resumed; the caller must first verify Clone isolation.
     ///
     /// # Errors
-    /// What the program said when the clone or the Worktree could not be made.
+    /// Returns an error when the Worktree cannot be identified or made from the verified tip.
     pub fn ready(
         &self,
         repo: &Path,
         dir: &Path,
-        url: &str,
-        branch: &str,
+        published: Option<&str>,
         local: &str,
         fresh: Option<&str>,
+        active: &BTreeSet<PathBuf>,
     ) -> Result<PathBuf, String> {
-        self.prepare_clone(repo, url, fresh.is_some())?;
-        let current = fresh.map(str::to_owned).or_else(|| Self::current(dir));
+        let current = match fresh {
+            Some(worker) => Some(worker.to_owned()),
+            None => self.current(dir)?,
+        };
         let (tree, local) = match &current {
             Some(worker) => (Self::beside(dir, worker), format!("{local}-{worker}")),
             None => (dir.to_path_buf(), local.to_owned()),
         };
-        if tree.join(".git").exists() {
-            // What the Workers before this one pushed is what this one starts from: the branch is brought forward when it can be.
-            drop(self.succeeds([
-                OsStr::new("-C"),
-                tree.as_os_str(),
-                OsStr::new("merge"),
-                OsStr::new("--ff-only"),
-                OsStr::new("--quiet"),
-                OsStr::new(&format!("origin/{branch}")),
-            ]));
-        } else {
-            let from = self.published_ref(repo.as_os_str(), url, branch, "origin")?;
-            self.make(repo.as_os_str(), &tree, &from, Some(&local))?;
+        if Self::in_use(&tree, active) {
+            return Err("the Worktree is already bound to another running terminal".to_owned());
         }
-        if let Some(worker) = fresh {
+        if self.has_checkout(repo, &tree)? {
+            if let Some(tip) = published {
+                self.fast_forward_clean(&tree, tip);
+            } else if !Self::resumable(&tree) {
+                return Err(
+                    "only a Worktree with a Session can resume without a verified Forge tip"
+                        .to_owned(),
+                );
+            }
+        } else {
+            let tip = published.ok_or("a new Worktree requires a verified Forge tip")?;
+            self.make(repo.as_os_str(), &tree, tip, Some(&local))?;
+        }
+        if let (Some(worker), Some(_)) = (fresh, published) {
             let note = Self::beside(dir, "current");
-            std::fs::write(&note, worker)
-                .map_err(|error| format!("{}: {error}", note.display()))?;
+            self.write_note(&note, worker)?;
         }
         Ok(tree)
     }
@@ -280,19 +324,23 @@ impl Worktrees {
         &self,
         repo: &Path,
         dir: &Path,
-        url: &str,
-        branch: &str,
+        published: Option<&str>,
         worker: &str,
         fresh: bool,
+        active: &BTreeSet<PathBuf>,
     ) -> Result<PathBuf, String> {
         // Keep the read-only Worktree out of the writable Role's `.current` lookup.
         let note = Self::beside(dir, "read-only-current");
-        let prior = Self::read_note(&note)?;
+        let user = self.agent_user.as_deref();
+        let prior = Self::read_note(user, &note)?;
         let prior = prior.as_deref().and_then(|text| text.split_once('\n'));
-        let suffix = prior
-            .map(|(_, suffix)| suffix.to_owned())
-            .or_else(|| Self::current(dir))
-            .unwrap_or_default();
+        let suffix = match prior {
+            Some((_, suffix)) if suffix.is_empty() || Self::valid_suffix(suffix) => {
+                suffix.to_owned()
+            }
+            Some(_) => return Err(format!("invalid Worktree suffix in {}", note.display())),
+            None => self.current(dir)?.unwrap_or_default(),
+        };
         let tree = if suffix.is_empty() {
             dir.to_path_buf()
         } else {
@@ -302,20 +350,34 @@ impl Worktrees {
         if registered
             && Self::resumable(&tree)
             && prior.is_some_and(|(previous, _)| previous == worker)
-            && Self::review_pinned(&tree, worker)?
+            && Self::review_pinned(&tree, worker, user)?
         {
+            if Self::in_use(&tree, active) {
+                return Err(
+                    "the review Worktree is already bound to another running terminal".to_owned(),
+                );
+            }
             return Ok(tree);
         }
 
-        let head = self.read_only_head(repo, url, branch)?;
-        let (tree, suffix) = if !fresh && registered && self.fast_forward_clean(&tree, &head) {
+        let head = published.ok_or("a new review Worktree requires a verified Forge tip")?;
+        let (tree, suffix) = if !fresh
+            && registered
+            && !Self::in_use(&tree, active)
+            && self.fast_forward_clean(&tree, head)
+        {
             (tree, suffix)
         } else {
             let suffix = format!("read-only.{worker}.{head}");
             let tree = Self::beside(dir, &suffix);
+            if Self::in_use(&tree, active) {
+                return Err(
+                    "the review Worktree is already bound to another running terminal".to_owned(),
+                );
+            }
             if !tree.join(".git").exists() {
-                self.make(repo.as_os_str(), &tree, &head, None)?;
-            } else if !self.has_checkout(repo, &tree)? || !self.fast_forward_clean(&tree, &head) {
+                self.make(repo.as_os_str(), &tree, head, None)?;
+            } else if !self.has_checkout(repo, &tree)? || !self.fast_forward_clean(&tree, head) {
                 return Err(format!(
                     "Worktree {} no longer matches the published commit",
                     tree.display()
@@ -323,34 +385,15 @@ impl Worktrees {
             }
             (tree, suffix)
         };
-        std::fs::write(&note, format!("{worker}\n{suffix}"))
-            .map_err(|error| format!("{}: {error}", note.display()))?;
+        self.write_note(&note, &format!("{worker}\n{suffix}"))?;
         Ok(tree)
     }
 
-    fn read_only_head(&self, repo: &Path, url: &str, branch: &str) -> Result<String, String> {
-        let default = if repo.join(".git").exists() {
-            // Fetch the issue branch and default HEAD in one observation, pruning deleted branch refs.
-            self.succeeds(in_clone(
-                repo.as_os_str(),
-                &[
-                    OsStr::new("fetch"),
-                    OsStr::new("--quiet"),
-                    OsStr::new("--atomic"),
-                    OsStr::new("--prune"),
-                    OsStr::new("--no-tags"),
-                    OsStr::new("origin"),
-                    OsStr::new("+refs/heads/*:refs/remotes/origin/*"),
-                    OsStr::new("+HEAD:refs/jidoka/published-default"),
-                ],
-            ))?;
-            "refs/jidoka/published-default"
-        } else {
-            self.clone_repo(repo, url)?;
-            "refs/remotes/origin/HEAD"
-        };
-        self.commit(repo, &format!("refs/remotes/origin/{branch}"))
-            .or_else(|_| self.commit(repo, default))
+    fn in_use(tree: &Path, active: &BTreeSet<PathBuf>) -> bool {
+        let canonical = tree.canonicalize().ok();
+        active.iter().any(|cwd| {
+            cwd.starts_with(tree) || canonical.as_ref().is_some_and(|path| cwd.starts_with(path))
+        })
     }
 
     fn fast_forward_clean(&self, dir: &Path, published: &str) -> bool {
@@ -403,72 +446,6 @@ impl Worktrees {
             })
     }
 
-    fn prepare_clone(&self, repo: &Path, url: &str, require_forge: bool) -> Result<(), String> {
-        let clone = repo.as_os_str();
-        if repo.join(".git").exists() {
-            let fetched = self.succeeds(in_clone(
-                clone,
-                &[OsStr::new("fetch"), OsStr::new("--quiet")],
-            ));
-            // Without the Forge the clone is what it was, which is enough for a Worker that goes on from the Worktree.
-            return if require_forge { fetched } else { Ok(()) };
-        }
-        self.clone_repo(repo, url)
-    }
-
-    fn clone_repo(&self, repo: &Path, url: &str) -> Result<(), String> {
-        if let Some(parent) = repo.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|error| format!("{}: {error}", parent.display()))?;
-        }
-        self.succeeds([
-            OsStr::new("clone"),
-            OsStr::new("--quiet"),
-            OsStr::new(url),
-            repo.as_os_str(),
-        ])
-    }
-
-    fn published_ref(
-        &self,
-        clone: &OsStr,
-        url: &str,
-        branch: &str,
-        origin: &str,
-    ) -> Result<String, String> {
-        let listed = self.run(in_clone(
-            clone,
-            &[
-                OsStr::new("ls-remote"),
-                OsStr::new("--exit-code"),
-                OsStr::new("--heads"),
-                OsStr::new("origin"),
-                OsStr::new(branch),
-            ],
-        ))?;
-        match listed.status.code() {
-            Some(0) => Ok(format!("{origin}/{branch}")),
-            // The Forge has no such branch: the Worktree starts off its default one, which the Forge is asked for, as the clone may know
-            // another, and from its fetched tip, not from what the clone has checked out.
-            Some(2) => {
-                self.succeeds(in_clone(
-                    clone,
-                    &[
-                        OsStr::new("remote"),
-                        OsStr::new("set-head"),
-                        OsStr::new("origin"),
-                        OsStr::new("--auto"),
-                    ],
-                ))?;
-                Ok(format!("{origin}/HEAD"))
-            }
-            _ => Err(format!(
-                "the branches of {url} could not be listed: {}",
-                String::from_utf8_lossy(&listed.stderr).trim()
-            )),
-        }
-    }
-
     fn make(
         &self,
         clone: &OsStr,
@@ -478,11 +455,11 @@ impl Worktrees {
     ) -> Result<(), String> {
         let tree = dir.as_os_str();
         if let Some(parent) = dir.parent() {
-            std::fs::create_dir_all(parent)
+            agent_files::create_dir_all(self.agent_user.as_deref(), parent)
                 .map_err(|error| format!("{}: {error}", parent.display()))?;
         }
         let [mode, arg] = if let Some(local) = local {
-            [OsStr::new("-B"), OsStr::new(local)]
+            [OsStr::new("-b"), OsStr::new(local)]
         } else {
             [OsStr::new("--detach"), OsStr::new("--")]
         };
@@ -507,8 +484,23 @@ impl Worktrees {
     }
 
     /// The Worker whose Worktree, beside the one at `dir`, is the current one of the issue and Role; none while the one at `dir` is.
-    fn current(dir: &Path) -> Option<String> {
-        std::fs::read_to_string(Self::beside(dir, "current")).ok()
+    fn current(&self, dir: &Path) -> Result<Option<String>, String> {
+        let note = Self::beside(dir, "current");
+        let current = Self::read_note(self.agent_user.as_deref(), &note)?;
+        if current
+            .as_deref()
+            .is_some_and(|suffix| !Self::valid_suffix(suffix))
+        {
+            return Err(format!("invalid Worktree suffix in {}", note.display()));
+        }
+        Ok(current)
+    }
+
+    fn valid_suffix(suffix: &str) -> bool {
+        !suffix.is_empty()
+            && suffix
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
     }
 
     /// The note that an Agent has run in the Worktree at `dir`.
@@ -520,25 +512,41 @@ impl Worktrees {
         Self::beside(dir, "review-worker")
     }
 
-    fn read_note(note: &Path) -> Result<Option<String>, String> {
-        match std::fs::read_to_string(note) {
-            Ok(text) => Ok(Some(text)),
+    fn read_note(user: Option<&str>, note: &Path) -> Result<Option<String>, String> {
+        match agent_files::read(user, note, 4096) {
+            Ok(text) => String::from_utf8(text)
+                .map(Some)
+                .map_err(|error| error.to_string()),
             Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
             Err(error) => Err(format!("{}: {error}", note.display())),
         }
     }
 
-    pub(crate) fn review_pinned(dir: &Path, worker: &str) -> Result<bool, String> {
-        Ok(Self::read_note(&Self::review_note(dir))?.as_deref() == Some(worker))
+    fn write_note(&self, note: &Path, value: &str) -> Result<(), String> {
+        agent_files::write(self.agent_user.as_deref(), note, value.as_bytes(), false)
+            .map_err(|error| format!("{}: {error}", note.display()))
+    }
+
+    pub(crate) fn review_pinned(
+        dir: &Path,
+        worker: &str,
+        user: Option<&str>,
+    ) -> Result<bool, String> {
+        Ok(Self::read_note(user, &Self::review_note(dir))?.as_deref() == Some(worker))
     }
 
     /// Pin the Worktree before asking the driver to open it. Only this attempt can undo a pin it created.
-    pub(crate) fn pin_review(dir: &Path, worker: &str) -> Result<Option<PathBuf>, String> {
-        if Self::review_pinned(dir, worker)? {
+    pub(crate) fn pin_review(
+        dir: &Path,
+        worker: &str,
+        user: Option<&str>,
+    ) -> Result<Option<PathBuf>, String> {
+        if Self::review_pinned(dir, worker, user)? {
             return Ok(None);
         }
         let note = Self::review_note(dir);
-        std::fs::write(&note, worker).map_err(|error| format!("{}: {error}", note.display()))?;
+        agent_files::write(user, &note, worker.as_bytes(), false)
+            .map_err(|error| format!("{}: {error}", note.display()))?;
         Ok(Some(note))
     }
 
@@ -553,6 +561,10 @@ impl Worktrees {
     /// # Errors
     /// When the note cannot be written.
     pub fn started(dir: &Path) -> std::io::Result<()> {
-        std::fs::write(Self::note(dir), "")
+        Self::started_as(dir, None)
+    }
+
+    pub(crate) fn started_as(dir: &Path, user: Option<&str>) -> std::io::Result<()> {
+        agent_files::write(user, &Self::note(dir), b"", false)
     }
 }

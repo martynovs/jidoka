@@ -10,6 +10,55 @@ fn owner() -> String {
 }
 
 #[test]
+#[ignore = "requires hc and passwordless sudo for a distinct JIDOKA_TEST_AGENT_USER"]
+fn hc_adopts_a_terminal_running_as_the_agents_user() {
+    use jidoka_outpost_driver::{Open, State};
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
+
+    let Ok(user) = std::env::var("JIDOKA_TEST_AGENT_USER") else {
+        eprintln!("set JIDOKA_TEST_AGENT_USER to exercise cross-user hc adoption");
+        return;
+    };
+    let owner = format!("{}-agent-user", owner());
+    let driver = || Hc::new("hc", &owner).with_agent_user(&user);
+    let first = driver();
+    first.probe().unwrap();
+    let open = Open {
+        name: owner.clone(),
+        argv: vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            "printf 'jidoka account: %s\\n' \"$(id -un)\"; read -r line".into(),
+        ],
+        cwd: PathBuf::from("/tmp"),
+        env: BTreeMap::new(),
+        labels: BTreeMap::new(),
+    };
+    let terminal = first.open(&open).unwrap();
+    let restarted = driver();
+    let listed = restarted.list();
+    let adopted = restarted.open(&open);
+    let observed = restarted.observe(0);
+    let account = format!("jidoka account: {user}");
+    let launched_as_user = (0..100).any(|_| {
+        restarted
+            .read(&terminal, 10)
+            .is_ok_and(|screen| screen.contains(&account))
+    });
+    restarted.close(&terminal).unwrap();
+    assert!(
+        listed
+            .unwrap()
+            .iter()
+            .any(|item| item.id == terminal && item.state == State::Running)
+    );
+    assert_eq!(adopted.unwrap(), terminal);
+    assert_eq!(observed.unwrap(), Vec::new());
+    assert!(launched_as_user, "the terminal did not run as {user}");
+}
+
+#[test]
 #[ignore = "needs an hc server on this machine, and starts terminals in it"]
 fn hc_conforms_to_the_port() {
     let hc = |args: &[&str]| {

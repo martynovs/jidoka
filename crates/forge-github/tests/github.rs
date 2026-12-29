@@ -455,6 +455,82 @@ fn github_finds_a_closed_branch_request_only_after_reading_all_pages() {
 }
 
 #[test]
+fn github_reconciles_a_lost_deploy_key_registration_only_after_a_complete_listing() {
+    const TITLE: &str = "jidoka-project-outpost";
+    const KEY: &str = "ssh-ed25519 AAAA outpost";
+    let stub = Stub::start(|model, request| {
+        let body = match (request.method.as_str(), request.path.as_str()) {
+            ("GET", "/repos/acme/widgets/keys?per_page=100&page=1") => json!([{
+                "id": 1, "title": "other", "key": "ssh-ed25519 BBBB", "read_only": true
+            }]),
+            ("GET", "/repos/acme/widgets/keys?per_page=100&page=2") if model.next != 0 => {
+                json!([{
+                    "id": model.next, "title": TITLE, "key": "ssh-ed25519 AAAA", "read_only": false
+                }])
+            }
+            ("GET", "/repos/acme/widgets/keys?per_page=100&page=3") if model.reject => Value::Null,
+            (
+                "GET",
+                "/repos/acme/widgets/keys?per_page=100&page=2"
+                | "/repos/acme/widgets/keys?per_page=100&page=3",
+            ) => json!([]),
+            ("POST", "/repos/acme/widgets/keys")
+                if request.body == json!({"title": TITLE, "key": KEY, "read_only": false}) =>
+            {
+                model.next = 41;
+                return Reply {
+                    status: 503,
+                    body: Value::Null,
+                };
+            }
+            ("DELETE", "/repos/acme/widgets/keys/41") if model.next == 41 => {
+                model.next = 0;
+                return Reply {
+                    status: 204,
+                    body: Value::Null,
+                };
+            }
+            _ => return missing(),
+        };
+        Reply { status: 200, body }
+    });
+    let forge = Github::new(stub.url(), "secret");
+    let repo = Repo {
+        owner: "acme".into(),
+        name: "widgets".into(),
+    };
+    assert_eq!(forge.find_deploy_key(&repo, TITLE, KEY).unwrap(), None);
+    assert!(matches!(
+        forge.register_deploy_key(&repo, TITLE, KEY),
+        Err(Error::Unreachable(_))
+    ));
+    assert_eq!(forge.find_deploy_key(&repo, TITLE, KEY).unwrap(), Some(41));
+    stub.model().reject = true;
+    assert!(matches!(
+        forge.find_deploy_key(&repo, TITLE, KEY),
+        Err(Error::Bad(_))
+    ));
+    assert!(matches!(
+        forge.find_deploy_key_for_revocation(&repo, TITLE, KEY),
+        Err(Error::Bad(_))
+    ));
+    let other = Repo {
+        owner: "acme".into(),
+        name: "other".into(),
+    };
+    assert!(matches!(
+        forge.revoke_deploy_key(&other, 41),
+        Err(Error::NotFound(_))
+    ));
+    forge.revoke_deploy_key(&repo, 41).unwrap();
+    assert!(matches!(
+        forge.revoke_deploy_key(&repo, 41),
+        Err(Error::NotFound(_))
+    ));
+    assert_eq!(forge.find_deploy_key(&repo, TITLE, KEY).unwrap(), None);
+}
+
+#[test]
 fn a_wrong_token_is_denied_and_a_closed_port_is_unreachable() {
     let stub = Stub::start(api);
     let repo = Repo {

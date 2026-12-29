@@ -364,7 +364,8 @@ fn persisted_state_restores_labels_across_restart_and_ignores_other_owners() {
     let id = first.open(&open).unwrap();
 
     // Fresh driver instance with the same owner restores name and all labels.
-    let restarted = Orca::with(Box::new(fake.clone()), "owner-a", Some(state_file.clone()));
+    let restarted = Orca::with(Box::new(fake.clone()), "owner-a", Some(state_file.clone()))
+        .with_agent_user("does-not-exist");
     let listed = restarted.list().unwrap();
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].id, id);
@@ -847,10 +848,74 @@ impl Cli for StubCli {
 }
 
 #[test]
+fn closing_without_the_runtime_does_not_confirm_the_terminal_is_gone() {
+    let fake = FakeOrca::new();
+    let driver = Orca::with(Box::new(fake.clone()), "o1", None);
+    let id = driver.open(&sample_open("n", "w")).unwrap();
+    fake.0.lock().unwrap().force_error = Some("runtime socket not found".to_owned());
+
+    assert!(matches!(driver.close(&id), Err(Error::Driver(_))));
+    assert_eq!(driver.observe(0).unwrap(), Vec::new());
+}
+
+#[test]
 #[ignore = "needs a running local Orca runtime"]
 fn live_orca_probe_and_list() {
     let driver = Orca::new(Orca::default_program(), "jidoka-live-test", None);
     let probe = driver.probe().unwrap();
     assert_eq!(probe.driver, "orca");
     let _ = driver.list().unwrap();
+}
+
+#[test]
+#[ignore = "requires an Orca runtime for JIDOKA_TEST_AGENT_USER and JIDOKA_TEST_AGENT_WORKTREE"]
+fn live_orca_adopts_a_terminal_running_as_the_agents_user() {
+    let (Ok(user), Some(cwd)) = (
+        std::env::var("JIDOKA_TEST_AGENT_USER"),
+        std::env::var_os("JIDOKA_TEST_AGENT_WORKTREE"),
+    ) else {
+        eprintln!(
+            "set JIDOKA_TEST_AGENT_USER and JIDOKA_TEST_AGENT_WORKTREE to exercise cross-user Orca adoption"
+        );
+        return;
+    };
+    let owner = format!("jidoka-test-agent-{}", std::process::id());
+    let state_path = std::env::temp_dir().join(format!("{owner}.json"));
+    let driver = || {
+        Orca::new(
+            Orca::default_program_with(None),
+            &owner,
+            Some(state_path.clone()),
+        )
+        .with_agent_user(&user)
+    };
+    let first = driver();
+    first.probe().unwrap();
+    let open = Open {
+        name: owner.clone(),
+        argv: vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            "printf 'jidoka account: %s\\n' \"$(id -un)\"; read -r line".into(),
+        ],
+        cwd: cwd.into(),
+        env: BTreeMap::new(),
+        labels: BTreeMap::new(),
+    };
+    let terminal = first.open(&open).unwrap();
+    let restarted = driver();
+    let adopted = restarted.open(&open);
+    let observed = restarted.observe(0);
+    let account = format!("jidoka account: {user}");
+    let launched_as_user = (0..100).any(|_| {
+        restarted
+            .read(&terminal, 10)
+            .is_ok_and(|screen| screen.contains(&account))
+    });
+    let closed = restarted.close(&terminal);
+    std::fs::remove_file(state_path).unwrap();
+    closed.unwrap();
+    assert_eq!(adopted.unwrap(), terminal);
+    assert_eq!(observed.unwrap(), Vec::new());
+    assert!(launched_as_user, "the terminal did not run as {user}");
 }

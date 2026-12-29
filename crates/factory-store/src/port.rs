@@ -10,8 +10,9 @@ use jidoka_domain::pipeline::{Course, Outcome, Pipeline, State as CourseState, S
 use crate::AccessRefusal;
 use crate::{
     Admins, Bound, CancelEnrolment, Directory, EnrolRefusal, Enrolment, Enrolments, Failures,
-    Fleet, ForgeIdentity, ForgeRow, HostRow, Manager, ManagerRequest, Managers, Messages, Pendings,
-    People, ProjectRow, Registry, Sealed, Settings, SignIns,
+    Fleet, ForgeIdentity, ForgeKey, ForgeKeyReceipt, ForgeRow, ForgeSsh, HostRow, Manager,
+    ManagerRequest, Managers, Messages, Pendings, People, ProjectRow, Registry, Sealed, Settings,
+    SignIns,
 };
 
 /// The issue and Role that one record of Commands is for.
@@ -254,6 +255,11 @@ pub enum Error {
     /// A Project id cannot reuse work from another repository.
     #[error("this Project id is reserved; use a new Project id for a different repository")]
     ProjectRepository,
+    /// A Project cannot discard its Forge token while it still needs to revoke its keys.
+    #[error(
+        "clear the Project's SSH route and wait for its Forge keys to be revoked before removing it"
+    )]
+    ProjectForgeKeys,
     /// The issue's Forge Inputs were withdrawn or Project Access changed after this snapshot began.
     #[error("Forge Input snapshot predates a withdrawal or Project Access change")]
     StaleForgeInputSnapshot,
@@ -270,7 +276,8 @@ pub trait Store: Send + Sync {
     /// [`Error::Refused`] when the rules refuse, [`Error::Storage`] when the database fails.
     fn place(&self, key: &Key, worker: WorkerId, at: i64) -> Result<CommandId, Error>;
 
-    /// Make `worker` the current Worker of `key`, void the old Worker's unclaimed Commands and record the start, with an Event.
+    /// Replace the current Worker of `key`, void its unclaimed Commands and record the start, with an Event.
+    /// The replacement inherits the old Worker's named Host unless it already has a placement.
     ///
     /// # Errors
     /// As [`Store::place`].
@@ -652,6 +659,54 @@ impl Registry for Dynamic {
 
     fn set_project(&self, project: &ProjectRow, token: Option<&Sealed>) -> Result<(), Error> {
         self.0.set_project(project, token)
+    }
+
+    fn project_ssh(&self, project: &str) -> Result<Option<ForgeSsh>, Error> {
+        self.0.project_ssh(project)
+    }
+
+    fn project_ssh_for_outpost(
+        &self,
+        project: &str,
+        outpost: &str,
+        admins: &Admins,
+    ) -> Result<Option<ForgeSsh>, Error> {
+        self.0.project_ssh_for_outpost(project, outpost, admins)
+    }
+
+    fn set_project_with_ssh(
+        &self,
+        project: &ProjectRow,
+        token: Option<&Sealed>,
+        ssh: Option<&ForgeSsh>,
+    ) -> Result<(), Error> {
+        self.0.set_project_with_ssh(project, token, ssh)
+    }
+
+    fn forge_keys(&self, project: &str) -> Result<Vec<ForgeKey>, Error> {
+        self.0.forge_keys(project)
+    }
+
+    fn offer_forge_key(
+        &self,
+        project: &str,
+        outpost: &str,
+        public_key: &str,
+        admins: &Admins,
+    ) -> Result<Option<ForgeKeyReceipt>, Error> {
+        self.0.offer_forge_key(project, outpost, public_key, admins)
+    }
+
+    fn record_forge_key(&self, key: &ForgeKey, forge_id: u64) -> Result<(), Error> {
+        self.0.record_forge_key(key, forge_id)
+    }
+
+    fn retire_forge_key(&self, key: &ForgeKey) -> Result<(), Error> {
+        self.0.retire_forge_key(key)
+    }
+
+    fn forget_forge_key(&self, key: &ForgeKey) -> Result<(), Error> {
+        self.0.forget_forge_key(key)
     }
 
     fn remove_project(&self, id: &str) -> Result<bool, Error> {

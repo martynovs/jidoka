@@ -4,9 +4,12 @@
 //! The Factory knows every kind of Agent; the Outpost advertises only the kinds it can start here.
 
 use std::collections::BTreeMap;
+use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 
 use jidoka_domain::agent::AgentKind;
+
+use crate::agent_files;
 
 /// The kinds of Agent this Outpost knows how to start.
 pub const ADVERTISED: [AgentKind; 6] = AgentKind::ALL;
@@ -84,6 +87,37 @@ pub fn verify_read_only_support(kind: AgentKind) -> Result<(), String> {
     verify_read_only_in(kind, &dirs)
 }
 
+pub(crate) fn verify_read_only_support_as(
+    user: Option<&str>,
+    kind: AgentKind,
+) -> Result<(), String> {
+    let Some(user) = user else {
+        return verify_read_only_support(kind);
+    };
+    if read_only_flags(kind).is_empty() {
+        return Err(format!("{} cannot enforce read_only", kind.name()));
+    }
+    let binary = agent_files::which(Some(user), binary_name(kind))
+        .ok_or_else(|| format!("{} is not on the Agents' PATH", kind.name()))?;
+    let output = agent_files::shell_with_path(Some(user), "exec \"$1\" --help")
+        .map_err(|error| error.to_string())?
+        .arg(&binary)
+        .output()
+        .map_err(|error| format!("{}: {error}", binary.display()))?;
+    let help = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    check_help_flags(kind, &help).map_err(|missing| {
+        format!(
+            "{} is missing read_only CLI flag(s): {}",
+            binary.display(),
+            missing.join(", ")
+        )
+    })
+}
+
 /// Verify that `help_output` lists every CLI flag required to enforce `read_only` for `kind`.
 ///
 /// # Errors
@@ -124,6 +158,16 @@ pub fn provisioned_agents() -> Vec<AgentKind> {
         .map(|paths| std::env::split_paths(&paths).collect())
         .unwrap_or_default();
     provisioned_agents_in(&dirs)
+}
+
+pub(crate) fn provisioned_agents_as(user: Option<&str>) -> Vec<AgentKind> {
+    if user.is_none() {
+        return provisioned_agents();
+    }
+    ADVERTISED
+        .into_iter()
+        .filter(|&kind| agent_files::which(user, binary_name(kind)).is_some())
+        .collect()
 }
 
 /// The Agent kinds whose executable is present in any directory of `dirs`.
@@ -577,14 +621,22 @@ fn started_freehand(launch: &Launch<'_>, brief: &str) -> (Vec<String>, BTreeMap<
 /// of each directory above it (a trusted project's), the user's (`CODEX_HOME`, else `~/.codex`) and the system's, and its managed one.
 #[must_use]
 pub fn codex_config_files(cwd: &Path) -> Vec<PathBuf> {
+    codex_config_files_as(None, cwd)
+}
+
+pub(crate) fn codex_config_files_as(user: Option<&str>, cwd: &Path) -> Vec<PathBuf> {
     let mut files: Vec<PathBuf> = cwd
         .ancestors()
         .map(|dir| dir.join(".codex").join("config.toml"))
         .collect();
-    let user = std::env::var_os("CODEX_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".codex")));
-    files.extend(user.map(|dir| dir.join("config.toml")));
+    let user_home = if user.is_some() {
+        agent_files::home(user).ok().map(|home| home.join(".codex"))
+    } else {
+        std::env::var_os("CODEX_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".codex")))
+    };
+    files.extend(user_home.map(|dir| dir.join("config.toml")));
     files.push(PathBuf::from("/etc/codex/config.toml"));
     files.push(PathBuf::from("/etc/codex/managed_config.toml"));
     files
@@ -595,30 +647,48 @@ pub fn codex_config_files(cwd: &Path) -> Vec<PathBuf> {
 /// A file that is not there, cannot be read or is not TOML defines nothing: Codex would not load it either.
 #[must_use]
 pub fn defines_jidoka(files: &[PathBuf]) -> Option<&Path> {
+    defines_jidoka_as(None, files)
+}
+
+const AGENT_CONFIG_LIMIT: usize = 1024 * 1024;
+
+pub(crate) fn defines_jidoka_as<'a>(user: Option<&str>, files: &'a [PathBuf]) -> Option<&'a Path> {
     files
         .iter()
-        .find(|file| {
-            std::fs::read_to_string(file)
-                .ok()
-                .and_then(|text| text.parse::<toml::Table>().ok())
-                .and_then(|table| {
-                    table
-                        .get("mcp_servers")?
-                        .as_table()?
-                        .get("jidoka")
-                        .map(|_| ())
-                })
-                .is_some()
-        })
+        .find(
+            |file| match agent_files::read(user, file, AGENT_CONFIG_LIMIT) {
+                Ok(bytes) => std::str::from_utf8(&bytes)
+                    .ok()
+                    .and_then(|text| text.parse::<toml::Table>().ok())
+                    .and_then(|table| {
+                        table
+                            .get("mcp_servers")?
+                            .as_table()?
+                            .get("jidoka")
+                            .map(|_| ())
+                    })
+                    .is_some(),
+                // The Agent can load more than we inspect; do not assume there is no conflict.
+                Err(err) => err.kind() == ErrorKind::InvalidData,
+            },
+        )
         .map(PathBuf::as_path)
 }
 
 /// Returns the Worktree's `.agents/mcp_config.json` path if it already defines an MCP server named `jidoka`.
 #[must_use]
 pub fn defines_agy_jidoka(worktree: &Path) -> Option<PathBuf> {
+    defines_agy_jidoka_as(None, worktree)
+}
+
+pub(crate) fn defines_agy_jidoka_as(user: Option<&str>, worktree: &Path) -> Option<PathBuf> {
     let file = worktree.join(".agents").join("mcp_config.json");
-    let text = std::fs::read_to_string(&file).ok()?;
-    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let bytes = match agent_files::read(user, &file, AGENT_CONFIG_LIMIT) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == ErrorKind::InvalidData => return Some(file),
+        Err(_) => return None,
+    };
+    let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
     value
         .get("mcpServers")?
         .as_object()?
@@ -626,93 +696,96 @@ pub fn defines_agy_jidoka(worktree: &Path) -> Option<PathBuf> {
         .map(|_| file)
 }
 
-fn write_private_file(path: &Path, body: &str) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::io::Write as _;
-        use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(path)?;
-        file.write_all(body.as_bytes())?;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-    }
-    #[cfg(not(unix))]
-    {
-        std::fs::write(path, body)
-    }
-}
-
-fn git_exclude_path(worktree: &Path) -> Option<PathBuf> {
+fn git_common_dir(user: Option<&str>, worktree: &Path) -> io::Result<Option<PathBuf>> {
     let dot_git = worktree.join(".git");
-    if dot_git.is_dir() {
-        return Some(dot_git.join("info").join("exclude"));
-    }
-    let text = std::fs::read_to_string(&dot_git).ok()?;
-    let raw = text.trim().strip_prefix("gitdir:")?.trim();
-    let git_dir = PathBuf::from(raw);
-    let resolved = if git_dir.is_absolute() {
-        git_dir
-    } else {
-        worktree.join(git_dir)
+    let bytes = match agent_files::read(user, &dot_git, AGENT_CONFIG_LIMIT) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == ErrorKind::InvalidInput => return Ok(Some(dot_git)),
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
     };
-    let common = std::fs::read_to_string(resolved.join("commondir"))
-        .ok()
-        .map(|rel| {
-            let path = PathBuf::from(rel.trim());
-            if path.is_absolute() {
-                path
-            } else {
-                resolved.join(path)
-            }
-        })
-        .unwrap_or(resolved);
-    Some(common.join("info").join("exclude"))
-}
-
-fn ensure_git_excluded(worktree: &Path, pattern: &str) -> std::io::Result<()> {
-    let Some(exclude) = git_exclude_path(worktree) else {
-        return Ok(());
-    };
-    if let Some(parent) = exclude.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let existing = std::fs::read_to_string(&exclude).unwrap_or_default();
-    if existing.lines().any(|line| line.trim() == pattern) {
-        return Ok(());
-    }
-    let mut updated = existing;
-    if !updated.is_empty() && !updated.ends_with('\n') {
-        updated.push('\n');
-    }
-    updated.push_str(pattern);
-    updated.push('\n');
-    std::fs::write(&exclude, updated)
-}
-
-fn reject_symlink(path: &Path) -> std::io::Result<()> {
-    match std::fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_symlink() => Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!("refusing to follow symlink at {}", path.display()),
-        )),
-        Ok(_) => Ok(()),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+    let text =
+        std::str::from_utf8(&bytes).map_err(|err| io::Error::new(ErrorKind::InvalidData, err))?;
+    let raw = text
+        .trim()
+        .strip_prefix("gitdir:")
+        .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "invalid Worktree gitdir"))?;
+    let git_dir = worktree.join(raw.trim());
+    match agent_files::read(user, &git_dir.join("commondir"), AGENT_CONFIG_LIMIT) {
+        Ok(bytes) => {
+            let text = std::str::from_utf8(&bytes)
+                .map_err(|err| io::Error::new(ErrorKind::InvalidData, err))?;
+            Ok(Some(git_dir.join(text.trim())))
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(Some(git_dir)),
         Err(err) => Err(err),
     }
+}
+
+fn ensure_git_excluded(user: Option<&str>, worktree: &Path, pattern: &str) -> io::Result<()> {
+    let Some(common_dir) = git_common_dir(user, worktree)? else {
+        return Ok(());
+    };
+    let info = common_dir.join("info");
+    let exclude = info.join("exclude");
+    let mut updated = match agent_files::read(user, &exclude, AGENT_CONFIG_LIMIT) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == ErrorKind::NotFound => Vec::new(),
+        Err(err) => return Err(err),
+    };
+    if updated
+        .split(|&byte| byte == b'\n')
+        .any(|line| line.trim_ascii() == pattern.as_bytes())
+    {
+        return Ok(());
+    }
+    if !updated.is_empty() && !updated.ends_with(b"\n") {
+        updated.push(b'\n');
+    }
+    updated.extend_from_slice(pattern.as_bytes());
+    updated.push(b'\n');
+    agent_files::create_dir_all(user, &info)?;
+    agent_files::write(user, &exclude, &updated, false)
+}
+
+fn check_plugin_paths(user: Option<&str>, paths: &[&Path], require_dirs: bool) -> io::Result<()> {
+    let status = agent_files::shell(
+        user,
+        r#"
+        check_dirs=$1
+        shift
+        for path do
+            if [ -L "$path" ]; then exit 3; fi
+            if [ "$check_dirs" = yes ] && [ ! -d "$path" ]; then exit 4; fi
+        done
+        "#,
+    )
+    .arg(if require_dirs { "yes" } else { "no" })
+    .args(paths)
+    .status()?;
+    if status.code() == Some(3) {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            "refusing to follow symlink in Antigravity plugin path",
+        ));
+    }
+    agent_files::checked(status, "checking Antigravity plugin path")
 }
 
 /// Verify that `dir` (`.agents/plugins/jidoka`) and its `.agents/plugins` and `.agents` ancestors are not symlinks.
 #[must_use]
 pub fn is_safe_agy_plugin_dir(dir: &Path) -> bool {
-    let not_symlink =
-        |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|meta| !meta.file_type().is_symlink());
-    not_symlink(dir)
-        && dir.parent().is_some_and(not_symlink)
-        && dir.parent().and_then(Path::parent).is_some_and(not_symlink)
+    is_safe_agy_plugin_dir_as(None, dir)
+}
+
+pub(crate) fn is_safe_agy_plugin_dir_as(user: Option<&str>, dir: &Path) -> bool {
+    let Some(plugins) = dir.parent() else {
+        return false;
+    };
+    let Some(agents) = plugins.parent() else {
+        return false;
+    };
+    check_plugin_paths(user, &[agents, plugins, dir], true).is_ok()
 }
 
 /// Prepare a per-Worker Antigravity plugin inside the Worktree at `.agents/plugins/jidoka/` (git-excluded via `.git/info/exclude`).
@@ -726,25 +799,41 @@ pub fn prepare_agy_plugin(
     mcp_url: &str,
     bearer: &str,
     tools: &[String],
-) -> std::io::Result<()> {
+) -> io::Result<()> {
+    prepare_agy_plugin_as(None, worktree, mcp_url, bearer, tools)
+}
+
+pub(crate) fn prepare_agy_plugin_as(
+    user: Option<&str>,
+    worktree: &Path,
+    mcp_url: &str,
+    bearer: &str,
+    tools: &[String],
+) -> io::Result<()> {
     let agents_dir = worktree.join(".agents");
     let plugins_root = agents_dir.join("plugins");
     let plugin_dir = plugins_root.join("jidoka");
     let manifest_path = plugin_dir.join("plugin.json");
     let mcp_path = plugin_dir.join("mcp_config.json");
-    reject_symlink(&agents_dir)?;
-    reject_symlink(&plugins_root)?;
-    reject_symlink(&plugin_dir)?;
-    reject_symlink(&manifest_path)?;
-    reject_symlink(&mcp_path)?;
-    ensure_git_excluded(worktree, "/.agents/plugins/jidoka/")?;
-    std::fs::create_dir_all(&plugin_dir)?;
+    check_plugin_paths(
+        user,
+        &[
+            &agents_dir,
+            &plugins_root,
+            &plugin_dir,
+            &manifest_path,
+            &mcp_path,
+        ],
+        false,
+    )?;
+    ensure_git_excluded(user, worktree, "/.agents/plugins/jidoka/")?;
+    agent_files::create_dir_all(user, &plugin_dir)?;
     let manifest = serde_json::json!({
         "name": "jidoka",
         "version": "0.1.0",
         "description": "Jidoka Outpost MCP",
     });
-    std::fs::write(&manifest_path, manifest.to_string())?;
+    agent_files::write(user, &manifest_path, manifest.to_string().as_bytes(), false)?;
     let eager_tools: serde_json::Map<String, serde_json::Value> = tools
         .iter()
         .map(|tool| (tool.clone(), serde_json::json!({ "eager": true })))
@@ -758,7 +847,7 @@ pub fn prepare_agy_plugin(
             }
         }
     });
-    write_private_file(&mcp_path, &mcp.to_string())
+    agent_files::write(user, &mcp_path, mcp.to_string().as_bytes(), false)
 }
 
 /// Prepare a per-Worker `FREEHAND_HOME` directory sharing host auth files and injecting `mcp_servers.jidoka` into `config.json`.
@@ -770,24 +859,45 @@ pub fn prepare_freehand_home(
     host_home: Option<&Path>,
     mcp_url: &str,
     bearer: &str,
-) -> std::io::Result<()> {
-    std::fs::create_dir_all(home_dir)?;
+) -> io::Result<()> {
+    prepare_freehand_home_as(None, home_dir, host_home, mcp_url, bearer)
+}
+
+pub(crate) fn prepare_freehand_home_as(
+    user: Option<&str>,
+    home_dir: &Path,
+    host_home: Option<&Path>,
+    mcp_url: &str,
+    bearer: &str,
+) -> io::Result<()> {
+    agent_files::create_dir_all(user, home_dir)?;
     let mut config = serde_json::Map::new();
     if let Some(host) = host_home {
-        for shared in ["auth.json", "models.json"] {
-            let src = host.join(shared);
-            let dst = home_dir.join(shared);
-            if src.exists() && dst.symlink_metadata().is_err() {
-                #[cfg(unix)]
-                drop(std::os::unix::fs::symlink(&src, &dst));
-                #[cfg(not(unix))]
-                drop(std::fs::copy(&src, &dst));
+        let status = agent_files::shell(
+            user,
+            r#"
+            set -e
+            for shared in auth.json models.json; do
+                source=$1/$shared
+                dest=$2/$shared
+                if [ -e "$source" ] && [ ! -e "$dest" ] && [ ! -L "$dest" ]; then
+                    /bin/ln -s "$source" "$dest"
+                fi
+            done
+            "#,
+        )
+        .arg(std::path::absolute(host)?)
+        .arg(std::path::absolute(home_dir)?)
+        .status()?;
+        agent_files::checked(status, "sharing Freehand files")?;
+        match agent_files::read(user, &host.join("config.json"), AGENT_CONFIG_LIMIT) {
+            Ok(bytes) => {
+                if let Ok(serde_json::Value::Object(map)) = serde_json::from_slice(&bytes) {
+                    config = map;
+                }
             }
-        }
-        if let Ok(text) = std::fs::read_to_string(host.join("config.json"))
-            && let Ok(serde_json::Value::Object(map)) = serde_json::from_str(&text)
-        {
-            config = map;
+            Err(err) if err.kind() == ErrorKind::NotFound => (),
+            Err(err) => return Err(err),
         }
     }
     let servers = config
@@ -806,5 +916,5 @@ pub fn prepare_freehand_home(
         );
     }
     let text = serde_json::Value::Object(config).to_string();
-    write_private_file(&home_dir.join("config.json"), &text)
+    agent_files::write(user, &home_dir.join("config.json"), text.as_bytes(), false)
 }

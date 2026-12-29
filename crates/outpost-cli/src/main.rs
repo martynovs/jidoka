@@ -1,13 +1,21 @@
 //! `jidoka-outpost`: dial the Factory, apply the Commands it grants and run the Agents.
 
 use clap::Parser as _;
-use jidoka_outpost_cli::app::{Cli, run};
+use jidoka_outpost_cli::app::{Cli, Command, run};
+use tokio::runtime::Builder;
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt().init();
-    run(Cli::parse(), async {
+    let cli = Cli::parse();
+    let mut runtime = match &cli.command {
+        Command::Header { .. }
+        | Command::AgentRead { .. }
+        | Command::AgentFindSession { .. }
+        | Command::AgentStripPi { .. }
+        | Command::AgentPublishClone { .. } => Builder::new_current_thread(),
+        Command::Run(_) | Command::Retro { .. } => Builder::new_multi_thread(),
+    };
+    runtime.enable_all().build()?.block_on(run(cli, async {
         drop(tokio::signal::ctrl_c().await);
-    })
-    .await
+    }))
 }

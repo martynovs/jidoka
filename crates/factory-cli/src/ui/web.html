@@ -26,6 +26,11 @@
   .card { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 16px; margin-bottom: 16px; overflow-x: auto; }
   .card h2 { margin: 0 0 12px; font-size: 15px; display: flex; justify-content: space-between; align-items: center; }
   .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+  #tab-projects { color-scheme: dark; }
+  .project-ssh { margin-block: 12px; }
+  .project-ssh summary { cursor: pointer; width: fit-content; }
+  .project-ssh-fields { display: grid; max-width: 42rem; gap: 8px; margin-block: 8px; }
+  .project-ssh-fields :is(input:not([type="checkbox"]), textarea) { box-sizing: border-box; width: 100%; }
   table { width: 100%; border-collapse: collapse; font-size: 13px; }
   th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); vertical-align: top; word-break: break-word; overflow-wrap: anywhere; }
   th { color: var(--muted); font-weight: 500; white-space: nowrap; }
@@ -108,9 +113,22 @@
         <input id="p-url" placeholder="https://api.github.com" value="https://api.github.com" style="min-width:210px" />
         <input id="p-repo" placeholder="owner/repo" style="min-width:180px" />
         <input id="p-token" type="password" placeholder="Forge token" />
-        <button class="btn" onclick="saveProject()">Save Project</button>
       </div>
-      <div id="p-status" class="muted" style="margin-top:8px"></div>
+      <details class="project-ssh">
+        <summary>Forge SSH for Workers</summary>
+        <div class="project-ssh-fields">
+          <label for="p-ssh-url">Forge SSH URL</label>
+          <input id="p-ssh-url" type="url" placeholder="ssh://git@forge.example/owner/repo.git" autocomplete="off" />
+          <label for="p-host-keys">Confirmed Forge host keys</label>
+          <textarea id="p-host-keys" rows="3" spellcheck="false" aria-describedby="p-host-key-help"></textarea>
+          <span id="p-host-key-help" class="muted">Verify each host key with the Forge operator before saving. Paste one OpenSSH public key per line, without the hostname.</span>
+          <label><input id="p-clear-ssh" type="checkbox" /> Withdraw Forge SSH and revoke this Project’s Forge keys</label>
+        </div>
+      </details>
+      <div class="row">
+        <button class="btn" onclick="saveProject()">Save Project</button>
+        <span id="p-status" class="muted" role="status"></span>
+      </div>
     </div>
   </section>
 
@@ -527,20 +545,44 @@ async function loadProjects() {
   syncSelect('pipe-project', ids);
   $('projects-list').innerHTML = rows.length
     ? '<table><tr><th>ID</th><th>Forge</th><th>Repo</th><th>URL</th><th>Token</th></tr>' + rows.map(p =>
-        `<tr><td><strong>${esc(p.id)}</strong></td><td>${esc(p.forge)}</td><td><code>${esc(p.repo)}</code></td><td>${esc(p.url)}</td><td><code>***${esc(p.tokenLastFour || '')}</code></td></tr>`).join('') + '</table>'
+        `<tr><td><strong>${esc(p.id)}</strong></td><td>${esc(p.forge)}</td><td><code>${esc(p.repo)}</code></td><td>${esc(p.url)}<br><span class="muted">${p.forgeSsh ? 'Forge SSH confirmed' : 'Forge SSH not confirmed'}</span></td><td><code>***${esc(p.tokenLastFour || '')}</code></td></tr>`).join('') + '</table>'
     : '<span class="muted">No Projects adopted yet.</span>';
 }
 
 async function saveProject() {
   const id = $('p-id').value.trim();
-  if (!id) return;
+  const status = $('p-status');
+  if (!id) { status.textContent = 'Enter a Project ID.'; $('p-id').focus(); return; }
   const body = { forge: $('p-forge').value, url: $('p-url').value.trim(), repo: $('p-repo').value.trim(), closeOnCompletion: true };
   if ($('p-token').value) body.token = $('p-token').value;
+  const sshUrl = $('p-ssh-url').value.trim();
+  const hostKeys = $('p-host-keys').value.split('\n').map(line => line.trim()).filter(Boolean);
+  if ($('p-clear-ssh').checked) {
+    if (sshUrl || hostKeys.length) {
+      status.textContent = 'Remove the entered SSH URL and host keys before withdrawing Forge SSH.';
+      $('p-ssh-url').focus();
+      return;
+    }
+    body.clearForgeSsh = true;
+  } else if (sshUrl || hostKeys.length) {
+    if (!sshUrl || !hostKeys.length) {
+      status.textContent = 'Enter both the Forge SSH URL and at least one confirmed host key.';
+      $(sshUrl ? 'p-host-keys' : 'p-ssh-url').focus();
+      return;
+    }
+    body.forgeSsh = { url: sshUrl, hostKeys };
+  }
   const r = await api('/api/projects/' + encodeURIComponent(id), {
     method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body)
   });
-  $('p-status').textContent = r.ok ? `Saved project ${id}.` : `Error ${r.status}: ${errText(r)}`;
-  if (r.ok) loadProjects();
+  status.textContent = r.ok ? `Saved Project ${id}.` : `Error ${r.status}: ${errText(r)}`;
+  if (r.ok) {
+    $('p-token').value = '';
+    $('p-ssh-url').value = '';
+    $('p-host-keys').value = '';
+    $('p-clear-ssh').checked = false;
+    loadProjects();
+  }
 }
 
 async function loadOutposts() {

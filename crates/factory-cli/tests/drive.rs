@@ -485,6 +485,22 @@ fn stale_review_on_revoked_outpost() -> (World, WorkerId) {
     world.done(&world.latest("planner"), "planned");
     world.done_at_head(&world.latest("developer"), "done");
     let reviewer = WorkerId(world.latest("reviewer"));
+    let command = world
+        .store
+        .commands_after(0, 100)
+        .unwrap()
+        .into_iter()
+        .find(|command| command.worker == reviewer)
+        .unwrap();
+    assert!(
+        world
+            .store
+            .claim("o1", command.id, 4)
+            .unwrap()
+            .unwrap()
+            .claim
+            .granted
+    );
 
     world
         .store
@@ -2053,6 +2069,39 @@ fn an_agent_that_could_not_be_started_is_a_failure_told_to_the_coordinator_and_t
         1,
         "the other Failure's Alert stays"
     );
+}
+
+#[test]
+fn a_forge_host_key_failure_is_told_to_the_project_until_the_outpost_verifies_ssh() {
+    use jidoka_factory_store::{Inbox, Thing};
+
+    let mut world = world();
+    let command = world.store.commands_after(0, 100).unwrap().remove(0);
+    assert!(
+        world
+            .store
+            .claim("o1", command.id, 1)
+            .unwrap()
+            .unwrap()
+            .claim
+            .granted
+    );
+    world.report(
+        "forge_host_key_mismatch",
+        r#"{"worker":"triage-p-1","reason":"SSH host key changed"}"#,
+    );
+    let open = open_failures(&world);
+    assert_eq!(open.len(), 1);
+    assert_eq!(open[0].kind, "forge_host_key_mismatch");
+    assert_eq!(open[0].subject.thing, Thing::Forge);
+    assert_eq!(open[0].subject.seen_by.as_deref(), Some("p"));
+    assert_eq!(told(&world, "p", &Inbox::Human), 1);
+
+    world.report("forge_host_key_verified", r#"{"worker":"not-placed-here"}"#);
+    assert_eq!(open_failures(&world).len(), 1);
+    world.report("forge_host_key_verified", r#"{"worker":"triage-p-1"}"#);
+    assert_eq!(open_failures(&world), []);
+    assert_eq!(told(&world, "p", &Inbox::Human), 0);
 }
 
 #[test]

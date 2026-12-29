@@ -277,6 +277,9 @@ pub mod jidoka_link {
         #[rpc(tx = oneshot::Sender<Reply<api::manager_reply::Answer, api::manager_reply::Refusal>>)]
         #[wrap(ManagerReply)]
         ManagerReply(Wire<api::manager_reply::Request>, String),
+        #[rpc(tx = oneshot::Sender<Reply<api::offer_forge_key::Answer, api::offer_forge_key::Refusal>>)]
+        #[wrap(OfferForgeKey)]
+        OfferForgeKey(Wire<api::offer_forge_key::Request>, String),
         #[rpc(tx = oneshot::Sender<Reply<api::read_brief::Answer, api::read_brief::Refusal>>)]
         #[wrap(ReadBrief)]
         ReadBrief(Wire<api::read_brief::Request>, String),
@@ -286,6 +289,9 @@ pub mod jidoka_link {
         #[rpc(tx = oneshot::Sender<Reply<api::read_held::Answer, api::read_held::Refusal>>)]
         #[wrap(ReadHeld)]
         ReadHeld(Wire<api::read_held::Request>, String),
+        #[rpc(tx = oneshot::Sender<Reply<api::read_mirror_route::Answer, api::read_mirror_route::Refusal>>)]
+        #[wrap(ReadMirrorRoute)]
+        ReadMirrorRoute(Wire<api::read_mirror_route::Request>, String),
         #[rpc(tx = oneshot::Sender<Reply<api::read_pending_update::Answer, api::read_pending_update::Refusal>>)]
         #[wrap(ReadPendingUpdate)]
         ReadPendingUpdate(Wire<api::read_pending_update::Request>, String),
@@ -475,6 +481,21 @@ pub mod jidoka_link {
             }
         }
 
+        fn offer_forge_key(
+            &self,
+            request: api::offer_forge_key::Request,
+        ) -> impl Future<Output = Result<api::offer_forge_key::Answer, api::offer_forge_key::Error>> + Send
+        {
+            let client = self.0.clone();
+            async move {
+                let reply: Reply<_, _> = client
+                    .rpc(OfferForgeKey(Wire(request), "offer_forge_key".to_owned()))
+                    .await
+                    .map_err(|error| Error::Transport(TransportError::new(error)))?;
+                reply.into()
+            }
+        }
+
         fn read_brief(
             &self,
             request: api::read_brief::Request,
@@ -514,6 +535,25 @@ pub mod jidoka_link {
             async move {
                 let reply: Reply<_, _> = client
                     .rpc(ReadHeld(Wire(request), "read_held".to_owned()))
+                    .await
+                    .map_err(|error| Error::Transport(TransportError::new(error)))?;
+                reply.into()
+            }
+        }
+
+        fn read_mirror_route(
+            &self,
+            request: api::read_mirror_route::Request,
+        ) -> impl Future<
+            Output = Result<api::read_mirror_route::Answer, api::read_mirror_route::Error>,
+        > + Send {
+            let client = self.0.clone();
+            async move {
+                let reply: Reply<_, _> = client
+                    .rpc(ReadMirrorRoute(
+                        Wire(request),
+                        "read_mirror_route".to_owned(),
+                    ))
                     .await
                     .map_err(|error| Error::Transport(TransportError::new(error)))?;
                 reply.into()
@@ -870,6 +910,23 @@ pub mod jidoka_link {
                             .ok();
                     });
                 }
+                Message::OfferForgeKey(WithChannels { inner, tx, .. }) => {
+                    let OfferForgeKey(Wire(request), operation) = inner;
+                    tokio::spawn(async move {
+                        if operation != "offer_forge_key" {
+                            tx.send(Reply::Failed(Failure::Request(wrong_contract(
+                                &operation,
+                                "offer_forge_key",
+                            ))))
+                            .await
+                            .ok();
+                            return;
+                        }
+                        tx.send(Reply::from(api.offer_forge_key(request).await))
+                            .await
+                            .ok();
+                    });
+                }
                 Message::ReadBrief(WithChannels { inner, tx, .. }) => {
                     let ReadBrief(Wire(request), operation) = inner;
                     tokio::spawn(async move {
@@ -917,6 +974,23 @@ pub mod jidoka_link {
                             return;
                         }
                         tx.send(Reply::from(api.read_held(request).await))
+                            .await
+                            .ok();
+                    });
+                }
+                Message::ReadMirrorRoute(WithChannels { inner, tx, .. }) => {
+                    let ReadMirrorRoute(Wire(request), operation) = inner;
+                    tokio::spawn(async move {
+                        if operation != "read_mirror_route" {
+                            tx.send(Reply::Failed(Failure::Request(wrong_contract(
+                                &operation,
+                                "read_mirror_route",
+                            ))))
+                            .await
+                            .ok();
+                            return;
+                        }
+                        tx.send(Reply::from(api.read_mirror_route(request).await))
                             .await
                             .ok();
                     });

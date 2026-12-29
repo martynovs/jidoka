@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use jidoka_factory_store::{
-    CommandId, Error as StoreError, Failures, Findings, Fleet, HostPlacement, Intents, Issue,
+    CommandId, Error as StoreError, Failures, Findings, Fleet, HostPlacement, Intents, Issue, Key,
     Merges, Messages, People, ProjectRow, Registry, Store, WorkerId, project_token,
 };
 use jidoka_forge::{Forge, Repo};
@@ -19,6 +19,7 @@ use crate::clock;
 use crate::faults;
 use crate::layers::{Files, resolve};
 use crate::outposts::Outposts;
+pub(crate) mod forge_keys;
 mod inputs;
 mod landing;
 
@@ -99,10 +100,18 @@ pub fn connect(row: &ProjectRow, token: &str) -> Result<Project, String> {
     Ok(project)
 }
 
+/// A Trouble from finding or connecting to a tracked Project.
+pub struct TrackingTrouble {
+    /// Why the Project or the Project list could not be reached.
+    pub trouble: Trouble,
+    /// The Forge of a Project that could not be reached.
+    pub forge: Option<String>,
+}
+
 /// The Projects the Factory tracks, as they are now.
 pub trait Tracked: Send + Sync {
     /// Every Project that can be reached through its Forge, and a Trouble for each that cannot.
-    fn projects(&self) -> (Vec<Arc<Project>>, Vec<Trouble>);
+    fn projects(&self) -> (Vec<Arc<Project>>, Vec<TrackingTrouble>);
 
     /// The Project with an id, if it is tracked and can be reached.
     fn project(&self, id: &str) -> Option<Arc<Project>>;
@@ -112,7 +121,7 @@ pub trait Tracked: Send + Sync {
 struct Fixed(Vec<Arc<Project>>);
 
 impl Tracked for Fixed {
-    fn projects(&self) -> (Vec<Arc<Project>>, Vec<Trouble>) {
+    fn projects(&self) -> (Vec<Arc<Project>>, Vec<TrackingTrouble>) {
         (self.0.clone(), Vec::new())
     }
 
@@ -188,7 +197,7 @@ impl<S: Registry> Rows<S> {
 }
 
 impl<S: Registry> Tracked for Rows<S> {
-    fn projects(&self) -> (Vec<Arc<Project>>, Vec<Trouble>) {
+    fn projects(&self) -> (Vec<Arc<Project>>, Vec<TrackingTrouble>) {
         let rows = match self.store.projects() {
             Ok(rows) => rows,
             Err(error) => {
@@ -197,22 +206,35 @@ impl<S: Registry> Tracked for Rows<S> {
                     what: format!("the Projects could not be read: {error}"),
                     again: false,
                 };
-                return (Vec::new(), vec![trouble]);
+                return (
+                    Vec::new(),
+                    vec![TrackingTrouble {
+                        trouble,
+                        forge: None,
+                    }],
+                );
             }
         };
         let (mut reached, mut troubles) = (Vec::new(), Vec::new());
         let mut active = BTreeSet::new();
-        for row in &rows {
-            match self.reach(row) {
+        for row in rows {
+            match self.reach(&row) {
                 Ok(project) => {
-                    active.insert(row.id.clone());
+                    active.insert(row.id);
                     reached.push(project);
                 }
-                Err(what) => troubles.push(Trouble {
-                    project: row.id.clone(),
-                    what,
-                    again: false,
-                }),
+                Err(what) => {
+                    let address = row.url.trim_end_matches('/');
+                    let forge = if address.is_empty() { &row.id } else { address }.to_owned();
+                    troubles.push(TrackingTrouble {
+                        trouble: Trouble {
+                            project: row.id,
+                            what,
+                            again: false,
+                        },
+                        forge: Some(forge),
+                    });
+                }
             }
         }
         self.cached
@@ -267,6 +289,7 @@ pub struct Poller<S> {
     store: Arc<S>,
     projects: Arc<Projects>,
     outposts: Outposts,
+    require_host: bool,
     /// What each Project's issues waited for at the last poll that found them waiting.
     waiting: Mutex<BTreeMap<String, String>>,
     poll_lock: Mutex<()>,
@@ -301,6 +324,7 @@ impl<S: Store + Failures + Fleet + Intents + Findings + Messages + Merges + Peop
             store,
             projects: Arc::new(Projects(tracked)),
             outposts: Outposts::default(),
+            require_host: false,
             waiting: Mutex::new(BTreeMap::new()),
             poll_lock: Mutex::new(()),
             wrq: Arc::new(crate::wrq::NoWrq),
@@ -322,10 +346,11 @@ impl<S: Store + Failures + Fleet + Intents + Findings + Messages + Merges + Peop
         self
     }
 
-    /// The poller, registering an issue only when one of the Outposts that are registered, as that copy keeps them, can run it.
+    /// Register an issue only when its Triage Worker can be placed on a Host of a registered Outpost.
     #[must_use]
     pub fn registered_by(mut self, outposts: Outposts) -> Self {
         self.outposts = outposts;
+        self.require_host = true;
         self
     }
 
@@ -369,13 +394,41 @@ impl<S: Store + Failures + Fleet + Intents + Findings + Messages + Merges + Peop
     ) -> Result<Option<CommandId>, StoreError> {
         let role = TRIAGE;
         let mut hosted = Vec::new();
+        let authority = if self.require_host {
+            Some((
+                self.store.directory(&[])?,
+                Key {
+                    issue: id.to_owned(),
+                    role: role.to_owned(),
+                },
+            ))
+        } else {
+            None
+        };
+        let now = clock::now_ms();
         for outpost in self.outposts.ids() {
+            if let Some((directory, key)) = &authority
+                && !crate::hosts::takes(
+                    &*self.store,
+                    &*self.projects,
+                    directory,
+                    &outpost,
+                    key,
+                    now,
+                )?
+            {
+                continue;
+            }
             if let Some(hosts) = crate::hosts::restore(&*self.store, &*self.projects, &outpost)? {
                 hosted.push((outpost, hosts));
             }
         }
         if hosted.is_empty() {
-            return self.store.adopt_issue(issue, role, worker, clock::now_ms());
+            return if self.require_host {
+                Err(StoreError::NoHost)
+            } else {
+                self.store.adopt_issue(issue, role, worker, clock::now_ms())
+            };
         }
         let fast_after = resolve(&*self.store, &*self.projects, id, role)
             .map_err(|error| StoreError::Storage(error.to_string()))?
@@ -419,9 +472,11 @@ impl<S: Store + Failures + Fleet + Intents + Findings + Messages + Merges + Peop
             .poll_lock
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let (tracked, mut troubles) = self.projects.0.projects();
+        let (tracked, unreachable) = self.projects.0.projects();
+        let mut troubles = self.unreached(unreachable);
         let mut registered = Vec::new();
         for project in &tracked {
+            troubles.extend(forge_keys::poll(&*self.store, project));
             let issues = project.forge.inspect_open_issues(&project.repo);
             let mut observed =
                 self.follow_confidential_listing(project, issues.confidential, &mut troubles);
@@ -499,6 +554,23 @@ impl<S: Store + Failures + Fleet + Intents + Findings + Messages + Merges + Peop
             troubles.extend(self.waiting(&project.id, waiting));
         }
         (registered, troubles)
+    }
+
+    fn unreached(&self, tracking: Vec<TrackingTrouble>) -> Vec<Trouble> {
+        let mut troubles = Vec::with_capacity(tracking.len());
+        for TrackingTrouble { trouble, forge } in tracking {
+            if let Some(forge) = forge
+                && let Err(error) = forge_keys::unavailable(&*self.store, &forge, &trouble)
+            {
+                troubles.push(Trouble {
+                    project: trouble.project.clone(),
+                    what: error.to_string(),
+                    again: false,
+                });
+            }
+            troubles.push(trouble);
+        }
+        troubles
     }
 
     fn trouble(project: &Project, issue: &str, what: &str) -> Trouble {

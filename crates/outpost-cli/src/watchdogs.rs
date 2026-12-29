@@ -2,7 +2,9 @@
 //! Worktree mtime check, Pi failed-thinking block stripping, and startup-dialog detection.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::io::{Read as _, Seek as _, SeekFrom};
+use std::ffi::OsString;
+use std::io::{self, BufRead, BufReader, BufWriter, ErrorKind, Read as _, Seek as _, Write};
+use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -236,20 +238,19 @@ pub fn find_session_file(worktree: &Path) -> Option<PathBuf> {
         };
         for entry in entries.flatten() {
             let path = entry.path();
-            if path.is_dir() {
+            let Ok(metadata) = path.metadata() else {
+                continue;
+            };
+            if metadata.is_dir() {
                 if depth < 5 {
                     queue.push_back((path, depth + 1));
                 }
                 continue;
             }
-            if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+            if !metadata.is_file() || path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
                 continue;
             }
-            let modified = entry
-                .metadata()
-                .ok()
-                .and_then(|m| m.modified().ok())
-                .unwrap_or(SystemTime::UNIX_EPOCH);
+            let modified = metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH);
             if best.as_ref().is_none_or(|(t, _)| modified > *t) {
                 best = Some((modified, path));
             }
@@ -258,27 +259,112 @@ pub fn find_session_file(worktree: &Path) -> Option<PathBuf> {
     best.map(|(_, path)| path)
 }
 
+pub(crate) fn find_session_file_as(user: Option<&str>, worktree: &Path) -> Option<PathBuf> {
+    const MAX_PATH_BYTES: u64 = 4096;
+
+    let Some(user) = user else {
+        return find_session_file(worktree);
+    };
+    let mut command = crate::agent_files::helper_command(user, "agent-find-session").ok()?;
+    command.arg(std::path::absolute(worktree).ok()?);
+    let mut bytes = Vec::new();
+    let len = crate::agent_files::helper_output(command, |stdout| {
+        stdout.take(MAX_PATH_BYTES + 1).read_to_end(&mut bytes)
+    })
+    .ok()?;
+    (len != 0 && len as u64 <= MAX_PATH_BYTES).then(|| PathBuf::from(OsString::from_vec(bytes)))
+}
+
+pub(crate) fn write_session_path(worktree: &Path, out: &mut dyn Write) -> io::Result<()> {
+    if let Some(path) = find_session_file(worktree) {
+        out.write_all(path.as_os_str().as_bytes())?;
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SessionDiscard {
+    start: u64,
+    cursor: crate::agent_files::FileCursor,
+}
+
+pub(crate) enum SessionDelta {
+    Chunk(String),
+    Discarding,
+}
+
+pub(crate) fn read_complete_jsonl_delta_as(
+    user: Option<&str>,
+    path: &Path,
+    offset: &mut u64,
+    discard: &mut Option<SessionDiscard>,
+) -> Option<SessionDelta> {
+    const SESSION_READ_LIMIT: usize = 32 * 1024 * 1024;
+    const SESSION_SCAN_LIMIT: u64 = 4 * 1024 * 1024;
+
+    if let Some(state) = *discard {
+        let (next, found) = crate::agent_files::scan_for_newline(
+            user,
+            path,
+            state.cursor.offset,
+            SESSION_SCAN_LIMIT,
+        )
+        .ok()?;
+        if next.identity == state.cursor.identity && next.offset >= state.cursor.offset {
+            if found {
+                tracing::warn!(
+                    path = %path.display(),
+                    offset = state.start,
+                    bytes = next.offset - state.start,
+                    limit = SESSION_READ_LIMIT,
+                    "Skipped a Session record exceeding the read limit"
+                );
+                *offset = next.offset;
+                *discard = None;
+                return Some(SessionDelta::Chunk(String::new()));
+            }
+            *discard = Some(SessionDiscard {
+                cursor: next,
+                ..state
+            });
+            return (next.offset > state.cursor.offset).then_some(SessionDelta::Discarding);
+        }
+        *discard = None;
+    }
+
+    let (mut cursor, mut contents) =
+        crate::agent_files::read_from(user, path, *offset, SESSION_READ_LIMIT as u64).ok()?;
+    let start = cursor.offset;
+    *offset = start;
+    let Some(last_nl) = contents.iter().rposition(|&byte| byte == b'\n') else {
+        if contents.len() < SESSION_READ_LIMIT {
+            return None;
+        }
+        cursor.offset = start.checked_add(SESSION_READ_LIMIT as u64)?;
+        *discard = Some(SessionDiscard { start, cursor });
+        return Some(SessionDelta::Discarding);
+    };
+    contents.truncate(last_nl + 1);
+    *offset = start.checked_add(contents.len() as u64)?;
+    Some(SessionDelta::Chunk(
+        String::from_utf8(contents)
+            .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned()),
+    ))
+}
+
 /// Read only complete `\n`-terminated JSONL lines appended after `*offset`.
 ///
-/// Resets `*offset` to `0` if the file was truncated/rotated, and leaves `*offset`
-/// pointing right after the last `\n` so partial trailing lines and multi-byte UTF-8
-/// characters are never split or lost.
+/// An offset beyond the current file length resets to `0`. Each read ends at the
+/// last complete line in its 32 MiB window. A larger complete record is skipped
+/// with an empty delta and an offset at the next record.
 pub fn read_complete_jsonl_delta(path: &Path, offset: &mut u64) -> Option<String> {
-    let mut file = std::fs::File::open(path).ok()?;
-    let len = file.metadata().ok()?.len();
-    if len < *offset {
-        *offset = 0;
+    let mut discard = None;
+    loop {
+        match read_complete_jsonl_delta_as(None, path, offset, &mut discard)? {
+            SessionDelta::Chunk(chunk) => return Some(chunk),
+            SessionDelta::Discarding => (),
+        }
     }
-    if len == *offset {
-        return None;
-    }
-    file.seek(SeekFrom::Start(*offset)).ok()?;
-    let mut buf = Vec::new();
-    file.read_to_end(&mut buf).ok()?;
-    let last_nl = buf.iter().rposition(|&b| b == b'\n')?;
-    let complete = buf.get(..=last_nl)?;
-    *offset = offset.saturating_add(u64::try_from(complete.len()).unwrap_or(0));
-    Some(String::from_utf8_lossy(complete).into_owned())
 }
 
 /// Kind of interactive startup dialog detected before the first `working` Event.
@@ -306,41 +392,162 @@ pub fn detect_startup_dialog(tail: &str) -> Option<StartupDialog> {
         .then_some(StartupDialog::WaitingForHumanInput)
 }
 
+fn cleaned_pi_record(line: &[u8]) -> Option<Value> {
+    let mut value = serde_json::from_slice::<Value>(line).ok()?;
+    let failed = value.get("role").and_then(Value::as_str) == Some("assistant")
+        && (value.get("error").is_some_and(|error| {
+            !matches!(error, Value::Null | Value::Bool(false)) && error.as_str() != Some("")
+        }) || matches!(
+            value.get("stopReason").and_then(Value::as_str),
+            Some("error" | "aborted")
+        ));
+    if !failed {
+        return None;
+    }
+    let content = value.get_mut("content")?.as_array_mut()?;
+    let before = content.len();
+    content.retain(|block| block.get("type").and_then(Value::as_str) != Some("thinking"));
+    (content.len() != before).then_some(value)
+}
+
+fn line_ending(line: &[u8]) -> &'static str {
+    if line.ends_with(b"\r\n") {
+        "\r\n"
+    } else if line.ends_with(b"\n") {
+        "\n"
+    } else {
+        ""
+    }
+}
+
 /// Strip `type: "thinking"` content blocks from errored or aborted Pi assistant turns before resuming a Pi Session.
 #[must_use]
 pub fn strip_pi_failed_thinking(jsonl: &str) -> String {
-    let mut lines = Vec::new();
-    for line in jsonl.lines() {
-        let Ok(mut val) = serde_json::from_str::<Value>(line) else {
-            lines.push(line.to_owned());
-            continue;
-        };
-        let is_failed_assistant = val.get("role").and_then(Value::as_str) == Some("assistant")
-            && (val.get("error").is_some_and(|e| {
-                !matches!(e, Value::Null | Value::Bool(false)) && e.as_str() != Some("")
-            }) || matches!(
-                val.get("stopReason").and_then(Value::as_str),
-                Some("error" | "aborted")
-            ));
-        let mut modified = false;
-        if is_failed_assistant
-            && let Some(arr) = val.get_mut("content").and_then(Value::as_array_mut)
-        {
-            let before = arr.len();
-            arr.retain(|block| block.get("type").and_then(Value::as_str) != Some("thinking"));
-            modified = arr.len() != before;
-        }
-        if modified {
-            lines.push(serde_json::to_string(&val).unwrap_or_else(|_| line.to_owned()));
+    let mut out = String::new();
+    for line in jsonl.split_inclusive('\n') {
+        if let Some(cleaned) = cleaned_pi_record(line.as_bytes()) {
+            out.push_str(&cleaned.to_string());
+            out.push_str(line_ending(line.as_bytes()));
         } else {
-            lines.push(line.to_owned());
+            out.push_str(line);
         }
-    }
-    let mut out = lines.join("\n");
-    if jsonl.ends_with('\n') {
-        out.push('\n');
     }
     out
+}
+
+fn copy_record_end(source: &mut impl BufRead, target: &mut dyn Write) -> io::Result<bool> {
+    loop {
+        let bytes = source.fill_buf()?;
+        if bytes.is_empty() {
+            return Ok(false);
+        }
+        let newline = bytes.iter().position(|byte| *byte == b'\n');
+        let count = newline.map_or(bytes.len(), |index| index + 1);
+        target.write_all(bytes.get(..count).unwrap_or(bytes))?;
+        source.consume(count);
+        if newline.is_some() {
+            return Ok(true);
+        }
+    }
+}
+
+fn rewrite_pi_session(path: &Path, offset: u64) -> io::Result<Option<u64>> {
+    crate::agent_files::rewrite_unchanged(path, |source, target, len| {
+        if offset == 0 || offset > len {
+            return Ok(None);
+        }
+        let mut source = BufReader::new(source);
+        let mut prefix = (&mut source).take(offset);
+        let mut output = BufWriter::new(target);
+        let mut line = Vec::new();
+        let mut changed = false;
+        while prefix.limit() != 0 {
+            let start = offset - prefix.limit();
+            line.clear();
+            (&mut prefix)
+                .take(32 * 1024 * 1024)
+                .read_until(b'\n', &mut line)?;
+            if !line.ends_with(b"\n") {
+                let mut sink = io::sink();
+                let target: &mut dyn Write = if changed { &mut output } else { &mut sink };
+                target.write_all(&line)?;
+                if !copy_record_end(&mut prefix, target)? {
+                    return Ok(None);
+                }
+                continue;
+            }
+            if let Some(cleaned) = cleaned_pi_record(&line) {
+                if !changed && start != 0 {
+                    let next = offset - prefix.limit();
+                    let reader = &mut **prefix.get_mut();
+                    reader.rewind()?;
+                    if io::copy(&mut (&mut *reader).take(start), &mut output)? != start {
+                        return Ok(None);
+                    }
+                    reader.seek(io::SeekFrom::Start(next))?;
+                }
+                serde_json::to_writer(&mut output, &cleaned)?;
+                output.write_all(line_ending(&line).as_bytes())?;
+                changed = true;
+            } else if changed {
+                output.write_all(&line)?;
+            }
+        }
+        if !changed {
+            return Ok(None);
+        }
+        let corrected = output.stream_position()?;
+        if io::copy(&mut source.take(len - offset), &mut output)? != len - offset {
+            return Ok(None);
+        }
+        output.flush()?;
+        Ok(Some(corrected))
+    })
+}
+
+pub(crate) fn write_pi_repair_result(
+    path: &Path,
+    offset: u64,
+    out: &mut dyn Write,
+) -> io::Result<()> {
+    match rewrite_pi_session(path, offset) {
+        Ok(Some(corrected)) => {
+            out.write_all(&[1])?;
+            out.write_all(&corrected.to_le_bytes())
+        }
+        Ok(None) => out.write_all(&[0]),
+        Err(error) if error.kind() == ErrorKind::WouldBlock => out.write_all(&[2]),
+        Err(error) => Err(error),
+    }
+}
+
+/// The Agent writing this Session must be quiescent before replacing it.
+pub(crate) fn strip_pi_failed_thinking_as(
+    user: Option<&str>,
+    path: &Path,
+    offset: u64,
+) -> io::Result<Option<u64>> {
+    let Some(user) = user else {
+        return rewrite_pi_session(path, offset);
+    };
+    let mut command = crate::agent_files::helper_command(user, "agent-strip-pi")?;
+    command
+        .arg(std::path::absolute(path)?)
+        .arg(offset.to_string());
+    crate::agent_files::helper_output_with_timeout(command, Duration::from_secs(30), |stdout| {
+        let mut changed = [0];
+        stdout.read_exact(&mut changed)?;
+        match changed {
+            [0] => Ok(None),
+            [1] => {
+                let mut offset = [0; 8];
+                stdout.read_exact(&mut offset)?;
+                Ok(Some(u64::from_le_bytes(offset)))
+            }
+            [2] => Err(ErrorKind::WouldBlock.into()),
+            _ => Err(ErrorKind::InvalidData.into()),
+        }
+    })
 }
 
 /// Whether `worktree` has file modifications strictly after `started_at` (past a 5-second

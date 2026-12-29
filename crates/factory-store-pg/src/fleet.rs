@@ -171,7 +171,10 @@ impl Fleet for Postgres {
             for name in known.iter().filter(|name| !kept.contains(name)) {
                 transaction
                     .execute(
-                        "DELETE FROM worker_hosts WHERE outpost = $1 AND host = $2",
+                        "DELETE FROM worker_hosts WHERE outpost = $1 AND host = $2
+                         AND NOT EXISTS (
+                           SELECT 1 FROM commands c WHERE c.worker = worker_hosts.worker AND c.status = 'claimed'
+                         )",
                         &[&outpost, name],
                     )
                     .map_err(storage)?;
@@ -275,7 +278,10 @@ impl Fleet for Postgres {
             for name in known.iter().filter(|name| !kept.contains(name)) {
                 transaction
                     .execute(
-                        "DELETE FROM worker_hosts WHERE outpost = $1 AND host = $2",
+                        "DELETE FROM worker_hosts WHERE outpost = $1 AND host = $2
+                         AND NOT EXISTS (
+                           SELECT 1 FROM commands c WHERE c.worker = worker_hosts.worker AND c.status = 'claimed'
+                         )",
                         &[&outpost, name],
                     )
                     .map_err(storage)?;
@@ -482,7 +488,7 @@ impl Fleet for Postgres {
                  FROM ledgers AS l
                  JOIN commands AS c ON c.issue = l.issue AND c.role = l.role AND c.worker = l.current
                  LEFT JOIN worker_hosts AS b ON b.worker = c.worker
-                 WHERE c.id <= $1 AND c.status = 'offered' AND b.worker IS NULL
+                 WHERE c.id <= $1 AND c.status = 'offered' AND b.host IS NULL
                    AND strpos(c.issue, '#') > 0
                  ORDER BY c.id",
                 &[&through],

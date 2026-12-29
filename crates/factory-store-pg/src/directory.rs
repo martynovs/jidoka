@@ -1,7 +1,7 @@
 //! The directory of Users in Postgres: it is read whole, the rules of `jidoka_auth::Directory` are applied to it, and the result replaces the
 //! tables with one Event in one transaction, as on SQLite.
 
-use jidoka_auth::UserId;
+use jidoka_auth::{ProjectId, UserId};
 use jidoka_factory_store::{
     AccessRefusal, Admins, Directory, DirectoryRows, Error, People, Snapshot,
 };
@@ -228,8 +228,48 @@ impl People for Postgres {
     }
 }
 
-/// The rules applied to the directory in a transaction: the tables replaced, the sign-ins of a User whose passkeys were dropped ended, the
-/// records of the credentials no User has any more removed, `record` (a credential and what verifies it) kept, and one Event written.
+fn retire_unrouted_git_access(
+    transaction: &mut Transaction<'_>,
+    directory: &Directory,
+    before: &Snapshot,
+) -> Result<(), Error> {
+    let rows = transaction
+        .query(
+            "SELECT project, outpost FROM forge_keys WHERE NOT revoking
+             UNION SELECT split_part(c.issue, '#', 1), h.outpost
+             FROM worker_hosts h JOIN commands c ON c.worker = h.worker AND c.status = 'offered'
+             WHERE strpos(c.issue, '#') > 0 AND NOT (c.role = 'coordinator' AND c.issue LIKE '%#0')",
+            &[],
+        )
+        .map_err(storage)?;
+    for row in rows {
+        let project = ProjectId(row.get(0));
+        let outpost: &str = row.get(1);
+        if before.outposts.get(outpost) != directory.outposts().get(outpost)
+            || !directory.routes(outpost, &project)
+        {
+            transaction
+                .execute(
+                    "UPDATE forge_keys SET revoking = TRUE WHERE project = $1 AND outpost = $2 AND NOT revoking",
+                    &[&project.0, &outpost],
+                )
+                .map_err(storage)?;
+            transaction
+                .execute(
+                    "DELETE FROM worker_hosts WHERE outpost = $2 AND worker IN (
+                    SELECT worker FROM commands WHERE status = 'offered'
+                      AND split_part(issue, '#', 1) = $1
+                      AND NOT (role = 'coordinator' AND issue LIKE '%#0')
+                )",
+                    &[&project.0, &outpost],
+                )
+                .map_err(storage)?;
+        }
+    }
+    Ok(())
+}
+
+/// Apply access changes, releasing unclaimed Worker offers and retiring Forge keys in the same transaction.
 fn apply(
     transaction: &mut Transaction<'_>,
     admins: &Admins,
@@ -243,6 +283,7 @@ fn apply(
     change(&mut directory).map_err(Error::Access)?;
     let after = directory.snapshot();
     replace(transaction, &DirectoryRows::from(&after))?;
+    retire_unrouted_git_access(transaction, &directory, &before)?;
     let mut ended = 0;
     for user in jidoka_auth::passkeys_dropped(&before, &after) {
         ended += transaction

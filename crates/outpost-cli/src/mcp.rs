@@ -18,10 +18,13 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use jidoka_domain::command::WorkerId;
 use jidoka_outpost_store::OutpostStore;
+use jidoka_protocol::client::Error as LinkError;
+use jidoka_protocol::client::jidoka_link::{Api, offer_forge_key, read_mirror_route};
+use jidoka_protocol::types::{ForgeKeyOffer, MirrorRoute};
 use serde_json::{Value, json};
 
 use crate::clock;
-use crate::mirror::{MirrorError, Mirrors};
+use crate::mirror::{MirrorError, Mirrors, is_local_route};
 use crate::worktree::{CheckedWorktree, Worktrees};
 
 #[derive(Debug)]
@@ -136,17 +139,6 @@ impl Tokens {
         }
     }
 
-    pub(crate) fn checked_checkout(&self, worker: &WorkerId) -> Option<Arc<Checkout>> {
-        self.grants
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .values()
-            .filter(|grant| &grant.worker == worker)
-            .filter_map(|grant| grant.checkout.as_ref())
-            .find(|checkout| matches!(checkout.as_ref(), Checkout::Managed(_)))
-            .cloned()
-    }
-
     /// Whether a Worker has a bearer that is good now.
     #[must_use]
     pub fn has(&self, worker: &WorkerId) -> bool {
@@ -238,13 +230,13 @@ fn no_coordination<'a>() -> Told<'a> {
 }
 
 /// Active Worktree and upstream Forge binding of a running Worker for bundle `push` and `sync`.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct WorkerBinding {
     /// Project name (scopes the Outpost's bare Mirror and Forge key).
     pub project: String,
     /// Factory issue id (`project#number`) for `wrq` auto-tagging.
     pub issue: String,
-    /// Upstream repository URL.
+    /// URL at preparation time, used by native tools only for unmanaged local fixtures.
     pub url: String,
     /// Agent's Worktree directory.
     pub worktree: PathBuf,
@@ -252,10 +244,45 @@ pub struct WorkerBinding {
     pub branch: String,
 }
 
+#[derive(Default)]
+enum ForgeRoute {
+    #[default]
+    Unconfirmed,
+    Blocked,
+    Confirmed(MirrorRoute),
+}
+
+impl ForgeRoute {
+    fn is_current(&self, route: &MirrorRoute) -> bool {
+        matches!(self, Self::Confirmed(confirmed) if confirmed == route)
+    }
+}
+
+#[derive(Default)]
+struct ProjectRoute {
+    current: Mutex<ForgeRoute>,
+    refresh: Arc<tokio::sync::Mutex<()>>,
+}
+
+type RouteFuture<'a> = Pin<Box<dyn Future<Output = Result<MirrorRoute, MirrorError>> + Send + 'a>>;
+
+trait FactoryRoutes: Send + Sync {
+    fn refresh<'a>(&'a self, git: &'a Arc<WorkerGit>, project: &'a str) -> RouteFuture<'a>;
+}
+
+impl<A: Api> FactoryRoutes for A {
+    fn refresh<'a>(&'a self, git: &'a Arc<WorkerGit>, project: &'a str) -> RouteFuture<'a> {
+        Box::pin(git.refresh_route(self, project))
+    }
+}
+
 /// Shared Mirror and active Worker git bindings used by MCP `push`, `sync`, and auto-push on `done`.
 pub struct WorkerGit {
     mirrors: Arc<Mirrors>,
     bindings: Mutex<BTreeMap<WorkerId, WorkerBinding>>,
+    clones: Mutex<BTreeMap<PathBuf, Arc<Mutex<()>>>>,
+    routes: Mutex<BTreeMap<String, Arc<ProjectRoute>>>,
+    factory: Option<Box<dyn FactoryRoutes>>,
 }
 
 impl WorkerGit {
@@ -265,13 +292,164 @@ impl WorkerGit {
         Self {
             mirrors,
             bindings: Mutex::new(BTreeMap::new()),
+            clones: Mutex::new(BTreeMap::new()),
+            routes: Mutex::new(BTreeMap::new()),
+            factory: None,
         }
+    }
+
+    /// Revalidate the Factory's Forge route and key registration before every native Git tool.
+    #[must_use]
+    pub fn with_factory(mut self, link: impl Api + 'static) -> Self {
+        self.factory = Some(Box::new(link));
+        self
     }
 
     /// Access the underlying Mirror manager.
     #[must_use]
     pub fn mirrors(&self) -> &Mirrors {
         &self.mirrors
+    }
+
+    fn project_route(&self, project: &str) -> Arc<ProjectRoute> {
+        let mut routes = self.routes.lock().unwrap_or_else(PoisonError::into_inner);
+        match routes.get(project) {
+            Some(lock) => Arc::clone(lock),
+            None => Arc::clone(routes.entry(project.to_owned()).or_default()),
+        }
+    }
+
+    /// Apply the pins of a route whose Forge key registration the Factory has confirmed.
+    ///
+    /// # Errors
+    /// Returns [`MirrorError`] if the route or pins cannot be installed; native tools stay blocked.
+    pub fn confirm_route(&self, project: &str, route: &MirrorRoute) -> Result<(), MirrorError> {
+        let state = self.project_route(project);
+        let mut current = state.current.lock().unwrap_or_else(PoisonError::into_inner);
+        if current.is_current(route) {
+            return Ok(());
+        }
+        *current = ForgeRoute::Blocked;
+        if self.factory.is_some() || !crate::mirror::is_local_route(&route.ssh_url) {
+            self.mirrors.pin_forge_hosts(project, route)?;
+        }
+        *current = ForgeRoute::Confirmed(route.clone());
+        Ok(())
+    }
+
+    /// Block native Git tools for the Project without dropping its Worker bindings.
+    pub fn block_route(&self, project: &str) {
+        let state = self.project_route(project);
+        *state.current.lock().unwrap_or_else(PoisonError::into_inner) = ForgeRoute::Blocked;
+    }
+
+    /// Whether native Git tools are using this exact confirmed URL and pins.
+    #[must_use]
+    pub fn route_is_current(&self, project: &str, route: &MirrorRoute) -> bool {
+        let state = self.project_route(project);
+        let current = state.current.lock().unwrap_or_else(PoisonError::into_inner);
+        current.is_current(route)
+    }
+
+    /// Refresh the Project's Factory confirmation and apply it only after matching registration.
+    ///
+    /// # Errors
+    /// Returns [`MirrorError`] and blocks native Git tools if the confirmation or registration fails.
+    pub async fn refresh_route(
+        self: &Arc<Self>,
+        link: &impl Api,
+        project: &str,
+    ) -> Result<MirrorRoute, MirrorError> {
+        let state = self.project_route(project);
+        let refresh = Arc::clone(&state.refresh).lock_owned().await;
+        let route = link
+            .read_mirror_route(read_mirror_route::Request {
+                project: project.to_owned(),
+            })
+            .await
+            .map_err(|error| match error {
+                LinkError::Refused(_) => MirrorError::Git(format!(
+                    "Project {project} has no confirmed Forge SSH route available to this Outpost"
+                )),
+                other => MirrorError::Git(other.to_string()),
+            });
+        let (refresh, result) = match route {
+            Ok(route) => {
+                let git = Arc::clone(self);
+                let key_project = project.to_owned();
+                // Keep refresh exclusion even if the request is cancelled during a disk update.
+                let (refresh, route, key) = tokio::task::spawn_blocking(move || {
+                    let mut current = state.current.lock().unwrap_or_else(PoisonError::into_inner);
+                    if !current.is_current(&route) {
+                        *current = ForgeRoute::Blocked;
+                    }
+                    drop(current);
+                    let key = git.mirrors.forge_public_key(&key_project);
+                    (refresh, route, key)
+                })
+                .await
+                .map_err(|error| MirrorError::Git(error.to_string()))?;
+                let result = match key {
+                    Ok(key) => registered_route(link, project, route, key).await,
+                    Err(error) => Err(error),
+                };
+                (refresh, result)
+            }
+            Err(error) => (refresh, Err(error)),
+        };
+        let git = Arc::clone(self);
+        let project = project.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let _refresh = refresh;
+            match result {
+                Ok(route) => {
+                    git.confirm_route(&project, &route)?;
+                    Ok(route)
+                }
+                Err(error) => {
+                    git.block_route(&project);
+                    Err(error)
+                }
+            }
+        })
+        .await
+        .map_err(|error| MirrorError::Git(error.to_string()))?
+    }
+
+    async fn authorize_route(self: &Arc<Self>, project: &str) -> Result<(), MirrorError> {
+        if let Some(factory) = &self.factory {
+            factory.refresh(self, project).await?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn with_route<T>(
+        &self,
+        project: &str,
+        operation: impl FnOnce(&str) -> Result<T, MirrorError>,
+    ) -> Result<T, MirrorError> {
+        self.with_trusted_route(project, None, operation)
+    }
+
+    fn with_trusted_route<T>(
+        &self,
+        project: &str,
+        local_fixture: Option<&str>,
+        operation: impl FnOnce(&str) -> Result<T, MirrorError>,
+    ) -> Result<T, MirrorError> {
+        // Lock in Clone → route → Mirror order so the URL and its pins cannot diverge.
+        let state = self.project_route(project);
+        let current = state.current.lock().unwrap_or_else(PoisonError::into_inner);
+        let route = match &*current {
+            ForgeRoute::Confirmed(route) => Some(route.ssh_url.as_str()),
+            ForgeRoute::Unconfirmed => local_fixture,
+            ForgeRoute::Blocked => None,
+        };
+        operation(route.ok_or_else(|| {
+            MirrorError::Git(
+                "no currently confirmed Forge SSH route with a registered Forge key".to_owned(),
+            )
+        })?)
     }
 
     /// Register `worker`'s Worktree and issue branch.
@@ -288,6 +466,57 @@ impl WorkerGit {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(worker);
+    }
+
+    pub(crate) fn with_clone<T>(
+        &self,
+        clone: &std::path::Path,
+        use_clone: impl FnOnce() -> T,
+    ) -> T {
+        let lock = Arc::clone(
+            self.clones
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .entry(clone.to_owned())
+                .or_default(),
+        );
+        let _held = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        use_clone()
+    }
+
+    fn with_checkout<T>(
+        &self,
+        worker: &WorkerId,
+        binding: &WorkerBinding,
+        checkout: Option<&Checkout>,
+        operation: impl FnOnce(&str, Option<&Path>) -> Result<T, MirrorError>,
+    ) -> Result<(T, bool), MirrorError> {
+        let run = || {
+            if !self
+                .bindings
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(worker)
+                .is_some_and(|active| active == binding)
+            {
+                return Err(missing_binding());
+            }
+            let metadata = checkout.map(Checkout::git_dir).transpose()?.flatten();
+            if metadata.is_none() && self.mirrors.agent_user().is_some() {
+                return Err(missing_binding());
+            }
+            let local_fixture =
+                (self.factory.is_none() && metadata.is_none() && is_local_route(&binding.url))
+                    .then_some(binding.url.as_str());
+            self.with_trusted_route(&binding.project, local_fixture, |route| {
+                operation(route, metadata).map(|result| (result, !is_local_route(route)))
+            })
+        };
+        if let Some(Checkout::Managed(checked)) = checkout {
+            self.with_clone(checked.clone_dir(), run)
+        } else {
+            run()
+        }
     }
 
     pub(crate) fn binding(&self, worker: &WorkerId) -> Option<WorkerBinding> {
@@ -314,6 +543,37 @@ impl WorkerGit {
             .map(|b| b.worktree.clone())
             .collect()
     }
+}
+
+async fn registered_route(
+    link: &impl Api,
+    project: &str,
+    route: MirrorRoute,
+    public_key: String,
+) -> Result<MirrorRoute, MirrorError> {
+    let offered = link
+        .offer_forge_key(offer_forge_key::Request {
+            project: project.to_owned(),
+            body: ForgeKeyOffer { public_key },
+        })
+        .await
+        .map_err(|error| match error {
+            LinkError::Refused(_) => MirrorError::Git(format!(
+                "the Forge SSH route for Project {project} was withdrawn"
+            )),
+            other => MirrorError::Git(other.to_string()),
+        })?;
+    if offered.route != route {
+        return Err(MirrorError::Git(format!(
+            "the Forge SSH route for Project {project} changed during key preparation"
+        )));
+    }
+    if !offered.ready {
+        return Err(MirrorError::Git(format!(
+            "waiting for the Factory to register this Outpost's Forge key for Project {project}"
+        )));
+    }
+    Ok(route)
 }
 
 struct Shared<S> {
@@ -670,21 +930,25 @@ async fn check_done_head<S: OutpostStore + 'static>(
         }
         return Ok(None);
     }
-    if grant.tools.contains("push")
-        && let Some(git) = &shared.git
-        && let Some(binding) = git.binding(&grant.worker)
-    {
-        let pushed = run_push(shared, grant, git, binding).await?;
-        if let Some(claimed) = claimed
-            && claimed != pushed
-        {
-            return Err(format!(
-                "done refused: the named commit {claimed} does not match the pushed commit {pushed}"
-            ));
-        }
-        return Ok(Some(pushed));
+    if !grant.tools.contains("push") {
+        return Ok(None);
     }
-    Ok(None)
+    let git = shared
+        .git
+        .as_ref()
+        .ok_or("done refused: this Outpost has no Mirror configured")?;
+    let Some(binding) = git.binding(&grant.worker) else {
+        return Err(binding_refusal(shared, &grant.worker, "push").await);
+    };
+    let pushed = run_push(shared, grant, git, binding).await?;
+    if let Some(claimed) = claimed
+        && claimed != pushed
+    {
+        return Err(format!(
+            "done refused: the named commit {claimed} does not match the pushed commit {pushed}"
+        ));
+    }
+    Ok(Some(pushed))
 }
 
 async fn verify_review_head(grant: &Grant, claimed: &str) -> Result<(), String> {
@@ -702,6 +966,20 @@ async fn verify_review_head(grant: &Grant, claimed: &str) -> Result<(), String> 
         ));
     }
     Ok(())
+}
+
+async fn record_forge_host_verified<S: OutpostStore + 'static>(
+    shared: &Shared<S>,
+    worker: &WorkerId,
+) {
+    let store = Arc::clone(&shared.store);
+    let body = json!({"worker": worker.0}).to_string();
+    drop(
+        tokio::task::spawn_blocking(move || {
+            store.record_event("forge_host_key_verified", &body, clock::now_ms())
+        })
+        .await,
+    );
 }
 
 async fn record_git_refusal<S: OutpostStore + 'static>(
@@ -959,33 +1237,54 @@ fn validate_post_merge_arg(actions: &Value) -> Result<(), String> {
     Ok(())
 }
 
+fn missing_binding() -> MirrorError {
+    MirrorError::Git("no active Worktree binding for this Worker".to_owned())
+}
+
+async fn binding_refusal<S: OutpostStore + 'static>(
+    shared: &Shared<S>,
+    worker: &WorkerId,
+    tool: &str,
+) -> String {
+    let refusal = missing_binding();
+    record_git_refusal(shared, worker, "", tool, &refusal).await;
+    refusal.to_string()
+}
+
 async fn run_push<S: OutpostStore + 'static>(
     shared: &Shared<S>,
     grant: &Grant,
     git: &Arc<WorkerGit>,
     binding: WorkerBinding,
 ) -> Result<String, String> {
-    let mirrors = Arc::clone(&git.mirrors);
+    let git = Arc::clone(git);
     let project = binding.project.clone();
+    let worker = grant.worker.clone();
     let checkout = grant.checkout.clone();
-    let result = tokio::task::spawn_blocking(move || {
-        let git_dir = checkout
-            .as_deref()
-            .map(Checkout::git_dir)
-            .transpose()?
-            .flatten();
-        mirrors.push_from(
-            &binding.project,
-            &binding.url,
-            &binding.worktree,
-            &binding.branch,
-            git_dir,
-        )
-    })
-    .await
-    .map_err(|e| format!("push did not finish: {e}"))?;
+    let result = match git.authorize_route(&project).await {
+        Ok(()) => tokio::task::spawn_blocking(move || {
+            git.with_checkout(&worker, &binding, checkout.as_deref(), |route, git_dir| {
+                git.mirrors.push_from(
+                    &binding.project,
+                    route,
+                    &worker,
+                    &binding.worktree,
+                    &binding.branch,
+                    git_dir,
+                )
+            })
+        })
+        .await
+        .map_err(|e| format!("push did not finish: {e}"))?,
+        Err(error) => Err(error),
+    };
     match result {
-        Ok(head) => Ok(head),
+        Ok((head, ssh)) => {
+            if ssh {
+                record_forge_host_verified(shared, &grant.worker).await;
+            }
+            Ok(head)
+        }
         Err(error) => {
             record_git_refusal(shared, &grant.worker, &project, "push", &error).await;
             Err(error.to_string())
@@ -1006,11 +1305,10 @@ async fn git_tool<S: OutpostStore + 'static>(
         );
     };
     let Some(binding) = git.binding(&grant.worker) else {
-        let refusal = MirrorError::Git("no active Worktree binding for this Worker".to_owned());
-        record_git_refusal(shared, &grant.worker, "", name, &refusal).await;
+        let message = binding_refusal(shared, &grant.worker, name).await;
         return reply(
             id,
-            json!({"content": [{"type": "text", "text": refusal.to_string()}], "isError": true}),
+            json!({"content": [{"type": "text", "text": message}], "isError": true}),
         );
     };
     if name == "push" {
@@ -1025,23 +1323,38 @@ async fn git_tool<S: OutpostStore + 'static>(
             ),
         };
     }
-    let mirrors = Arc::clone(&git.mirrors);
+    let git = Arc::clone(git);
     let project = binding.project.clone();
+    let worker = grant.worker.clone();
     let checkout = grant.checkout.clone();
-    let result = tokio::task::spawn_blocking(move || {
-        let git_dir = checkout
-            .as_deref()
-            .map(Checkout::git_dir)
-            .transpose()?
-            .flatten();
-        mirrors.sync_from(&binding.project, &binding.url, &binding.worktree, git_dir)
-    })
-    .await;
+    let result = match git.authorize_route(&project).await {
+        Ok(()) => {
+            tokio::task::spawn_blocking(move || {
+                git.with_checkout(&worker, &binding, checkout.as_deref(), |route, git_dir| {
+                    git.mirrors.sync_from(
+                        &binding.project,
+                        route,
+                        &worker,
+                        &binding.worktree,
+                        &binding.branch,
+                        git_dir,
+                    )
+                })
+            })
+            .await
+        }
+        Err(error) => Ok(Err(error)),
+    };
     match result {
-        Ok(Ok(count)) => reply(
-            id,
-            json!({"content": [{"type": "text", "text": format!("synced {count} ref(s) into refs/forge/")}], "isError": false}),
-        ),
+        Ok(Ok((count, ssh))) => {
+            if ssh {
+                record_forge_host_verified(shared, &grant.worker).await;
+            }
+            reply(
+                id,
+                json!({"content": [{"type": "text", "text": format!("synced {count} ref(s) into refs/forge/")}], "isError": false}),
+            )
+        }
         Ok(Err(error)) => {
             record_git_refusal(shared, &grant.worker, &project, "sync", &error).await;
             reply(

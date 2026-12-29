@@ -532,6 +532,76 @@ fn gitlab_inspects_open_and_closed_confidential_issue_numbers() {
 }
 
 #[test]
+fn gitlab_manages_write_capable_deploy_keys_only_on_the_named_project() {
+    const PATH: &str = "/api/v4/projects/acme%2Fgroup%2Fwidgets/deploy_keys";
+    const TITLE: &str = "jidoka-project-outpost";
+    const KEY: &str = "ssh-ed25519 AAAA";
+    let stub = Stub::start(|model, request| {
+        let Some(suffix) = request.path.strip_prefix(PATH) else {
+            return missing();
+        };
+        let key = json!({"id": 29, "title": TITLE, "key": KEY, "can_push": model.next != 30});
+        let (status, body) = match (request.method.as_str(), suffix) {
+            _ if model.reject => (403, Value::Null),
+            ("GET", "?per_page=100&page=1") if matches!(model.next, 29 | 30) => (200, json!([key])),
+            ("GET", "?per_page=100&page=1" | "?per_page=100&page=2") => (200, json!([])),
+            ("POST", "") if model.next == 99 => (405, Value::Null),
+            ("POST", "")
+                if request.body == json!({"title": TITLE, "key": KEY, "can_push": true}) =>
+            {
+                model.next = 29;
+                (201, key)
+            }
+            ("DELETE", "/29") if matches!(model.next, 29 | 30) => {
+                model.next = 0;
+                (204, Value::Null)
+            }
+            _ => return missing(),
+        };
+        Reply { status, body }
+    });
+    let forge = Gitlab::new(stub.url(), "secret");
+    let repo = Repo {
+        owner: "acme/group".into(),
+        name: "widgets".into(),
+    };
+    assert_eq!(forge.find_deploy_key(&repo, TITLE, KEY).unwrap(), None);
+    stub.model().reject = true;
+    assert!(matches!(
+        forge.find_deploy_key(&repo, TITLE, KEY),
+        Err(Error::Denied(message)) if message.contains("api scope")
+    ));
+    assert!(matches!(
+        forge.register_deploy_key(&repo, TITLE, KEY),
+        Err(Error::Denied(_))
+    ));
+    assert!(matches!(
+        forge.revoke_deploy_key(&repo, 29),
+        Err(Error::Denied(_))
+    ));
+    stub.model().reject = false;
+    stub.model().next = 99;
+    assert!(matches!(
+        forge.register_deploy_key(&repo, TITLE, KEY),
+        Err(Error::Bad(message)) if message.contains("HTTP 405")
+    ));
+    stub.model().next = 0;
+    assert_eq!(forge.register_deploy_key(&repo, TITLE, KEY).unwrap(), 29);
+    assert_eq!(forge.find_deploy_key(&repo, TITLE, KEY).unwrap(), Some(29));
+    stub.model().next = 30;
+    assert!(matches!(
+        forge.find_deploy_key(&repo, TITLE, KEY),
+        Err(Error::Conflict(_))
+    ));
+    let id = forge
+        .find_deploy_key_for_revocation(&repo, TITLE, KEY)
+        .unwrap()
+        .unwrap();
+    forge.revoke_deploy_key(&repo, id).unwrap();
+    assert_eq!(forge.find_deploy_key(&repo, TITLE, KEY).unwrap(), None);
+}
+
+#[test]
 fn gitlab_preserves_confidential_ids_when_later_open_page_fails() {
     const PRIVATE: &str = "private issue payload";
     let stub = Stub::start(|_, req| {

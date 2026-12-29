@@ -14,7 +14,7 @@ After=network-online.target
 Type=simple
 EnvironmentFile=%h/.config/jidoka/outpost.env
 Environment="PATH=%h/.local/bin:%h/.local/share/mise/shims:/usr/local/bin:/usr/bin:/bin"
-ExecStart=%h/.local/bin/jidoka-outpost run
+ExecStart=/usr/local/bin/jidoka-outpost run
 Restart=always
 RestartSec=3
 

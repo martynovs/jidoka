@@ -286,6 +286,9 @@ pub enum RefusalReason {
     /// The Factory has no such Command for this Outpost.
     #[serde(rename = "not_found")]
     NotFound,
+    /// The Project Worker cannot claim until this Outpost has a Host with room.
+    #[serde(rename = "no_host")]
+    NoHost,
 }
 impl RefusalReason {
     pub const DESCRIPTION: &'static str = r#"Why the Factory refuses a claim."#;
@@ -294,6 +297,8 @@ impl RefusalReason {
         r#"The Command's Worker is no longer the current one for its issue and Role."#;
     pub const NOT_FOUND_DESCRIPTION: &'static str =
         r#"The Factory has no such Command for this Outpost."#;
+    pub const NO_HOST_DESCRIPTION: &'static str =
+        r#"The Project Worker cannot claim until this Outpost has a Host with room."#;
 }
 
 /// How far the Factory holds this Outpost's Event stream without a gap.
@@ -365,6 +370,8 @@ pub enum EventBody {
     HostClear(HostClear),
     WrqStarted(WrqStarted),
     WrqFinished(WrqFinished),
+    ForgeHostKeyMismatch(ForgeHostKeyMismatch),
+    ForgeHostKeyVerified(ForgeHostKeyVerified),
 }
 impl EventBody {
     pub const DESCRIPTION: &'static str = r#"What happened."#;
@@ -722,6 +729,54 @@ fn literal_wrqfinished_kind<'de, D: serde::Deserializer<'de>>(
     one_of(deserializer, &["wrq_finished"])
 }
 
+/// An Outpost refused a Project's SSH host key while serving a Worker.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ForgeHostKeyMismatch {
+    #[serde(
+        rename = "kind",
+        deserialize_with = "literal_forgehostkeymismatch_kind"
+    )]
+    pub kind: String,
+    #[serde(rename = "worker")]
+    pub worker: WorkerId,
+    #[serde(rename = "reason")]
+    pub reason: String,
+}
+
+impl ForgeHostKeyMismatch {
+    pub const DESCRIPTION: &'static str =
+        r#"An Outpost refused a Project's SSH host key while serving a Worker."#;
+}
+
+fn literal_forgehostkeymismatch_kind<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<String, D::Error> {
+    one_of(deserializer, &["forge_host_key_mismatch"])
+}
+
+/// A Worker operation verified the Project's configured Forge SSH identity.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ForgeHostKeyVerified {
+    #[serde(
+        rename = "kind",
+        deserialize_with = "literal_forgehostkeyverified_kind"
+    )]
+    pub kind: String,
+    #[serde(rename = "worker")]
+    pub worker: WorkerId,
+}
+
+impl ForgeHostKeyVerified {
+    pub const DESCRIPTION: &'static str =
+        r#"A Worker operation verified the Project's configured Forge SSH identity."#;
+}
+
+fn literal_forgehostkeyverified_kind<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<String, D::Error> {
+    one_of(deserializer, &["forge_host_key_verified"])
+}
+
 /// What an Outpost can run and where: the kinds of Agent it can run, the Hosts it has, its model capabilities and real Subscription quota reports.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Advertised {
@@ -942,6 +997,40 @@ pub struct Repository {
 impl Repository {
     pub const DESCRIPTION: &'static str = r#"Where the work of an issue is kept on the Forge: the address to clone the Project's repository from, and the branch of the issue."#;
     pub const FRESH_DESCRIPTION: &'static str = r#"Whether the Worker replaces one on another Host, and so starts from the branch as pushed, with a conversation of its own: its Worktree is made for it, beside any of the issue and Role that an earlier Worker left on this Host, which stays as it is."#;
+}
+
+/// The confirmed SSH destination and known hosts for the Mirror of one Project.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MirrorRoute {
+    #[serde(rename = "sshUrl")]
+    pub ssh_url: String,
+    #[serde(rename = "knownHosts")]
+    pub known_hosts: String,
+}
+
+impl MirrorRoute {
+    pub const DESCRIPTION: &'static str =
+        r#"The confirmed SSH destination and known hosts for the Mirror of one Project."#;
+}
+
+/// The current route, and whether the offered Forge key was registered for it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ForgeKeyStatus {
+    #[serde(rename = "route")]
+    pub route: MirrorRoute,
+    #[serde(rename = "ready")]
+    pub ready: bool,
+}
+
+impl ForgeKeyStatus {
+    pub const DESCRIPTION: &'static str =
+        r#"The current route, and whether the offered Forge key was registered for it."#;
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ForgeKeyOffer {
+    #[serde(rename = "publicKey")]
+    pub public_key: String,
 }
 
 /// A stretch of an Agent's Inbox.

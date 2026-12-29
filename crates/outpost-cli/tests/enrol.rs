@@ -6,9 +6,9 @@ use jidoka_outpost_cli::app::redeem_enrolment;
 use jidoka_protocol::client::Error as LinkError;
 use jidoka_protocol::client::jidoka_link::{
     Api, advertise, answer_request, ask_for_manager, claim, decide_step, enrol, escalate_request,
-    manager_decide, manager_inbox, manager_reply, read_brief, read_commands, read_held,
-    read_replies, read_requests, read_superseded, report_events, send_notice, take_manager_token,
-    write_guarded_handoff_decision, write_input_resolution,
+    manager_decide, manager_inbox, manager_reply, offer_forge_key, read_brief, read_commands,
+    read_held, read_mirror_route, read_replies, read_requests, read_superseded, report_events,
+    send_notice, take_manager_token, write_guarded_handoff_decision, write_input_resolution,
 };
 use jidoka_protocol::types as wire;
 
@@ -64,6 +64,21 @@ impl Api for StubLink {
         _: read_brief::Request,
     ) -> impl Future<Output = Result<read_brief::Answer, read_brief::Error>> + Send {
         ready(Err(LinkError::Request("unused".to_owned())))
+    }
+    fn read_mirror_route(
+        &self,
+        _: read_mirror_route::Request,
+    ) -> impl Future<Output = Result<read_mirror_route::Answer, read_mirror_route::Error>> + Send
+    {
+        ready(Err(LinkError::Refused(
+            read_mirror_route::Refusal::Status404,
+        )))
+    }
+    fn offer_forge_key(
+        &self,
+        _: offer_forge_key::Request,
+    ) -> impl Future<Output = Result<offer_forge_key::Answer, offer_forge_key::Error>> + Send {
+        ready(Err(LinkError::Refused(offer_forge_key::Refusal::Status404)))
     }
     fn read_replies(
         &self,

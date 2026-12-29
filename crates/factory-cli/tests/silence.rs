@@ -101,6 +101,73 @@ fn names(failures: &[Failure]) -> Vec<&str> {
 }
 
 #[test]
+fn a_claimed_worker_waits_without_a_silence_alert_until_its_named_host_returns() {
+    use jidoka_auth::{Account, ProjectId};
+    use jidoka_factory_store::{Fleet as _, ForgeSsh, People as _, ProjectRow, Registry as _};
+
+    let store = store();
+    store
+        .set_project_with_ssh(
+            &ProjectRow {
+                id: "p".to_owned(),
+                forge: "forgejo".to_owned(),
+                url: "https://forge.example".to_owned(),
+                repo: "owner/p".to_owned(),
+                close_on_completion: true,
+                token_last_four: String::new(),
+            },
+            None,
+            Some(&ForgeSsh {
+                url: "ssh://git@forge.example/owner/p.git".to_owned(),
+                host_keys: vec!["confirmed key fixture".to_owned()],
+            }),
+        )
+        .unwrap();
+    let admins = [("forgejo".to_owned(), "owner".to_owned())];
+    store
+        .change_directory(&admins, 2, "register a Project Outpost", &mut |directory| {
+            let owner = directory.forge_sign_in(
+                &Account {
+                    forge: "forgejo".to_owned(),
+                    id: "owner".to_owned(),
+                    username: "owner".to_owned(),
+                },
+                2,
+            )?;
+            directory.adopt(owner, &ProjectId("p".to_owned()))?;
+            directory.register_outpost(owner, "o1")
+        })
+        .unwrap();
+    let hosts = [("original".to_owned(), 1)];
+    store.set_hosts("o1", &hosts).unwrap();
+    let command = store
+        .commands_after(0, 10)
+        .unwrap()
+        .into_iter()
+        .find(|command| command.worker.0 == "w1")
+        .unwrap();
+    assert!(
+        store
+            .claim("o1", command.id, 3)
+            .unwrap()
+            .unwrap()
+            .claim
+            .granted
+    );
+
+    look(&store, 1_000);
+    store.set_hosts("o1", &[]).unwrap();
+    let returned_at = 1_000 + 2 * LIMIT;
+    look(&store, returned_at);
+    assert!(!names(&silent(&store, true)).contains(&"w1"));
+    store.set_hosts("o1", &hosts).unwrap();
+    look(&store, returned_at + 1);
+    assert!(!names(&silent(&store, true)).contains(&"w1"));
+    look(&store, returned_at + LIMIT + 1);
+    assert!(names(&silent(&store, true)).contains(&"w1"));
+}
+
+#[test]
 fn a_worker_unheard_for_longer_than_its_limit_has_a_failure_that_ends_when_it_is_heard() {
     let store = store();
     // The Factory first looks at 1000: the time of a Worker it has heard nothing of starts then.

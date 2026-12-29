@@ -205,6 +205,31 @@ async fn a_tool_call_is_recorded_as_an_event_of_the_agents_worker() {
 }
 
 #[tokio::test]
+async fn a_worker_with_push_cannot_report_done_without_a_mirror() {
+    let endpoint = endpoint().await;
+    let bearer = endpoint
+        .tokens
+        .mint(&worker("w1"), &["done", "push"])
+        .unwrap();
+    let done = rpc(
+        &endpoint,
+        &bearer,
+        &json!({"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": "done", "arguments": {"outcome": "ready"}}}),
+    )
+    .await;
+    assert_eq!(done["result"]["isError"], true, "{done}");
+    assert!(
+        !endpoint
+            .store
+            .events_after(0, 10)
+            .unwrap()
+            .iter()
+            .any(|event| event.kind == "agent_done")
+    );
+    endpoint.task.abort();
+}
+
+#[tokio::test]
 async fn an_agent_has_only_the_tools_of_its_role_and_errors_are_answered_as_json_rpc() {
     let endpoint = endpoint().await;
     let none = endpoint.tokens.mint(&worker("w2"), &[]).unwrap();

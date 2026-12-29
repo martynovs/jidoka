@@ -5,7 +5,7 @@
 use jidoka_auth::{forge_endpoint, forge_identity_endpoint};
 use jidoka_secrets::Sealed;
 
-use crate::Error;
+use crate::{Admins, Error};
 
 /// A Project the Factory tracks, as it is kept.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -128,6 +128,39 @@ pub const fn wrq_secret() -> &'static str {
     "wrq/token"
 }
 
+/// The Project's confirmed Forge SSH route.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForgeSsh {
+    /// Confirmed SSH endpoint for the repository.
+    pub url: String,
+    /// Trusted OpenSSH public host keys, without hostnames.
+    pub host_keys: Vec<String>,
+}
+
+/// The confirmed route and registration status of the offered Forge key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForgeKeyReceipt {
+    /// The Project's confirmed Forge SSH route in the transaction accepting the offer.
+    pub route: ForgeSsh,
+    /// Whether this exact key is registered and not being revoked.
+    pub ready: bool,
+}
+
+/// The Factory's record of an Outpost's public Forge key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForgeKey {
+    /// Project whose Forge manages the key.
+    pub project: String,
+    /// Outpost that holds the private key.
+    pub outpost: String,
+    /// Canonical OpenSSH public key, without a comment.
+    pub public_key: String,
+    /// Forge identifier when registration has been confirmed.
+    pub forge_id: Option<u64>,
+    /// Whether the key must be revoked rather than registered.
+    pub revoking: bool,
+}
+
 /// The Projects and the secrets.
 pub trait Registry: Send + Sync {
     /// The Projects, by id.
@@ -144,10 +177,95 @@ pub trait Registry: Send + Sync {
     /// [`Error::Storage`] when the database fails, or when another Project has the repository.
     fn set_project(&self, project: &ProjectRow, token: Option<&Sealed>) -> Result<(), Error>;
 
-    /// Stop tracking a Project, and forget its token. The id remains bound to its repository. Whether it was tracked.
+    /// The confirmed Forge SSH route, if configured.
     ///
     /// # Errors
     /// [`Error::Storage`] when the database fails.
+    fn project_ssh(&self, _project: &str) -> Result<Option<ForgeSsh>, Error> {
+        Ok(None)
+    }
+
+    /// The confirmed Forge SSH route only if the Outpost is currently routed to the Project.
+    ///
+    /// # Errors
+    /// [`Error::Storage`] when the database fails.
+    fn project_ssh_for_outpost(
+        &self,
+        _project: &str,
+        _outpost: &str,
+        _admins: &Admins,
+    ) -> Result<Option<ForgeSsh>, Error> {
+        Ok(None)
+    }
+
+    /// Save the Project, token and SSH route together. No route clears it and retires the Project's keys.
+    ///
+    /// # Errors
+    /// As for [`Self::set_project`], or [`Error::Storage`] when SSH routes are not supported.
+    fn set_project_with_ssh(
+        &self,
+        _project: &ProjectRow,
+        _token: Option<&Sealed>,
+        _ssh: Option<&ForgeSsh>,
+    ) -> Result<(), Error> {
+        Err(Error::Storage(
+            "Forge SSH routes are not supported".to_owned(),
+        ))
+    }
+
+    /// The Project's Forge keys, including keys awaiting revocation.
+    ///
+    /// # Errors
+    /// [`Error::Storage`] when the database fails.
+    fn forge_keys(&self, _project: &str) -> Result<Vec<ForgeKey>, Error> {
+        Ok(Vec::new())
+    }
+
+    /// Accept an offer only with a confirmed route and current Access, and never for a key being
+    /// revoked or held by another Project or Outpost. A new key retires the previous keys for that
+    /// Outpost and Project. Return the route and whether the offered key is registered in the same
+    /// transaction.
+    ///
+    /// # Errors
+    /// [`Error::Storage`] when the database fails.
+    fn offer_forge_key(
+        &self,
+        _project: &str,
+        _outpost: &str,
+        _public_key: &str,
+        _admins: &Admins,
+    ) -> Result<Option<ForgeKeyReceipt>, Error> {
+        Ok(None)
+    }
+
+    /// Record the Forge id of a key that still exists, even if it is being revoked.
+    ///
+    /// # Errors
+    /// [`Error::Storage`] when the database fails or Forge keys are not supported.
+    fn record_forge_key(&self, _key: &ForgeKey, _forge_id: u64) -> Result<(), Error> {
+        Err(Error::Storage("Forge keys are not supported".to_owned()))
+    }
+
+    /// Retire the exact key, without undoing a prior retirement.
+    ///
+    /// # Errors
+    /// [`Error::Storage`] when the database fails or Forge keys are not supported.
+    fn retire_forge_key(&self, _key: &ForgeKey) -> Result<(), Error> {
+        Err(Error::Storage("Forge keys are not supported".to_owned()))
+    }
+
+    /// Forget a retiring key after confirming its removal from the Forge.
+    ///
+    /// # Errors
+    /// [`Error::Storage`] when the database fails or Forge keys are not supported.
+    fn forget_forge_key(&self, _key: &ForgeKey) -> Result<(), Error> {
+        Err(Error::Storage("Forge keys are not supported".to_owned()))
+    }
+
+    /// Stop tracking a Project, and forget its token and SSH route. The id remains bound to its repository. Whether it was tracked.
+    ///
+    /// # Errors
+    /// [`Error::ProjectForgeKeys`] while the Project has Forge key entries; [`Error::Storage`] when the database fails.
     fn remove_project(&self, id: &str) -> Result<bool, Error>;
 
     /// The Forges a person may sign in with, by name.

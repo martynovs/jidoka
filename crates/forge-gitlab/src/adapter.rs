@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use jidoka_forge::http::{Client, ConditionalCache};
+use jidoka_forge::http::{Client, ConditionalCache, DeployKeyApi, DeployKeys};
 use jidoka_forge::{
     CheckConclusion, CheckRun, Comment, Error, Forge, InputThread, Issue, MergeChecks, MergeFiles,
     MergeMethod, MergeRequest, MergeRequestLookup, MergeRequestState, OpenIssues, Repo, RepoRules,
@@ -166,6 +166,38 @@ fn issue_of(value: &Value) -> Result<Issue, Error> {
 }
 
 impl Forge for Gitlab {
+    fn find_deploy_key(
+        &self,
+        repo: &Repo,
+        title: &str,
+        public_key: &str,
+    ) -> Result<Option<u64>, Error> {
+        DeployKeys::new(&self.client, repo, DeployKeyApi::Gitlab)?.find(title, public_key)
+    }
+
+    fn find_deploy_key_for_revocation(
+        &self,
+        repo: &Repo,
+        title: &str,
+        public_key: &str,
+    ) -> Result<Option<u64>, Error> {
+        DeployKeys::new(&self.client, repo, DeployKeyApi::Gitlab)?
+            .find_for_revocation(title, public_key)
+    }
+
+    fn register_deploy_key(
+        &self,
+        repo: &Repo,
+        title: &str,
+        public_key: &str,
+    ) -> Result<u64, Error> {
+        DeployKeys::new(&self.client, repo, DeployKeyApi::Gitlab)?.register(title, public_key)
+    }
+
+    fn revoke_deploy_key(&self, repo: &Repo, id: u64) -> Result<(), Error> {
+        DeployKeys::new(&self.client, repo, DeployKeyApi::Gitlab)?.revoke(id)
+    }
+
     fn open_issues(&self, repo: &Repo) -> Result<Vec<Issue>, Error> {
         self.list_issues(repo, false).shared
     }

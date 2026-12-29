@@ -6,23 +6,26 @@
     reason = "the helpers of a test: a failed step is a failed test"
 )]
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::{Future, ready};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use jidoka_outpost_cli::events::to_wire;
+use jidoka_outpost_cli::mcp::WorkerGit;
+use jidoka_outpost_cli::mirror::Mirrors;
 use jidoka_outpost_cli::sync::{Error, Outpost, Settings};
+use jidoka_outpost_cli::worktree::Worktrees;
 use jidoka_outpost_driver::{Driver, Observation, Open, Probe, Terminal, TerminalId};
 use jidoka_outpost_store::{Claim, CommandId, Event, Known, Outcome, OutpostStore, WorkerId};
 use jidoka_outpost_store_sqlite::Sqlite;
 use jidoka_protocol::client::Error as LinkError;
 use jidoka_protocol::client::jidoka_link::{
     Api, advertise, answer_request, ask_for_manager, claim, decide_step, escalate_request,
-    manager_decide, manager_inbox, manager_reply, read_brief, read_commands, read_held,
-    read_replies, read_requests, read_superseded, report_events, send_notice, take_manager_token,
-    write_guarded_handoff_decision, write_input_resolution,
+    manager_decide, manager_inbox, manager_reply, offer_forge_key, read_brief, read_commands,
+    read_held, read_mirror_route, read_replies, read_requests, read_superseded, report_events,
+    send_notice, take_manager_token, write_guarded_handoff_decision, write_input_resolution,
 };
 use jidoka_protocol::types as wire;
 use jidoka_testkit::FakeDriver;
@@ -31,7 +34,7 @@ use jidoka_testkit::FakeDriver;
 struct Link {
     read_commands:
         fn(&read_commands::Request) -> Result<read_commands::Answer, read_commands::Error>,
-    claim: fn() -> Result<claim::Answer, claim::Error>,
+    claim: fn(&claim::Request) -> Result<claim::Answer, claim::Error>,
     read_held: fn() -> Result<read_held::Answer, read_held::Error>,
     report_events:
         fn(&report_events::Request) -> Result<report_events::Answer, report_events::Error>,
@@ -39,6 +42,24 @@ struct Link {
     advertise: fn(&advertise::Request) -> Result<advertise::Answer, advertise::Error>,
     read_brief: fn() -> Result<read_brief::Answer, read_brief::Error>,
     read_replies: fn() -> Result<read_replies::Answer, read_replies::Error>,
+    forge: Option<wire::ForgeKeyStatus>,
+}
+
+impl Link {
+    fn with_forge(mut self, root: &Path) -> Self {
+        self.forge = Some(wire::ForgeKeyStatus {
+            route: wire::MirrorRoute {
+                ssh_url: root.join("forge.git").display().to_string(),
+                known_hosts: concat!(
+                    "forge.example ssh-ed25519 ",
+                    "AAAAC3NzaC1lZDI1NTE5AAAAIAEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB\n",
+                )
+                .to_owned(),
+            },
+            ready: true,
+        });
+        self
+    }
 }
 
 fn cursor(value: i64) -> wire::Cursor {
@@ -66,7 +87,7 @@ fn silent() -> Link {
                 next: cursor(0),
             })
         },
-        claim: || {
+        claim: |_| {
             Err(LinkError::Refused(claim::Refusal::Status409(wire::Anon1 {
                 reason: wire::RefusalReason::NotFound,
             })))
@@ -110,6 +131,7 @@ fn silent() -> Link {
                 next: cursor(0),
             })
         },
+        forge: None,
     }
 }
 
@@ -123,9 +145,9 @@ impl Api for Link {
 
     fn claim(
         &self,
-        _: claim::Request,
+        request: claim::Request,
     ) -> impl Future<Output = Result<claim::Answer, claim::Error>> + Send {
-        ready((self.claim)())
+        ready((self.claim)(&request))
     }
 
     fn report_events(
@@ -262,6 +284,30 @@ impl Api for Link {
         _: read_brief::Request,
     ) -> impl Future<Output = Result<read_brief::Answer, read_brief::Error>> + Send {
         ready((self.read_brief)())
+    }
+
+    fn read_mirror_route(
+        &self,
+        _: read_mirror_route::Request,
+    ) -> impl Future<Output = Result<read_mirror_route::Answer, read_mirror_route::Error>> + Send
+    {
+        ready(
+            self.forge
+                .as_ref()
+                .map(|forge| forge.route.clone())
+                .ok_or(LinkError::Refused(read_mirror_route::Refusal::Status404)),
+        )
+    }
+
+    fn offer_forge_key(
+        &self,
+        _: offer_forge_key::Request,
+    ) -> impl Future<Output = Result<offer_forge_key::Answer, offer_forge_key::Error>> + Send {
+        ready(
+            self.forge
+                .clone()
+                .ok_or(LinkError::Refused(offer_forge_key::Refusal::Status404)),
+        )
     }
 
     fn read_pending_update(
@@ -426,13 +472,13 @@ async fn an_empty_page_advances_and_reoffered_start_claims_are_retried() {
             next: cursor(5),
         })
     };
-    link.claim = || {
+    link.claim = |request| {
         if READS.load(Ordering::Relaxed) == 3 {
             Ok(wire::ClaimGranted {
                 command: start("2", "w2"),
             })
         } else {
-            (silent().claim)()
+            (silent().claim)(request)
         }
     };
     link.read_superseded = || {
@@ -529,7 +575,7 @@ async fn a_link_that_fails_is_a_link_error() {
             next: cursor(1),
         })
     };
-    link.claim = || Err(LinkError::Request("down".to_owned()));
+    link.claim = |_| Err(LinkError::Request("down".to_owned()));
     assert!(matches!(outpost(link).pass().await, Err(Error::Link(_))));
 
     let mut link = silent();
@@ -798,7 +844,7 @@ async fn a_store_or_a_driver_that_fails_is_reported_as_such() {
             next: cursor(1),
         })
     };
-    link.claim = || {
+    link.claim = |_| {
         Ok(wire::ClaimGranted {
             command: start("1", "w1"),
         })
@@ -916,7 +962,7 @@ async fn a_work_directory_that_cannot_be_made_is_a_driver_error() {
             next: cursor(1),
         })
     };
-    link.claim = || {
+    link.claim = |_| {
         Ok(wire::ClaimGranted {
             command: start("1", "w1"),
         })
@@ -988,7 +1034,7 @@ async fn a_grant_for_a_worker_the_outpost_knows_is_superseded_starts_nothing() {
             next: cursor(1),
         })
     };
-    link.claim = || {
+    link.claim = |_| {
         Ok(wire::ClaimGranted {
             command: start("1", "w1"),
         })
@@ -1039,12 +1085,27 @@ fn granting(read_brief: fn() -> Result<read_brief::Answer, read_brief::Error>) -
             next: cursor(1),
         })
     };
-    link.claim = || {
+    link.claim = |_| {
         Ok(wire::ClaimGranted {
             command: start("1", "w1"),
         })
     };
     link.read_brief = read_brief;
+    link
+}
+
+fn granting_next(mut link: Link) -> Link {
+    link.read_commands = |_| {
+        Ok(wire::CommandPage {
+            commands: vec![start("2", "w2")],
+            next: cursor(2),
+        })
+    };
+    link.claim = |_| {
+        Ok(wire::ClaimGranted {
+            command: start("2", "w2"),
+        })
+    };
     link
 }
 
@@ -1174,106 +1235,194 @@ async fn an_agent_works_in_the_directory_of_the_host_the_factory_bound_it_to_whe
     drop(std::fs::remove_dir_all(root));
 }
 
+fn worktree_outpost<D: Driver + 'static>(
+    root: &Path,
+    driver: &Arc<D>,
+    link: Link,
+) -> Outpost<Link, Sqlite, D> {
+    worktree_process(root, driver, Arc::new(Sqlite::memory().unwrap()), link)
+}
+
+fn worktree_process<D: Driver + 'static>(
+    root: &Path,
+    driver: &Arc<D>,
+    store: Arc<Sqlite>,
+    link: Link,
+) -> Outpost<Link, Sqlite, D> {
+    use jidoka_outpost_cli::sync::Mcp;
+
+    let work_dir = root.join("work");
+    let mirrors = Arc::new(Mirrors::new("git", work_dir.join("mirrors")));
+    Outpost::new(
+        link,
+        store,
+        Arc::clone(driver),
+        Settings {
+            agent: vec![],
+            work_dir,
+            mcp: Some(Mcp {
+                tokens: Arc::new(jidoka_outpost_cli::mcp::Tokens::default()),
+                url: "http://127.0.0.1:1/mcp".to_owned(),
+                tools: vec!["done".to_owned()],
+            }),
+            ..settings()
+        },
+    )
+    .with_worktrees(Worktrees::new("git"))
+    .with_git(Arc::new(WorkerGit::new(mirrors)))
+}
+
 #[tokio::test]
 async fn an_agent_works_in_the_worktree_of_its_issue_and_role_which_is_made_once_and_kept() {
-    use std::os::unix::fs::PermissionsExt as _;
-
-    use jidoka_outpost_cli::worktree::Worktrees;
-
-    let root = std::env::temp_dir().join(format!("jidoka-trees-{}", std::process::id()));
-    std::fs::create_dir_all(&root).unwrap();
-    let program = root.join("git");
-    std::fs::write(
-        &program,
-        "#!/bin/sh\necho \"$@\" >> \"$(dirname \"$0\")/log\"\nif [ \"$1\" = clone ]; then for last; do :; done; mkdir -p \"$last/.git\"; fi\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let with_repository = || {
-        Ok(wire::Brief {
-            repository: Some(wire::Repository {
-                url: "https://forge.example/acme/widgets.git".to_owned(),
-                branch: "jidoka/1".to_owned(),
-                fresh: None,
-            }),
-            ..brief_of("claude-code")
+    let root = fresh_root().with_extension("kept-worktree");
+    forge_with_branch(&root);
+    let link = || {
+        granting(|| {
+            Ok(forge_brief(
+                &fresh_root().with_extension("kept-worktree"),
+                None,
+            ))
         })
+        .with_forge(&root)
     };
-    let process = |driver: &Arc<FakeDriver>| {
-        use jidoka_outpost_cli::sync::Mcp;
-        Outpost::new(
-            granting(with_repository),
-            Arc::new(Sqlite::memory().unwrap()),
-            Arc::clone(driver),
-            Settings {
-                agent: vec![],
-                mcp: Some(Mcp {
-                    tokens: Arc::new(jidoka_outpost_cli::mcp::Tokens::default()),
-                    url: "http://127.0.0.1:1/mcp".to_owned(),
-                    tools: vec!["done".to_owned()],
-                }),
-                ..settings()
-            },
-        )
-        .with_worktrees(Worktrees::new(program.clone()))
-    };
-    let argv_of = |driver: &Arc<FakeDriver>| {
-        let terminal = driver.list().unwrap().remove(0).id;
-        driver.argv(&terminal).unwrap()
-    };
-    // The Worker of the issue and Role starts, and its Worktree is made; a Worker of the same issue and Role after it, in another process,
-    // finds the Worktree there and goes on with the conversation the first left in it.
-    let (first, second) = (
-        Arc::new(FakeDriver::default()),
-        Arc::new(FakeDriver::default()),
-    );
-    process(&first).pass().await.unwrap();
-    assert!(!argv_of(&first).contains(&"--continue".to_owned()));
-    process(&second).pass().await.unwrap();
-    assert!(argv_of(&second).contains(&"--continue".to_owned()));
-    let log = std::fs::read_to_string(root.join("log")).unwrap();
-    let clones = log
-        .lines()
-        .filter(|line| line.starts_with("clone "))
-        .count();
-    assert_eq!(clones, 1, "{log}");
-    assert!(log.contains("fetch"), "{log}");
-    let trees = std::fs::read_dir(settings().work_dir.join("worktrees"));
-    // The Worktree is under the work directory of the Outpost, which has no Host here.
-    assert!(trees.is_ok_and(|mut trees| trees.next().is_some()));
-
-    // A Worktree that cannot be made keeps the Agent from starting, and the next pass tries again.
-    std::fs::write(
-        &program,
-        "#!/bin/sh\necho \"no such repository\" >&2\nexit 128\n",
-    )
-    .unwrap();
-    drop(std::fs::remove_dir_all(
-        settings().work_dir.join("worktrees"),
-    ));
-    let error = process(&Arc::new(FakeDriver::default()))
+    let first = Arc::new(FakeDriver::default());
+    worktree_outpost(&root, &first, link())
         .pass()
         .await
-        .unwrap_err();
-    assert!(matches!(error, Error::Driver(_)), "{error}");
-    assert!(error.to_string().contains("no such repository"), "{error}");
+        .unwrap();
+    let terminal = first.list().unwrap().remove(0);
+    assert!(
+        !first
+            .argv(&terminal.id)
+            .unwrap()
+            .iter()
+            .any(|arg| arg == "--continue")
+    );
+    let file = terminal.cwd.join("uncommitted.txt");
+    std::fs::write(&file, "local work").unwrap();
+
+    // A replacement in another Outpost process can continue the same Session even without the Forge.
+    std::fs::rename(root.join("forge.git"), root.join("offline.git")).unwrap();
+    let second = Arc::new(FakeDriver::default());
+    worktree_outpost(&root, &second, granting_next(link()))
+        .pass()
+        .await
+        .unwrap();
+    let resumed = second.list().unwrap().remove(0);
+    assert_eq!(resumed.cwd, terminal.cwd);
+    assert!(
+        second
+            .argv(&resumed.id)
+            .unwrap()
+            .iter()
+            .any(|arg| arg == "--continue")
+    );
+    assert_eq!(std::fs::read_to_string(file).unwrap(), "local work");
     drop(std::fs::remove_dir_all(root));
 }
 
-/// Where the Forge of the fresh-start test is: a bare repository, found by a Brief that is a function and holds nothing of the test.
+#[tokio::test]
+async fn a_pending_forge_key_prevents_starting_even_when_the_brief_url_is_reachable() {
+    let root = fresh_root().with_extension("pending-forge-key");
+    forge_with_branch(&root);
+    let mut link = granting(|| {
+        Ok(forge_brief(
+            &fresh_root().with_extension("pending-forge-key"),
+            None,
+        ))
+    })
+    .with_forge(&root);
+    link.forge.as_mut().unwrap().ready = false;
+    let driver = Arc::new(FakeDriver::default());
+    let error = worktree_outpost(&root, &driver, link)
+        .pass()
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&error, Error::Driver(why) if why.contains("waiting") && why.contains("Forge key")),
+        "{error}"
+    );
+    assert_eq!(driver.list().unwrap(), [] as [Terminal; 0]);
+    drop(std::fs::remove_dir_all(root));
+}
+
+#[tokio::test]
+async fn a_definitively_failed_launch_keeps_its_worktree_for_retry_after_restart() {
+    use jidoka_outpost_cli::sync::terminal_name;
+    use std::os::unix::fs::MetadataExt as _;
+    let root = fresh_root().with_extension("retry-writable-launch");
+    forge_with_branch(&root);
+    let link = || {
+        granting(|| {
+            Ok(forge_brief(
+                &fresh_root().with_extension("retry-writable-launch"),
+                None,
+            ))
+        })
+        .with_forge(&root)
+    };
+    let failed = Arc::new(FailFirstReviewOpen::new(FirstReviewOpenFailure::NotStarted));
+    assert!(matches!(
+        worktree_outpost(&root, &failed, link()).pass().await,
+        Err(Error::Driver(_))
+    ));
+    let tree = root
+        .join("work/worktrees")
+        .join(terminal_name(&WorkerId("i1-developer".to_owned())));
+    let prepared = tree.metadata().unwrap().ino();
+
+    let driver = Arc::new(FakeDriver::default());
+    let store = Arc::new(Sqlite::memory().unwrap());
+    assert_eq!(
+        worktree_process(&root, &driver, Arc::clone(&store), link())
+            .pass()
+            .await
+            .unwrap()
+            .started,
+        1
+    );
+    let terminal = driver.list().unwrap().remove(0);
+    assert_eq!(terminal.cwd, tree);
+    assert_eq!(tree.metadata().unwrap().ino(), prepared);
+
+    let failed_reopen = Arc::new(FailFirstReviewOpen::new(FirstReviewOpenFailure::Refused));
+    assert!(matches!(
+        worktree_process(&root, &failed_reopen, Arc::clone(&store), link())
+            .pass()
+            .await,
+        Err(Error::Driver(_))
+    ));
+    let reopened = Arc::new(FakeDriver::default());
+    worktree_process(&root, &reopened, store, link())
+        .pass()
+        .await
+        .unwrap();
+    let terminal = reopened.list().unwrap().remove(0);
+    assert_eq!(terminal.cwd, tree);
+    assert_eq!(tree.metadata().unwrap().ino(), prepared);
+    assert!(
+        reopened
+            .argv(&terminal.id)
+            .unwrap()
+            .iter()
+            .any(|arg| arg == "--continue")
+    );
+    drop(std::fs::remove_dir_all(root));
+}
+
+/// Distinct Forge fixtures use suffixes so their Brief functions need no captured state.
 fn fresh_root() -> PathBuf {
     std::env::temp_dir().join(format!("jidoka-fresh-{}", std::process::id()))
 }
 
-/// The Brief of a Worker of the fresh-start test, of a kind and starting fresh or not.
-fn brief(kind: &str, fresh: Option<bool>) -> wire::Brief {
+fn forge_brief(root: &Path, fresh: Option<bool>) -> wire::Brief {
     wire::Brief {
         repository: Some(wire::Repository {
-            url: fresh_root().join("forge.git").display().to_string(),
+            url: root.join("forge.git").display().to_string(),
             branch: "jidoka/1".to_owned(),
             fresh,
         }),
-        ..brief_of(kind)
+        ..brief_of("claude-code")
     }
 }
 
@@ -1320,6 +1469,131 @@ fn forge_with_branch(root: &std::path::Path) -> String {
     root.join("forge.git").display().to_string()
 }
 
+const SWEEP_ROLES: [&str; 5] = ["developer", "planner", "merger", "triage", "reviewer"];
+
+fn sweep_start(id: usize) -> wire::Command {
+    let role = SWEEP_ROLES.get(id - 1).unwrap();
+    wire::Command {
+        id: wire::CommandId(id.to_string()),
+        seq: cursor(i64::try_from(id).unwrap()),
+        body: wire::CommandBody::StartWorker(wire::StartWorker {
+            kind: "start_worker".to_owned(),
+            worker: wire::WorkerId((*role).to_owned()),
+            issue: wire::IssueId("p#1".to_owned()),
+            role: wire::RoleName((*role).to_owned()),
+        }),
+    }
+}
+
+#[tokio::test]
+async fn outpost_pass_sweeps_stale_clean_worktree_and_retires_superseded_binding() {
+    const NAME: &str = "sweep-worktrees";
+    let root = fresh_root().with_extension(NAME);
+    forge_with_branch(&root);
+    let seed = root.join("seed");
+    std::fs::write(seed.join("tracked.txt"), "published").unwrap();
+    git(&seed, &["add", "tracked.txt"]);
+    git(&seed, &["commit", "--quiet", "-m", "tracked file"]);
+    git(
+        &seed,
+        &["push", "--quiet", "origin", "HEAD:main", "HEAD:jidoka/1"],
+    );
+    let published = git(&seed, &["rev-parse", "HEAD"]);
+
+    let mut link = silent().with_forge(&root);
+    link.read_brief = || Ok(forge_brief(&fresh_root().with_extension(NAME), None));
+    link.read_commands = |request| {
+        let after = request.after.as_deref().unwrap().parse::<usize>().unwrap();
+        Ok(wire::CommandPage {
+            commands: ((after + 1)..=SWEEP_ROLES.len()).map(sweep_start).collect(),
+            next: cursor(i64::try_from(SWEEP_ROLES.len()).unwrap()),
+        })
+    };
+    link.claim = |request| {
+        Ok(wire::ClaimGranted {
+            command: sweep_start(request.id.parse().unwrap()),
+        })
+    };
+    let store = Arc::new(Sqlite::memory().unwrap());
+    let driver = Arc::new(FakeDriver::default());
+    let first = worktree_process(&root, &driver, Arc::clone(&store), link);
+    assert_eq!(first.pass().await.unwrap().started, SWEEP_ROLES.len());
+    let terminals: BTreeMap<_, _> = driver
+        .list()
+        .unwrap()
+        .into_iter()
+        .map(|terminal| (terminal.labels["worker"].clone(), terminal))
+        .collect();
+    let stale = &terminals["developer"].cwd;
+    let bound = &terminals["planner"].cwd;
+    let dirty = &terminals["merger"].cwd;
+    let untracked = &terminals["triage"].cwd;
+    let divergent = &terminals["reviewer"].cwd;
+    assert!(
+        stale.exists() && bound.exists(),
+        "live Worktrees must not be swept"
+    );
+
+    std::fs::write(dirty.join("tracked.txt"), "local edit").unwrap();
+    std::fs::write(untracked.join("untracked.txt"), "local file").unwrap();
+    std::fs::write(divergent.join("tracked.txt"), "local commit").unwrap();
+    git(divergent, &["commit", "--quiet", "-am", "unpublished"]);
+    let unpublished = git(divergent, &["rev-parse", "HEAD"]);
+
+    let common = PathBuf::from(git(
+        stale,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    ));
+    let clone = common.parent().unwrap();
+    let unmapped = stale.with_file_name("unmapped");
+    git(
+        clone,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            unmapped.to_str().unwrap(),
+            &published,
+        ],
+    );
+    git(stale, &["switch", "-c", "keep-unassigned-branch"]);
+
+    store
+        .reconcile(&[(1, WorkerId("planner".to_owned()))], 1)
+        .unwrap();
+    assert_eq!(first.pass().await.unwrap().stopped, 1);
+    assert!(
+        !bound.exists(),
+        "the superseded clean Worktree should be retired"
+    );
+    drop(first);
+
+    // The terminals ended while the Outpost was down; the unbound Worktrees must be reconciled by the sweep.
+    for role in ["developer", "merger", "triage", "reviewer"] {
+        driver.exit(&terminals[role].id, jidoka_outpost_driver::Exit::Code(0));
+    }
+    worktree_process(&root, &driver, store, silent().with_forge(&root))
+        .pass()
+        .await
+        .unwrap();
+    assert!(!stale.exists(), "the stale clean Worktree should be swept");
+    assert_eq!(
+        git(clone, &["rev-parse", "refs/heads/keep-unassigned-branch"]),
+        published
+    );
+    assert_eq!(git(&unmapped, &["rev-parse", "HEAD"]), published);
+    assert_eq!(
+        std::fs::read_to_string(dirty.join("tracked.txt")).unwrap(),
+        "local edit"
+    );
+    assert_eq!(
+        std::fs::read_to_string(untracked.join("untracked.txt")).unwrap(),
+        "local file"
+    );
+    assert_eq!(git(divergent, &["rev-parse", "HEAD"]), unpublished);
+    drop(std::fs::remove_dir_all(root));
+}
+
 /// An initialized submodule in the Worktree at `dir`, of a repository made under `root`: git moves no Worktree that has one.
 fn with_submodule(root: &std::path::Path, dir: &std::path::Path) {
     git(root, &["init", "--quiet", "-b", "main", "sub"]);
@@ -1342,21 +1616,13 @@ fn with_submodule(root: &std::path::Path, dir: &std::path::Path) {
     );
 }
 
-/// The Worker on another Host, in a Worktree of its own under `root`, pushes a commit to `jidoka/1` and leaves what it did not commit: the
-/// commit it pushed.
+/// Advance the Forge's issue branch from another checkout, leaving some work unpublished.
 fn pushed_elsewhere(root: &std::path::Path, url: &str) -> String {
-    let elsewhere = root.join("elsewhere");
-    jidoka_outpost_cli::worktree::Worktrees::new("git")
-        .ready(
-            &elsewhere.join("repo"),
-            &elsewhere.join("tree"),
-            url,
-            "jidoka/1",
-            "jidoka/1-developer",
-            None,
-        )
-        .unwrap();
-    let tree = elsewhere.join("tree");
+    git(
+        root,
+        &["clone", "--quiet", "--branch", "jidoka/1", url, "elsewhere"],
+    );
+    let tree = root.join("elsewhere");
     std::fs::write(tree.join("pushed.txt"), "").unwrap();
     git(&tree, &["add", "pushed.txt"]);
     git(&tree, &["commit", "--quiet", "-m", "pushed"]);
@@ -1368,30 +1634,25 @@ fn pushed_elsewhere(root: &std::path::Path, url: &str) -> String {
 #[tokio::test]
 async fn a_replacement_on_another_host_starts_from_the_pushed_branch_whatever_worktree_an_earlier_worker_left_there()
  {
-    use jidoka_outpost_cli::sync::{Mcp, terminal_name};
-    use jidoka_outpost_cli::worktree::Worktrees;
+    use jidoka_outpost_cli::sync::terminal_name;
 
-    let root = fresh_root();
+    let root = fresh_root().with_extension("replacement");
     let url = forge_with_branch(&root);
-    let work_dir = root.join("here");
-    let process = |read_brief: fn() -> Result<read_brief::Answer, read_brief::Error>,
-                   driver: &Arc<FakeDriver>| {
-        Outpost::new(
-            granting(read_brief),
-            Arc::new(Sqlite::memory().unwrap()),
-            Arc::clone(driver),
-            Settings {
-                agent: vec![],
-                work_dir: work_dir.clone(),
-                mcp: Some(Mcp {
-                    tokens: Arc::new(jidoka_outpost_cli::mcp::Tokens::default()),
-                    url: "http://127.0.0.1:1/mcp".to_owned(),
-                    tools: vec!["done".to_owned()],
-                }),
-                ..settings()
-            },
-        )
-        .with_worktrees(Worktrees::new("git"))
+    let work_dir = root.join("work");
+    let process = |read_brief, driver: &Arc<FakeDriver>| {
+        let mut link = granting(read_brief).with_forge(&root);
+        link.read_commands = |_| {
+            Ok(wire::CommandPage {
+                commands: vec![start("1", "earlier")],
+                next: cursor(1),
+            })
+        };
+        link.claim = |_| {
+            Ok(wire::ClaimGranted {
+                command: start("1", "earlier"),
+            })
+        };
+        worktree_outpost(&root, driver, link)
     };
     let argv_of = |driver: &Arc<FakeDriver>| {
         let terminal = driver.list().unwrap().remove(0).id;
@@ -1400,7 +1661,12 @@ async fn a_replacement_on_another_host_starts_from_the_pushed_branch_whatever_wo
 
     // An earlier Worker of the issue and Role ran on this Host, and left what it did not commit, a submodule among it.
     process(
-        || Ok(brief("claude-code", None)),
+        || {
+            Ok(forge_brief(
+                &fresh_root().with_extension("replacement"),
+                None,
+            ))
+        },
         &Arc::new(FakeDriver::default()),
     )
     .pass()
@@ -1416,7 +1682,15 @@ async fn a_replacement_on_another_host_starts_from_the_pushed_branch_whatever_wo
 
     // Its replacement comes back here: it starts from what was pushed, with nothing of either, and with a conversation of its own.
     let replacement = Arc::new(FakeDriver::default());
-    process(|| Ok(brief("claude-code", Some(true))), &replacement)
+    let fresh = || {
+        Ok(forge_brief(
+            &fresh_root().with_extension("replacement"),
+            Some(true),
+        ))
+    };
+    let fresh_link = || granting(fresh).with_forge(&root);
+    let store = Arc::new(Sqlite::memory().unwrap());
+    worktree_process(&root, &replacement, Arc::clone(&store), fresh_link())
         .pass()
         .await
         .unwrap();
@@ -1436,33 +1710,68 @@ async fn a_replacement_on_another_host_starts_from_the_pushed_branch_whatever_wo
         "jidoka/1-developer"
     );
 
-    // The replacement started again keeps its Worktree, with what it did there, and goes on with its own conversation.
-    std::fs::write(mine.join("kept.txt"), "").unwrap();
-    let again = Arc::new(FakeDriver::default());
-    process(|| Ok(brief("claude-code", Some(true))), &again)
-        .pass()
-        .await
+    // The same Worker can reopen its fresh sibling offline, but a different fresh Worker needs a verified tip.
+    std::fs::write(mine.join("kept.txt"), "local work").unwrap();
+    let lost = replacement.list().unwrap().remove(0);
+    replacement.close(&lost.id).unwrap();
+    let offline = root.join("offline.git");
+    std::fs::rename(root.join("forge.git"), &offline).unwrap();
+    let restarted = worktree_process(&root, &replacement, store, granting_next(fresh_link()));
+    assert!(matches!(restarted.pass().await, Err(Error::Driver(_))));
+    let terminals = replacement.list().unwrap();
+    assert_eq!(terminals.len(), 1);
+    assert_eq!(terminals[0].labels["worker"], "w1");
+    assert_eq!(terminals[0].cwd, mine);
+    assert!(argv_of(&replacement).contains(&"--continue".to_owned()));
+
+    std::fs::rename(offline, root.join("forge.git")).unwrap();
+    restarted.pass().await.unwrap();
+    let terminals = replacement.list().unwrap();
+    assert_eq!(terminals.len(), 2);
+    let sibling = terminals
+        .iter()
+        .find(|t| t.labels["worker"] == "w2")
         .unwrap();
-    assert!(argv_of(&again).contains(&"--continue".to_owned()));
-    assert!(mine.join("kept.txt").exists());
+    assert_ne!(sibling.cwd, mine);
+    assert_eq!(git(&sibling.cwd, &["rev-parse", "HEAD"]), pushed);
+    assert!(
+        !replacement
+            .argv(&sibling.id)
+            .unwrap()
+            .contains(&"--continue".to_owned())
+    );
+    assert_eq!(
+        std::fs::read_to_string(mine.join("kept.txt")).unwrap(),
+        "local work"
+    );
     drop(std::fs::remove_dir_all(root));
 }
 
-#[test]
-fn a_fresh_start_with_no_issue_branch_starts_from_the_default_branch_the_forge_has_now() {
-    use jidoka_outpost_cli::worktree::Worktrees;
-
-    let root = std::env::temp_dir().join(format!("jidoka-default-{}", std::process::id()));
-    let url = forge_with_branch(&root);
-    let (repo, old) = (root.join("repo"), root.join("trees").join("old"));
-    let ready = |fresh: Option<&str>| {
-        Worktrees::new("git")
-            .ready(&repo, &old, &url, "jidoka/1", "jidoka/1-developer", fresh)
-            .unwrap()
-    };
-    // This Host's clone and a Worktree of it are from when the Forge's branches were at the first commit.
-    ready(None);
+#[tokio::test]
+async fn a_fresh_start_with_no_issue_branch_starts_from_the_default_branch_the_forge_has_now() {
+    let root = fresh_root().with_extension("default-branch");
+    forge_with_branch(&root);
+    let driver = Arc::new(FakeDriver::default());
+    let link = granting(|| {
+        Ok(forge_brief(
+            &fresh_root().with_extension("default-branch"),
+            None,
+        ))
+    })
+    .with_forge(&root);
+    worktree_outpost(&root, &driver, link).pass().await.unwrap();
+    let old = driver.list().unwrap().remove(0).cwd;
     let first = git(&old, &["rev-parse", "HEAD"]);
+    std::fs::write(old.join("left-behind"), "").unwrap();
+    let fresh = || {
+        granting(|| {
+            Ok(forge_brief(
+                &fresh_root().with_extension("default-branch"),
+                Some(true),
+            ))
+        })
+        .with_forge(&root)
+    };
 
     // The issue branch is gone from the Forge, and its default branch has moved on: a fresh start begins from it, not from the clone's.
     let seed = root.join("seed");
@@ -1476,9 +1785,23 @@ fn a_fresh_start_with_no_issue_branch_starts_from_the_default_branch_the_forge_h
     );
     git(&seed, &["push", "--quiet", "origin", "HEAD:main"]);
     let second = git(&seed, &["rev-parse", "HEAD"]);
-    let mine = ready(Some("w-r1"));
+    let driver = Arc::new(FakeDriver::default());
+    worktree_outpost(&root, &driver, granting_next(fresh()))
+        .pass()
+        .await
+        .unwrap();
+    let mine = driver.list().unwrap().remove(0).cwd;
+    assert_ne!(mine, old);
     assert_eq!(git(&mine, &["rev-parse", "HEAD"]), second);
     assert_eq!(git(&old, &["rev-parse", "HEAD"]), first);
+    assert_eq!(
+        git(
+            &mine,
+            &["for-each-ref", "--format=%(refname)", "refs/forge/jidoka/1"]
+        ),
+        ""
+    );
+    std::fs::write(mine.join("left-behind"), "").unwrap();
 
     // A Forge whose default branch is another now has its Worktrees begin from that one.
     git(
@@ -1491,9 +1814,36 @@ fn a_fresh_start_with_no_issue_branch_starts_from_the_default_branch_the_forge_h
         &root.join("forge.git"),
         &["symbolic-ref", "HEAD", "refs/heads/trunk"],
     );
-    let next = ready(Some("w-r2"));
+    let driver = Arc::new(FakeDriver::default());
+    let mut third_link = fresh();
+    third_link.read_commands = |_| {
+        Ok(wire::CommandPage {
+            commands: vec![start("3", "w3")],
+            next: cursor(3),
+        })
+    };
+    third_link.claim = |_| {
+        Ok(wire::ClaimGranted {
+            command: start("3", "w3"),
+        })
+    };
+    worktree_outpost(&root, &driver, third_link)
+        .pass()
+        .await
+        .unwrap();
+    let next = driver.list().unwrap().remove(0).cwd;
     assert_eq!(git(&next, &["rev-parse", "HEAD"]), third);
-    assert!(old.join(".git").exists() && mine.join(".git").exists());
+    assert_eq!(git(&next, &["rev-parse", "refs/forge/trunk"]), third);
+    assert!(old.join("left-behind").exists() && mine.join("left-behind").exists());
+
+    // An explicitly fresh Worktree cannot use even a valid but stale Mirror snapshot.
+    std::fs::rename(root.join("forge.git"), root.join("offline.git")).unwrap();
+    let driver = Arc::new(FakeDriver::default());
+    assert!(matches!(
+        worktree_outpost(&root, &driver, fresh()).pass().await,
+        Err(Error::Driver(_))
+    ));
+    assert_eq!(driver.list().unwrap(), [] as [Terminal; 0]);
     drop(std::fs::remove_dir_all(root));
 }
 
@@ -1635,57 +1985,22 @@ async fn outpost_advertises_configured_capabilities_and_probed_quotas() {
     drop(std::fs::remove_dir_all(&dir));
 }
 
-fn review_brief(root: &std::path::Path) -> wire::Brief {
+fn review_brief(root: &Path) -> wire::Brief {
     wire::Brief {
-        repository: Some(wire::Repository {
-            url: root.join("forge.git").display().to_string(),
-            branch: "jidoka/1".to_owned(),
-            fresh: None,
-        }),
         read_only: Some(true),
-        ..brief_of("claude-code")
+        ..forge_brief(root, None)
     }
 }
 
 fn review_outpost<D: Driver + 'static>(
-    work_dir: PathBuf,
+    root: &Path,
     driver: &Arc<D>,
     returning: bool,
     brief: fn() -> Result<read_brief::Answer, read_brief::Error>,
 ) -> Outpost<Link, Sqlite, D> {
-    use jidoka_outpost_cli::sync::Mcp;
-    use jidoka_outpost_cli::worktree::Worktrees;
-
-    let mut link = granting(brief);
-    if returning {
-        link.read_commands = |_| {
-            Ok(wire::CommandPage {
-                commands: vec![start("2", "w2")],
-                next: cursor(2),
-            })
-        };
-        link.claim = || {
-            Ok(wire::ClaimGranted {
-                command: start("2", "w2"),
-            })
-        };
-    }
-    Outpost::new(
-        link,
-        Arc::new(Sqlite::memory().unwrap()),
-        Arc::clone(driver),
-        Settings {
-            agent: vec![],
-            work_dir,
-            mcp: Some(Mcp {
-                tokens: Arc::new(jidoka_outpost_cli::mcp::Tokens::default()),
-                url: "http://127.0.0.1:1/mcp".to_owned(),
-                tools: vec!["done".to_owned()],
-            }),
-            ..settings()
-        },
-    )
-    .with_worktrees(Worktrees::new("git"))
+    let link = granting(brief).with_forge(root);
+    let link = if returning { granting_next(link) } else { link };
+    worktree_outpost(root, driver, link)
 }
 
 fn move_default_and_remove_issue_branch(root: &std::path::Path) -> String {
@@ -1725,7 +2040,7 @@ async fn a_review_uses_a_registered_worktree_instead_of_a_standalone_checkout_at
     );
 
     let driver = Arc::new(FakeDriver::default());
-    let outpost = review_outpost(work_dir, &driver, false, || {
+    let outpost = review_outpost(&root, &driver, false, || {
         Ok(review_brief(
             &fresh_root().with_extension("standalone-review-checkout"),
         ))
@@ -1747,11 +2062,8 @@ async fn a_review_uses_a_registered_worktree_instead_of_a_standalone_checkout_at
 
 #[tokio::test]
 async fn a_read_only_agent_starts_at_the_force_pushed_commit_without_touching_the_old_worktree() {
-    use jidoka_outpost_cli::sync::terminal_name;
-    use jidoka_outpost_cli::worktree::Worktrees;
-
     let root = fresh_root().with_extension("read-only-review");
-    let url = forge_with_branch(&root);
+    forge_with_branch(&root);
     let seed = root.join("seed");
     std::fs::write(seed.join("reviewed.txt"), "published").unwrap();
     git(&seed, &["add", "reviewed.txt"]);
@@ -1760,24 +2072,20 @@ async fn a_read_only_agent_starts_at_the_force_pushed_commit_without_touching_th
     let old_head = git(&seed, &["rev-parse", "HEAD"]);
     let content = git(&seed, &["rev-parse", "HEAD^{tree}"]);
 
-    let work_dir = root.join("work");
-    let worktrees = Worktrees::new("git");
-    let old = worktrees
-        .ready(
-            &work_dir
-                .join("repos")
-                .join(terminal_name(&WorkerId(url.clone()))),
-            &work_dir
-                .join("worktrees")
-                .join(terminal_name(&WorkerId("i1-developer".to_owned()))),
-            &url,
-            "jidoka/1",
-            "jidoka/1-developer",
+    let developer = Arc::new(FakeDriver::default());
+    let link = granting(|| {
+        Ok(forge_brief(
+            &fresh_root().with_extension("read-only-review"),
             None,
-        )
+        ))
+    })
+    .with_forge(&root);
+    worktree_outpost(&root, &developer, link)
+        .pass()
+        .await
         .unwrap();
+    let old = developer.list().unwrap().remove(0).cwd;
     std::fs::write(old.join("reviewed.txt"), "local edit").unwrap();
-    Worktrees::started(&old).unwrap();
 
     git(&seed, &["commit", "--quiet", "--amend", "-m", "rewritten"]);
     git(
@@ -1794,7 +2102,7 @@ async fn a_read_only_agent_starts_at_the_force_pushed_commit_without_touching_th
         ))
     };
     let driver = Arc::new(FakeDriver::default());
-    review_outpost(work_dir.clone(), &driver, false, brief)
+    review_outpost(&root, &driver, false, brief)
         .pass()
         .await
         .unwrap();
@@ -1828,19 +2136,18 @@ async fn a_read_only_agent_starts_at_the_force_pushed_commit_without_touching_th
     );
     assert!(Worktrees::resumable(&old));
 
-    assert_returned_review_resumes_offline(&root, work_dir, &terminal.cwd, brief).await;
+    assert_returned_review_resumes_offline(&root, &terminal.cwd, brief).await;
     drop(std::fs::remove_dir_all(&root));
 }
 
 async fn assert_returned_review_resumes_offline(
     root: &std::path::Path,
-    work_dir: PathBuf,
     first_worktree: &std::path::Path,
     brief: fn() -> Result<read_brief::Answer, read_brief::Error>,
 ) {
     let next_head = move_default_and_remove_issue_branch(root);
     let next = Arc::new(FakeDriver::default());
-    review_outpost(work_dir.clone(), &next, true, brief)
+    review_outpost(root, &next, true, brief)
         .pass()
         .await
         .unwrap();
@@ -1857,7 +2164,7 @@ async fn assert_returned_review_resumes_offline(
     // A restart keeps that Worktree and Session even without the Forge.
     std::fs::rename(root.join("forge.git"), root.join("offline.git")).unwrap();
     let again = Arc::new(FakeDriver::default());
-    review_outpost(work_dir, &again, true, brief)
+    review_outpost(root, &again, true, brief)
         .pass()
         .await
         .unwrap();
@@ -1993,7 +2300,7 @@ async fn assert_review_retry(
     git(&seed, &["push", "--quiet", "origin", "HEAD:jidoka/1"]);
 
     let driver = Arc::new(FailFirstReviewOpen::new(failure));
-    let outpost = review_outpost(root.join("work"), &driver, false, brief);
+    let outpost = review_outpost(&root, &driver, false, brief);
     let failed = outpost.pass().await.unwrap_err();
     assert!(
         matches!(&failed, Error::Driver(why) if why == expected),
@@ -2032,7 +2339,7 @@ async fn an_adopted_review_with_a_lost_open_reply_resumes_offline() {
     let root = fresh_root().with_extension("adopt-read-only-review");
     forge_with_branch(&root);
     let driver = Arc::new(FailFirstReviewOpen::new(FirstReviewOpenFailure::LostReply));
-    let outpost = review_outpost(root.join("work"), &driver, false, || {
+    let outpost = review_outpost(&root, &driver, false, || {
         Ok(review_brief(
             &fresh_root().with_extension("adopt-read-only-review"),
         ))
@@ -2155,7 +2462,6 @@ impl jidoka_outpost_driver::orca::Cli for OrcaFixture {
 async fn an_unconfirmed_orca_review_keeps_its_resources_without_reopening_across_restart() {
     use jidoka_outpost_cli::mcp::Tokens;
     use jidoka_outpost_cli::sync::{Mcp, terminal_name};
-    use jidoka_outpost_cli::worktree::Worktrees;
     use jidoka_outpost_driver::orca::Orca;
 
     let root = fresh_root().with_extension("unconfirmed-orca-review");
@@ -2166,13 +2472,15 @@ async fn an_unconfirmed_orca_review_keeps_its_resources_without_reopening_across
         truncate_create_reply: true,
         ..OrcaFixture::default()
     };
+    let mirrors = Arc::new(Mirrors::new("git", work_dir.join("mirrors")));
     let runtime = |tokens: &Arc<Tokens>| {
         Outpost::new(
             granting(|| {
                 Ok(review_brief(
                     &fresh_root().with_extension("unconfirmed-orca-review"),
                 ))
-            }),
+            })
+            .with_forge(&root),
             Arc::clone(&store),
             Arc::new(Orca::with(
                 Box::new(orca.clone()),
@@ -2191,6 +2499,7 @@ async fn an_unconfirmed_orca_review_keeps_its_resources_without_reopening_across
             },
         )
         .with_worktrees(Worktrees::new("git"))
+        .with_git(Arc::new(WorkerGit::new(Arc::clone(&mirrors))))
     };
 
     let worker = WorkerId("w1".to_owned());
@@ -2216,7 +2525,7 @@ async fn an_unconfirmed_orca_review_keeps_its_resources_without_reopening_across
     // The Worktree is clean and its tree is already on the default branch. The sweep must still leave it alone.
     assert_eq!(
         git(&tree, &["rev-parse", "HEAD^{tree}"]),
-        git(&tree, &["rev-parse", "origin/HEAD^{tree}"])
+        git(&tree, &["rev-parse", "refs/forge/main^{tree}"])
     );
     assert_eq!(git(&tree, &["status", "--porcelain"]), "");
     let original_brief = std::fs::read_to_string(&brief).unwrap();
@@ -2240,10 +2549,8 @@ async fn an_unconfirmed_orca_review_keeps_its_resources_without_reopening_across
 
 #[tokio::test]
 async fn an_orca_review_keeps_its_launch_pending_until_the_handle_is_persisted() {
-    use jidoka_outpost_cli::mcp::{Tokens, WorkerGit};
-    use jidoka_outpost_cli::mirror::Mirrors;
+    use jidoka_outpost_cli::mcp::Tokens;
     use jidoka_outpost_cli::sync::{Mcp, terminal_name};
-    use jidoka_outpost_cli::worktree::Worktrees;
     use jidoka_outpost_driver::orca::Orca;
 
     let root = fresh_root().with_extension("orca-persistence");
@@ -2265,7 +2572,8 @@ async fn an_orca_review_keeps_its_launch_pending_until_the_handle_is_persisted()
                     Ok(review_brief(
                         &fresh_root().with_extension("orca-persistence"),
                     ))
-                }),
+                })
+                .with_forge(&root),
                 Arc::clone(&store),
                 Arc::new(Orca::with(
                     Box::new(orca.clone()),
@@ -2621,13 +2929,13 @@ async fn reject_changed_gitfile(url: &str, bearer: &str, checkout: &std::path::P
 
 #[tokio::test]
 async fn a_running_developer_can_push_a_new_commit_with_done_after_outpost_restart() {
-    use jidoka_outpost_cli::mcp::{OverLink, Tokens, WorkerGit, router_with_git};
-    use jidoka_outpost_cli::mirror::Mirrors;
+    use jidoka_outpost_cli::mcp::{OverLink, Tokens, router_with_git};
     use jidoka_outpost_cli::sync::{Mcp, terminal_name};
-    use jidoka_outpost_cli::worktree::Worktrees;
 
     let root = fresh_root().with_extension("restart-auto-push");
-    forge_with_branch(&root);
+    let forge = forge_with_branch(&root);
+    let default = git(&root.join("seed"), &["rev-parse", "HEAD"]);
+    let published = pushed_elsewhere(&root, &forge);
     let work_dir = root.join("work\nhost");
     let store = Arc::new(Sqlite::memory().unwrap());
     let driver = Arc::new(FakeDriver::default());
@@ -2639,18 +2947,16 @@ async fn a_running_developer_can_push_a_new_commit_with_done_after_outpost_resta
             granting(|| {
                 Ok(wire::Brief {
                     repository: Some(wire::Repository {
-                        url: fresh_root()
-                            .with_extension("restart-auto-push")
-                            .join("forge.git")
-                            .display()
-                            .to_string(),
+                        // The Brief's private Forge URL is not the route used by this Outpost.
+                        url: "https://forge.invalid/private/widgets.git".to_owned(),
                         branch: "jidoka/1".to_owned(),
                         fresh: None,
                     }),
                     tools: vec!["done".to_owned(), "push".to_owned(), "sync".to_owned()],
                     ..brief_of("claude-code")
                 })
-            }),
+            })
+            .with_forge(&root),
             Arc::clone(&store),
             Arc::clone(&driver),
             Settings {
@@ -2674,6 +2980,8 @@ async fn a_running_developer_can_push_a_new_commit_with_done_after_outpost_resta
     );
     assert_eq!(first.pass().await.unwrap().started, 1);
     let terminal = driver.list().unwrap().remove(0);
+    assert_eq!(git(&terminal.cwd, &["rev-parse", "HEAD"]), published);
+    assert_eq!(git(&terminal.cwd, &["remote"]), "");
     git(
         &terminal.cwd,
         &["commit", "--quiet", "--allow-empty", "-m", "Unpushed work"],
@@ -2706,6 +3014,10 @@ async fn a_running_developer_can_push_a_new_commit_with_done_after_outpost_resta
             &["rev-parse", "refs/heads/jidoka/1"]
         ),
         head
+    );
+    assert_eq!(
+        git(&root.join("forge.git"), &["rev-parse", "refs/heads/main"]),
+        default
     );
     let event = store
         .events_after(0, 20)
@@ -2769,10 +3081,8 @@ async fn assert_review_does_not_publish(url: &str, bearer: &str, reviewed: &str,
 
 #[tokio::test]
 async fn a_running_review_keeps_its_publish_restriction_after_the_outpost_settings_change() {
-    use jidoka_outpost_cli::mcp::{OverLink, Tokens, WorkerGit, router_with_git};
-    use jidoka_outpost_cli::mirror::Mirrors;
+    use jidoka_outpost_cli::mcp::{OverLink, Tokens, router_with_git};
     use jidoka_outpost_cli::sync::{Mcp, terminal_name};
-    use jidoka_outpost_cli::worktree::Worktrees;
     let root = fresh_root().with_extension("restart-review-mode");
     forge_with_branch(&root);
     let work_dir = root.join("work");
@@ -2781,9 +3091,9 @@ async fn a_running_review_keeps_its_publish_restriction_after_the_outpost_settin
     let mirrors = Arc::new(Mirrors::new("git", root.join("mirrors")));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/mcp", listener.local_addr().unwrap());
-    let process = |link, tokens, git, agent| {
+    let process = |link: Link, tokens, git, agent| {
         Outpost::new(
-            link,
+            link.with_forge(&root),
             Arc::clone(&store),
             Arc::clone(&driver),
             Settings {
@@ -2852,11 +3162,9 @@ async fn a_running_review_keeps_its_publish_restriction_after_the_outpost_settin
 
 #[tokio::test]
 async fn outpost_injects_git_config_count_hooks_when_default_branch_enables_strip_ai_trailers() {
-    use jidoka_outpost_cli::mcp::WorkerGit;
-    use jidoka_outpost_cli::mirror::Mirrors;
     use jidoka_outpost_cli::sync::Mcp;
 
-    let root = fresh_root();
+    let root = fresh_root().with_extension("trailer-hooks");
     drop(std::fs::remove_dir_all(&root));
     let origin = root.join("forge.git");
     let seed = root.join("seed");
@@ -2885,9 +3193,10 @@ async fn outpost_injects_git_config_count_hooks_when_default_branch_enables_stri
     let link = granting(|| {
         Ok(wire::Brief {
             read_only: Some(true),
-            ..brief("claude-code", None)
+            ..forge_brief(&fresh_root().with_extension("trailer-hooks"), None)
         })
-    });
+    })
+    .with_forge(&root);
     let outpost = Outpost::new(
         link,
         Arc::clone(&store),
@@ -2903,6 +3212,7 @@ async fn outpost_injects_git_config_count_hooks_when_default_branch_enables_stri
             ..settings()
         },
     )
+    .with_worktrees(Worktrees::new("git"))
     .with_git(Arc::new(WorkerGit::new(mirrors)));
     outpost.pass().await.unwrap();
     let terminal = driver.list().unwrap().remove(0).id;
@@ -3012,6 +3322,14 @@ async fn watchdogs_pass_detects_startup_dialog_and_nudges_spin_loop() {
             .any(|e| e.kind == "agent_asked" && e.body.contains("provider_auth_failed")),
         "expected provider_auth_failed agent_asked event: {events:?}"
     );
+
+    store
+        .reconcile(&[(1, WorkerId("w-spin".to_owned()))], 1)
+        .unwrap();
+    outpost.pass().await.unwrap();
+    let repaired = std::fs::read_to_string(dir.join(".jidoka-session.jsonl")).unwrap();
+    assert!(!repaired.contains(r#""type":"thinking""#));
+    assert!(repaired.contains(r#""text":"err""#));
     drop(std::fs::remove_dir_all(&dir));
 }
 

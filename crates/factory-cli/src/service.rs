@@ -14,10 +14,10 @@ use jidoka_factory_store::{
 use jidoka_protocol::client::Error;
 use jidoka_protocol::client::jidoka_link::{
     Api, advertise, answer_request, ask_for_manager, claim, decide_step, enrol, escalate_request,
-    manager_decide, manager_inbox, manager_reply, read_brief, read_commands, read_held,
-    read_pending_update, read_replies, read_requests, read_superseded, report_events,
-    report_update_status, send_notice, take_manager_token, write_guarded_handoff_decision,
-    write_input_resolution,
+    manager_decide, manager_inbox, manager_reply, offer_forge_key, read_brief, read_commands,
+    read_held, read_mirror_route, read_pending_update, read_replies, read_requests,
+    read_superseded, report_events, report_update_status, send_notice, take_manager_token,
+    write_guarded_handoff_decision, write_input_resolution,
 };
 use jidoka_protocol::irpc::jidoka_link::{Protocol, handler};
 use jidoka_protocol::types as wire;
@@ -26,6 +26,7 @@ use jidoka_transport::Endpoint;
 use crate::enrolment::RateLimiter;
 use crate::layers::{Files, NoFiles, project_of};
 use crate::outposts::Outposts;
+use crate::poll::forge_keys;
 use crate::{brief, clock, coordinator, enrolment, managers};
 
 const DEFAULT_PAGE: u32 = 100;
@@ -411,6 +412,8 @@ fn kind(body: &wire::EventBody) -> &'static str {
         wire::EventBody::HostClear(_) => "host_clear",
         wire::EventBody::WrqStarted(_) => "wrq_started",
         wire::EventBody::WrqFinished(_) => "wrq_finished",
+        wire::EventBody::ForgeHostKeyMismatch(_) => "forge_host_key_mismatch",
+        wire::EventBody::ForgeHostKeyVerified(_) => "forge_host_key_verified",
     }
 }
 
@@ -470,9 +473,18 @@ impl<
         let at = clock::now_ms();
         let outpost = self.outpost.clone();
         let answer = self
-            .call(move |store| store.claim(&outpost, id, at))
+            .call(move |store| match store.claim(&outpost, id, at) {
+                Ok(answer) => Ok(Ok(answer)),
+                Err(jidoka_factory_store::Error::NoHost) => Ok(Err(())),
+                Err(error) => Err(error),
+            })
             .await
             .map_err(|message| internal(&message))?;
+        let Ok(answer) = answer else {
+            return Err(Error::Refused(claim::Refusal::Status409(wire::Anon1 {
+                reason: wire::RefusalReason::NoHost,
+            })));
+        };
         match answer {
             None => Err(Error::Refused(claim::Refusal::Status409(wire::Anon1 {
                 reason: wire::RefusalReason::NotFound,
@@ -579,6 +591,46 @@ impl<
             version,
             build_sha,
         })
+    }
+
+    async fn read_mirror_route(
+        &self,
+        request: read_mirror_route::Request,
+    ) -> Result<read_mirror_route::Answer, read_mirror_route::Error> {
+        if !self.is_admitted() {
+            return Err(Error::Refused(read_mirror_route::Refusal::Status404));
+        }
+        let outpost = self.outpost.clone();
+        let admins = Arc::clone(&self.admins);
+        self.call(move |store| store.project_ssh_for_outpost(&request.project, &outpost, &admins))
+            .await
+            .map_err(|why| internal(&why))?
+            .and_then(forge_keys::route)
+            .ok_or(Error::Refused(read_mirror_route::Refusal::Status404))
+    }
+
+    async fn offer_forge_key(
+        &self,
+        request: offer_forge_key::Request,
+    ) -> Result<offer_forge_key::Answer, offer_forge_key::Error> {
+        if !self.is_admitted() {
+            return Err(Error::Refused(offer_forge_key::Refusal::Status404));
+        }
+        let key = forge_keys::offered_key(&request.body.public_key).ok_or_else(|| {
+            Error::Request("a Forge key must be an OpenSSH Ed25519 public key".to_owned())
+        })?;
+        let outpost = self.outpost.clone();
+        let admins = Arc::clone(&self.admins);
+        self.call(move |store| store.offer_forge_key(&request.project, &outpost, &key, &admins))
+            .await
+            .map_err(|why| internal(&why))?
+            .and_then(|receipt| {
+                forge_keys::route(receipt.route).map(|route| wire::ForgeKeyStatus {
+                    route,
+                    ready: receipt.ready,
+                })
+            })
+            .ok_or(Error::Refused(offer_forge_key::Refusal::Status404))
     }
 
     async fn read_brief(
