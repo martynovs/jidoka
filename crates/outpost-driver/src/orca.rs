@@ -2,6 +2,8 @@
 //! Outpost ownership and labels across restarts, rendered screen reads, and POSIX-quoted `cd && exec env` launches.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs::File;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
@@ -76,6 +78,22 @@ fn shell_command(cwd: &Path, env: &BTreeMap<String, String>, argv: &[String]) ->
         parts.push(quote_word(arg));
     }
     parts.join(" ")
+}
+
+// Orca has no create key or immutable labels. A lost create reply must leave only a
+// bounded reader, never an installer we cannot identify. Only the persisted handle
+// receives the attempt; no terminal input is evaluated as a command.
+fn startup_command(open: &Open) -> String {
+    let command = shell_command(&open.cwd, &open.env, &open.argv);
+    let Some(attempt) = open.labels.get("preparation") else {
+        return command;
+    };
+    let gate = format!(r#"IFS= read -r -t 30 reply && [ "$reply" = "$0" ] && {command}"#);
+    format!(
+        "exec /bin/bash --noprofile --norc -c {} {}",
+        quote_word(&gate),
+        quote_word(attempt)
+    )
 }
 
 /// If `cwd` is a git worktree whose `.git` file points to `<repo>/.git/worktrees/<name>`,
@@ -184,8 +202,17 @@ fn save_tracked(
     });
     let text = serde_json::to_string_pretty(&payload).map_err(driver)?;
     let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, text).map_err(driver)?;
-    std::fs::rename(&tmp, path).map_err(driver)
+    let mut file = File::create(&tmp).map_err(driver)?;
+    file.write_all(text.as_bytes()).map_err(driver)?;
+    file.sync_all().map_err(driver)?;
+    std::fs::rename(&tmp, path).map_err(driver)?;
+    let parent = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    File::open(parent)
+        .and_then(|dir| dir.sync_all())
+        .map_err(driver)
 }
 
 fn is_missing(message: &str) -> bool {
@@ -197,6 +224,7 @@ fn is_missing(message: &str) -> bool {
     };
     let lower = message.to_lowercase();
     lower.contains("terminal_not_found")
+        || lower.contains("terminal_exited")
         || (lower.contains("terminal") && lower.contains("not found"))
         || lower.contains("no terminal")
         || lower.contains("no live terminal")
@@ -396,10 +424,7 @@ impl Orca {
     }
 
     fn request_create(&self, args: &[&str]) -> Result<Value, Error> {
-        let output = self.cli.call(args).map_err(|error| match error {
-            CliError::Spawn(detail) => Error::OpenNotStarted(detail),
-            CliError::Response(detail) => Error::UnconfirmedOpen(detail),
-        })?;
+        let output = self.cli.call(args).map_err(CliError::opening)?;
         let stdout = output.stdout.trim();
         let stderr = output.stderr.trim();
         let reply = if !output.success && stdout.is_empty() {
@@ -435,7 +460,7 @@ impl Orca {
     fn create_terminal(&self, open: &Open) -> Result<Value, Error> {
         let worktree = format!("path:{}", open.cwd.display());
         let title = tab_title(open);
-        let command = shell_command(&open.cwd, &open.env, &open.argv);
+        let command = startup_command(open);
         let args = [
             "terminal",
             "create",
@@ -495,27 +520,84 @@ impl Orca {
             ],
         )
         .map_err(driver)?;
-        if !output.success {
-            if output.stderr.contains("not a git repository") {
-                return Ok(None);
-            }
-            return Err(driver(format!(
-                "find the Orca Worktree’s Git directory: {}",
-                output.stderr.trim()
-            )));
-        }
-        let mut dirs = output.stdout.lines();
-        let (Some(git_dir), Some(common_dir)) = (dirs.next(), dirs.next()) else {
-            return Err(driver(
-                "Git did not identify the Orca Worktree’s Git directory",
-            ));
-        };
-        let common = Path::new(common_dir);
-        if git_dir == common_dir || !common.ends_with(".git") {
+        parent_from_git(&output)
+    }
+}
+
+fn parent_from_git(output: &Output) -> Result<Option<PathBuf>, Error> {
+    if !output.success {
+        if output.stderr.contains("not a git repository") {
             return Ok(None);
         }
-        Ok(common.parent().map(Path::to_path_buf))
+        return Err(driver(format!(
+            "find the Orca Worktree’s Git directory: {}",
+            output.stderr.trim()
+        )));
     }
+    let mut dirs = output.stdout.lines();
+    let (Some(git_dir), Some(common_dir)) = (dirs.next(), dirs.next()) else {
+        return Err(driver(
+            "Git did not identify the Orca Worktree’s Git directory",
+        ));
+    };
+    let common = Path::new(common_dir);
+    if git_dir == common_dir || !common.ends_with(".git") {
+        return Ok(None);
+    }
+    Ok(common.parent().map(Path::to_path_buf))
+}
+
+#[test]
+fn only_linked_worktrees_register_the_agents_parent_repository() {
+    let parent = |stdout: &str, stderr: &str| {
+        parent_from_git(&Output {
+            success: stderr.is_empty(),
+            stdout: stdout.to_owned(),
+            stderr: stderr.to_owned(),
+        })
+    };
+    assert_eq!(
+        parent("/my repo/.git/worktrees/review\n/my repo/.git\n", "").unwrap(),
+        Some(PathBuf::from("/my repo"))
+    );
+    for dirs in [
+        "/repo/.git\n/repo/.git\n",
+        "/bare/worktrees/review\n/bare\n",
+    ] {
+        assert_eq!(parent(dirs, "").unwrap(), None);
+    }
+    assert_eq!(parent("", "fatal: not a git repository").unwrap(), None);
+    assert!(
+        matches!(parent("/repo/.git\n", ""), Err(Error::Driver(why)) if why.contains("did not identify"))
+    );
+    assert!(
+        matches!(parent("", "permission denied"), Err(Error::Driver(why)) if why.contains("permission denied"))
+    );
+}
+
+#[test]
+fn a_managed_runtime_must_be_reachable_and_list_the_agents_terminals() {
+    let probe = |reachable: bool| {
+        let cli = crate::cli::ProbeCli {
+            initial: &["status", "--json"],
+            answer: json!({"result":{"runtime":{"reachable":reachable,"appVersion":"1"}}})
+                .to_string(),
+        };
+        Orca::from_cli(CommandLine::Managed("agents", Box::new(cli)), "owner", None).probe()
+    };
+    assert!(matches!(
+        probe(false),
+        Err(Error::Driver(why)) if why.contains("start Orca") && why.contains("agents")
+    ));
+    assert!(matches!(
+        probe(true),
+        Err(Error::Driver(why)) if why.contains("cannot list Orca terminals") && why.contains("agents") && why.contains("terminal list")
+    ));
+    let invalid_user = Orca::new("orca", "owner", None).with_agent_user("bad\0user");
+    assert!(matches!(
+        invalid_user.parent_git_repo(Path::new("/")),
+        Err(Error::Driver(why)) if why.contains("noninteractive sudo")
+    ));
 }
 
 impl Driver for Orca {
@@ -560,6 +642,12 @@ impl Driver for Orca {
         if open.argv.is_empty() {
             return Err(driver("orca open requires a program in argv"));
         }
+        let preparation = open.labels.get("preparation");
+        if preparation.is_some() && self.state_path.is_none() {
+            return Err(Error::OpenNotStarted(
+                "Orca preparation requires persistent terminal identities".to_owned(),
+            ));
+        }
         let terminals = self.list().map_err(|error| {
             let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             if state.unpersisted.contains(&open.name) {
@@ -572,6 +660,14 @@ impl Driver for Orca {
             .into_iter()
             .find(|terminal| terminal.name == open.name)
         {
+            if preparation.is_some() {
+                if terminal.labels != open.labels || terminal.cwd != open.cwd {
+                    return Err(Error::OpenNotStarted(
+                        "Orca terminal belongs to a different launch".to_owned(),
+                    ));
+                }
+                return Ok(terminal.id);
+            }
             return match terminal.state {
                 State::Running => Ok(terminal.id),
                 State::Exited(_) => Err(Error::OpenNotStarted(format!(
@@ -604,7 +700,13 @@ impl Driver for Orca {
         guard.unpersisted.insert(open.name.clone());
         self.persist(&mut guard)
             .map_err(|error| Error::UnconfirmedOpen(error.to_string()))?;
-        Ok(TerminalId(handle))
+        drop(guard);
+        let id = TerminalId(handle);
+        if let Some(attempt) = preparation {
+            self.send(&id, &Input::Text(attempt.clone()))
+                .map_err(|error| Error::UnconfirmedOpen(error.to_string()))?;
+        }
+        Ok(id)
     }
 
     fn list(&self) -> Result<Vec<Terminal>, Error> {

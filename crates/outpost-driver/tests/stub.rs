@@ -112,6 +112,85 @@ fn an_outpost_sees_only_its_own_terminals_and_a_live_name_is_taken_for_all() {
 }
 
 #[test]
+fn an_uncertain_run_keeps_the_original_preparation_across_restart() {
+    let mut request = open("w-w1");
+    request
+        .labels
+        .insert("preparation".to_owned(), "first".to_owned());
+    for mode in [
+        "lost-run",
+        "garbled-run",
+        "failed-run",
+        "no-run-address",
+        "empty-run-address",
+    ] {
+        let stub = Stub::new();
+        stub.mode(mode);
+        assert!(
+            matches!(
+                stub.driver("o").open(&request),
+                Err(Error::UnconfirmedOpen(_))
+            ),
+            "{mode}"
+        );
+        let driver = stub.driver("o");
+        let id = driver.open(&request).unwrap();
+        assert_eq!(id.0, "t1");
+        let mut replacement = request.clone();
+        replacement
+            .labels
+            .insert("preparation".to_owned(), "second".to_owned());
+        assert!(matches!(
+            driver.open(&replacement),
+            Err(Error::OpenNotStarted(_))
+        ));
+        stub.finish(&id.0, &json!({"state": "finished", "exit_code": 1}));
+        assert_eq!(driver.open(&request).unwrap(), id);
+        assert_eq!(driver.list().unwrap().len(), 1);
+    }
+    let stub = Stub::new();
+    stub.mode("spawn-failed");
+    let driver = stub.driver("o");
+    assert!(matches!(
+        driver.open(&request),
+        Err(Error::OpenNotStarted(_))
+    ));
+    assert_eq!(driver.list().unwrap().len(), 0);
+}
+
+#[test]
+fn closing_and_acknowledging_an_exited_helper_releases_its_address_and_observation() {
+    let stub = Stub::new();
+    let driver = stub.driver("o");
+    let mut request = open("w-w1");
+    request
+        .labels
+        .insert("preparation".to_owned(), "first".to_owned());
+    let id = driver.open(&request).unwrap();
+    stub.finish(&id.0, &json!({"state": "finished", "exit_code": 1}));
+    let cursor = driver.observe(0).unwrap().remove(0).seq;
+    assert_eq!(
+        driver.list().unwrap()[0].state,
+        State::Exited(Exit::Code(1))
+    );
+    driver.close(&id).unwrap();
+    driver.acknowledge_exit(&id).unwrap();
+    assert_eq!(driver.list().unwrap().len(), 0);
+    assert_eq!(driver.observe(0).unwrap().len(), 0);
+
+    stub.restart_counting();
+    request
+        .labels
+        .insert("preparation".to_owned(), "second".to_owned());
+    let next = driver.open(&request).unwrap();
+    assert_eq!(next, id);
+    stub.finish(&next.0, &json!({"state": "finished", "exit_code": 0}));
+    let exit = driver.observe(cursor).unwrap().remove(0);
+    assert_eq!(exit.change, Change::Exited(Exit::Code(0)));
+    assert_eq!(driver.list().unwrap()[0].labels, request.labels);
+}
+
+#[test]
 fn input_goes_to_the_terminal_and_the_screen_comes_back() {
     let stub = Stub::new();
     let hc = stub.driver("outpost-a");

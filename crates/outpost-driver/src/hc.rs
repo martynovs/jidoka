@@ -29,6 +29,7 @@ struct Observed {
     /// The status each live terminal last reported: its state and its message.
     statuses: BTreeMap<String, (String, String)>,
     log: Vec<Observation>,
+    last_seq: u64,
     /// A terminal whose program ended does not change again: what `hc get` said of it, so that listing asks only about the others.
     ended: BTreeMap<String, Terminal>,
 }
@@ -36,9 +37,9 @@ struct Observed {
 impl Observed {
     /// Add a change to the log, with the next place in it.
     fn record(&mut self, address: &str, change: Change) {
-        let seq = u64::try_from(self.log.len()).unwrap_or(u64::MAX) + 1;
+        self.last_seq += 1;
         self.log.push(Observation {
-            seq,
+            seq: self.last_seq,
             terminal: TerminalId(address.to_owned()),
             change,
         });
@@ -111,6 +112,51 @@ impl Hc {
             .and_then(Value::as_array)
             .cloned()
             .ok_or_else(|| driver("hc listed terminals without a terminal array"))
+    }
+
+    fn existing(&self, open: &Open) -> Result<Option<TerminalId>, Error> {
+        for summary in self.terminals()? {
+            if summary.get("name").and_then(Value::as_str) != Some(open.name.as_str()) {
+                continue;
+            }
+            let live = summary.get("state").and_then(Value::as_str) == Some("live");
+            if open.labels.contains_key("preparation") {
+                let terminal = self.terminal(&summary)?;
+                if terminal.labels == open.labels && terminal.cwd == open.cwd {
+                    return Ok(Some(terminal.id));
+                }
+                if live {
+                    return Err(driver("hc terminal belongs to a different launch"));
+                }
+            } else if live {
+                let address = summary
+                    .get("address")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| driver("a terminal without an address"))?;
+                return Ok(Some(TerminalId(address.to_owned())));
+            }
+        }
+        Ok(None)
+    }
+
+    fn start(&self, arguments: &[&str]) -> Result<TerminalId, Error> {
+        let output = self.cli.call(arguments).map_err(CliError::opening)?;
+        let reply: Value = serde_json::from_str(&output.stdout)
+            .map_err(|error| Error::UnconfirmedOpen(format!("unreadable hc run reply: {error}")))?;
+        if !output.success {
+            if reply.pointer("/error/kind").and_then(Value::as_str) == Some("name_taken") {
+                return Err(driver("hc run: name already in use"));
+            }
+            return Err(Error::UnconfirmedOpen(
+                "hc run failed without confirming launch".to_owned(),
+            ));
+        }
+        reply
+            .get("address")
+            .and_then(Value::as_str)
+            .filter(|address| !address.trim().is_empty())
+            .map(|address| TerminalId(address.to_owned()))
+            .ok_or_else(|| Error::UnconfirmedOpen("hc returned no terminal address".to_owned()))
     }
 
     fn terminal(&self, summary: &Value) -> Result<Terminal, Error> {
@@ -189,6 +235,24 @@ fn state_of(detail: &Value) -> State {
     State::Exited(Exit::Signal(signal))
 }
 
+#[test]
+fn the_agents_runtime_must_answer_even_when_the_program_is_installed() {
+    let cli = crate::cli::ProbeCli {
+        initial: &["--version"],
+        answer: "hc 1".to_owned(),
+    };
+    let hc = Hc::from_cli(CommandLine::Managed("agents", Box::new(cli)), "owner");
+    assert!(matches!(
+        hc.probe(),
+        Err(Error::Driver(why)) if why.contains("start the hc runtime") && why.contains("agents") && why.contains("ls --all")
+    ));
+    let invalid_user = Hc::new("hc", "owner").with_agent_user("bad\0user");
+    assert!(matches!(
+        invalid_user.probe(),
+        Err(Error::Driver(why)) if why.contains("noninteractive sudo")
+    ));
+}
+
 impl Driver for Hc {
     fn probe(&self) -> Result<Probe, Error> {
         let text = self.run(&["--version"])?;
@@ -206,16 +270,11 @@ impl Driver for Hc {
     }
 
     fn open(&self, open: &Open) -> Result<TerminalId, Error> {
-        for summary in self.terminals()? {
-            let live = summary.get("state").and_then(Value::as_str) == Some("live");
-            let address = summary.get("address").and_then(Value::as_str);
-            if let (true, Some(address), true) = (
-                live,
-                address,
-                summary.get("name").and_then(Value::as_str) == Some(open.name.as_str()),
-            ) {
-                return Ok(TerminalId(address.to_owned()));
-            }
+        if let Some(id) = self
+            .existing(open)
+            .map_err(|error| Error::OpenNotStarted(error.to_string()))?
+        {
+            return Ok(id);
         }
         let mine = self.mine();
         let cwd = open.cwd.display().to_string();
@@ -249,16 +308,7 @@ impl Driver for Hc {
             arguments.extend(environment.iter().map(String::as_str));
         }
         arguments.extend(open.argv.iter().map(String::as_str));
-        let started = self.json(&arguments)?;
-        started
-            .get("address")
-            .and_then(Value::as_str)
-            .map(|address| TerminalId(address.to_owned()))
-            .ok_or_else(|| {
-                driver(format!(
-                    "hc started a terminal without an address: {started}"
-                ))
-            })
+        self.start(&arguments)
     }
 
     fn list(&self) -> Result<Vec<Terminal>, Error> {
@@ -352,17 +402,30 @@ impl Driver for Hc {
             .collect())
     }
 
+    fn acknowledge_exit(&self, terminal: &TerminalId) -> Result<(), Error> {
+        self.observed
+            .lock()
+            .map_err(driver)?
+            .log
+            .retain(|entry| entry.terminal != *terminal);
+        Ok(())
+    }
+
     fn close(&self, terminal: &TerminalId) -> Result<(), Error> {
         // A terminal that is gone is closed all the same; any other failure is the caller's to retry.
         for step in ["kill", "rm"] {
             match self
-                .run(&[step, &terminal.0])
+                .run(&[step, &terminal.0, "--json"])
                 .map_err(|e| missing(terminal, e))
             {
                 Ok(_) | Err(Error::NoTerminal(_)) => {}
                 Err(error) => return Err(error),
             }
         }
+        let mut observed = self.observed.lock().map_err(driver)?;
+        observed.finished.retain(|id| id != &terminal.0);
+        observed.ended.remove(&terminal.0);
+        observed.statuses.remove(&terminal.0);
         Ok(())
     }
 }
@@ -373,7 +436,11 @@ fn missing(terminal: &TerminalId, error: Error) -> Error {
             if message.starts_with("hc ")
                 && (message.contains("not_found")
                     || message.contains("no terminal")
-                    || message.contains(r#""kind":"finished""#)) =>
+                    || message.split_once(": ").is_some_and(|(_, text)| {
+                        serde_json::from_str::<Value>(text).is_ok_and(|reply| {
+                            reply.pointer("/error/kind").and_then(Value::as_str) == Some("finished")
+                        })
+                    })) =>
         {
             Error::NoTerminal(terminal.0.clone())
         }

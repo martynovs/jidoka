@@ -24,6 +24,15 @@ pub enum CliError {
     Response(String),
 }
 
+impl CliError {
+    pub(crate) fn opening(self) -> crate::Error {
+        match self {
+            Self::Spawn(detail) => crate::Error::OpenNotStarted(detail),
+            Self::Response(detail) => crate::Error::UnconfirmedOpen(detail),
+        }
+    }
+}
+
 /// A driver command line, as an adapter calls it: the program starts a process, and a test can answer in memory.
 pub trait Cli: Send + Sync {
     /// Call the program with the arguments.
@@ -39,6 +48,8 @@ pub(crate) enum CommandLine {
         agent_user: Option<String>,
     },
     Injected(Box<dyn Cli>),
+    #[cfg(test)]
+    Managed(&'static str, Box<dyn Cli>),
 }
 
 impl CommandLine {
@@ -59,6 +70,8 @@ impl CommandLine {
         match self {
             Self::Program { agent_user, .. } => agent_user.as_deref(),
             Self::Injected(_) => None,
+            #[cfg(test)]
+            Self::Managed(user, _) => Some(user),
         }
     }
 
@@ -68,6 +81,32 @@ impl CommandLine {
                 call_program(path, agent_user.as_deref(), arguments)
             }
             Self::Injected(cli) => cli.call(arguments),
+            #[cfg(test)]
+            Self::Managed(_, cli) => cli.call(arguments),
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct ProbeCli {
+    pub(crate) initial: &'static [&'static str],
+    pub(crate) answer: String,
+}
+
+#[cfg(test)]
+impl Cli for ProbeCli {
+    fn call(&self, arguments: &[&str]) -> Result<Output, CliError> {
+        if arguments == self.initial {
+            Ok(Output {
+                success: true,
+                stdout: self.answer.clone(),
+                stderr: String::new(),
+            })
+        } else {
+            Err(CliError::Response(format!(
+                "{} unavailable",
+                arguments.join(" ")
+            )))
         }
     }
 }
@@ -162,22 +201,31 @@ pub(crate) fn call_program(
     let output = child
         .wait_with_output()
         .map_err(|error| CliError::Response(invocation(&error)))?;
-    let success = output.status.success();
-    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-    if agent_user.is_some() && !success && output.stdout.is_empty() {
-        if stderr.starts_with("jidoka driver setup:") {
-            return Err(CliError::Spawn(invocation(&stderr.trim())));
-        }
-        // A sudo warning can precede a driver call; do not assume there were no effects.
-        if stderr.starts_with("sudo:") {
-            return Err(CliError::Response(invocation(&stderr.trim())));
-        }
-    }
-    Ok(Output {
-        success,
+    let answer = Output {
+        success: output.status.success(),
         stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-        stderr,
-    })
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+    };
+    check_agent_setup(agent_user, &answer, invocation)?;
+    Ok(answer)
+}
+
+fn check_agent_setup(
+    user: Option<&str>,
+    answer: &Output,
+    invocation: impl FnOnce(&dyn std::fmt::Display) -> String,
+) -> Result<(), CliError> {
+    if user.is_none() || answer.success || !answer.stdout.is_empty() {
+        return Ok(());
+    }
+    if answer.stderr.starts_with("jidoka driver setup:") {
+        return Err(CliError::Spawn(invocation(&answer.stderr.trim())));
+    }
+    // A sudo warning can precede a driver call; do not assume there were no effects.
+    if answer.stderr.starts_with("sudo:") {
+        return Err(CliError::Response(invocation(&answer.stderr.trim())));
+    }
+    Ok(())
 }
 
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
@@ -186,7 +234,29 @@ mod tests {
     use std::path::Path;
     use std::process::Command;
 
-    use super::agent_command;
+    use super::{CliError, Output, agent_command, check_agent_setup};
+
+    #[test]
+    fn only_a_failed_setup_proves_the_driver_did_not_run() {
+        let classify = |stdout: &str, stderr: &str| {
+            let answer = Output {
+                success: false,
+                stdout: stdout.into(),
+                stderr: stderr.into(),
+            };
+            check_agent_setup(Some("agents"), &answer, |why| format!("hc: {why}"))
+        };
+        assert!(matches!(
+            classify("", "jidoka driver setup: missing program\n"),
+            Err(CliError::Spawn(why)) if why == "hc: jidoka driver setup: missing program"
+        ));
+        assert!(matches!(
+            classify("", "sudo: warning\n"),
+            Err(CliError::Response(why)) if why == "hc: sudo: warning"
+        ));
+        classify("", "driver: could not read response").unwrap();
+        classify("terminal not found", "sudo: warning\n").unwrap();
+    }
 
     #[test]
     fn agent_cli_gets_the_target_identity_and_no_outpost_environment() {

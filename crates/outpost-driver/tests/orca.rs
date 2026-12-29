@@ -28,6 +28,7 @@ struct FakeState {
     force_create_error: Option<String>,
     force_create_rejection: Option<Value>,
     replace_created_reply: Option<Result<Output, CliError>>,
+    lose_send_reply: bool,
 }
 
 struct FakeTerminal {
@@ -209,6 +210,9 @@ impl Cli for FakeOrca {
                 };
                 term.sent
                     .push(arguments.iter().map(|arg| (*arg).to_owned()).collect());
+                if std::mem::take(&mut state.lose_send_reply) {
+                    return Err(CliError::Response("lost send reply".to_owned()));
+                }
                 Ok(ok_json(&json!({"ok": true, "result": {}})))
             }
             ["terminal", "read", ..] => {
@@ -521,6 +525,7 @@ fn default_program_and_error_paths_are_covered() {
     assert_eq!(fake.0.lock().unwrap().registered_paths.len(), 0);
 
     for rejection in [
+        json!({"ok": false, "error": "invalid_argument"}),
         json!({"ok": false, "error": {"code": "invalid_argument", "message": "request refused"}}),
         json!({"ok": false, "error": {
             "code": "runtime_timeout", "message": "not sent", "data": {"requestSent": false},
@@ -609,6 +614,13 @@ fn unreadable_or_lost_create_reply_is_unconfirmed_even_if_the_terminal_is_not_li
         (Ok(successful("worktree_not_found: not registered")), false),
         (Ok(successful(r#"{"ok":true,"result":{}}"#)), false),
         (Ok(successful(r#"{"ok":false}"#)), false),
+        (
+            Ok(failed(
+                r#"{"ok":false,"error":{"code":"invalid_argument"}}"#,
+            )),
+            false,
+        ),
+        (Ok(failed(r#"{"ok":false,"error":" "}"#)), false),
         (Ok(successful(r#"{"result":{"handle":"invented"}}"#)), false),
         (
             Ok(failed(
@@ -646,6 +658,135 @@ fn unreadable_or_lost_create_reply_is_unconfirmed_even_if_the_terminal_is_not_li
         assert_eq!(state.registered_paths.len(), usize::from(register_first));
         assert_eq!(state.terminals.len(), 1);
     }
+}
+
+fn preparation() -> Open {
+    let mut open = sample_open("n1", "w1");
+    open.labels
+        .insert("preparation".to_owned(), "first".to_owned());
+    open.cwd = std::env::temp_dir();
+    open.argv = vec![
+        "/usr/bin/printf".to_owned(),
+        "%s".to_owned(),
+        "it's ready".to_owned(),
+    ];
+    open
+}
+
+fn run_startup(command: &str, input: &str) -> std::process::Output {
+    use std::io::Write as _;
+    use std::process::{Command, Stdio};
+
+    let mut child = Command::new("/bin/sh")
+        .args(["-c", command])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("start the terminal command");
+    child
+        .stdin
+        .take()
+        .expect("piped terminal input")
+        .write_all(input.as_bytes())
+        .expect("send the attempt identifier");
+    child.wait_with_output().expect("wait for terminal output")
+}
+
+#[test]
+fn lost_or_unpersisted_handles_cannot_start_preparation_or_be_adopted_by_title() {
+    let dir = std::env::temp_dir().join(format!("jidoka-orca-gate-{}", std::process::id()));
+    let file = dir.join("orca-terminals.json");
+    let refused_write = file.with_extension("json.tmp");
+    let fake = FakeOrca::new();
+    let restart = || Orca::with(Box::new(fake.clone()), "o1", Some(file.clone()));
+    let open = preparation();
+    let volatile = Orca::with(Box::new(fake.clone()), "o1", None);
+    assert!(matches!(
+        volatile.open(&open),
+        Err(Error::OpenNotStarted(_))
+    ));
+
+    fake.0.lock().unwrap().replace_created_reply = Some(Err(CliError::Response("lost".to_owned())));
+    assert!(matches!(
+        restart().open(&open),
+        Err(Error::UnconfirmedOpen(_))
+    ));
+    std::fs::create_dir_all(&refused_write).unwrap();
+    assert!(matches!(
+        restart().open(&open),
+        Err(Error::UnconfirmedOpen(_))
+    ));
+    std::fs::remove_dir(refused_write).unwrap();
+
+    let id = restart().open(&open).unwrap();
+    assert_eq!(id.0, "term_3");
+    assert_eq!(restart().list().unwrap()[0].id, id);
+    let command = {
+        let state = fake.0.lock().unwrap();
+        for untracked in ["term_1", "term_2"] {
+            let term = &state.terminals[untracked];
+            assert_eq!(term.title, "w1");
+            assert_eq!(term.sent.len(), 0);
+            assert_eq!(run_startup(&term.command, "").stdout.len(), 0);
+        }
+        let tracked = &state.terminals[&id.0];
+        assert_eq!(tracked.sent.len(), 1);
+        assert!(
+            tracked.sent[0]
+                .windows(2)
+                .any(|args| args == ["--text", "first"])
+        );
+        tracked.command.clone()
+    };
+    assert_eq!(run_startup(&command, "second\n").stdout.len(), 0);
+    let activated = run_startup(&command, "first\n");
+    assert!(activated.status.success());
+    assert_eq!(activated.stdout, b"it's ready");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_lost_activation_reply_reuses_the_saved_handle_without_resending() {
+    let dir = std::env::temp_dir().join(format!("jidoka-orca-activation-{}", std::process::id()));
+    let fake = FakeOrca::new();
+    let restart = || {
+        Orca::with(
+            Box::new(fake.clone()),
+            "o1",
+            Some(dir.join("orca-terminals.json")),
+        )
+    };
+    fake.0.lock().unwrap().lose_send_reply = true;
+    let mut open = preparation();
+    assert!(matches!(
+        restart().open(&open),
+        Err(Error::UnconfirmedOpen(_))
+    ));
+    let driver = restart();
+    let id = driver.open(&open).unwrap();
+    assert_eq!(id.0, "term_1");
+    assert_eq!(fake.0.lock().unwrap().terminals[&id.0].sent.len(), 1);
+    open.labels
+        .insert("preparation".to_owned(), "second".to_owned());
+    assert!(matches!(driver.open(&open), Err(Error::OpenNotStarted(_))));
+
+    fake.0
+        .lock()
+        .unwrap()
+        .terminals
+        .get_mut(&id.0)
+        .unwrap()
+        .live = false;
+    assert!(matches!(
+        driver.list().unwrap()[0].state,
+        jidoka_outpost_driver::State::Exited(_)
+    ));
+    fake.0.lock().unwrap().force_error = Some("terminal_exited".to_owned());
+    driver.close(&id).unwrap();
+    driver.acknowledge_exit(&id).unwrap();
+    assert_eq!(driver.observe(0).unwrap().len(), 0);
+    assert_eq!(restart().list().unwrap().len(), 0);
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

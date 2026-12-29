@@ -66,7 +66,7 @@ impl Fake {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Make the stand-in answer as a broken `hc` would: `garbled`, `failing` or `no-address`.
+    /// Make the stand-in answer as a broken `hc` would.
     pub fn mode(&self, mode: &str) {
         self.guard().mode = mode.to_owned();
     }
@@ -118,6 +118,7 @@ impl Cli for Fake {
         };
         match *command {
             "--version" => answer("hc 0.0.0-stub\n"),
+            "run" if inner.mode == "spawn-failed" => Err(CliError::Spawn("hc missing".to_owned())),
             "run" => start(&mut inner, rest),
             "ls" => list(&inner, rest),
             "get" => {
@@ -150,6 +151,9 @@ impl Cli for Fake {
                 let Some(record) = inner.terminals.get_mut(address) else {
                     return missing(address);
                 };
+                if record["state"] == "finished" {
+                    return fail(r#"{"error": {"kind": "finished"}}"#, "");
+                }
                 record["state"] = json!("finished");
                 record["reason"] = json!("killed");
                 record["signal"] = json!(1);
@@ -277,7 +281,14 @@ fn start(inner: &mut Inner, rest: &[&str]) -> Result<Output, CliError> {
     });
     let printed = format!("{}\n", summary(&record));
     inner.terminals.insert(address, record);
-    answer(&printed)
+    match inner.mode.as_str() {
+        "lost-run" => Err(CliError::Response("lost reply".to_owned())),
+        "garbled-run" => answer("{"),
+        "failed-run" => fail(r#"{"error":{"kind":"timeout"}}"#, ""),
+        "no-run-address" => answer("{}"),
+        "empty-run-address" => answer(r#"{"address":""}"#),
+        _ => answer(&printed),
+    }
 }
 
 /// Why real `hc` would not type into a terminal: it is not there, its program has ended, or it is blocked on a question and `--force`
