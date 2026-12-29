@@ -312,6 +312,28 @@ pub(crate) fn merge_evidence<'a>(
     Ok(policy)
 }
 
+#[test]
+fn evidence_on_a_factory_merge_cannot_be_run_by_a_worker() {
+    struct Settings;
+    impl Files for Settings {
+        fn read(&self, _: &str, _: &str) -> Result<Option<String>, String> {
+            Ok(Some(
+                "[[dev.steps]]\nname = 'merge'\nevidence.jobs = ['gate']".to_owned(),
+            ))
+        }
+    }
+    let dev = jidoka_domain::pipeline::dev();
+    assert!(matches!(
+        merge_evidence(&dev, &Settings, "p", "dev"),
+        Err(EvidencePolicyError::Invalid(why)) if why.contains("cannot run Evidence jobs")
+    ));
+    let manual =
+        parse("[[steps]]\nname = 'merge'\nrole = 'publisher'\nends = ['published']").unwrap();
+    assert!(
+        matches!(merge_evidence(&manual, &Settings, "p", "dev"), Ok(policy) if policy.is_empty())
+    );
+}
+
 /// The preferred configured merge return that can reach each worker Step again.
 pub(crate) fn merge_recovery<'a>(
     definition: &'a Pipeline,

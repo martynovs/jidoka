@@ -48,6 +48,26 @@ impl Files for Repo {
 }
 
 #[test]
+fn evidence_lookup_distinguishes_an_unscoped_issue_from_an_unreachable_project() {
+    use jidoka_factory_cli::layers::LayerError;
+    use jidoka_factory_cli::pipelines::step_evidence;
+    struct Offline;
+    impl Files for Offline {
+        fn read(&self, _: &str, _: &str) -> Result<Option<String>, String> {
+            Err("Forge offline".to_owned())
+        }
+    }
+    assert!(matches!(
+        step_evidence(&Offline, "local", "dev", "develop"),
+        Ok(None)
+    ));
+    assert!(matches!(
+        step_evidence(&Offline, "p#1", "dev", "develop"),
+        Err(LayerError::Files(why)) if why == "Forge offline"
+    ));
+}
+
+#[test]
 fn the_code_has_the_dev_pipeline_and_a_pipeline_is_read_from_toml() {
     assert_eq!(built_in()["dev"], dev());
     let docs = parse(DOCS).unwrap();

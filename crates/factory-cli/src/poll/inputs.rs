@@ -77,33 +77,7 @@ pub(super) fn inputs<S: Store + Merges + People + Registry>(
     let allowed = authors(store, project)?;
     let observed = authorized_snapshot(threads, request_prefix.as_deref(), &allowed)?;
     check_authors(store, project, &allowed)?;
-    let mut open = 0;
-    let mut issue_snapshot = BTreeMap::new();
-    let mut request_snapshot = BTreeMap::new();
-    let mut delivered = false;
-    for one in observed {
-        if let Some(sent) = delivery.observe(&one)? {
-            open += 1;
-            delivered |= sent;
-        }
-        let snapshot = if one.on_issue {
-            &mut issue_snapshot
-        } else {
-            &mut request_snapshot
-        };
-        snapshot.insert(one.source, one.authorized);
-    }
-    store.retire_missing_forge_inputs(&project.id, issue, "issue:", &issue_snapshot, at, epoch)?;
-    if let Some(prefix) = request_prefix {
-        store.retire_missing_forge_inputs(
-            &project.id,
-            issue,
-            &prefix,
-            &request_snapshot,
-            at,
-            epoch,
-        )?;
-    }
+    let (open, delivered) = delivery.apply_snapshot(observed, request_prefix.as_deref())?;
     check_authors(store, project, &allowed)?;
     if store.forge_input_epoch(issue)? != epoch {
         return Err(jidoka_factory_store::Error::StaleForgeInputSnapshot.into());
@@ -201,6 +175,48 @@ struct InputDelivery<'a, S> {
 }
 
 impl<S: Merges> InputDelivery<'_, S> {
+    fn apply_snapshot(
+        &self,
+        observed: Vec<ObservedInput>,
+        request_prefix: Option<&str>,
+    ) -> Result<(usize, bool), Error> {
+        let mut open = 0;
+        let mut issue_snapshot = BTreeMap::new();
+        let mut request_snapshot = BTreeMap::new();
+        let mut delivered = false;
+        for one in observed {
+            if let Some(sent) = self.observe(&one)? {
+                open += 1;
+                delivered |= sent;
+            }
+            let snapshot = if one.on_issue {
+                &mut issue_snapshot
+            } else {
+                &mut request_snapshot
+            };
+            snapshot.insert(one.source, one.authorized);
+        }
+        self.store.retire_missing_forge_inputs(
+            self.project,
+            self.issue,
+            "issue:",
+            &issue_snapshot,
+            self.at,
+            self.epoch,
+        )?;
+        if let Some(prefix) = request_prefix {
+            self.store.retire_missing_forge_inputs(
+                self.project,
+                self.issue,
+                prefix,
+                &request_snapshot,
+                self.at,
+                self.epoch,
+            )?;
+        }
+        Ok((open, delivered))
+    }
+
     /// `None` means no open Inputs; `Some` records whether an Inbox copy was sent.
     fn observe(&self, observed: &ObservedInput) -> Result<Option<bool>, Error> {
         let source = &observed.source;
@@ -374,6 +390,26 @@ fn same_forge(source: &ForgeIdentity, kind: &str, endpoint: &Url) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_snapshot_from_a_former_writer_must_be_rechecked_before_delivery() {
+        let store = jidoka_factory_store_sqlite::Sqlite::memory().unwrap();
+        let address = "https://github.example";
+        let project = Project::new(
+            "widgets",
+            "github",
+            jidoka_forge::Repo {
+                owner: "acme".to_owned(),
+                name: "widgets".to_owned(),
+            },
+            Box::new(jidoka_forge_github::Github::new(address, "")),
+        )
+        .at(address);
+        let previous = BTreeSet::from(["42".to_owned()]);
+        assert!(
+            matches!(check_authors(&store, &project, &previous), Err(Error::Forge(jidoka_forge::Error::Pending(why))) if why.contains("write Access changed"))
+        );
+    }
 
     #[test]
     fn gitea_projects_recognize_their_instance_bootstrapped_as_forgejo() {
