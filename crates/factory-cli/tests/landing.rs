@@ -6,6 +6,9 @@
     reason = "a failed fixture or unexpected Forge call fails the test"
 )]
 
+#[path = "landing/listing.rs"]
+mod listing;
+
 use std::sync::{Arc, Mutex};
 
 use jidoka_domain::pipeline::{Course, Outcome, State, StepName, dev};
@@ -52,6 +55,10 @@ struct World {
     lose_merge_observation: bool,
     lose_merge_source_read: bool,
     lose_request_detail: bool,
+    close_issue_on_input_scan: bool,
+    wrong_request_number: bool,
+    conflicting_listing: bool,
+    before_request_reply: Option<Box<dyn FnOnce() + Send>>,
     lose_draft_reply: bool,
     refuse_draft_write: bool,
     ambiguous_history: bool,
@@ -68,6 +75,7 @@ struct World {
     malformed_settings: Option<&'static str>,
     required: CheckConclusion,
     merge_conflict: bool,
+    retarget_on_conflict: bool,
     observed_conflict: bool,
     co_observed_conflict: bool,
     retarget_on_check: bool,
@@ -111,6 +119,10 @@ impl Default for World {
             lose_merge_observation: false,
             lose_merge_source_read: false,
             lose_request_detail: false,
+            close_issue_on_input_scan: false,
+            wrong_request_number: false,
+            conflicting_listing: false,
+            before_request_reply: None,
             lose_draft_reply: false,
             refuse_draft_write: false,
             ambiguous_history: false,
@@ -127,6 +139,7 @@ impl Default for World {
             malformed_settings: None,
             required: CheckConclusion::Pass,
             merge_conflict: false,
+            retarget_on_conflict: false,
             observed_conflict: false,
             co_observed_conflict: false,
             retarget_on_check: false,
@@ -197,7 +210,9 @@ impl Forge for ForgeStub {
     fn inspect_open_issues(&self, repo: &Repo) -> jidoka_forge::OpenIssues {
         let shared = self.open_issues(repo);
         let world = self.0.lock().unwrap();
-        let confidential = if world.confidential && world.list_confidential_issue {
+        let confidential = if world.conflicting_listing {
+            vec![1, 1]
+        } else if world.confidential && world.list_confidential_issue {
             vec![world.issue().number]
         } else {
             Vec::new()
@@ -290,6 +305,9 @@ impl Forge for ForgeStub {
         };
         state.mr = Some(mr.clone());
         state.opened += 1;
+        if let Some(change) = state.before_request_reply.take() {
+            change();
+        }
         if std::mem::take(&mut state.lose_draft_reply) {
             return Err(Error::Unreachable("lost draft reply".to_owned()));
         }
@@ -348,6 +366,9 @@ impl Forge for ForgeStub {
     }
     fn merge_request(&self, _: &Repo, number: u64) -> Result<MergeRequest, Error> {
         let mut world = self.0.lock().unwrap();
+        if let Some(change) = world.before_request_reply.take() {
+            change();
+        }
         if world.lose_request_detail {
             return Err(Error::Unreachable(
                 "cannot read recorded merge request details".to_owned(),
@@ -363,11 +384,15 @@ impl Forge for ForgeStub {
                 "could not reread the merged request".to_owned(),
             ));
         }
-        world
+        let mut request = world
             .mr
             .clone()
             .filter(|mr| mr.number == number)
-            .ok_or_else(|| Error::NotFound(number.to_string()))
+            .ok_or_else(|| Error::NotFound(number.to_string()))?;
+        if world.wrong_request_number {
+            request.number += 1;
+        }
+        Ok(request)
     }
     fn mark_ready(&self, _: &Repo, _: u64) -> Result<(), Error> {
         self.0.lock().unwrap().mr.as_mut().unwrap().draft = false;
@@ -381,6 +406,9 @@ impl Forge for ForgeStub {
             state.change_head(&head, TREE);
         }
         if state.merge_conflict {
+            if state.retarget_on_conflict {
+                "release".clone_into(&mut state.mr.as_mut().unwrap().base_branch);
+            }
             return Err(Error::Conflict("conflicting changes".to_owned()));
         }
         if std::mem::take(&mut state.pending_native_merge) {
@@ -433,6 +461,9 @@ impl Forge for ForgeStub {
         }
         if std::mem::take(&mut world.omit_input_snapshot_once) {
             return Ok(Vec::new());
+        }
+        if std::mem::take(&mut world.close_issue_on_input_scan) {
+            world.open = false;
         }
         if std::mem::take(&mut world.lose_issue_on_input_scan) {
             world.lose_direct_issue_read = true;
@@ -1422,6 +1453,7 @@ fn missing_intermediate_evidence_uses_the_return_that_can_revisit_the_step() {
 
 fn audit_returned_to_development(
     store: &Sqlite,
+    finding_role: &str,
 ) -> (jidoka_domain::pipeline::Pipeline, Course, u64) {
     use jidoka_domain::finding::Severity;
     use jidoka_factory_store::NewFinding;
@@ -1465,7 +1497,7 @@ fn audit_returned_to_development(
             &NewFinding {
                 issue: ISSUE.to_owned(),
                 step: "audit".to_owned(),
-                role: "auditor".to_owned(),
+                role: finding_role.to_owned(),
                 categories: vec!["correctness".to_owned()],
                 severity: Severity::Major,
                 location: "src/lib.rs".to_owned(),
@@ -1480,12 +1512,39 @@ fn audit_returned_to_development(
 }
 
 #[test]
+fn a_finding_whose_owner_changed_needs_a_human_not_a_return_to_the_new_owner() {
+    let (store, world, poller) = setup_empty_course();
+    let (definition, mut course, _) = audit_returned_to_development(&store, "former-auditor");
+    course
+        .done(&definition, &Outcome("done".to_owned()))
+        .unwrap();
+    save_visit(&store, &definition, &course, Some(HEAD), &[]);
+    course.decide(&definition, false).unwrap();
+    save_visit(&store, &definition, &course, None, &[]);
+    course
+        .done(&definition, &Outcome("approved".to_owned()))
+        .unwrap();
+    save_visit(&store, &definition, &course, Some(HEAD), &[]);
+    poll_clean(&poller);
+    poll_clean(&poller);
+    assert!(
+        store
+            .has_merge_handoff(ISSUE, "blocking-finding-owner")
+            .unwrap()
+    );
+    let progress = store.merge_progress(ISSUE).unwrap();
+    assert!(progress.wait.unwrap().contains("former-auditor"));
+    assert_eq!(progress.returns, []);
+    assert_eq!(world.lock().unwrap().merge_calls, 0);
+}
+
+#[test]
 fn skipped_audit_with_a_blocking_finding_returns_without_masking_failed_checks() {
     use jidoka_domain::finding::FindingStatus;
     use jidoka_factory_store::MergeDecisionPurpose;
 
     let (store, world, poller) = setup_empty_course();
-    let (definition, mut course, finding) = audit_returned_to_development(&store);
+    let (definition, mut course, finding) = audit_returned_to_development(&store, "auditor");
     let skip_and_approve = |course: &mut Course, head| {
         course
             .done(&definition, &Outcome("done".to_owned()))
@@ -1675,6 +1734,15 @@ fn a_same_tree_head_can_reuse_valid_evidence_only_after_fresh_review() {
 
 #[test]
 fn optional_review_is_ready_while_deciding_and_skipped_work_needs_no_evidence() {
+    optional_review(Some(HEAD));
+}
+
+#[test]
+fn returning_to_optional_review_explains_the_missing_acceptance_to_the_coordinator() {
+    optional_review(None);
+}
+
+fn optional_review(accepted: Option<&str>) {
     let (store, world, poller) = setup_empty_course();
     let definition = jidoka_factory_cli::pipelines::parse(
         r"
@@ -1718,8 +1786,23 @@ fn optional_review_is_ready_while_deciding_and_skipped_work_needs_no_evidence() 
     course
         .done(&definition, &Outcome("approved".to_owned()))
         .unwrap();
-    save_visit(&store, &definition, &course, Some(HEAD), &[]);
+    save_visit(&store, &definition, &course, accepted, &[]);
     poll_clean(&poller);
+    if accepted.is_none() {
+        assert_eq!(
+            store.course(ISSUE).unwrap().unwrap().state,
+            State::Deciding(StepName("review".to_owned()))
+        );
+        assert!(
+            store
+                .inbox(Some("widgets"), &Inbox::Coordinator, true, MessageId(0), 20)
+                .unwrap()
+                .iter()
+                .any(|(_, message)| message.body.contains("Merge returned: no accepted review"))
+        );
+        assert_eq!(world.lock().unwrap().merge_calls, 0);
+        return;
+    }
     assert_eq!(
         store.course(ISSUE).unwrap().unwrap().state,
         State::Completed
@@ -1780,6 +1863,35 @@ fn bad_settings_or_unreadable_changed_paths_never_start_merge_dispatch() {
 }
 
 #[test]
+fn a_disallowed_method_records_a_rules_failure_until_the_method_is_corrected() {
+    use jidoka_factory_store::{FailureId, Failures};
+
+    let (store, world, poller) = setup();
+    set_course(&store, &["planned", "done", "approved"], HEAD);
+    world.lock().unwrap().merge_settings = Some("ci_mode = 'forge'\nmerge_method = 'rebase'");
+    poll_clean(&poller);
+    poll_clean(&poller);
+    let failures = || {
+        store
+            .failures(Some("merge_rules_mismatch"), true, FailureId(0), 10)
+            .unwrap()
+    };
+    let open = failures();
+    let [(_, failure)] = open.as_slice() else {
+        panic!("expected one repository rules failure");
+    };
+    assert_eq!(failure.subject.seen_by.as_deref(), Some("widgets"));
+    let wait = store.merge_progress(ISSUE).unwrap().wait.unwrap();
+    assert!(wait.contains("`rebase` is not allowed"));
+    assert_eq!(world.lock().unwrap().merge_calls, 0);
+
+    world.lock().unwrap().merge_settings = Some("ci_mode = 'forge'\nmerge_method = 'squash'");
+    poll_clean(&poller);
+    assert_eq!(failures().len(), 0);
+    assert_eq!(world.lock().unwrap().merge_calls, 1);
+}
+
+#[test]
 fn valid_settings_retire_only_the_configuration_handoff() {
     for old in [
         None,
@@ -1796,6 +1908,11 @@ fn valid_settings_retire_only_the_configuration_handoff() {
                 .inbox(Some("widgets"), &Inbox::Human, true, MessageId(0), 10)
                 .unwrap()
         };
+        assert!(
+            store
+                .has_merge_handoff(ISSUE, "merge-configuration")
+                .unwrap()
+        );
         let (missing, _) = human().into_iter().next().unwrap();
         store
             .ensure_merge_handoff(ISSUE, "other-reconciliation", "Resolve another concern", 10)
@@ -1843,6 +1960,41 @@ fn required_rebase_returns_the_course_and_tells_the_developer_why() {
 }
 
 #[test]
+fn a_branch_ahead_of_the_request_waits_for_a_consistent_head() {
+    let (store, world, poller) = setup();
+    poll_clean(&poller);
+    set_course(&store, &["planned", "done", "approved"], HEAD);
+    world.lock().unwrap().published.as_mut().unwrap().sha = OTHER.to_owned();
+    poll_clean(&poller);
+    let progress = store.merge_progress(ISSUE).unwrap();
+    assert!(
+        progress
+            .wait
+            .unwrap()
+            .contains("consistent Forge observation")
+    );
+    assert!(progress.intent.is_none());
+    assert_eq!(world.lock().unwrap().merge_calls, 0);
+}
+
+#[test]
+fn a_return_without_a_routed_outpost_waits_without_consuming_the_return() {
+    let (store, world, poller) = setup();
+    set_course(&store, &["planned", "done", "approved"], HEAD);
+    poll_clean(&poller);
+    world.lock().unwrap().required = CheckConclusion::Fail;
+    poll_clean(&poller.with_outposts(Vec::new()));
+    let progress = store.merge_progress(ISSUE).unwrap();
+    assert!(progress.wait.unwrap().contains("no authorized Outpost"));
+    assert_eq!(progress.returns, []);
+    assert_eq!(
+        store.course(ISSUE).unwrap().unwrap().state,
+        State::At(StepName("merge".to_owned()))
+    );
+    assert_eq!(world.lock().unwrap().merge_calls, 0);
+}
+
+#[test]
 fn changed_tree_returns_to_development_before_any_merge_write() {
     let (store, world, poller) = setup();
     set_course(&store, &["planned", "done", "approved"], HEAD);
@@ -1851,6 +2003,72 @@ fn changed_tree_returns_to_development_before_any_merge_write() {
         .lock()
         .unwrap()
         .change_head(OTHER, "cccccccccccccccccccccccccccccccccccccccc");
+    poll_clean(&poller);
+    assert_eq!(
+        store.course(ISSUE).unwrap().unwrap().state,
+        State::At(StepName("develop".to_owned()))
+    );
+    assert_eq!(world.lock().unwrap().merge_calls, 0);
+}
+
+#[test]
+fn a_merge_return_waits_for_quota_with_the_reset_then_resumes() {
+    use jidoka_domain::agent::AgentKind;
+    use jidoka_domain::strategy::{Capability, QuotaReport, SubscriptionId};
+    use jidoka_factory_store::{Quotas, RoleCandidate, RoleSetting};
+
+    let (store, world, poller) = setup();
+    set_course(&store, &["planned", "done", "approved"], HEAD);
+    poller.poll();
+    store
+        .set_role_setting(
+            "global",
+            "developer",
+            &RoleSetting {
+                candidates: Some(vec![RoleCandidate {
+                    kind: "claude-code".to_owned(),
+                    model: "sonnet".to_owned(),
+                    effort: None,
+                    subscription: None,
+                    max_utilization_pct: Some(85),
+                }]),
+                ..RoleSetting::default()
+            },
+        )
+        .unwrap();
+    store
+        .set_capabilities(
+            "o1",
+            &[Capability {
+                outpost: "o1".to_owned(),
+                host: "host".to_owned(),
+                kind: AgentKind::ClaudeCode,
+                model: "sonnet".to_owned(),
+                subscription: SubscriptionId::new("sub"),
+            }],
+        )
+        .unwrap();
+    let quota = |utilization_pct, reported_at_ms| QuotaReport {
+        subscription: SubscriptionId::new("sub"),
+        utilization_pct,
+        window: "5h".to_owned(),
+        resets_at_ms: Some(i64::MAX),
+        cooldown_until_ms: None,
+        reported_at_ms,
+    };
+    store.upsert_quotas(&[quota(100, 1)]).unwrap();
+    world.lock().unwrap().change_head(OTHER, NEXT_BASE);
+    poll_clean(&poller);
+    let wait = store.merge_progress(ISSUE).unwrap().wait.unwrap();
+    assert!(
+        wait.contains("quota") && wait.contains(&i64::MAX.to_string()),
+        "{wait}"
+    );
+    assert_eq!(
+        store.course(ISSUE).unwrap().unwrap().state,
+        State::At(StepName("merge".to_owned()))
+    );
+    store.upsert_quotas(&[quota(1, 2)]).unwrap();
     poll_clean(&poller);
     assert_eq!(
         store.course(ISSUE).unwrap().unwrap().state,
@@ -2926,8 +3144,27 @@ fn a_conversation_missing_from_one_scan_does_not_close_the_input_or_allow_merge(
 }
 
 #[test]
+fn a_review_and_a_request_comment_can_share_an_id_without_hiding_either_input() {
+    let (store, world, poller) = setup();
+    set_course(&store, &["planned", "done", "approved"], HEAD);
+    world.lock().unwrap().inputs = vec![
+        landing_input("merge_request:review", "Review text"),
+        landing_input("merge_request", "Follow-up comment"),
+    ];
+    poll_clean(&poller);
+    poll_clean(&poller);
+    let inbox = store
+        .inbox(Some("widgets"), &Inbox::Human, true, MessageId(0), 20)
+        .unwrap();
+    for body in ["Review text", "Follow-up comment"] {
+        assert!(inbox.iter().any(|(_, message)| message.body.contains(body)));
+    }
+    assert_eq!(world.lock().unwrap().merge_calls, 0);
+}
+
+#[test]
 fn input_projections_are_unchanged_when_the_forge_snapshot_is_rejected() {
-    for case in 0..4 {
+    for case in 0..5 {
         let (store, world, poller) = setup();
         set_course(&store, &["planned", "done", "approved"], HEAD);
         world
@@ -2948,13 +3185,16 @@ fn input_projections_are_unchanged_when_the_forge_snapshot_is_rejected() {
             let mut forge = world.lock().unwrap();
             forge.inputs[0].comments[0].body = "Unconfirmed edit".to_owned();
             match case {
-                0 => forge.inputs.push(landing_input("code", "Do not project")),
-                1 => {
-                    let mut invalid = landing_input("code", "Do not project");
-                    invalid.id = 9;
-                    invalid.author_ids.clear();
-                    forge.inputs.push(invalid);
+                0 => {
+                    let mut duplicate = landing_input("code", "Duplicate conversation");
+                    duplicate.comments[0].id = 9;
+                    duplicate.author_ids.insert(9, "1".to_owned());
+                    forge.inputs.push(duplicate);
                 }
+                1 => forge.inputs[0].author_ids.clear(),
+                4 => forge
+                    .inputs
+                    .push(landing_input("unknown", "Unscoped comment")),
                 2 => {
                     let thread = &mut forge.inputs[0];
                     thread.comments.push(thread.comments[0].clone());
@@ -3146,6 +3386,10 @@ fn guarded_approval_can_be_recorded_while_an_input_independently_holds_the_merge
         .unwrap();
     poll_clean(&poller);
     assert_eq!(world.lock().unwrap().merge_calls, 0);
+    assert_eq!(
+        store.merge_progress(ISSUE).unwrap().wait.as_deref(),
+        Some("waiting for 1 open Input threads")
+    );
     store.resolve_forge_input(*input, &actor, 11).unwrap();
     poll_clean(&poller);
     assert_eq!(world.lock().unwrap().merge_calls, 1);
@@ -3816,6 +4060,45 @@ fn a_failed_check_or_forge_approval_replaces_an_unanswered_timeout() {
 }
 
 #[test]
+fn retrying_pending_checks_starts_a_fresh_timeout_on_the_same_head() {
+    let (store, world, poller) = setup();
+    set_course(&store, &["planned", "done", "approved"], HEAD);
+    world.lock().unwrap().required = CheckConclusion::Pending;
+    poll_clean(&poller);
+    poll_clean(&poller);
+    let mut progress = store.merge_progress(ISSUE).unwrap();
+    progress.check_wait.as_mut().unwrap().since = 0;
+    assert!(
+        store
+            .save_merge(
+                ISSUE,
+                &progress,
+                jidoka_factory_store::MergeEffect::default(),
+                3
+            )
+            .unwrap()
+    );
+    poll_clean(&poller);
+    let request = store.merge_progress(ISSUE).unwrap().decision.unwrap();
+    store
+        .reply(request.message, Replier::Coordinator, None, "retry", 50)
+        .unwrap();
+    poll_clean(&poller);
+    let progress = store.merge_progress(ISSUE).unwrap();
+    assert!(progress.decision.is_none());
+    let wait = progress.check_wait.unwrap();
+    assert_eq!(wait.head, HEAD);
+    assert!(wait.since > 0);
+    assert!(
+        progress
+            .wait
+            .unwrap()
+            .contains("waiting for required Forge checks")
+    );
+    assert_eq!(world.lock().unwrap().merge_calls, 0);
+}
+
+#[test]
 fn a_check_recheck_does_not_authorize_a_return_past_the_project_limit() {
     use jidoka_factory_store::{MergeDecisionPurpose, MergeEffect};
     let (store, world, poller) = setup();
@@ -4218,6 +4501,46 @@ fn switching_the_project_default_branch_prevents_merging_into_the_old_one() {
     assert!(progress.wait.unwrap().contains("default branch moved"));
     assert!(!progress.finalized);
     assert_eq!(world.lock().unwrap().merge_calls, 0);
+}
+
+#[test]
+fn a_retarget_during_a_conflicting_write_does_not_request_a_retry_for_the_new_target() {
+    let (store, world, poller) = setup();
+    set_course(&store, &["planned", "done", "approved"], HEAD);
+    poll_clean(&poller);
+    {
+        let mut forge = world.lock().unwrap();
+        forge.merge_conflict = true;
+        forge.retarget_on_conflict = true;
+    }
+    poll_clean(&poller);
+    let progress = store.merge_progress(ISSUE).unwrap();
+    assert!(progress.conflict.is_none());
+    assert!(
+        progress
+            .wait
+            .unwrap()
+            .contains("changed while checking for conflicts")
+    );
+    assert_eq!(world.lock().unwrap().merge_calls, 1);
+}
+
+#[test]
+fn declining_a_conflict_retry_keeps_the_merge_on_hold_after_the_conflict_clears() {
+    let (store, world, poller) = setup();
+    set_course(&store, &["planned", "done", "approved"], HEAD);
+    poll_clean(&poller);
+    world.lock().unwrap().merge_conflict = true;
+    poll_clean(&poller);
+    let request = store.merge_progress(ISSUE).unwrap().conflict.unwrap();
+    store
+        .reply(request.message, Replier::Coordinator, None, "stop", 50)
+        .unwrap();
+    world.lock().unwrap().merge_conflict = false;
+    poll_clean(&poller);
+    let progress = store.merge_progress(ISSUE).unwrap();
+    assert!(progress.wait.unwrap().contains("did not authorize a retry"));
+    assert_eq!(world.lock().unwrap().merge_calls, 1);
 }
 
 #[test]
