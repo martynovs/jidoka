@@ -225,6 +225,31 @@ pub(crate) fn publish_clone(staged: &Path, clone: &Path) -> io::Result<()> {
     renameat_with(CWD, staged, CWD, clone, RenameFlags::NOREPLACE).map_err(io::Error::from)
 }
 
+fn discard_clone_stage(user: Option<&str>, staging: &Path) {
+    if user.is_some() {
+        drop(run_ok(
+            agent_command(user, OsStr::new("/bin/rm"))
+                .args(["-rf", "--"])
+                .arg(staging),
+        ));
+    } else {
+        drop(fs::remove_dir_all(staging));
+    }
+}
+
+fn publish_staged_clone(
+    staged: &Path,
+    destination: &Path,
+    helper: Option<Command>,
+) -> Result<(), MirrorError> {
+    if let Some(mut helper) = helper {
+        run_ok(helper.stderr(Stdio::piped()).arg(staged).arg(destination))?;
+    } else {
+        publish_clone(staged, destination)?;
+    }
+    Ok(())
+}
+
 struct Transport {
     protocol: &'static str,
     ssh: Option<String>,
@@ -303,6 +328,12 @@ impl WorkerLease {
     }
 }
 
+enum CloneTarget {
+    New,
+    Trusted(PathBuf, String),
+    Legacy(PathBuf, String),
+}
+
 /// Outpost-owned bare Mirrors and bundle transfer engine.
 pub struct Mirrors {
     git: PathBuf,
@@ -361,13 +392,7 @@ impl Mirrors {
         Arc::clone(guard.entry(project.to_owned()).or_default())
     }
 
-    fn project_dir(&self, project: &str) -> Result<PathBuf, MirrorError> {
-        if project.is_empty() {
-            return Err(MirrorError::Git(
-                "the Mirror requires a Project identity".to_owned(),
-            ));
-        }
-        let owner = uid(None, &self.outpost_uid)?;
+    fn ensure_root(&self, owner: u32) -> Result<(), MirrorError> {
         DirBuilder::new()
             .recursive(true)
             .mode(0o700)
@@ -378,25 +403,41 @@ impl Mirrors {
         {
             return Err(unsafe_path(&self.root));
         }
+        Ok(())
+    }
+
+    fn create_project_dir(&self, dir: &Path, project: &str) -> Result<(), MirrorError> {
+        let staging = Staging::new(&self.root)?;
+        let prepared = staging.0.join("project");
+        DirBuilder::new().mode(0o700).create(&prepared)?;
+        write_private(&prepared.join("project-id"), project.as_bytes())?;
+        File::open(&prepared)?.sync_all()?;
+        if let Some(parent) = self
+            .root
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+        {
+            File::open(parent)?.sync_all()?;
+        }
+        fs::rename(prepared, dir)?;
+        File::open(&self.root)?.sync_all()?;
+        Ok(())
+    }
+
+    fn project_dir(&self, project: &str) -> Result<PathBuf, MirrorError> {
+        if project.is_empty() {
+            return Err(MirrorError::Git(
+                "the Mirror requires a Project identity".to_owned(),
+            ));
+        }
+        let owner = uid(None, &self.outpost_uid)?;
+        self.ensure_root(owner)?;
         // Keep pre-upgrade, lossy Project directory names outside the new key namespace.
         let dir = self
             .root
             .join(storage_name(".project-", project.as_bytes()));
         if !private_dir(&dir, owner)? {
-            let staging = Staging::new(&self.root)?;
-            let prepared = staging.0.join("project");
-            DirBuilder::new().mode(0o700).create(&prepared)?;
-            write_private(&prepared.join("project-id"), project.as_bytes())?;
-            File::open(&prepared)?.sync_all()?;
-            if let Some(parent) = self
-                .root
-                .parent()
-                .filter(|path| !path.as_os_str().is_empty())
-            {
-                File::open(parent)?.sync_all()?;
-            }
-            fs::rename(prepared, &dir)?;
-            File::open(&self.root)?.sync_all()?;
+            self.create_project_dir(&dir, project)?;
         }
         let identity = dir.join("project-id");
         if !private_file(&identity, owner)? || fs::read(&identity)? != project.as_bytes() {
@@ -1014,15 +1055,7 @@ cat > "$bundle" && "$@" bundle unbundle "$bundle" >/dev/null
         )?;
         let result =
             self.init_staged_clone(project_dir, &parent.join(name), &staging.join("clone"));
-        if user.is_some() {
-            drop(run_ok(
-                agent_command(user, OsStr::new("/bin/rm"))
-                    .args(["-rf", "--"])
-                    .arg(&staging),
-            ));
-        } else {
-            drop(fs::remove_dir_all(staging));
-        }
+        discard_clone_stage(user, &staging);
         result
     }
 
@@ -1044,17 +1077,68 @@ cat > "$bundle" && "$@" bundle unbundle "$bundle" >/dev/null
         let marker = Self::clone_marker(destination);
         // A visible Clone must already have an inode-bound proof, even if import never starts.
         Self::record_proof(project_dir, &marker, &format!("new\n{stamp}"))?;
-        if let Some(user) = user {
-            run_ok(
-                agent_files::helper_command(user, "agent-publish-clone")?
-                    .stderr(Stdio::piped())
-                    .arg(staged)
-                    .arg(destination),
-            )?;
-        } else {
-            publish_clone(staged, destination)?;
-        }
+        let helper = user
+            .map(|user| agent_files::helper_command(user, "agent-publish-clone"))
+            .transpose()?;
+        publish_staged_clone(staged, destination, helper)?;
         Ok((marker, stamp))
+    }
+
+    fn clone_target(
+        &self,
+        project_dir: &Path,
+        clone: &Path,
+        allow_legacy: bool,
+    ) -> Result<CloneTarget, MirrorError> {
+        let Some((marker, stamp)) = self.clone_stamp(clone)? else {
+            return Ok(CloneTarget::New);
+        };
+        let proof = self.proof(project_dir, &marker)?;
+        if (proof.as_ref() == Some(&stamp)
+            || proof.as_deref().and_then(|text| text.strip_prefix("new\n")) == Some(stamp.as_str()))
+            && self.remote_less(clone)?
+        {
+            return Ok(CloneTarget::Trusted(marker, stamp));
+        }
+        if !allow_legacy {
+            return Err(MirrorError::Git(
+                "cannot convert an unidentified or active legacy Clone".to_owned(),
+            ));
+        }
+        Ok(CloneTarget::Legacy(marker, stamp))
+    }
+
+    fn import_clone(
+        &self,
+        project_dir: &Path,
+        mirror: &Path,
+        clone: &Path,
+        target: CloneTarget,
+        default: &str,
+    ) -> Result<(), MirrorError> {
+        let (marker, stamp) = match target {
+            CloneTarget::New => self.init_clone(project_dir, clone)?,
+            CloneTarget::Trusted(marker, stamp) => (marker, stamp),
+            CloneTarget::Legacy(marker, stamp) => {
+                Self::record_proof(project_dir, &marker, &format!("legacy\n{stamp}"))?;
+                self.convert_legacy(clone)?;
+                (marker, stamp)
+            }
+        };
+        self.reconcile(project_dir, mirror, clone, None, default)?;
+        if !self.remote_less(clone)?
+            || !self
+                .clone_stamp(clone)?
+                .is_some_and(|(path, identity)| path == marker && identity == stamp)
+        {
+            return Err(MirrorError::Git(
+                "Clone changed during Mirror import".to_owned(),
+            ));
+        }
+        if self.proof(project_dir, &marker)?.as_deref() != Some(stamp.as_str()) {
+            Self::record_proof(project_dir, &marker, &stamp)?;
+        }
+        Ok(())
     }
 
     /// Import one authoritative Forge snapshot into a remote-less Agents' Clone. The caller
@@ -1073,19 +1157,7 @@ cat > "$bundle" && "$@" bundle unbundle "$bundle" >/dev/null
         let lock = self.project_lock(project);
         let _guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
         let project_dir = self.project_dir(project)?;
-        let prior = self.clone_stamp(clone)?;
-        let mut trusted = false;
-        if let Some((marker, stamp)) = &prior {
-            let proof = self.proof(&project_dir, marker)?;
-            trusted = (proof.as_ref() == Some(stamp)
-                || proof.as_deref() == Some(format!("new\n{stamp}").as_str()))
-                && self.remote_less(clone)?;
-        }
-        if prior.is_some() && !trusted && !allow_legacy {
-            return Err(MirrorError::Git(
-                "cannot convert an unidentified or active legacy Clone".to_owned(),
-            ));
-        }
+        let target = self.clone_target(&project_dir, clone, allow_legacy)?;
         let transport = Transport::new(&project_dir, uid(None, &self.outpost_uid)?, route)?;
         let mirror = self.mirror(&project_dir)?;
         let full_ref = format!("refs/heads/{branch}");
@@ -1096,28 +1168,7 @@ cat > "$bundle" && "$@" bundle unbundle "$bundle" >/dev/null
         let default = self.refresh(&mirror, route, &transport)?;
         let branch = read_ref(&mut self.mirror_git(&mirror, None), &full_ref)?;
 
-        let (marker, stamp) = if let Some((marker, stamp)) = prior {
-            if !trusted {
-                Self::record_proof(&project_dir, &marker, &format!("legacy\n{stamp}"))?;
-                self.convert_legacy(clone)?;
-            }
-            (marker, stamp)
-        } else {
-            self.init_clone(&project_dir, clone)?
-        };
-        self.reconcile(&project_dir, &mirror, clone, None, &default)?;
-        if !self.remote_less(clone)?
-            || !self
-                .clone_stamp(clone)?
-                .is_some_and(|(path, identity)| path == marker && identity == stamp)
-        {
-            return Err(MirrorError::Git(
-                "Clone changed during Mirror import".to_owned(),
-            ));
-        }
-        if self.proof(&project_dir, &marker)?.as_deref() != Some(stamp.as_str()) {
-            Self::record_proof(&project_dir, &marker, &stamp)?;
-        }
+        self.import_clone(&project_dir, &mirror, clone, target, &default)?;
         Ok(PreparedHeads { branch, default })
     }
 
@@ -1311,6 +1362,25 @@ cat > "$bundle" && "$@" bundle unbundle "$bundle" >/dev/null
         Ok(())
     }
 
+    fn ensure_mirror_commit(
+        &self,
+        dir: &Path,
+        mirror: &Path,
+        worktree: &Path,
+        git_dir: Option<&Path>,
+        head: &str,
+    ) -> Result<(), MirrorError> {
+        if !has_commit(&mut self.mirror_git(mirror, None), head) {
+            self.import_head(dir, mirror, worktree, git_dir)?;
+            if !has_commit(&mut self.mirror_git(mirror, None), head) {
+                return Err(MirrorError::Git(
+                    "the bundle did not contain the sampled Worktree commit".to_owned(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Push only `branch` under the lease last observed by `worker`.
     ///
     /// # Errors
@@ -1350,51 +1420,22 @@ cat > "$bundle" && "$@" bundle unbundle "$bundle" >/dev/null
         )?;
         let head = commit(&mut self.checkout_git(worktree, git_dir), "HEAD")?;
         if expected == head.as_str() {
-            let out = output(self.mirror_git(&mirror, Some(&transport)).args([
-                "ls-remote",
-                "--refs",
-                "--",
+            verify_published_head(
+                &mut self.mirror_git(&mirror, Some(&transport)),
                 route,
                 &published,
-            ]))?;
-            let listed = checked(&out, classify_git_error)?;
-            if !listed
-                .lines()
-                .any(|line| line.split_once('\t') == Some((head.as_str(), published.as_str())))
-            {
-                return Err(MirrorError::LeaseRejected(format!(
-                    "{published} no longer points at {head}"
-                )));
-            }
+                &head,
+            )?;
             return Ok(head);
         }
-        if !has_commit(&mut self.mirror_git(&mirror, None), &head) {
-            self.import_head(&dir, &mirror, worktree, git_dir)?;
-            if !has_commit(&mut self.mirror_git(&mirror, None), &head) {
-                return Err(MirrorError::Git(
-                    "the bundle did not contain the sampled Worktree commit".to_owned(),
-                ));
-            }
-        }
-        let force_with_lease = format!("--force-with-lease={published}:{expected}");
-        let out = output(self.mirror_git(&mirror, Some(&transport)).args([
-            "push",
-            "--porcelain",
-            &force_with_lease,
-            "--",
+        self.ensure_mirror_commit(&dir, &mirror, worktree, git_dir, &head)?;
+        push_with_lease(
+            &mut self.mirror_git(&mirror, Some(&transport)),
             route,
-            &format!("{head}:{published}"),
-        ]))?;
-        let pushed = checked(&out, |stderr| {
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            classify_git_error(&format!("{stderr}\n{stdout}"))
-        })?;
-        // Git treats an already-matching destination as a no-op even if its lease is stale.
-        if pushed.lines().any(|line| line.starts_with("=\t")) {
-            return Err(MirrorError::LeaseRejected(format!(
-                "{published} has changed since this Worker observed it"
-            )));
-        }
+            &published,
+            &head,
+            expected,
+        )?;
         run_ok(
             self.mirror_git(&mirror, None)
                 .args(["update-ref", &published, &head]),
@@ -1481,6 +1522,54 @@ fn has_commit(cmd: &mut Command, oid: &str) -> bool {
         .is_ok_and(|out| out.status.success() && out.stdout == b"commit\n")
 }
 
+fn verify_published_head(
+    cmd: &mut Command,
+    route: &str,
+    published: &str,
+    head: &str,
+) -> Result<(), MirrorError> {
+    let out = output(cmd.args(["ls-remote", "--refs", "--", route, published]))?;
+    let listed = checked(&out, classify_git_error)?;
+    if !listed
+        .lines()
+        .any(|line| line.split_once('\t') == Some((head, published)))
+    {
+        return Err(MirrorError::LeaseRejected(format!(
+            "{published} no longer points at {head}"
+        )));
+    }
+    Ok(())
+}
+
+fn push_with_lease(
+    cmd: &mut Command,
+    route: &str,
+    published: &str,
+    head: &str,
+    expected: &str,
+) -> Result<(), MirrorError> {
+    let force_with_lease = format!("--force-with-lease={published}:{expected}");
+    let out = output(cmd.args([
+        "push",
+        "--porcelain",
+        &force_with_lease,
+        "--",
+        route,
+        &format!("{head}:{published}"),
+    ]))?;
+    let pushed = checked(&out, |stderr| {
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        classify_git_error(&format!("{stderr}\n{stdout}"))
+    })?;
+    // Git treats an already-matching destination as a no-op even if its lease is stale.
+    if pushed.lines().any(|line| line.starts_with("=\t")) {
+        return Err(MirrorError::LeaseRejected(format!(
+            "{published} has changed since this Worker observed it"
+        )));
+    }
+    Ok(())
+}
+
 fn read_ref(cmd: &mut Command, reference: &str) -> Result<Option<String>, MirrorError> {
     let name = ref_name(reference).unwrap_or(reference);
     Ok(refs(cmd, reference)?.remove(name))
@@ -1528,4 +1617,202 @@ fn refs(cmd: &mut Command, prefix: &str) -> Result<BTreeMap<String, String>, Mir
             Err(MirrorError::Git(format!("invalid commit ref: {line}")))
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MirrorError, Mirrors, Staging, discard_clone_stage, publish_staged_clone};
+    use jidoka_protocol::types::MirrorRoute;
+    use std::fs;
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
+    use std::path::Path;
+    use std::process::Command;
+
+    #[test]
+    fn failed_agent_publication_and_cleanup_never_fall_back_to_the_outpost_user() {
+        let scratch = Staging::new(&std::env::temp_dir()).expect("scratch directory");
+        let staged = scratch.0.join("staged");
+        let destination = scratch.0.join("destination");
+        fs::create_dir(&staged).expect("staged Clone");
+        fs::write(staged.join("file"), b"keep").expect("staged content");
+        let mut helper = Command::new("/bin/sh");
+        helper.args([
+            "-c",
+            r#"echo "cannot publish $1 to $2" >&2; exit 1"#,
+            "publish",
+        ]);
+        assert!(matches!(
+            publish_staged_clone(&staged, &destination, Some(helper)),
+            Err(MirrorError::Git(message))
+                if message == format!("cannot publish {} to {}", staged.display(), destination.display())
+        ));
+        assert!(!destination.exists());
+        discard_clone_stage(Some("invalid-agent\0"), &staged);
+        assert_eq!(
+            fs::read(staged.join("file")).expect("staged content"),
+            b"keep"
+        );
+        discard_clone_stage(None, &staged);
+        assert!(!staged.exists());
+    }
+
+    #[test]
+    fn origin_discovery_distinguishes_absent_ambiguous_and_unreadable_clones() {
+        let scratch = Staging::new(&std::env::temp_dir()).expect("scratch directory");
+        let mirrors = Mirrors::new("git", scratch.0.join("mirrors"));
+        let project = mirrors.project_dir("p").expect("Project directory");
+        let clone = scratch.0.join("host/repos/clone");
+        assert_eq!(mirrors.legacy_origin(&clone).expect("no Clone"), None);
+        assert!(!mirrors.isolated(&project, &clone).expect("no Clone"));
+        mirrors
+            .init_clone(&project, &clone)
+            .expect("initialize Clone");
+        assert_eq!(mirrors.legacy_origin(&clone).expect("no origin"), None);
+
+        let config = clone.join(".git/config");
+        let ambiguous = "[remote \"origin\"]\nurl = first\nurl = second\n";
+        fs::write(&config, ambiguous).expect("two origin URLs");
+        assert_eq!(
+            mirrors.legacy_origin(&clone).expect_err("ambiguous origin"),
+            "git: legacy Clone has an ambiguous origin"
+        );
+        let invalid = config.join("child");
+        let error = mirrors
+            .legacy_origin(&invalid)
+            .expect_err("not a directory");
+        assert!(error.contains(&invalid.display().to_string()));
+        fs::write(&config, "[invalid").expect("malformed Git configuration");
+        assert!(matches!(
+            mirrors.convert_legacy(&clone),
+            Err(MirrorError::Git(message)) if message.contains("bad config line")
+        ));
+    }
+
+    #[test]
+    fn legacy_conversion_rejects_external_configuration_before_removing_remotes() {
+        let scratch = Staging::new(&std::env::temp_dir()).expect("scratch directory");
+        let mirrors = Mirrors::new("git", scratch.0.join("mirrors"));
+        let project = mirrors.project_dir("p").expect("Project directory");
+        let clone = scratch.0.join("clone");
+        mirrors
+            .init_clone(&project, &clone)
+            .expect("initialize Clone");
+        let config = clone.join(".git/config");
+        let external = "[remote \"origin\"]\nurl = forge\n[include]\npath = external.conf\n";
+        fs::write(&config, external).expect("external configuration");
+        assert!(matches!(
+            mirrors.convert_legacy(&clone),
+            Err(MirrorError::Git(message)) if message.contains("external Git configuration")
+        ));
+        assert_eq!(
+            fs::read_to_string(config).expect("unmodified configuration"),
+            external
+        );
+    }
+
+    #[test]
+    fn invalid_pins_do_not_replace_the_confirmed_forge_hosts() {
+        let scratch = Staging::new(&std::env::temp_dir()).expect("scratch directory");
+        let mirrors = Mirrors::new("git", &scratch.0);
+        let mut route = MirrorRoute {
+            ssh_url: "ssh://git@forge.example/p.git".to_owned(),
+            known_hosts: "forge.example ssh-ed25519 fixture\n".to_owned(),
+        };
+        mirrors.pin_forge_hosts("p", &route).expect("pin hosts");
+        let hosts = mirrors
+            .project_dir("p")
+            .expect("Project directory")
+            .join("known_hosts");
+        let initial = fs::read(&hosts).expect("saved pins");
+        for invalid in [" \n", "forge.example\0invalid"] {
+            invalid.clone_into(&mut route.known_hosts);
+            assert!(matches!(
+                mirrors.pin_forge_hosts("p", &route),
+                Err(MirrorError::Git(message)) if message.contains("no valid pinned Forge host keys")
+            ));
+            assert_eq!(fs::read(&hosts).expect("original pins"), initial);
+        }
+    }
+
+    #[test]
+    fn snapshots_require_a_full_commit_and_safe_self_contained_mirror_storage() {
+        let scratch = Staging::new(&std::env::temp_dir()).expect("scratch directory");
+        let mirrors = Mirrors::new("git", &scratch.0);
+        let read = |tip| mirrors.read_snapshot_file("p", tip, "README.md");
+        assert!(
+            matches!(read("HEAD"), Err(MirrorError::Git(message)) if message == "invalid Mirror snapshot commit")
+        );
+        let tip = "1".repeat(40);
+        assert!(
+            matches!(read(&tip), Err(MirrorError::Git(message)) if message == "the Project has no Mirror snapshot")
+        );
+        let project = mirrors.project_dir("p").expect("Project directory");
+        let mirror = mirrors.mirror(&project).expect("create Mirror");
+        let unsafe_storage = |path: &Path| {
+            assert!(matches!(
+                read(&tip),
+                Err(MirrorError::Git(message))
+                    if message == format!("unexpected file type, ownership or access at {}", path.display())
+            ));
+        };
+        let alternates = mirror.join("objects/info/alternates");
+        fs::write(&alternates, "/outside").expect("object alternates");
+        unsafe_storage(&alternates);
+        fs::remove_file(alternates).expect("remove alternates");
+        fs::remove_dir_all(mirror.join("refs")).expect("remove refs");
+        unsafe_storage(&mirror.join("refs"));
+        fs::remove_file(mirror.join("HEAD")).expect("remove HEAD");
+        unsafe_storage(&mirror.join("HEAD"));
+        fs::set_permissions(&mirror, fs::Permissions::from_mode(0o755)).expect("expose Mirror");
+        unsafe_storage(&mirror);
+    }
+
+    #[test]
+    fn forge_keys_require_a_project_and_a_real_storage_root() {
+        let scratch = Staging::new(&std::env::temp_dir()).expect("scratch directory");
+        let root = scratch.0.join("mirrors");
+        let mirrors = Mirrors::new("git", &root);
+        assert!(matches!(
+            mirrors.forge_public_key(""),
+            Err(MirrorError::Git(message)) if message == "the Mirror requires a Project identity"
+        ));
+        assert!(!root.exists());
+
+        let outside = scratch.0.join("outside");
+        fs::create_dir(&outside).expect("outside directory");
+        symlink(&outside, &root).expect("redirected storage");
+        assert!(matches!(
+            mirrors.forge_public_key("p"),
+            Err(MirrorError::Git(message))
+                if message == format!("unexpected file type, ownership or access at {}", root.display())
+        ));
+        assert!(
+            fs::read_dir(outside)
+                .expect("outside contents")
+                .next()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn forge_key_generation_rejects_mismatched_or_missing_project_identities() {
+        let scratch = Staging::new(&std::env::temp_dir()).expect("scratch directory");
+        let mirrors = Mirrors::new("git", &scratch.0);
+        let dir = mirrors.project_dir("p").expect("Project directory");
+        let identity = dir.join("project-id");
+        fs::write(&identity, "other").expect("replace identity");
+        let collision = || {
+            assert!(matches!(
+                mirrors.forge_public_key("p"),
+                Err(MirrorError::Git(message))
+                    if message == format!("Project identity collision at {}", dir.display())
+            ));
+            assert!(!dir.join("id_ed25519").exists());
+        };
+        collision();
+        assert_eq!(fs::read(&identity).expect("saved identity"), b"other");
+        fs::remove_file(&identity).expect("remove identity");
+        collision();
+        assert!(!identity.exists());
+    }
 }

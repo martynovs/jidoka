@@ -134,3 +134,84 @@ pub(crate) fn worktree(state: &Path, path: &Path) -> io::Result<Option<WorktreeR
 pub(crate) fn forget_worktree(state: &Path, path: &Path) -> io::Result<()> {
     std::fs::remove_file(route_path(state, "worktree-routes", path))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{WorktreeRoute, bind, bind_worktree, project, route_path, worktree};
+    use crate::agent_files::tests::Scratch;
+    use std::{fs, io::ErrorKind, path::Path};
+
+    fn route(clone: &Path, tree: &Path) -> WorktreeRoute {
+        WorktreeRoute {
+            clone: clone.to_owned(),
+            worktree: tree.to_owned(),
+            git_dir: clone.join(".git/worktrees/tree"),
+            branch: Some("issue".to_owned()),
+            started_worker: None,
+            preparing_worker: Some("worker".to_owned()),
+        }
+    }
+
+    #[test]
+    fn conflicting_bindings_leave_the_original_routes_intact() {
+        let state = Scratch::new().expect("state directory");
+        let clone = state.0.join("clone");
+        let tree = state.0.join("tree");
+        bind(&state.0, &clone, "first").expect("bind Clone");
+        let conflict = bind(&state.0, &clone, "second").expect_err("different Project");
+        assert!(conflict.to_string().contains("another Project"));
+        assert_eq!(
+            project(&state.0, &clone)
+                .expect("stored Project")
+                .as_deref(),
+            Some("first")
+        );
+
+        bind_worktree(&state.0, route(&clone, &tree)).expect("bind Worktree");
+        for conflict in [
+            WorktreeRoute {
+                clone: state.0.join("other"),
+                ..route(&clone, &tree)
+            },
+            WorktreeRoute {
+                git_dir: clone.join(".git/worktrees/other"),
+                ..route(&clone, &tree)
+            },
+        ] {
+            let error = bind_worktree(&state.0, conflict).expect_err("different Git metadata");
+            assert!(error.to_string().contains("different Git metadata"));
+        }
+        let saved = worktree(&state.0, &tree)
+            .expect("read Worktree")
+            .expect("stored route");
+        assert_eq!(saved.clone, clone);
+        assert_eq!(saved.git_dir, clone.join(".git/worktrees/tree"));
+    }
+
+    #[test]
+    fn misplaced_or_unreadable_routes_are_not_missing_bindings() {
+        let state = Scratch::new().expect("state directory");
+        let clone = state.0.join("clone");
+        let tree = state.0.join("tree");
+        let other = state.0.join("other");
+        bind(&state.0, &clone, "p").expect("bind Clone");
+        bind_worktree(&state.0, route(&clone, &tree)).expect("bind Worktree");
+        for (table, path) in [("clone-routes", &clone), ("worktree-routes", &tree)] {
+            let record = route_path(&state.0, table, path);
+            fs::rename(&record, route_path(&state.0, table, &other)).expect("misplace route");
+            fs::create_dir(record).expect("block route read");
+        }
+        assert!(
+            matches!(project(&state.0, &other), Err(error) if error.to_string().contains("Clone does not match"))
+        );
+        assert!(
+            matches!(worktree(&state.0, &other), Err(error) if error.to_string().contains("Worktree does not match"))
+        );
+        assert!(
+            matches!(project(&state.0, &clone), Err(error) if error.kind() == ErrorKind::IsADirectory)
+        );
+        assert!(
+            matches!(worktree(&state.0, &tree), Err(error) if error.kind() == ErrorKind::IsADirectory)
+        );
+    }
+}

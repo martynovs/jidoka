@@ -23,6 +23,26 @@ use serde_json::{Value, json};
 #[path = "mirror/lease_replay.rs"]
 mod lease_replay;
 
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new() -> anyhow::Result<Self> {
+        let parent = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tmp");
+        std::fs::create_dir_all(&parent)?;
+        let mut nonce = [0; 8];
+        getrandom::fill(&mut nonce).map_err(|why| anyhow::anyhow!("{why}"))?;
+        let path = parent.join(format!("mirror-{:016x}", u64::from_ne_bytes(nonce)));
+        std::fs::create_dir(&path)?;
+        Ok(Self(path))
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        drop(std::fs::remove_dir_all(&self.0));
+    }
+}
+
 fn git(dir: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
         .arg("-C")
@@ -148,6 +168,12 @@ fn ssh_command_error_classification_and_key_generation() {
     std::fs::remove_file(&public).unwrap();
     assert_eq!(mirrors.forge_public_key("p/1").unwrap(), pub_key);
     assert_eq!(std::fs::read_to_string(&pinned).unwrap(), route.known_hosts);
+    std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(matches!(
+        mirrors.forge_public_key("p/1"),
+        Err(MirrorError::Git(message)) if message.contains("ownership or access")
+    ));
+    std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
     std::fs::write(&public, other_key).unwrap();
     assert!(
         mirrors
@@ -167,6 +193,12 @@ fn ssh_command_error_classification_and_key_generation() {
     );
     assert!(!git_reg.route_is_current("p/1", &route));
     assert_eq!(std::fs::read_to_string(outside).unwrap(), "unchanged");
+    std::fs::remove_file(&key).unwrap();
+    assert!(matches!(
+        mirrors.forge_public_key("p/1"),
+        Err(MirrorError::Git(message)) if message == "Forge key's private half is missing"
+    ));
+    assert!(!key.exists());
     drop(std::fs::remove_dir_all(&dir));
 }
 
@@ -442,6 +474,45 @@ fn mirror_refresh_reconciles_known_and_deleted_refs_without_accepting_a_stale_de
 }
 
 #[test]
+fn a_malformed_commit_or_non_commit_ref_stops_import_before_updating_the_clone() {
+    let scratch = Scratch::new().unwrap();
+    let root = &scratch.0;
+    let (_, url) = init_upstream(root);
+    let clone = root.join("clone");
+    let wrapper = root.join("git");
+    git_wrapper(
+        &wrapper,
+        r#"#!/bin/sh
+for arg do
+    if [ "$arg" = 'refs/jidoka/default^{commit}' ]; then
+        echo 'not-a-commit'
+        exit 0
+    fi
+done
+exec git "$@"
+"#,
+    );
+    let storage = root.join("mirrors");
+    assert!(matches!(
+        Mirrors::new(wrapper, &storage).prepare_clone("p", &url, &clone, "issue", false),
+        Err(MirrorError::Git(message)) if message == "refs/jidoka/default did not resolve to a commit"
+    ));
+    assert!(!clone.exists());
+
+    let mirrors = Mirrors::new("git", storage);
+    start_clone(&mirrors, &url, &clone, "issue");
+    let default = git(&clone, &["rev-parse", "refs/jidoka/default"]);
+    let tree = git(&clone, &["rev-parse", "HEAD^{tree}"]);
+    git(&clone, &["update-ref", "refs/forge/bad", &tree]);
+    assert!(matches!(
+        mirrors.prepare_clone("p", &url, &clone, "issue", false),
+        Err(MirrorError::Git(message)) if message.starts_with("invalid commit ref: refs/forge/bad ")
+    ));
+    assert_eq!(git(&clone, &["rev-parse", "refs/forge/bad"]), tree);
+    assert_eq!(git(&clone, &["rev-parse", "refs/jidoka/default"]), default);
+}
+
+#[test]
 fn first_clone_preparation_recovers_before_and_after_publication() {
     let root =
         std::env::temp_dir().join(format!("jidoka-mirror-first-clone-{}", std::process::id()));
@@ -461,8 +532,11 @@ for arg do
         if [ -f "$root/race-init" ]; then mkdir "$root/clone"; fi
         exit $?
     fi
-    if [ "$previous" = update-ref ] && [ "$arg" = --stdin ] && [ -f "$root/stop-import" ]; then
-        exit 1
+    if [ "$previous" = update-ref ] && [ "$arg" = --stdin ]; then
+        if [ -f "$root/stop-import" ]; then exit 1; fi
+        if [ -f "$root/add-remote" ]; then
+            git -C "$root/clone" remote add unexpected "$root/upstream.git" || exit 1
+        fi
     fi
     previous="$arg"
 done
@@ -488,6 +562,19 @@ exec git "$@"
     assert!(clone.join(".git").is_dir());
     assert!(!mirrors.isolated_clone("p", &clone).unwrap());
     std::fs::remove_file(root.join("stop-import")).unwrap();
+
+    std::fs::write(root.join("add-remote"), "").unwrap();
+    assert!(matches!(
+        prepare(),
+        Err(MirrorError::Git(message)) if message == "Clone changed during Mirror import"
+    ));
+    std::fs::remove_file(root.join("add-remote")).unwrap();
+    git(&clone, &["remote", "remove", "unexpected"]);
+    assert!(!mirrors.isolated_clone("p", &clone).unwrap());
+    assert!(matches!(
+        mirrors.refresh_default("p", &url, &clone, &clone.join(".git")),
+        Err(MirrorError::Git(message)) if message.contains("not in this Project's verified isolated Clone")
+    ));
     prepare().unwrap();
     assert!(mirrors.isolated_clone("p", &clone).unwrap());
     drop(std::fs::remove_dir_all(&root));
@@ -627,14 +714,30 @@ done
 exec git "$@"
 "#,
     );
-    let pushed = Mirrors::new(wrapper, root.join("mirrors"))
-        .push("p", &url, &worker, &worktree, branch)
-        .unwrap();
+    let moving = Mirrors::new(wrapper, root.join("mirrors"));
+    let pushed = moving.push("p", &url, &worker, &worktree, branch).unwrap();
     assert_eq!(git(&worktree, &["rev-parse", "HEAD"]), later);
     assert_eq!(pushed, sampled);
     assert_eq!(
         git(&upstream, &["rev-parse", "refs/heads/jidoka/1"]),
         sampled
+    );
+
+    // Rewinding HEAD instead leaves the sampled commit out of the bundle.
+    git(&worktree, &["commit", "--allow-empty", "-m", "Omitted"]);
+    let omitted = git(&worktree, &["rev-parse", "HEAD"]);
+    assert!(matches!(
+        moving.push("p", &url, &worker, &worktree, branch),
+        Err(MirrorError::Git(message)) if message == "the bundle did not contain the sampled Worktree commit"
+    ));
+    assert_eq!(
+        git(&upstream, &["rev-parse", "refs/heads/jidoka/1"]),
+        sampled
+    );
+    git(&worktree, &["reset", "--quiet", "--hard", &omitted]);
+    assert_eq!(
+        mirrors.push("p", &url, &worker, &worktree, branch).unwrap(),
+        omitted
     );
     drop(std::fs::remove_dir_all(&root));
 }

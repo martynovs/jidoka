@@ -1,36 +1,15 @@
 //! Replay the model's lease projection against native Git through `Mirrors`.
 
-use std::fs;
 use std::path::PathBuf;
 
 use anyhow::{Result, bail};
 use quint_connect::{Config, Driver, State, Step, quint_run, switch};
 use serde::Deserialize;
 
-use super::{MirrorError, Mirrors, WorkerId, git, init_upstream, start_clone};
+use super::{MirrorError, Mirrors, Scratch, WorkerId, git, init_upstream, start_clone};
 
 const BRANCH: &str = "issue";
 const PUBLISHED: &str = "refs/heads/issue";
-
-struct Scratch(PathBuf);
-
-impl Scratch {
-    fn new() -> Result<Self> {
-        let parent = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tmp");
-        fs::create_dir_all(&parent)?;
-        let mut nonce = [0; 8];
-        getrandom::fill(&mut nonce).map_err(|why| anyhow::anyhow!("{why}"))?;
-        let path = parent.join(format!("mirror-replay-{:016x}", u64::from_ne_bytes(nonce)));
-        fs::create_dir(&path)?;
-        Ok(Self(path))
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        drop(fs::remove_dir_all(&self.0));
-    }
-}
 
 struct Fixture {
     scratch: Scratch,
