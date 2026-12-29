@@ -8778,6 +8778,7 @@ pub mod jidoka_api {
             crate::types::SignInForgeView,
             crate::types::SignInForgeSetting,
             crate::types::SignInForgeList,
+            crate::types::AgentPin,
             crate::types::FactorySettings,
             crate::types::WorkerReplaced,
             crate::types::ManagerRequestView,

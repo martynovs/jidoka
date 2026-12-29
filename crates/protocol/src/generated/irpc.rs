@@ -280,6 +280,12 @@ pub mod jidoka_link {
         #[rpc(tx = oneshot::Sender<Reply<api::offer_forge_key::Answer, api::offer_forge_key::Refusal>>)]
         #[wrap(OfferForgeKey)]
         OfferForgeKey(Wire<api::offer_forge_key::Request>, String),
+        #[rpc(tx = oneshot::Sender<Reply<api::prepare_worker::Answer, api::prepare_worker::Refusal>>)]
+        #[wrap(PrepareWorker)]
+        PrepareWorker(Wire<api::prepare_worker::Request>, String),
+        #[rpc(tx = oneshot::Sender<Reply<api::read_agent_pins::Answer, api::read_agent_pins::Refusal>>)]
+        #[wrap(ReadAgentPins)]
+        ReadAgentPins(Wire<api::read_agent_pins::Request>, String),
         #[rpc(tx = oneshot::Sender<Reply<api::read_brief::Answer, api::read_brief::Refusal>>)]
         #[wrap(ReadBrief)]
         ReadBrief(Wire<api::read_brief::Request>, String),
@@ -490,6 +496,36 @@ pub mod jidoka_link {
             async move {
                 let reply: Reply<_, _> = client
                     .rpc(OfferForgeKey(Wire(request), "offer_forge_key".to_owned()))
+                    .await
+                    .map_err(|error| Error::Transport(TransportError::new(error)))?;
+                reply.into()
+            }
+        }
+
+        fn prepare_worker(
+            &self,
+            request: api::prepare_worker::Request,
+        ) -> impl Future<Output = Result<api::prepare_worker::Answer, api::prepare_worker::Error>> + Send
+        {
+            let client = self.0.clone();
+            async move {
+                let reply: Reply<_, _> = client
+                    .rpc(PrepareWorker(Wire(request), "prepare_worker".to_owned()))
+                    .await
+                    .map_err(|error| Error::Transport(TransportError::new(error)))?;
+                reply.into()
+            }
+        }
+
+        fn read_agent_pins(
+            &self,
+            request: api::read_agent_pins::Request,
+        ) -> impl Future<Output = Result<api::read_agent_pins::Answer, api::read_agent_pins::Error>> + Send
+        {
+            let client = self.0.clone();
+            async move {
+                let reply: Reply<_, _> = client
+                    .rpc(ReadAgentPins(Wire(request), "read_agent_pins".to_owned()))
                     .await
                     .map_err(|error| Error::Transport(TransportError::new(error)))?;
                 reply.into()
@@ -923,6 +959,40 @@ pub mod jidoka_link {
                             return;
                         }
                         tx.send(Reply::from(api.offer_forge_key(request).await))
+                            .await
+                            .ok();
+                    });
+                }
+                Message::PrepareWorker(WithChannels { inner, tx, .. }) => {
+                    let PrepareWorker(Wire(request), operation) = inner;
+                    tokio::spawn(async move {
+                        if operation != "prepare_worker" {
+                            tx.send(Reply::Failed(Failure::Request(wrong_contract(
+                                &operation,
+                                "prepare_worker",
+                            ))))
+                            .await
+                            .ok();
+                            return;
+                        }
+                        tx.send(Reply::from(api.prepare_worker(request).await))
+                            .await
+                            .ok();
+                    });
+                }
+                Message::ReadAgentPins(WithChannels { inner, tx, .. }) => {
+                    let ReadAgentPins(Wire(request), operation) = inner;
+                    tokio::spawn(async move {
+                        if operation != "read_agent_pins" {
+                            tx.send(Reply::Failed(Failure::Request(wrong_contract(
+                                &operation,
+                                "read_agent_pins",
+                            ))))
+                            .await
+                            .ok();
+                            return;
+                        }
+                        tx.send(Reply::from(api.read_agent_pins(request).await))
                             .await
                             .ok();
                     });

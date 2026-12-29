@@ -2,8 +2,8 @@
 //! places the Worker of the next Step ([work](../../../docs/work.md#moving-a-pipeline-forward)).
 //!
 //! Only an explicit done moves a Course ([ADR 0004](../../../docs/adr/0004-only-an-explicit-done-advances-a-pipeline.md)): an Outpost
-//! reports it as an `agent_done` Event, and the done of Triage names the Pipeline. Each Event is looked at once, in order, and the place
-//! looked at is moved in the same transaction as what the Event changed.
+//! reports it as an `agent_done` Event, and the done of Triage names the Pipeline. The cursor moves atomically with the change or, when
+//! placement waits, with the durable record of the done to retry.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -15,12 +15,13 @@ use crate::pipelines;
 use jidoka_domain::pipeline::{Course, MergeOutcome, Outcome, State, StepName};
 use jidoka_factory_store::{
     AcceptedHead, Advance, CourseRow, Decision, Event, Failures, Findings, Fleet, Messages,
-    OutpostPlacement, People, Registry, Store, Usage, WorkerId,
+    OutpostPlacement, People, Quotas, Registry, Store, Usage, WorkerId,
 };
 use serde_json::Value;
 
 use crate::clock;
 use crate::faults;
+use crate::hosts::{self, Destination, Selection};
 use crate::poll::TRIAGE;
 
 const PAGE: u32 = 100;
@@ -32,8 +33,13 @@ struct Done<'a> {
     seq: u64,
 }
 
+struct Completion {
+    worker: WorkerId,
+    change: Advance,
+    findings: Option<jidoka_factory_store::FindingsCommit>,
+}
+
 struct EventWait {
-    seq: u64,
     why: String,
     forge_visibility_since: Option<Instant>,
 }
@@ -58,8 +64,8 @@ pub struct Driver<S> {
     files: Arc<dyn Files>,
     /// The same files, remembered, for the limits of Workers that are looked at every pass.
     limits_files: Arc<dyn Files>,
-    /// Where each Outpost's stream waited at the last pass that did, and why.
-    waiting: Mutex<BTreeMap<String, EventWait>>,
+    /// Several issues on one Outpost can be waiting at different Events.
+    waiting: Mutex<BTreeMap<String, BTreeMap<u64, EventWait>>>,
     forge_visibility_now: Option<Box<dyn Fn() -> Instant + Send + Sync>>,
     /// Issue ids currently holding a typed Wait during this pass.
     waiting_issues: Mutex<BTreeMap<String, crate::reconcile::WaitingIssue>>,
@@ -75,7 +81,7 @@ pub struct Driver<S> {
     wrq_busy: Mutex<BTreeMap<String, usize>>,
 }
 
-impl<S: Store + Failures + Messages + Fleet + People + Findings + Usage> Driver<S> {
+impl<S: Store + Failures + Messages + Fleet + People + Findings + Usage + Quotas> Driver<S> {
     /// A driver of the Courses that the Agents of `outposts` move.
     #[must_use]
     pub fn new(store: Arc<S>, outposts: Vec<String>) -> Self {
@@ -229,76 +235,144 @@ impl<S: Store + Failures + Messages + Fleet + People + Findings + Usage> Driver<
         outpost: &str,
         skipped: &mut Vec<Skipped>,
     ) -> Result<(), jidoka_factory_store::Error> {
+        let mut blocked = BTreeSet::new();
+        let mut deferred = true;
+        let mut events = self.store.deferred_worker_events(outpost)?;
         loop {
-            let after = self.store.driven(outpost)?;
-            let events = self.store.outpost_events(outpost, after, PAGE)?;
-            if events.is_empty() {
-                self.waiting
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .remove(outpost);
-                return Ok(());
+            // Read after fetching the page: a newly reported Run may have begun
+            // preparation since the previous page.
+            if events
+                .iter()
+                .any(|event| matches!(event.kind.as_str(), "agent_done" | "worker_exited"))
+            {
+                blocked.extend(
+                    self.store
+                        .current_workers()?
+                        .into_iter()
+                        .filter(|one| one.preparation.is_some())
+                        .map(|one| one.worker.0),
+                );
             }
             for event in &events {
-                let reacted = if event.kind == "agent_done" {
-                    self.react(outpost, event)
-                } else {
-                    self.note(outpost, event)?;
-                    Ok(None)
-                };
-                let waiting_issue = reacted
-                    .as_ref()
-                    .ok()
-                    .and_then(|c| c.as_ref().map(|(a, _)| a.issue.clone()));
-                let applied = reacted.and_then(|outcome| {
-                    let (change, pending) = outcome.map_or((None, None), |(a, p)| (Some(a), p));
-                    let fast_after = self.runnable(outpost, change.as_ref())?;
+                if !self.drive_event(outpost, event, deferred, &mut blocked, skipped)? {
+                    return Ok(());
+                }
+            }
+            deferred = false;
+            let after = self.store.driven(outpost)?;
+            events = self.store.outpost_events(outpost, after, PAGE)?;
+            if events.is_empty() {
+                return Ok(());
+            }
+        }
+    }
+
+    /// A short Run can report both done and exit before its start confirmation reaches
+    /// the Factory. Preserve their order through preparation and placement Waits.
+    fn drive_event(
+        &self,
+        outpost: &str,
+        event: &Event,
+        deferred: bool,
+        blocked: &mut BTreeSet<String>,
+        skipped: &mut Vec<Skipped>,
+    ) -> Result<bool, jidoka_factory_store::Error> {
+        if !blocked.is_empty()
+            && matches!(event.kind.as_str(), "agent_done" | "worker_exited")
+            && worker_of(&event.body).is_some_and(|worker| blocked.contains(&worker))
+        {
+            if !deferred {
+                self.store.defer_worker_event(outpost, event.seq)?;
+            }
+            return Ok(true);
+        }
+        let reacted = if event.kind == "agent_done" {
+            self.react(outpost, event)
+        } else {
+            self.note(outpost, event)?;
+            Ok(None)
+        };
+        let (completion, applied) = match reacted {
+            Ok(completion) => {
+                let done = completion.as_ref();
+                let result = self.runnable(outpost, done).and_then(|placement| {
                     self.apply(
                         outpost,
                         event.seq,
-                        change.as_ref(),
-                        pending.as_ref(),
-                        fast_after,
+                        done.map(|done| &done.change),
+                        done.and_then(|done| done.findings.as_ref()),
+                        placement.as_ref().map(Destination::placement),
                         skipped,
                     )
                 });
-                match applied {
-                    Ok(()) => {}
-                    Err(Reaction::Nothing(why)) => {
-                        skipped.push(Skipped {
-                            outpost: outpost.to_owned(),
-                            seq: event.seq,
-                            why,
-                            again: false,
-                        });
-                        self.store
-                            .advance(outpost, event.seq, None, clock::now_ms())?;
-                    }
-                    Err(Reaction::Wait {
-                        why,
-                        forge_visibility_since,
-                    }) => {
-                        if let Some(issue) = waiting_issue {
-                            self.waiting_issues
-                                .lock()
-                                .unwrap_or_else(PoisonError::into_inner)
-                                .entry(issue)
-                                .or_insert(crate::reconcile::WaitingIssue::Other);
-                        }
-                        let again =
-                            self.remember_wait(outpost, event.seq, &why, forge_visibility_since);
-                        skipped.push(Skipped {
-                            outpost: outpost.to_owned(),
-                            seq: event.seq,
-                            again,
-                            why,
-                        });
-                        return Ok(());
-                    }
-                    Err(Reaction::Store(error)) => return Err(error),
-                }
+                (completion, result)
             }
+            Err(reason) => (None, Err(reason)),
+        };
+        match applied {
+            Ok(()) => {}
+            Err(Reaction::Nothing(why)) => {
+                skipped.push(Skipped {
+                    outpost: outpost.to_owned(),
+                    seq: event.seq,
+                    why,
+                    again: false,
+                });
+                self.store
+                    .advance(outpost, event.seq, None, clock::now_ms())?;
+            }
+            Err(Reaction::Wait {
+                why,
+                forge_visibility_since,
+            }) => {
+                let proceed = self.defer_wait(outpost, event, deferred, completion, blocked)?;
+                let again = self.remember_wait(outpost, event.seq, &why, forge_visibility_since);
+                skipped.push(Skipped {
+                    outpost: outpost.to_owned(),
+                    seq: event.seq,
+                    again,
+                    why,
+                });
+                return Ok(proceed);
+            }
+            Err(Reaction::Store(error)) => return Err(error),
         }
+        if event.kind == "agent_done"
+            && let Some(waits) = self
+                .waiting
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get_mut(outpost)
+        {
+            waits.remove(&event.seq);
+        }
+        Ok(true)
+    }
+
+    fn defer_wait(
+        &self,
+        outpost: &str,
+        event: &Event,
+        deferred: bool,
+        completion: Option<Completion>,
+        blocked: &mut BTreeSet<String>,
+    ) -> Result<bool, jidoka_factory_store::Error> {
+        let Some(done) = completion else {
+            if deferred && let Some(worker) = worker_of(&event.body) {
+                blocked.insert(worker);
+            }
+            return Ok(deferred);
+        };
+        if !deferred {
+            self.store.defer_worker_event(outpost, event.seq)?;
+        }
+        blocked.insert(done.worker.0);
+        self.waiting_issues
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(done.change.issue)
+            .or_insert(crate::reconcile::WaitingIssue::Other);
+        Ok(true)
     }
 
     fn remember_wait(
@@ -309,9 +383,8 @@ impl<S: Store + Failures + Messages + Fleet + People + Findings + Usage> Driver<
         forge_visibility_since: Option<Instant>,
     ) -> bool {
         let mut waiting = self.waiting.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(before) = waiting.get_mut(outpost)
-            && before.seq == seq
-        {
+        let waits = waiting.entry(outpost.to_owned()).or_default();
+        if let Some(before) = waits.get_mut(&seq) {
             before.forge_visibility_since =
                 before.forge_visibility_since.or(forge_visibility_since);
             let again = before.why == why;
@@ -320,10 +393,9 @@ impl<S: Store + Failures + Messages + Fleet + People + Findings + Usage> Driver<
             }
             return again;
         }
-        waiting.insert(
-            outpost.to_owned(),
+        waits.insert(
+            seq,
             EventWait {
-                seq,
                 why: why.to_owned(),
                 forge_visibility_since,
             },
@@ -342,45 +414,89 @@ impl<S: Store + Failures + Messages + Fleet + People + Findings + Usage> Driver<
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .get(done.outpost)
-            .filter(|wait| wait.seq == done.seq)
+            .and_then(|waits| waits.get(&done.seq))
             .and_then(|wait| wait.forge_visibility_since)
             .unwrap_or(now);
         (now.duration_since(since) < FORGE_VISIBILITY_GRACE).then_some(since)
     }
 
-    /// A change that places the Worker of a Step only when the Outpost says it can run the kind of Agent of the Step's Role. An Outpost that has
-    /// said nothing is waited for, with the Events after the one that needs it; one that says what it runs, and not this kind, is not.
-    fn runnable(&self, outpost: &str, change: Option<&Advance>) -> Result<Option<i64>, Reaction> {
-        let Some(change) = change else {
+    fn destinations(
+        &self,
+        reporting: &str,
+        issue: &str,
+        now: i64,
+    ) -> Result<Vec<String>, Reaction> {
+        let directory = self.store.directory(&[])?;
+        if directory.outposts().is_empty() {
+            return Ok(vec![reporting.to_owned()]);
+        }
+        let mut routed = hosts::routed(&*self.store, &directory, &self.outposts.ids(), issue, now)?;
+        routed.sort_by_key(|id| id != reporting);
+        Ok(routed)
+    }
+
+    fn runnable(
+        &self,
+        outpost: &str,
+        done: Option<&Completion>,
+    ) -> Result<Option<Destination>, Reaction> {
+        let Some(done) = done else {
             return Ok(None);
         };
+        let change = &done.change;
         let Some((role, _)) = &change.next else {
             return Ok(None);
         };
         let resolved = resolve(&*self.store, &*self.files, &change.issue, role)?;
-        let kind = resolved.kind.name();
-        let said = self.store.kinds(outpost)?;
-        if said.iter().any(|said| said == kind) {
-            return Ok(Some(resolved.fast_after));
+        let now = clock::now_ms();
+        let outposts = self.destinations(outpost, &change.issue, now)?;
+        if let Some((kind, failure)) = hosts::missing(&*self.store, &outposts, &resolved)? {
+            let kind = kind.name();
+            if let Some(id) = failure {
+                self.waiting_issues
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .insert(
+                        change.issue.clone(),
+                        crate::reconcile::WaitingIssue::Failure(id),
+                    );
+                return Err(Reaction::wait(format!(
+                    "waiting for {kind} for the {role} Role: provisioning Failure {}",
+                    id.0
+                )));
+            }
+            return Err(Reaction::wait(format!(
+                "the Outpost does not advertise {kind}, the kind of Agent of the {role} Role"
+            )));
         }
-        let why =
-            format!("the Outpost does not advertise {kind}, the kind of Agent of the {role} Role");
-        // An Outpost that has said nothing is not up yet: the Event waits for it. One that says what it runs, and not this, is not going to
-        // run it: that is the configuration of a Role, and one Project's must not stop the Events of the others, so the Event is gone past.
-        Err(if said.is_empty() {
-            Reaction::wait(why)
-        } else {
-            Reaction::nothing(why)
-        })
+        let fast = resolved.fast_after;
+        let key = jidoka_factory_store::Key {
+            issue: change.issue.clone(),
+            role: role.clone(),
+        };
+        match hosts::select(
+            &*self.store,
+            &outposts,
+            &key,
+            resolved,
+            Some(&done.worker),
+            now,
+        )? {
+            Selection::Place(target) => Ok(Some(target)),
+            Selection::Wait(jidoka_domain::strategy::WaitReason::QuotaExhausted {
+                earliest_reset_ms,
+            }) => Err(Reaction::wait(hosts::quota_wait(role, earliest_reset_ms))),
+            Selection::Wait(_) => self.host_wait(outpost, &change.issue, role, fast),
+        }
     }
 
-    fn host_wait(
+    fn host_wait<T>(
         &self,
         outpost: &str,
         issue: &str,
         role: &str,
         fast_after: i64,
-    ) -> Result<(), Reaction> {
+    ) -> Result<T, Reaction> {
         self.waiting_issues
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -521,18 +637,18 @@ impl<S: Store + Failures + Messages + Fleet + People + Findings + Usage> Driver<
         seq: u64,
         change: Option<&Advance>,
         pending: Option<&jidoka_factory_store::FindingsCommit>,
-        fast_after: Option<i64>,
+        placement: Option<OutpostPlacement<'_>>,
         skipped: &mut Vec<Skipped>,
     ) -> Result<(), Reaction> {
         let now = clock::now_ms();
         let advanced = self
             .store
-            .advance_with_findings(outpost, seq, change, pending, fast_after, now);
+            .advance_with_findings(outpost, seq, change, pending, placement, now);
         if let Some(change) = change {
-            if let (Err(jidoka_factory_store::Error::NoHost), Some((role, _)), Some(fast)) =
-                (&advanced, &change.next, fast_after)
+            if let (Err(jidoka_factory_store::Error::NoHost), Some((role, _)), Some(target)) =
+                (&advanced, &change.next, placement)
             {
-                return self.host_wait(outpost, &change.issue, role, fast);
+                return self.host_wait(target.outpost, &change.issue, role, target.fast_after);
             }
             self.waiting_issues
                 .lock()
@@ -566,11 +682,7 @@ impl<S: Store + Failures + Messages + Fleet + People + Findings + Usage> Driver<
     }
 
     /// What a done Event changes once the reporting Outpost and the Worker are verified.
-    fn react(
-        &self,
-        outpost: &str,
-        event: &Event,
-    ) -> Result<Option<(Advance, Option<jidoka_factory_store::FindingsCommit>)>, Reaction> {
+    fn react(&self, outpost: &str, event: &Event) -> Result<Option<Completion>, Reaction> {
         let body: Value = serde_json::from_str(&event.body)
             .map_err(|error| Reaction::nothing(format!("a done that is not JSON: {error}")))?;
         let (Some(worker), Some(outcome)) = (
@@ -600,7 +712,7 @@ impl<S: Store + Failures + Messages + Fleet + People + Findings + Usage> Driver<
         }
         self.note(outpost, event)?;
         let existing = self.store.course(&key.issue)?;
-        match existing {
+        let accepted = match existing {
             None if key.role == TRIAGE => Ok(self
                 .begin(&worker, &key.issue, outcome)?
                 .map(|adv| (adv, None))),
@@ -619,7 +731,12 @@ impl<S: Store + Failures + Messages + Fleet + People + Findings + Usage> Driver<
                     seq: event.seq,
                 },
             ),
-        }
+        }?;
+        Ok(accepted.map(|(change, findings)| Completion {
+            worker,
+            change,
+            findings,
+        }))
     }
 
     fn carry_on_with_findings(
@@ -631,32 +748,20 @@ impl<S: Store + Failures + Messages + Fleet + People + Findings + Usage> Driver<
         done: &Done<'_>,
     ) -> Result<Option<(Advance, Option<jidoka_factory_store::FindingsCommit>)>, Reaction> {
         let (issue, role) = (key.issue.as_str(), key.role.as_str());
-        let step_name = match &row.state {
-            State::At(step) => {
-                if row.definition.worker_role_of(step) != Some(role) || legacy_merge(row, step) {
-                    return Err(Reaction::nothing(format!(
-                        "the done of the {role} Role on a Course at {}",
-                        step.0
-                    )));
-                }
-                Some(step.0.clone())
-            }
-            _ => None,
-        };
-        let accepted = match &step_name {
-            Some(step) => self.accept_head(worker, key, row, step, done)?,
-            None => None,
-        };
-        let gate = match &step_name {
-            Some(step) => pipelines::step_gate(&*self.files, issue, &row.pipeline, step)?,
-            None => None,
+        let step_name = done_step(row, role)?;
+        let (accepted, gate) = match step_name {
+            Some(step) => (
+                self.accept_head(worker, key, row, &step.0, done)?,
+                pipelines::step_gate(&*self.files, issue, &row.pipeline, &step.0)?,
+            ),
+            None => (None, None),
         };
         let payload = crate::findings::parse_event_payload(done.body)
             .map_err(Reaction::nothing)?
             .unwrap_or_default();
-        let (computed, mut commit) = match &step_name {
+        let (computed, mut commit) = match step_name {
             Some(step) => {
-                self.plan_step_findings(worker, issue, role, step, gate.as_ref(), &payload)?
+                self.plan_step_findings(worker, issue, role, &step.0, gate.as_ref(), &payload)?
             }
             None => (None, None),
         };
@@ -667,10 +772,11 @@ impl<S: Store + Failures + Messages + Fleet + People + Findings + Usage> Driver<
         match carry_on(issue, row, effective) {
             Ok(next) => Ok(next.map(|adv| (adv, commit))),
             Err(Reaction::Nothing(why)) => {
-                if let (Some(project), Some(step)) = (project_of(issue), &step_name) {
-                    let valid = row.definition.outcomes_of(&StepName(step.clone()));
+                if let (Some(project), Some(step)) = (project_of(issue), step_name) {
+                    let valid = row.definition.outcomes_of(step);
                     let reply = format!(
-                        "done refused: outcome `{effective}` is not valid for Step `{step}`. Valid outcomes: {}.",
+                        "done refused: outcome `{effective}` is not valid for Step `{}`. Valid outcomes: {}.",
+                        step.0,
                         valid.join(", ")
                     );
                     self.send_done_refusal(worker, project, issue, role, &reply)?;
@@ -767,58 +873,40 @@ impl<S: Store + Failures + Messages + Fleet + People + Findings + Usage> Driver<
                 "cannot identify the branch for {issue:?}"
             )));
         };
-        let reject = |why: &str| {
-            self.send_done_refusal(worker, project, issue, &key.role, why)?;
-            Err(Reaction::nothing(format!(
-                "done refused for {issue}: {why}"
-            )))
+        let reject =
+            |why: &str| match self.send_done_refusal(worker, project, issue, &key.role, why) {
+                Ok(()) => Reaction::nothing(format!("done refused for {issue}: {why}")),
+                Err(error) => error,
+            };
+        let refuse = |error| match error {
+            Reaction::Nothing(why) => reject(&why),
+            other => other,
         };
-        let ids = match parse_evidence_ids(body) {
-            Ok(ids) => ids,
-            Err(error) => return reject(&format!("done refused: {error}")),
-        };
+        let ids =
+            parse_evidence_ids(body).map_err(|error| reject(&format!("done refused: {error}")))?;
         let title = self
             .store
             .issue(issue)?
             .map_or_else(String::new, |issue| issue.title);
         let branch = crate::brief::branch_of(number, &title);
         let (sha, tree) = if capture_head {
-            let sha = match reported_head(body, review) {
-                Ok(sha) => sha,
-                Err(why) => return reject(why),
-            };
-            match self.branches.revision(project, &branch) {
-                Ok(Some(head)) if head.sha == sha => (Some(head.sha), head.tree),
-                observation => {
-                    let why = match &observation {
-                        Ok(_) => format!("the Forge does not show `{branch}` at `{sha}`"),
-                        Err(error) => {
-                            format!("cannot verify `{branch}` at `{sha}` on the Forge: {error}")
-                        }
-                    };
-                    if let Some(since) = self.forge_visibility_wait(done) {
-                        return Err(Reaction::Wait {
-                            why: format!("waiting for the Forge to show {branch} at {sha}: {why}"),
-                            forge_visibility_since: Some(since),
-                        });
-                    }
-                    if let Ok(Some(head)) = &observation
-                        && review
-                    {
-                        self.refresh_review(worker, key, row, project, done.outpost)?;
-                        return Err(Reaction::nothing(format!(
-                            "done refused for {issue}: the Forge shows `{branch}` at `{}`, not `{sha}`",
-                            head.sha
-                        )));
-                    }
-                    let next = if matches!(observation, Ok(Some(_))) {
-                        "Read the current branch head before reporting `done` again."
-                    } else {
-                        "Retry `done` when the Forge can verify the commit you reviewed."
-                    };
-                    return reject(&format!("done refused: {why}. {next}"));
+            let sha = reported_head(body, review).map_err(reject)?;
+            let head = self
+                .revision_after_grace(project, &branch, sha, done)
+                .map_err(refuse)?;
+            if head.sha != sha {
+                if !review {
+                    return Err(reject(&format!(
+                        "done refused: the Forge does not show `{branch}` at `{sha}`. Read the current branch head before reporting `done` again."
+                    )));
                 }
+                self.refresh_review(worker, key, row, project, done.outpost)?;
+                return Err(Reaction::nothing(format!(
+                    "done refused for {issue}: the Forge shows `{branch}` at `{}`, not `{sha}`",
+                    head.sha
+                )));
             }
+            (Some(head.sha), head.tree)
         } else {
             let Some(tree) = self
                 .branches
@@ -828,25 +916,50 @@ impl<S: Store + Failures + Messages + Fleet + People + Findings + Usage> Driver<
                 let jobs = req
                     .as_ref()
                     .map_or_else(String::new, |req| req.jobs.join(", "));
-                return reject(&format!(
+                return Err(reject(&format!(
                     "done refused: branch `{branch}` does not exist on the Forge yet. Push your commits with `push`, run the required wrq job(s) ({jobs}), and call `done` again."
-                ));
+                )));
             };
             (None, tree)
         };
-        if let Some(req) = req
-            && let Err(error) = self.verify_evidence(project, issue, &tree, &req, &ids)
-        {
-            return match error {
-                Reaction::Nothing(why) => reject(&why),
-                other => Err(other),
-            };
+        if let Some(req) = req {
+            self.verify_evidence(project, issue, &tree, &req, &ids)
+                .map_err(refuse)?;
         }
         Ok(sha.map(|sha| AcceptedHead {
             sha,
             tree,
             evidence: ids,
         }))
+    }
+
+    /// A different head is actionable only after the Forge has had time to show the reported commit.
+    fn revision_after_grace(
+        &self,
+        project: &str,
+        branch: &str,
+        sha: &str,
+        done: &Done<'_>,
+    ) -> Result<jidoka_forge::Revision, Reaction> {
+        let observed = match self.branches.revision(project, branch) {
+            Ok(Some(head)) if head.sha == sha => return Ok(head),
+            other => other,
+        };
+        let since = self.forge_visibility_wait(done);
+        let why = match observed {
+            Ok(Some(head)) if since.is_none() => return Ok(head),
+            Ok(_) => format!("the Forge does not show `{branch}` at `{sha}`"),
+            Err(error) => format!("cannot verify `{branch}` at `{sha}` on the Forge: {error}"),
+        };
+        match since {
+            Some(since) => Err(Reaction::Wait {
+                why: format!("waiting for the Forge to show {branch} at {sha}: {why}"),
+                forge_visibility_since: Some(since),
+            }),
+            None => Err(Reaction::nothing(format!(
+                "done refused: {why}. Retry `done` when the Forge can verify the commit you reviewed."
+            ))),
+        }
     }
 
     fn refresh_review(
@@ -859,31 +972,15 @@ impl<S: Store + Failures + Messages + Fleet + People + Findings + Usage> Driver<
     ) -> Result<(), Reaction> {
         let role = resolve(&*self.store, &*self.files, &key.issue, &key.role)?;
         let now = clock::now_ms();
-        let directory = self.store.directory(&[])?;
         let replacement = replacement_for(&key.issue, &key.role, now);
-        let outposts = self.outposts.ids();
-        let others = outposts
-            .iter()
-            .map(String::as_str)
-            .filter(|id| *id != reporting);
-        for outpost in std::iter::once(reporting).chain(others) {
-            if !crate::hosts::takes(&*self.store, &*self.files, &directory, outpost, key, now)? {
-                continue;
-            }
-            let placement = OutpostPlacement {
-                outpost,
-                kind: role.kind,
-                fast_after: role.fast_after,
-            };
+        let outposts = self.destinations(reporting, &key.issue, now)?;
+        if let Selection::Place(target) =
+            hosts::select(&*self.store, &outposts, key, role, Some(worker), now)?
+        {
             let refreshed =
-                match self
-                    .store
-                    .refresh_worker(key, worker, &replacement, row, placement, now)
-                {
-                    Err(jidoka_factory_store::Error::NoHost) => continue,
-                    result => result?,
-                };
-            if refreshed {
+                self.store
+                    .refresh_worker(key, worker, &replacement, row, target.placement(), now);
+            if matches!(refreshed, Ok(true)) {
                 self.store.send_reply(
                     project,
                     &key.issue,
@@ -892,7 +989,9 @@ impl<S: Store + Failures + Messages + Fleet + People + Findings + Usage> Driver<
                     now,
                 )?;
             }
-            return Ok(());
+            if !matches!(refreshed, Err(jidoka_factory_store::Error::NoHost)) {
+                return refreshed.map(drop).map_err(Reaction::from);
+            }
         }
         self.waiting_issues
             .lock()
@@ -931,6 +1030,19 @@ impl<S: Store + Failures + Messages + Fleet + People + Findings + Usage> Driver<
             crate::wrq::EvidenceError::Refused(why) => Reaction::nothing(why),
         })
     }
+}
+
+fn done_step<'a>(row: &'a CourseRow, role: &str) -> Result<Option<&'a StepName>, Reaction> {
+    let State::At(step) = &row.state else {
+        return Ok(None);
+    };
+    if row.definition.worker_role_of(step) != Some(role) || legacy_merge(row, step) {
+        return Err(Reaction::nothing(format!(
+            "the done of the {role} Role on a Course at {}",
+            step.0
+        )));
+    }
+    Ok(Some(step))
 }
 
 const MAX_EVIDENCE_IDS: usize = 32;
@@ -975,6 +1087,16 @@ fn reported_head(body: &Value, review: bool) -> Result<&str, &'static str> {
     .ok_or("done refused: supply the full published commit SHA in `head_sha`.")
 }
 
+#[test]
+fn a_pushed_head_cannot_override_a_review_or_a_different_declared_head() {
+    let pushed = "b".repeat(40);
+    let body = serde_json::json!({"head_sha": "a".repeat(40), "pushed_head_sha": pushed});
+    assert!(matches!(reported_head(&body, true), Err(why) if why.contains("must not publish")));
+    assert!(matches!(reported_head(&body, false), Err(why) if why.contains("does not match")));
+    let published = serde_json::json!({"head_sha": pushed, "pushed_head_sha": pushed});
+    assert_eq!(reported_head(&published, false), Ok(pushed.as_str()));
+}
+
 fn parse_evidence_ids(body: &Value) -> Result<Vec<String>, String> {
     let Some(val) = body.get("evidence_json") else {
         return Ok(Vec::new());
@@ -998,7 +1120,7 @@ fn worker_of(body: &str) -> Option<String> {
         .and_then(|v| v.get("worker")?.as_str().map(str::to_owned))
 }
 
-impl<S: Store + Failures + Messages + Fleet + People + Findings + Usage> Driver<S> {
+impl<S: Store + Failures + Messages + Fleet + People + Findings + Usage + Quotas> Driver<S> {
     /// Triage said which Pipeline an issue goes through, by a name: the Pipeline of that name that the layers give the issue's Project, and
     /// the Course begins at its first Step.
     fn begin(
@@ -1114,6 +1236,21 @@ pub(crate) fn legacy_merge(row: &CourseRow, step: &StepName) -> bool {
         && !row.definition.is_factory_merge(step)
         && row.definition.role_of(step) == Some("merger")
         && row.definition.outcomes_of(step).contains(&"merged")
+}
+
+#[test]
+fn only_a_legacy_merger_with_a_merged_outcome_needs_recovery() {
+    for outcome in ["published", "merged"] {
+        let definition = pipelines::parse(&format!(
+            "[[steps]]\nname = 'publish'\nrole = 'merger'\nends = ['{outcome}']"
+        ))
+        .unwrap();
+        let mut row = CourseRow::of("docs", &definition, &Course::begin(&definition));
+        let step = definition.first_step();
+        assert!(!legacy_merge(&row, step));
+        row.legacy = true;
+        assert_eq!(legacy_merge(&row, step), outcome == "merged");
+    }
 }
 
 /// The Course of an issue after a decision on its optional Step: it runs, or the Course follows the Step's route for not being run.

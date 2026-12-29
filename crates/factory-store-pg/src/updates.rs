@@ -28,6 +28,26 @@ fn read_update_row(row: &postgres::Row) -> UpdateRequestRow {
     }
 }
 
+pub(crate) fn save_version(
+    tx: &mut impl postgres::GenericClient,
+    outpost: &str,
+    version: &str,
+    build_sha: Option<&str>,
+    at: i64,
+) -> Result<(), Error> {
+    tx.execute(
+        "INSERT INTO outpost_versions (outpost, version, build_sha, reported_at)
+             VALUES ($1, $2, $3, $4)
+             ON CONFLICT (outpost) DO UPDATE SET
+                version = excluded.version,
+                build_sha = excluded.build_sha,
+                reported_at = excluded.reported_at",
+        &[&outpost, &version, &build_sha, &at],
+    )
+    .map(drop)
+    .map_err(storage)
+}
+
 impl Updates for Postgres {
     fn record_outpost_version(
         &self,
@@ -36,18 +56,7 @@ impl Updates for Postgres {
         build_sha: Option<&str>,
         at: i64,
     ) -> Result<(), Error> {
-        self.lock()?
-            .execute(
-                "INSERT INTO outpost_versions (outpost, version, build_sha, reported_at)
-                 VALUES ($1, $2, $3, $4)
-                 ON CONFLICT (outpost) DO UPDATE SET
-                    version = excluded.version,
-                    build_sha = excluded.build_sha,
-                    reported_at = excluded.reported_at",
-                &[&outpost, &version, &build_sha, &at],
-            )
-            .map(drop)
-            .map_err(storage)
+        save_version(&mut *self.lock()?, outpost, version, build_sha, at)
     }
 
     fn outpost_versions(&self) -> Result<Vec<OutpostVersionRow>, Error> {

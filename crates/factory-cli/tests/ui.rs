@@ -242,6 +242,32 @@ include!("support/merge_failure.rs");
 failing_merges!(Unwell, sick);
 
 impl Store for Unwell {
+    fn agent_pins(&self) -> Result<jidoka_factory_store::AgentPins, jidoka_factory_store::Error> {
+        Err(sick())
+    }
+    fn set_agent_pins(
+        &self,
+        _: &[jidoka_factory_store::AgentPin],
+        _: i64,
+    ) -> Result<(), jidoka_factory_store::Error> {
+        Err(sick())
+    }
+    fn change_settings(
+        &self,
+        _: &jidoka_factory_store::Settings,
+        _: Option<&[jidoka_factory_store::AgentPin]>,
+        _: &str,
+        _: i64,
+    ) -> Result<jidoka_factory_store::AgentPins, jidoka_factory_store::Error> {
+        Err(sick())
+    }
+    fn advertise(
+        &self,
+        _: &str,
+        _: &jidoka_factory_store::Advertisement,
+    ) -> Result<bool, jidoka_factory_store::Error> {
+        Err(sick())
+    }
     fn place(
         &self,
         _: &Key,
@@ -258,10 +284,35 @@ impl Store for Unwell {
     ) -> Result<jidoka_factory_store::CommandId, jidoka_factory_store::Error> {
         Err(sick())
     }
-    fn claim(
+    fn claimed_target(
+        &self,
+        _: &WorkerId,
+    ) -> Result<Option<jidoka_factory_store::ClaimTarget>, jidoka_factory_store::Error> {
+        Err(sick())
+    }
+    fn current_offered(
         &self,
         _: &str,
         _: jidoka_factory_store::CommandId,
+    ) -> Result<bool, jidoka_factory_store::Error> {
+        Err(sick())
+    }
+    fn defer_worker_event(&self, _: &str, _: u64) -> Result<bool, jidoka_factory_store::Error> {
+        Err(sick())
+    }
+    fn deferred_worker_events(
+        &self,
+        _: &str,
+    ) -> Result<Vec<jidoka_factory_store::Event>, jidoka_factory_store::Error> {
+        Err(sick())
+    }
+    fn claim_for(
+        &self,
+        _: &str,
+        _: jidoka_factory_store::CommandId,
+        _: Option<&jidoka_factory_store::ClaimTarget>,
+        _: Option<&str>,
+        _: bool,
         _: i64,
     ) -> Result<Option<jidoka_factory_store::Answer>, jidoka_factory_store::Error> {
         Err(sick())
@@ -365,6 +416,18 @@ impl Store for Unwell {
     fn unwait(&self, _: &WorkerId, _: i64) -> Result<(), jidoka_factory_store::Error> {
         Err(sick())
     }
+    fn prepare_worker(
+        &self,
+        _: &str,
+        _: &jidoka_factory_store::Preparation<'_>,
+        _: &dyn Fn() -> i64,
+    ) -> Result<Option<jidoka_factory_store::PreparationDecision>, jidoka_factory_store::Error>
+    {
+        Err(sick())
+    }
+    fn expire_preparations(&self, _: i64) -> Result<(), jidoka_factory_store::Error> {
+        Err(sick())
+    }
     fn current_workers(
         &self,
     ) -> Result<Vec<jidoka_factory_store::Current>, jidoka_factory_store::Error> {
@@ -380,6 +443,13 @@ impl Store for Unwell {
         Err(sick())
     }
 
+    fn available_hosts(
+        &self,
+        _: &str,
+        _: &str,
+    ) -> Result<Vec<String>, jidoka_factory_store::Error> {
+        Err(sick())
+    }
     fn set_kinds(&self, _: &str, _: &[String]) -> Result<(), jidoka_factory_store::Error> {
         Err(sick())
     }
@@ -670,6 +740,13 @@ impl jidoka_factory_store::Messages for Unwell {
 }
 
 impl jidoka_factory_store::Failures for Unwell {
+    fn provisioning_failure(
+        &self,
+        _: &str,
+        _: &str,
+    ) -> Result<Option<jidoka_factory_store::FailureId>, jidoka_factory_store::Error> {
+        Err(sick())
+    }
     fn report_failure(
         &self,
         _: &str,
@@ -904,7 +981,7 @@ impl jidoka_factory_store::Findings for Unwell {
         _: u64,
         _: Option<&jidoka_factory_store::Advance>,
         _: Option<&jidoka_factory_store::FindingsCommit>,
-        _: Option<i64>,
+        _: Option<jidoka_factory_store::OutpostPlacement<'_>>,
         _: i64,
     ) -> Result<bool, jidoka_factory_store::Error> {
         Err(sick())
@@ -1258,9 +1335,12 @@ impl jidoka_factory_store::Fleet for Unwell {
     ) -> Result<Vec<jidoka_factory_store::Stored>, jidoka_factory_store::Error> {
         Err(sick())
     }
-    fn pending_project_commands_through(
+    fn pending_project_commands(
         &self,
+        _: Option<&str>,
         _: u64,
+        _: u64,
+        _: u32,
     ) -> Result<Vec<jidoka_factory_store::Stored>, jidoka_factory_store::Error> {
         Err(sick())
     }

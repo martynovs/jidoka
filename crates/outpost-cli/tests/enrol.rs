@@ -15,6 +15,30 @@ use jidoka_protocol::types as wire;
 struct StubLink(Option<wire::EnrolRefusal>);
 
 impl Api for StubLink {
+    fn read_agent_pins(
+        &self,
+        _: jidoka_protocol::client::jidoka_link::read_agent_pins::Request,
+    ) -> impl Future<
+        Output = Result<
+            wire::AgentPins,
+            jidoka_protocol::client::jidoka_link::read_agent_pins::Error,
+        >,
+    > + Send {
+        ready(Err(LinkError::Request("unused".to_owned())))
+    }
+
+    fn prepare_worker(
+        &self,
+        _: jidoka_protocol::client::jidoka_link::prepare_worker::Request,
+    ) -> impl Future<
+        Output = Result<
+            wire::PreparationDecision,
+            jidoka_protocol::client::jidoka_link::prepare_worker::Error,
+        >,
+    > + Send {
+        ready(Err(LinkError::Request("unused".to_owned())))
+    }
+
     fn enrol(
         &self,
         _: enrol::Request,

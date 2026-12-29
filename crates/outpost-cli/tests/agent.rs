@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use jidoka_domain::agent::AgentKind;
-use jidoka_outpost_cli::agent::{ADVERTISED, Launch, command};
+use jidoka_outpost_cli::agent::{Launch, command};
 
 fn launch() -> Launch<'static> {
     Launch {
@@ -49,7 +49,7 @@ fn claude_code_gets_the_endpoint_added_the_brief_in_a_file_and_no_bearer() {
     );
     assert!(
         argv.windows(2)
-            .any(|pair| pair == ["--append-system-prompt-file", "/run/w1.brief.md"])
+            .any(|pair| pair[0] == "--append-system-prompt" && pair[1].contains("/run/w1.brief.md"))
     );
     assert!(
         !argv.join(" ").to_lowercase().contains("bearer ") && !argv.join(" ").contains("Bearer")
@@ -117,7 +117,7 @@ fn the_extension_registers_the_endpoint_and_runs_a_command_for_the_bearer() {
 
 #[test]
 fn every_kind_the_outpost_advertises_has_a_command_line() {
-    for kind in ADVERTISED {
+    for kind in AgentKind::ALL {
         let (argv, _) = command(kind, &launch());
         assert!(!argv.is_empty(), "{kind:?}");
     }
@@ -163,7 +163,8 @@ fn an_agent_that_resumes_goes_on_with_the_conversation_of_its_directory() {
     let (argv, _) = command(AgentKind::ClaudeCode, &resumed);
     assert_eq!(&argv[..2], ["claude", "--continue"]);
     assert!(argv.last().unwrap().contains("Go on"), "{argv:?}");
-    assert!(argv.contains(&"--append-system-prompt-file".to_owned()));
+    assert!(argv.contains(&"--append-system-prompt".to_owned()));
+    assert!(argv.iter().any(|arg| arg.contains("/run/w1.brief.md")));
 
     let (argv, _) = command(AgentKind::Codex, &resumed);
     let at = argv.iter().position(|a| a == "resume").unwrap();
@@ -220,7 +221,7 @@ fn no_agent_is_told_to_export_when_the_outpost_has_no_receiver() {
         telemetry: None,
         ..launch()
     };
-    for kind in ADVERTISED {
+    for kind in AgentKind::ALL {
         let (argv, env) = command(kind, &silent);
         assert!(
             env.keys()
@@ -336,10 +337,9 @@ fn agy_opencode_and_freehand_commands_handle_fresh_resume_and_telemetry() {
 }
 
 #[test]
-fn agy_plugin_freehand_home_and_path_provisioning_work() {
+fn agy_plugin_and_freehand_home_work() {
     use jidoka_outpost_cli::agent::{
-        defines_agy_jidoka, prepare_agy_plugin, prepare_freehand_home, provisioned_agents,
-        provisioned_agents_in,
+        defines_agy_jidoka, prepare_agy_plugin, prepare_freehand_home,
     };
 
     let base = std::env::temp_dir().join(format!("jidoka-agent-kinds-{}", std::process::id()));
@@ -408,34 +408,15 @@ fn agy_plugin_freehand_home_and_path_provisioning_work() {
     assert!(fh_cfg.contains("Bearer tok2"), "{fh_cfg}");
     assert!(fh_cfg.contains("gpt-5"), "{fh_cfg}");
 
-    // PATH-based provisioned Agent detection.
-    let bin_dir = base.join("bin");
-    std::fs::create_dir_all(&bin_dir).unwrap();
-    for name in ["claude", "agy", "opencode", "freehand"] {
-        let path = bin_dir.join(name);
-        std::fs::write(&path, "#!/bin/sh\n").unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
-    }
-    // Non-executable file and directory with a binary's name are ignored.
-    std::fs::write(bin_dir.join("codex"), "not executable").unwrap();
-    std::fs::create_dir_all(bin_dir.join("pi")).unwrap();
-    let found = provisioned_agents_in(std::slice::from_ref(&bin_dir));
-    assert_eq!(
-        found,
-        [
-            AgentKind::ClaudeCode,
-            AgentKind::Agy,
-            AgentKind::OpenCode,
-            AgentKind::Freehand
-        ]
-    );
-    drop(provisioned_agents());
-
     drop(std::fs::remove_dir_all(&base));
+}
+
+#[test]
+fn agy_plugin_needs_both_ancestors() {
+    use jidoka_outpost_cli::agent::is_safe_agy_plugin_dir;
+
+    assert!(!is_safe_agy_plugin_dir(Path::new("/")));
+    assert!(!is_safe_agy_plugin_dir(Path::new("/jidoka")));
 }
 
 #[cfg(unix)]
@@ -552,16 +533,11 @@ fn model_effort_and_subscription_are_wired_for_all_six_agent_kinds() {
 }
 
 #[test]
-fn read_only_roles_use_restricted_flags_and_help_verification_catches_missing_flags() {
-    use jidoka_outpost_cli::agent::{
-        check_help_flags, read_only_flags, supports_read_only, verify_binary_flags,
-        verify_read_only_support,
-    };
+fn read_only_roles_use_restricted_flags() {
+    use jidoka_outpost_cli::agent::supports_read_only;
 
     assert!(!supports_read_only(AgentKind::Freehand));
-    assert_eq!(read_only_flags(AgentKind::Freehand), &[] as &[&str]);
-    verify_read_only_support(AgentKind::Freehand).unwrap_err();
-    verify_read_only_support(AgentKind::Codex).unwrap();
+    assert!(supports_read_only(AgentKind::Codex));
 
     let ro = Launch {
         read_only: true,
@@ -613,42 +589,5 @@ fn read_only_roles_use_restricted_flags_and_help_verification_catches_missing_fl
     let (argv, env) = command(AgentKind::OpenCode, &ro);
     assert!(!argv.iter().any(|a| a == "--auto"));
     assert!(env["OPENCODE_CONFIG_CONTENT"].contains(r#""bash":"deny""#));
-
-    for kind in ADVERTISED.into_iter().filter(|&k| supports_read_only(k)) {
-        let fake_help = read_only_flags(kind).join(" ");
-        check_help_flags(kind, &fake_help).unwrap();
-        assert!(check_help_flags(kind, "usage: tool --version").is_err());
-    }
-    assert!(verify_binary_flags(AgentKind::Codex, Path::new("/nonexistent/binary")).is_err());
-
-    // Happy path: real executable script advertising required flags passes --help verification.
-    let dir = std::env::temp_dir().join(format!("jidoka-help-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let bin = dir.join("fake-codex");
-    std::fs::write(
-        &bin,
-        "#!/bin/sh\necho 'usage: codex --sandbox <mode> --ask-for-approval <policy>'\n",
-    )
-    .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
-    verify_binary_flags(AgentKind::Codex, &bin).unwrap();
-    // Missing flag on a binary found in PATH dirs fails verify_read_only_in with flag names.
-    let bad_bin = dir.join("codex");
-    std::fs::write(&bad_bin, "#!/bin/sh\necho 'usage: codex --version'\n").unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(&bad_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
-    let err = jidoka_outpost_cli::agent::verify_read_only_in(
-        AgentKind::Codex,
-        std::slice::from_ref(&dir),
-    )
-    .unwrap_err();
-    assert!(err.contains("--sandbox"), "{err}");
-    drop(std::fs::remove_dir_all(&dir));
+    assert_eq!(env["OPENCODE_DISABLE_AUTOUPDATE"], "1");
 }

@@ -26,6 +26,8 @@ pub enum WaitingIssue {
         /// `fast_after` threshold of the Role awaiting placement.
         fast_after: i64,
     },
+    /// A provisioning Failure prevents placing the next Worker.
+    Failure(jidoka_domain::failure::FailureId),
     /// Waiting on a non-Host condition (e.g., Outpost advertisement or repository file read).
     Other,
 }
@@ -102,7 +104,7 @@ pub(crate) fn sweep_with_pending<S: Store + Fleet + Failures + Messages>(
     Ok(stranded.len())
 }
 
-/// Workers with their own Outpost's `agent_done` Event queued past `store.driven(outpost)`.
+/// Workers with their own Outpost's `agent_done` Event still awaiting a decision.
 pub(crate) fn undriven_done_workers<S: Store>(
     store: &S,
     outposts: &[String],
@@ -110,12 +112,8 @@ pub(crate) fn undriven_done_workers<S: Store>(
     let mut workers = BTreeSet::new();
     for outpost in outposts {
         let mut after = store.driven(outpost)?;
+        let mut page = store.deferred_worker_events(outpost)?;
         loop {
-            let page = store.outpost_events(outpost, after, 100)?;
-            let Some(last) = page.last() else {
-                break;
-            };
-            after = last.seq;
             for event in page {
                 if event.kind == "agent_done"
                     && let Ok(val) = serde_json::from_str::<serde_json::Value>(&event.body)
@@ -128,6 +126,11 @@ pub(crate) fn undriven_done_workers<S: Store>(
                     }
                 }
             }
+            page = store.outpost_events(outpost, after, 100)?;
+            let Some(last) = page.last() else {
+                break;
+            };
+            after = last.seq;
         }
     }
     Ok(workers)
@@ -199,6 +202,9 @@ fn check_course<S: Store + Messages>(
                     .iter()
                     .find(|w| w.key.issue == issue && w.key.role == r)
             });
+            if step_worker.is_some_and(|w| w.preparation.is_some()) {
+                return Ok(None);
+            }
             let has_live_worker = step_worker.is_some_and(|w| w.waiting_until != Some(DONE));
             if has_live_worker {
                 return Ok(None);
@@ -219,7 +225,7 @@ fn check_course<S: Store + Messages>(
                     }
                     Ok(None)
                 }
-                Some(WaitingIssue::Other) => Ok(None),
+                Some(WaitingIssue::Failure(_) | WaitingIssue::Other) => Ok(None),
                 None => {
                     if step_worker.is_some_and(|w| undriven_done.contains(&w.worker.0)) {
                         return Ok(None);

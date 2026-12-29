@@ -358,6 +358,127 @@ fn only_the_reviewers_own_outpost_can_report_its_done() {
     );
 }
 
+fn preparing_triage(store: Arc<Sqlite>) -> impl FnOnce() {
+    use jidoka_domain::agent::AgentKind;
+    use jidoka_domain::provisioning::Action;
+    use jidoka_factory_store::{Advertisement, AgentPin, ClaimTarget, Fleet, Preparation};
+
+    let kind = AgentKind::ClaudeCode;
+    let pin = AgentPin {
+        agent: kind.name().to_owned(),
+        tool: kind.mise_tool().to_owned(),
+        version: "1.2.3".to_owned(),
+    };
+    store.set_agent_pins(&[pin], 1).unwrap();
+    let ad = Advertisement {
+        revision: Some(1),
+        kinds: vec![kind.name().to_owned()],
+        hosts: Some(vec![("main".to_owned(), 4, None)]),
+        ..Advertisement::default()
+    };
+    assert!(store.advertise("o1", &ad).unwrap());
+    let worker = WorkerId("triage-p-1".to_owned());
+    let command = store.commands_after(0, 1).unwrap().first().unwrap().id;
+    store.bind(&worker, "o1", "main").unwrap();
+    let target = ClaimTarget {
+        kind,
+        model: None,
+        effort: None,
+        subscription: None,
+    };
+    let claim = store
+        .claim_for("o1", command, Some(&target), None, true, 2)
+        .unwrap()
+        .unwrap();
+    assert!(claim.claim.granted);
+    let now = jidoka_factory_cli::clock::now_ms();
+    let prepare = move |action| {
+        let request = Preparation {
+            worker: &worker,
+            command,
+            attempt: "af",
+            revision: 1,
+            agent: kind.name(),
+            action,
+        };
+        let admitted = store.prepare_worker("o1", &request, &|| now).unwrap();
+        assert!(admitted.is_some());
+    };
+    prepare(Action::Begin);
+    prepare(Action::Authorize);
+    move || prepare(Action::Started)
+}
+
+#[test]
+fn an_early_exit_restarts_only_after_start_confirmation_without_holding_other_receipts() {
+    let mut world = world();
+    let confirm = preparing_triage(Arc::clone(&world.store));
+    let body = r#"{"worker":"triage-p-1"}"#;
+    world.report("worker_started", body);
+    world.report("worker_exited", body);
+    world.done("unrelated", "dev");
+    assert_eq!(
+        world.store.done_decision("o1", world.seq).unwrap(),
+        Some(false)
+    );
+    assert_eq!(world.latest("triage"), "triage-p-1");
+    confirm();
+    assert!(world.driver.pass().1.is_none());
+    assert_eq!(world.latest("triage"), "triage-p-1-r1");
+    assert_eq!(world.store.deferred_worker_events("o1").unwrap().len(), 0);
+}
+
+#[test]
+fn a_superseded_preparation_releases_the_done_and_exit_without_restarting_the_replacement() {
+    let mut world = world();
+    let _confirm = preparing_triage(Arc::clone(&world.store));
+    world.done("triage-p-1", "dev");
+    let done = world.seq;
+    world.report("worker_exited", r#"{"worker":"triage-p-1"}"#);
+    assert_eq!(world.store.done_decision("o1", done).unwrap(), None);
+    let (key, _) = world
+        .store
+        .worker_standing(&WorkerId("triage-p-1".to_owned()))
+        .unwrap()
+        .unwrap();
+    world
+        .store
+        .supersede(&key, WorkerId("replacement".to_owned()), 4)
+        .unwrap();
+    assert!(world.driver.pass().1.is_none());
+    assert_eq!(world.store.done_decision("o1", done).unwrap(), Some(false));
+    assert_eq!(world.latest("triage"), "replacement");
+    assert_eq!(world.store.deferred_worker_events("o1").unwrap().len(), 0);
+}
+
+#[test]
+fn an_exit_restarts_the_developer_when_a_deferred_done_is_refused() {
+    let (mut world, now) = world().with_forge_clock();
+    let branch = Arc::new(ForgeHead(Mutex::new(HEAD)));
+    world.driver = world.driver.with_branches(branch.clone());
+    world.done("triage-p-1", "dev");
+    world.done(&world.latest("planner"), "planned");
+    let developer = world.latest("developer");
+    world.store.set_kinds("o1", &[]).unwrap();
+    world.done_at_head(&developer, "done");
+    let done = world.seq;
+    world.report(
+        "worker_exited",
+        &serde_json::json!({"worker": developer}).to_string(),
+    );
+    assert_eq!(world.latest("developer"), developer);
+    *branch.0.lock().unwrap() = NEW_HEAD;
+    world
+        .store
+        .set_kinds("o1", &["claude-code".to_owned()])
+        .unwrap();
+    assert!(world.driver.pass().1.is_none());
+    *now.lock().unwrap() += Duration::from_secs(30);
+    assert!(world.driver.pass().1.is_none());
+    assert_eq!(world.store.done_decision("o1", done).unwrap(), Some(false));
+    assert_eq!(world.latest("developer"), format!("{developer}-r1"));
+}
+
 #[test]
 fn a_review_of_a_stale_head_is_replaced_even_when_the_role_can_run_local_checks() {
     use jidoka_factory_store::{Findings, Fleet, OutpostPlacement};
@@ -446,6 +567,7 @@ fn a_review_of_a_stale_head_is_replaced_even_when_the_role_can_run_local_checks(
                 &course,
                 OutpostPlacement {
                     outpost: "o1",
+                    host: None,
                     kind: jidoka_domain::agent::AgentKind::ClaudeCode,
                     fast_after: 0,
                 },
@@ -833,14 +955,131 @@ fn panicking_merges() -> StoreError {
 
 failing_merges!(Panicking, panicking_merges);
 
+#[test]
+fn an_engine_without_accepted_heads_cannot_confirm_a_visit() {
+    use jidoka_factory_store::Findings;
+
+    assert_eq!(
+        Dynamic::new(Panicking)
+            .accepted_head("widgets#1", 1)
+            .unwrap(),
+        None
+    );
+}
+
+#[test]
+fn an_engine_without_forge_ssh_neither_offers_routes_nor_acknowledges_key_changes() {
+    use jidoka_factory_store::{ForgeKey, ForgeSsh, ProjectRow, Registry};
+
+    let store = Dynamic::new(Panicking);
+    let project = ProjectRow {
+        id: "widgets".to_owned(),
+        forge: "gitlab".to_owned(),
+        url: "https://git.example".to_owned(),
+        repo: "team/widgets".to_owned(),
+        close_on_completion: false,
+        token_last_four: String::new(),
+    };
+    let route = ForgeSsh {
+        url: "git@git.example:team/widgets.git".to_owned(),
+        host_keys: vec!["ssh-ed25519 host".to_owned()],
+    };
+    let key = ForgeKey {
+        project: project.id.clone(),
+        outpost: "o1".to_owned(),
+        public_key: "ssh-ed25519 outpost".to_owned(),
+        forge_id: None,
+        revoking: false,
+    };
+    assert!(matches!(
+        store.set_project_with_ssh(&project, None, Some(&route)),
+        Err(StoreError::Storage(_))
+    ));
+    assert_eq!(store.project_ssh(&project.id).unwrap(), None);
+    assert_eq!(
+        store
+            .project_ssh_for_outpost(&project.id, &key.outpost, &[])
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        store
+            .offer_forge_key(&project.id, &key.outpost, &key.public_key, &[])
+            .unwrap(),
+        None
+    );
+    assert!(matches!(
+        store.record_forge_key(&key, 42),
+        Err(StoreError::Storage(_))
+    ));
+    assert!(matches!(
+        store.retire_forge_key(&key),
+        Err(StoreError::Storage(_))
+    ));
+    assert!(matches!(
+        store.forget_forge_key(&key),
+        Err(StoreError::Storage(_))
+    ));
+    assert_eq!(store.forge_keys(&project.id).unwrap(), []);
+}
+
 impl Store for Panicking {
+    fn agent_pins(&self) -> Result<jidoka_factory_store::AgentPins, jidoka_factory_store::Error> {
+        panic!("panicking store")
+    }
+    fn set_agent_pins(
+        &self,
+        _: &[jidoka_factory_store::AgentPin],
+        _: i64,
+    ) -> Result<(), jidoka_factory_store::Error> {
+        panic!("panicking store")
+    }
+    fn change_settings(
+        &self,
+        _: &jidoka_factory_store::Settings,
+        _: Option<&[jidoka_factory_store::AgentPin]>,
+        _: &str,
+        _: i64,
+    ) -> Result<jidoka_factory_store::AgentPins, jidoka_factory_store::Error> {
+        panic!("panicking store")
+    }
+    fn advertise(
+        &self,
+        _: &str,
+        _: &jidoka_factory_store::Advertisement,
+    ) -> Result<bool, jidoka_factory_store::Error> {
+        panic!("panicking store")
+    }
     fn place(&self, _: &Key, _: WorkerId, _: i64) -> Result<CommandId, StoreError> {
         panic!("place")
     }
     fn supersede(&self, _: &Key, _: WorkerId, _: i64) -> Result<CommandId, StoreError> {
         panic!("supersede")
     }
-    fn claim(&self, _: &str, _: CommandId, _: i64) -> Result<Option<Answer>, StoreError> {
+    fn claimed_target(
+        &self,
+        _: &WorkerId,
+    ) -> Result<Option<jidoka_factory_store::ClaimTarget>, StoreError> {
+        panic!("claimed_target")
+    }
+    fn current_offered(&self, _: &str, _: CommandId) -> Result<bool, StoreError> {
+        panic!("current_offered")
+    }
+    fn defer_worker_event(&self, _: &str, _: u64) -> Result<bool, StoreError> {
+        panic!("defer_worker_event")
+    }
+    fn deferred_worker_events(&self, _: &str) -> Result<Vec<Event>, StoreError> {
+        panic!("deferred_worker_events")
+    }
+    fn claim_for(
+        &self,
+        _: &str,
+        _: CommandId,
+        _: Option<&jidoka_factory_store::ClaimTarget>,
+        _: Option<&str>,
+        _: bool,
+        _: i64,
+    ) -> Result<Option<Answer>, StoreError> {
         panic!("claim")
     }
     fn adopt_issue(
@@ -906,6 +1145,17 @@ impl Store for Panicking {
     fn unwait(&self, _: &WorkerId, _: i64) -> Result<(), jidoka_factory_store::Error> {
         panic!("unwait")
     }
+    fn prepare_worker(
+        &self,
+        _: &str,
+        _: &jidoka_factory_store::Preparation<'_>,
+        _: &dyn Fn() -> i64,
+    ) -> Result<Option<jidoka_factory_store::PreparationDecision>, StoreError> {
+        panic!("prepare_worker")
+    }
+    fn expire_preparations(&self, _: i64) -> Result<(), StoreError> {
+        panic!("expire_preparations")
+    }
     fn current_workers(
         &self,
     ) -> Result<Vec<jidoka_factory_store::Current>, jidoka_factory_store::Error> {
@@ -921,6 +1171,13 @@ impl Store for Panicking {
         panic!("outpost_contact")
     }
 
+    fn available_hosts(
+        &self,
+        _: &str,
+        _: &str,
+    ) -> Result<Vec<String>, jidoka_factory_store::Error> {
+        panic!("panicking store")
+    }
     fn set_kinds(&self, _: &str, _: &[String]) -> Result<(), jidoka_factory_store::Error> {
         panic!("set_kinds")
     }
@@ -1102,10 +1359,10 @@ fn a_step_waits_for_an_outpost_that_has_not_said_what_it_runs_and_is_reached_whe
         world.store.course("p#1").unwrap().is_none(),
         "the Course did not begin"
     );
+    assert_eq!(world.store.done_decision("o1", world.seq).unwrap(), None);
     assert_eq!(
-        world.store.driven("o1").unwrap(),
-        0,
-        "and the Event is not gone past"
+        world.store.deferred_worker_events("o1").unwrap()[0].seq,
+        world.seq
     );
     let (skipped, failure) = world.driver.pass();
     assert_eq!(skipped.len(), 1, "it is looked at again, and waits again");
@@ -1137,7 +1394,7 @@ fn a_step_waits_for_an_outpost_that_has_not_said_what_it_runs_and_is_reached_whe
 }
 
 #[test]
-fn a_kind_no_outpost_runs_is_gone_past_and_stops_no_other_issue() {
+fn restoring_a_missing_kind_resumes_the_waiting_done_and_later_events() {
     let mut world = world();
     // The Project says its planners are Pi's, which this Outpost, that says it runs Claude Code and Codex, does not run.
     world
@@ -1161,12 +1418,8 @@ fn a_kind_no_outpost_runs_is_gone_past_and_stops_no_other_issue() {
         ["the Outpost does not advertise pi, the kind of Agent of the planner Role"]
     );
     assert!(world.store.course("p#1").unwrap().is_none());
-    assert_eq!(
-        world.store.driven("o1").unwrap(),
-        world.seq,
-        "the Event is gone past"
-    );
-    // Another Project's issue, on the same Outpost, goes on.
+    assert_eq!(world.store.driven("o1").unwrap(), world.seq);
+    assert_eq!(world.store.done_decision("o1", world.seq).unwrap(), None);
     world
         .store
         .adopt_issue(
@@ -1180,8 +1433,35 @@ fn a_kind_no_outpost_runs_is_gone_past_and_stops_no_other_issue() {
             1,
         )
         .unwrap();
-    assert_eq!(world.done("triage-q-1", "dev"), Vec::<String>::new());
+    assert_eq!(world.done("triage-q-1", "dev").len(), 1);
+    assert_eq!(
+        world.store.done_decision("o1", world.seq).unwrap(),
+        Some(true)
+    );
     assert!(world.store.course("q#1").unwrap().is_some());
+    assert!(world.store.course("p#1").unwrap().is_none());
+    assert_eq!(world.store.done_decision("o1", 1).unwrap(), None);
+    world.report("worker_exited", r#"{"worker":"triage-p-1"}"#);
+    assert!(
+        world
+            .store
+            .worker_standing(&WorkerId("triage-p-1".to_owned()))
+            .unwrap()
+            .unwrap()
+            .1
+    );
+    world
+        .store
+        .set_kinds("o1", &["pi".into(), "claude-code".into()])
+        .unwrap();
+    let (skipped, failure) = world.driver.pass();
+    assert!(skipped.is_empty() && failure.is_none());
+    assert_eq!(world.store.driven("o1").unwrap(), world.seq);
+    for seq in [1, 2] {
+        assert_eq!(world.store.done_decision("o1", seq).unwrap(), Some(true));
+    }
+    assert!(world.store.course("p#1").unwrap().is_some());
+    assert_eq!(world.store.deferred_worker_events("o1").unwrap().len(), 0);
 }
 
 #[test]
@@ -1207,12 +1487,13 @@ fn the_kind_a_project_configures_for_a_role_is_the_one_the_outpost_must_run() {
         ["the Outpost does not advertise codex, the kind of Agent of the developer Role"]
     );
     assert_eq!(world.stands(), at("plan"), "the Course stays where it was");
-    // The Outpost now runs Codex too, and the planner says done again.
+    // The Outpost now runs Codex too. The planner need not say done twice.
     world
         .store
         .set_kinds("o1", &["claude-code".to_owned(), "codex".to_owned()])
         .unwrap();
-    assert_eq!(world.done(&planner, "planned"), Vec::<String>::new());
+    let (skipped, error) = world.driver.pass();
+    assert!(skipped.is_empty() && error.is_none());
     assert_eq!(world.stands(), at("develop"));
 }
 
@@ -1635,6 +1916,13 @@ impl jidoka_factory_store::Messages for Panicking {
 }
 
 impl jidoka_factory_store::Failures for Panicking {
+    fn provisioning_failure(
+        &self,
+        _: &str,
+        _: &str,
+    ) -> Result<Option<jidoka_factory_store::FailureId>, StoreError> {
+        panic!("provisioning_failure")
+    }
     fn report_failure(
         &self,
         _: &str,
@@ -1912,7 +2200,7 @@ impl jidoka_factory_store::Findings for Panicking {
         _: u64,
         _: Option<&jidoka_factory_store::Advance>,
         _: Option<&jidoka_factory_store::FindingsCommit>,
-        _: Option<i64>,
+        _: Option<jidoka_factory_store::OutpostPlacement<'_>>,
         _: i64,
     ) -> Result<bool, StoreError> {
         panic!("panicking store")
@@ -2355,9 +2643,12 @@ impl jidoka_factory_store::Fleet for Panicking {
     ) -> Result<Vec<jidoka_factory_store::Stored>, jidoka_factory_store::Error> {
         panic!("fleet")
     }
-    fn pending_project_commands_through(
+    fn pending_project_commands(
         &self,
+        _: Option<&str>,
         _: u64,
+        _: u64,
+        _: u32,
     ) -> Result<Vec<jidoka_factory_store::Stored>, jidoka_factory_store::Error> {
         panic!("fleet")
     }
@@ -2440,6 +2731,388 @@ fn a_host_that_an_outpost_says_has_a_fault_is_one_failure_and_is_open_to_work_ag
     let open = open_failures(&world);
     assert_eq!(open.len(), 1);
     assert_eq!(open[0].subject.name, "z");
+}
+
+fn advertise_pinned(world: &World, revision: i64) {
+    use jidoka_factory_store::Advertisement;
+    assert!(
+        world
+            .store
+            .advertise(
+                "o1",
+                &Advertisement {
+                    revision: Some(revision),
+                    kinds: vec!["claude-code".to_owned(), "codex".to_owned()],
+                    hosts: Some(vec![("a".to_owned(), 3, None)]),
+                    ..Default::default()
+                }
+            )
+            .unwrap()
+    );
+}
+
+#[test]
+fn a_done_survives_withdrawal_of_the_next_roles_pin_and_a_driver_restart() {
+    use jidoka_factory_store::{Advertisement, AgentPin, Fleet};
+    let mut world = world();
+    let pins = ["claude-code", "codex"].map(|agent| AgentPin {
+        agent: agent.to_owned(),
+        tool: if agent == "claude-code" {
+            "claude"
+        } else {
+            agent
+        }
+        .to_owned(),
+        version: "1.2.3".to_owned(),
+    });
+    world.store.set_agent_pins(&pins, 1).unwrap();
+    advertise_pinned(&world, 1);
+    world
+        .store
+        .bind(&WorkerId("triage-p-1".to_owned()), "o1", "a")
+        .unwrap();
+    world.store.set_agent_pins(&pins[1..], 2).unwrap();
+    assert!(
+        world
+            .store
+            .advertise(
+                "o1",
+                &Advertisement {
+                    revision: Some(2),
+                    kinds: vec!["codex".to_owned()],
+                    ..Advertisement::default()
+                }
+            )
+            .unwrap()
+    );
+    assert_eq!(world.done("triage-p-1", "dev").len(), 1);
+    assert_eq!(world.store.done_decision("o1", world.seq).unwrap(), None);
+    assert_eq!(world.store.driven("o1").unwrap(), world.seq);
+    assert_eq!(
+        world.store.deferred_worker_events("o1").unwrap()[0].seq,
+        world.seq
+    );
+    world.store.set_agent_pins(&pins, 3).unwrap();
+    advertise_pinned(&world, 3);
+    let driver = Driver::new(Arc::clone(&world.store), vec!["o1".to_owned()]);
+    let (skipped, error) = driver.pass();
+    assert!(
+        skipped.is_empty() && error.is_none(),
+        "{skipped:?} {error:?}"
+    );
+    assert_eq!(
+        world.store.done_decision("o1", world.seq).unwrap(),
+        Some(true)
+    );
+    assert_eq!(world.stands(), at("plan"));
+    assert_eq!(
+        host_of(&world, &world.latest("planner")).as_deref(),
+        Some("a")
+    );
+}
+
+fn advertise_exhausted_candidates(world: &World, resets_at_ms: Option<i64>) {
+    use jidoka_domain::agent::AgentKind;
+    use jidoka_domain::strategy::{Capability, QuotaReport, SubscriptionId};
+    use jidoka_factory_store::{Advertisement, AgentPin, RoleCandidate, RoleSetting};
+    let kinds = [AgentKind::ClaudeCode, AgentKind::Codex];
+    world
+        .store
+        .set_agent_pins(
+            &kinds.map(|kind| AgentPin {
+                agent: kind.name().to_owned(),
+                tool: kind.mise_tool().to_owned(),
+                version: "1.2.3".to_owned(),
+            }),
+            1,
+        )
+        .unwrap();
+    world
+        .store
+        .set_role_setting(
+            "global",
+            "planner",
+            &RoleSetting {
+                candidates: Some(
+                    kinds
+                        .map(|kind| RoleCandidate {
+                            kind: kind.name().to_owned(),
+                            model: "model".to_owned(),
+                            subscription: None,
+                            effort: None,
+                            max_utilization_pct: None,
+                        })
+                        .into(),
+                ),
+                ..RoleSetting::default()
+            },
+        )
+        .unwrap();
+    for (outpost, kind) in [("o1", AgentKind::ClaudeCode), ("o2", AgentKind::Codex)] {
+        world
+            .store
+            .touch_outpost(
+                outpost,
+                jidoka_factory_cli::clock::now_ms(),
+                jidoka_factory_cli::silence::LINK,
+            )
+            .unwrap();
+        assert!(
+            world
+                .store
+                .advertise(
+                    outpost,
+                    &Advertisement {
+                        revision: Some(1),
+                        kinds: vec![kind.name().to_owned()],
+                        hosts: Some(vec![("a".to_owned(), 1, None)]),
+                        capabilities: Some(vec![Capability {
+                            outpost: outpost.to_owned(),
+                            host: "a".to_owned(),
+                            kind,
+                            model: "model".to_owned(),
+                            subscription: SubscriptionId::new(outpost),
+                        }]),
+                        quotas: vec![QuotaReport {
+                            subscription: SubscriptionId::new(outpost),
+                            utilization_pct: 100,
+                            window: "5h".to_owned(),
+                            resets_at_ms,
+                            cooldown_until_ms: None,
+                            reported_at_ms: 1,
+                        }],
+                        ..Advertisement::default()
+                    }
+                )
+                .unwrap()
+        );
+    }
+}
+
+#[test]
+fn a_done_waits_without_a_reset_time_when_the_subscription_has_not_reported_one() {
+    use jidoka_factory_store::Fleet;
+
+    let mut world = world();
+    advertise_exhausted_candidates(&world, None);
+    world
+        .store
+        .bind(&WorkerId("triage-p-1".to_owned()), "o1", "a")
+        .unwrap();
+    assert_eq!(
+        world.done("triage-p-1", "dev"),
+        ["no Subscription has quota for the planner Role"]
+    );
+    assert_eq!(world.store.done_decision("o1", world.seq).unwrap(), None);
+}
+
+#[test]
+fn a_done_waits_for_quota_then_places_the_next_candidate_on_its_routed_host() {
+    use jidoka_domain::strategy::SubscriptionId;
+    use jidoka_factory_store::{Fleet, Quotas};
+    let mut world = world();
+    world.driver = Driver::new(
+        Arc::clone(&world.store),
+        vec!["o1".to_owned(), "o2".to_owned()],
+    );
+    advertise_exhausted_candidates(&world, Some(i64::MAX));
+    world
+        .store
+        .bind(&WorkerId("triage-p-1".to_owned()), "o1", "a")
+        .unwrap();
+    let why = world.done("triage-p-1", "dev");
+    assert!(
+        why.first()
+            .unwrap()
+            .contains(&format!("earliest reset at {}", i64::MAX))
+    );
+    assert_eq!(world.store.done_decision("o1", world.seq).unwrap(), None);
+    let mut reset = world
+        .store
+        .quotas()
+        .unwrap()
+        .remove(&SubscriptionId::new("o2"))
+        .unwrap();
+    reset.utilization_pct = 0;
+    reset.reported_at_ms = 2;
+    world.store.upsert_quotas(&[reset]).unwrap();
+    let (skipped, error) = world.driver.pass();
+    assert!(
+        skipped.is_empty() && error.is_none(),
+        "{skipped:?} {error:?}"
+    );
+    assert_eq!(world.stands(), at("plan"));
+    let planner = WorkerId(world.latest("planner"));
+    assert_eq!(
+        world
+            .store
+            .bound()
+            .unwrap()
+            .into_iter()
+            .find(|bound| bound.worker == planner)
+            .unwrap()
+            .outpost,
+        "o2"
+    );
+}
+
+#[test]
+fn a_replacement_skips_a_healthy_host_that_lacks_the_required_kind() {
+    use jidoka_domain::agent::AgentKind;
+    use jidoka_domain::strategy::{Capability, SubscriptionId};
+    use jidoka_factory_store::{Advertisement, AgentPin, Fleet};
+    let world = world();
+    let kind = AgentKind::ClaudeCode;
+    world
+        .store
+        .set_agent_pins(
+            &[AgentPin {
+                agent: kind.name().to_owned(),
+                tool: kind.mise_tool().to_owned(),
+                version: "1.2.3".to_owned(),
+            }],
+            1,
+        )
+        .unwrap();
+    assert!(
+        world
+            .store
+            .advertise(
+                "o1",
+                &Advertisement {
+                    revision: Some(1),
+                    kinds: vec![kind.name().to_owned()],
+                    hosts: Some(
+                        ["a", "b", "c"]
+                            .map(|host| (host.to_owned(), 1, None))
+                            .into()
+                    ),
+                    capabilities: Some(
+                        ["a", "c"]
+                            .map(|host| Capability {
+                                outpost: "o1".to_owned(),
+                                host: host.to_owned(),
+                                kind,
+                                model: "sonnet".to_owned(),
+                                subscription: SubscriptionId::new("sub"),
+                            })
+                            .into()
+                    ),
+                    ..Advertisement::default()
+                }
+            )
+            .unwrap()
+    );
+    let worker = WorkerId("triage-p-1".to_owned());
+    world.store.bind(&worker, "o1", "a").unwrap();
+    world.store.set_fault("o1", "a", Some(1)).unwrap();
+    let (_, failure) = world.driver.pass();
+    assert!(failure.is_none());
+    assert!(!world.store.worker_standing(&worker).unwrap().unwrap().1);
+    assert_eq!(
+        host_of(&world, &world.latest("triage")).as_deref(),
+        Some("c")
+    );
+}
+
+fn assert_incompatible(world: &World) -> jidoka_factory_store::FailureId {
+    use jidoka_factory_store::{Failures, Inbox, MessageId, Messages};
+    assert_eq!(world.store.kinds("o1").unwrap(), ["codex"]);
+    let id = world
+        .store
+        .provisioning_failure("o1", "claude-code")
+        .unwrap()
+        .unwrap();
+    assert_eq!(world.store.failure(id).unwrap().unwrap().kind, "cli_failed");
+    let alerts = world
+        .store
+        .inbox(
+            None,
+            &Inbox::Outpost("o1".to_owned()),
+            false,
+            MessageId(0),
+            10,
+        )
+        .unwrap();
+    let alert = &alerts.first().unwrap().1;
+    assert!(alert.body.contains("claude-code") && alert.body.contains("--permission-mode"));
+    id
+}
+
+#[test]
+fn a_missing_flag_waits_for_the_pinned_repair_even_when_the_done_precedes_it() {
+    use jidoka_factory_store::{AgentPin, Failures, Fleet};
+    let mut world = world();
+    let pin = |agent: &str, tool: &str| AgentPin {
+        agent: agent.to_owned(),
+        tool: tool.to_owned(),
+        version: "1.2.3".to_owned(),
+    };
+    let mut claude = pin("claude-code", "claude");
+    let codex = pin("codex", "codex");
+    world
+        .store
+        .set_agent_pins(&[claude.clone(), codex.clone()], 1)
+        .unwrap();
+    let first = world.store.agent_pins().unwrap().revision;
+    advertise_pinned(&world, first);
+    let worker = WorkerId("triage-p-1".to_owned());
+    world.store.bind(&worker, "o1", "a").unwrap();
+    let result = |pin: &AgentPin, revision: i64, outcome: &str| {
+        serde_json::json!({
+            "kind": "provisioned", "host": "a", "agent": pin.agent, "revision": revision,
+            "tool": pin.tool, "version": pin.version, "outcome": outcome, "duration_ms": 400,
+            "flag": (outcome == "cli_failed").then_some("--permission-mode")
+        })
+        .to_string()
+    };
+    world.report("provisioned", &result(&claude, first, "cli_failed"));
+    let id = assert_incompatible(&world);
+    world.report("host_clear", r#"{"host":"a"}"#);
+    assert!(
+        world
+            .store
+            .hosts()
+            .unwrap()
+            .iter()
+            .all(|h| h.faulty_since.is_none())
+    );
+    assert!(world.store.worker_standing(&worker).unwrap().unwrap().1);
+    let why = world.done(&worker.0, "dev");
+    assert!(why.first().unwrap().contains(&format!("Failure {}", id.0)));
+    assert!(world.store.course("p#1").unwrap().is_none());
+
+    let stale = result(&claude, first, "installed");
+    claude.version = "1.2.4".to_owned();
+    world
+        .store
+        .set_agent_pins(&[claude.clone(), codex.clone()], 2)
+        .unwrap();
+    let next = world.store.agent_pins().unwrap().revision;
+    world.report("provisioned", &stale);
+    world.report("provisioned", &result(&codex, next, "install_failed"));
+    assert_eq!(
+        world
+            .store
+            .provisioning_failure("o1", "claude-code")
+            .unwrap(),
+        Some(id)
+    );
+    world.report("provisioned", &result(&claude, next, "installed"));
+    assert!(world.store.course("p#1").unwrap().is_none());
+    advertise_pinned(&world, next);
+    let (skipped, error) = world.driver.pass();
+    assert!(
+        skipped.is_empty() && error.is_none(),
+        "{skipped:?} {error:?}"
+    );
+    assert_eq!(world.stands(), at("plan"));
+    assert_eq!(world.store.kinds("o1").unwrap(), ["claude-code"]);
+    let open = open_failures(&world);
+    assert_eq!(open.len(), 1);
+    assert_eq!(open.first().unwrap().kind, "install_failed");
+    world.store.set_agent_pins(&[claude], 3).unwrap();
+    assert_eq!(open_failures(&world).len(), 0);
 }
 
 fn host_of(world: &World, worker: &str) -> Option<String> {

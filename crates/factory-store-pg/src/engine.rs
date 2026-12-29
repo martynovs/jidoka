@@ -9,6 +9,7 @@ use jidoka_factory_store::{
     Advance, Answer, Contact, CourseRow, Current, Error, Event, Findings, Issue, Key, RoleSetting,
     Store, Stored, course_scope,
 };
+use jidoka_factory_store::{Advertisement, AgentPin, AgentPins, ClaimTarget};
 use postgres::{Client, GenericClient, NoTls, Transaction};
 
 use crate::directory;
@@ -77,6 +78,19 @@ CREATE TABLE IF NOT EXISTS enrolments (
 CREATE TABLE IF NOT EXISTS sign_ins (
     id TEXT PRIMARY KEY, person BIGINT NOT NULL, method TEXT NOT NULL, created BIGINT NOT NULL, last_seen BIGINT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS worker_placements (
+    worker TEXT PRIMARY KEY, agent TEXT NOT NULL, model TEXT, effort TEXT, subscription TEXT
+);
+ALTER TABLE worker_placements ADD COLUMN IF NOT EXISTS model TEXT;
+ALTER TABLE worker_placements ADD COLUMN IF NOT EXISTS effort TEXT;
+ALTER TABLE worker_placements ADD COLUMN IF NOT EXISTS subscription TEXT;
+CREATE TABLE IF NOT EXISTS worker_preparations (
+    worker TEXT PRIMARY KEY, command_id BIGINT NOT NULL, phase TEXT NOT NULL DEFAULT 'waiting',
+    attempt TEXT, host TEXT, agent TEXT, revision BIGINT, deadline BIGINT, timed_out BOOLEAN NOT NULL DEFAULT FALSE
+);
+CREATE TABLE IF NOT EXISTS preparation_attempts (
+    worker TEXT NOT NULL, attempt TEXT NOT NULL, PRIMARY KEY (worker, attempt)
+);
 CREATE TABLE IF NOT EXISTS worker_heard (
     worker TEXT PRIMARY KEY, heard BIGINT NOT NULL, waiting_until BIGINT
 );
@@ -90,6 +104,12 @@ CREATE TABLE IF NOT EXISTS failures (
     id BIGINT PRIMARY KEY, kind TEXT NOT NULL, thing TEXT NOT NULL, name TEXT NOT NULL, outpost TEXT, seen_by TEXT,
     events BIGINT NOT NULL, standing TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS provisioning_faults (
+    failure BIGINT NOT NULL, outpost TEXT NOT NULL, host TEXT NOT NULL, agent TEXT NOT NULL,
+    issue TEXT NOT NULL, worktree TEXT NOT NULL, worker TEXT, file BOOLEAN NOT NULL, detail TEXT NOT NULL,
+    PRIMARY KEY (failure, agent, issue, worktree)
+);
+CREATE INDEX IF NOT EXISTS provisioning_by_host ON provisioning_faults(outpost, host, agent);
 CREATE TABLE IF NOT EXISTS courses (
     issue TEXT PRIMARY KEY, pipeline TEXT NOT NULL, state TEXT NOT NULL, step TEXT,
     legacy BOOLEAN NOT NULL DEFAULT FALSE
@@ -333,15 +353,61 @@ CREATE TABLE IF NOT EXISTS manager_projects (
 CREATE TABLE IF NOT EXISTS kinds (
     outpost TEXT PRIMARY KEY, names TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS pin_revision (
+    only_row INTEGER PRIMARY KEY CHECK (only_row = 1), revision BIGINT NOT NULL, pins TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS advertised_pins (
+    outpost TEXT PRIMARY KEY, revision BIGINT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS advertised_agents (
+    outpost TEXT NOT NULL, agent TEXT NOT NULL, PRIMARY KEY (outpost, agent)
+);
+-- Old advertisements had no revision. Preserve running Workers, but not eligibility.
+INSERT INTO worker_preparations (worker, command_id)
+    SELECT c.worker, c.id FROM commands c JOIN ledgers l ON l.current = c.worker
+    WHERE c.status = 'offered' AND NOT EXISTS (SELECT 1 FROM pin_revision)
+    ON CONFLICT DO NOTHING;
+INSERT INTO advertised_pins (outpost, revision)
+    SELECT DISTINCT outpost, -1 FROM hosts WHERE NOT EXISTS (SELECT 1 FROM pin_revision)
+    ON CONFLICT DO NOTHING;
+DELETE FROM kinds WHERE NOT EXISTS (SELECT 1 FROM pin_revision);
+DELETE FROM outpost_capabilities WHERE NOT EXISTS (SELECT 1 FROM pin_revision);
+INSERT INTO pin_revision (only_row, revision, pins) VALUES (1, 0, '[]') ON CONFLICT DO NOTHING;
+CREATE OR REPLACE VIEW available_agents AS
+    SELECT a.outpost, h.name AS host, a.agent, p.revision
+    FROM advertised_agents a JOIN advertised_pins p ON p.outpost = a.outpost
+    JOIN pin_revision r ON r.revision = p.revision
+    JOIN hosts h ON h.outpost = a.outpost
+    WHERE NOT EXISTS (SELECT 1 FROM provisioning_faults f
+        WHERE f.outpost = a.outpost AND f.host = h.name AND f.agent = a.agent AND f.agent <> '')
+    AND (NOT EXISTS (SELECT 1 FROM outpost_capabilities c WHERE c.outpost = a.outpost AND c.kind = a.agent)
+        OR EXISTS (SELECT 1 FROM outpost_capabilities c
+            WHERE c.outpost = a.outpost AND c.kind = a.agent AND c.host = h.name));
+-- A Host reservation holds a slot, not a claim. Even with the original Agent
+-- still available, the Role's Strategy can now prefer another Subscription.
+CREATE OR REPLACE VIEW command_routes AS
+    SELECT c.id, c.worker, c.issue, c.role, c.status, c.claimed_outpost, b.outpost, b.host,
+           COALESCE(w.agent, p.agent) AS agent,
+           c.status = 'offered' OR (COALESCE(p.phase IN ('waiting', 'abandoned'), FALSE)
+               AND a.agent IS NULL) AS movable,
+           CASE WHEN c.status = 'offered' AND p.phase = 'waiting' AND w.agent <> ''
+                     AND (a.agent IS NULL OR strpos(c.issue, '#') > 0)
+                THEN NULL ELSE COALESCE(b.outpost, c.claimed_outpost) END AS routed
+    FROM commands c LEFT JOIN worker_hosts b ON b.worker = c.worker
+    LEFT JOIN worker_placements w ON w.worker = c.worker
+    LEFT JOIN worker_preparations p ON p.worker = c.worker
+    LEFT JOIN available_agents a ON a.outpost = b.outpost AND a.host = b.host AND a.agent = w.agent;
 CREATE TABLE IF NOT EXISTS driven (
     outpost TEXT PRIMARY KEY, seq BIGINT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS outpost_events (
     outpost TEXT NOT NULL, seq BIGINT NOT NULL, at BIGINT NOT NULL, kind TEXT NOT NULL, body TEXT NOT NULL,
-    done_accepted BOOLEAN NOT NULL DEFAULT FALSE,
+    done_accepted BOOLEAN NOT NULL DEFAULT FALSE, done_deferred BOOLEAN NOT NULL DEFAULT FALSE,
     PRIMARY KEY (outpost, seq)
 );
 ALTER TABLE outpost_events ADD COLUMN IF NOT EXISTS done_accepted BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE outpost_events ADD COLUMN IF NOT EXISTS done_deferred BOOLEAN NOT NULL DEFAULT FALSE;
+CREATE INDEX IF NOT EXISTS deferred_done ON outpost_events(outpost, seq) WHERE done_deferred;
 ";
 
 #[expect(
@@ -505,6 +571,17 @@ fn save(
                     &[&signed(command.0)?, &key.issue, &key.role, &record.worker.0, &text(record.status)],
                 )
                 .map_err(storage)?;
+            if record.status != Status::Voided {
+                transaction
+                    .execute(
+                        "INSERT INTO worker_preparations (worker, command_id)
+                     SELECT $1, $2 WHERE EXISTS (SELECT 1 FROM pin_revision WHERE revision > 0)
+                        OR EXISTS (SELECT 1 FROM advertised_pins WHERE revision >= 0)
+                     ON CONFLICT (worker) DO NOTHING",
+                        &[&record.worker.0, &signed(command.0)?],
+                    )
+                    .map_err(storage)?;
+            }
         }
     }
     for worker in after.superseded().difference(before.superseded()) {
@@ -589,8 +666,8 @@ pub(crate) fn adopt_issue_in(
     place_in(transaction, &key, worker, at).map(Some)
 }
 
-fn claim_routed(
-    transaction: &mut Transaction<'_>,
+pub(crate) fn claim_routed(
+    transaction: &mut impl GenericClient,
     outpost: &str,
     issue: &str,
     routed: Option<&str>,
@@ -610,46 +687,90 @@ fn claim_routed(
     }
 }
 
-fn claim_mirror_host(
+pub(crate) fn mirror_access(
     tx: &mut Transaction<'_>,
     outpost: &str,
     key: &Key,
-    worker: &WorkerId,
-    hosted: Option<bool>,
-    at: i64,
-) -> Result<bool, Error> {
+) -> Result<Option<bool>, Error> {
     let Some((project, number)) = key.issue.rsplit_once('#') else {
-        return Ok(true);
+        return Ok(None);
     };
     if number == "0" && key.role == jidoka_domain::agent::COORDINATOR {
-        return Ok(true);
+        return Ok(None);
     }
-    let mirrored: bool = tx
+    if !tx
         .query_one(
             "SELECT EXISTS (SELECT 1 FROM project_ssh WHERE project = $1)",
             &[&project],
         )
         .map_err(storage)?
-        .get(0);
-    if !mirrored {
-        return Ok(true);
-    }
-    if !directory::directory_of(directory::load(tx)?, &[])?
-        .routes(outpost, &ProjectId(project.to_owned()))
+        .get::<_, bool>(0)
     {
-        return Ok(false);
+        return Ok(None);
     }
-    if let Some(available) = hosted {
-        return if available {
-            Ok(true)
-        } else {
-            Err(Error::NoHost)
-        };
-    }
-    if !crate::fleet::place_next_worker(tx, worker, outpost, -1, at)? {
+    Ok(Some(
+        directory::directory_of(directory::load(tx)?, &[])?
+            .routes(outpost, &ProjectId(project.to_owned())),
+    ))
+}
+
+fn claim_host(
+    tx: &mut Transaction<'_>,
+    outpost: &str,
+    key: &Key,
+    worker: &WorkerId,
+    binding: (Option<&str>, Option<&str>, bool),
+    requested: (Option<jidoka_domain::agent::AgentKind>, Option<&str>, bool),
+    at: i64,
+) -> Result<bool, Error> {
+    let (_, selected, _) = binding;
+    let (kind, required, require_advertisement) = requested;
+    let managed = crate::pins::managed(tx, outpost)?;
+    if require_advertisement && !managed {
         return Err(Error::NoHost);
     }
+    match mirror_access(tx, outpost, key)? {
+        Some(false) => return Ok(false),
+        None if !managed => return Ok(true),
+        _ => {}
+    }
+    let agent = match kind {
+        Some(kind) => kind.name(),
+        None if require_advertisement || (managed && crate::pins::explicit(tx, outpost)?) => "",
+        None => selected.unwrap_or_else(|| jidoka_domain::agent::default_kind(&key.role).name()),
+    };
+    bind_claim(tx, outpost, worker, binding, agent, required, at)?;
     Ok(true)
+}
+
+fn bind_claim(
+    tx: &mut Transaction<'_>,
+    outpost: &str,
+    worker: &WorkerId,
+    binding: (Option<&str>, Option<&str>, bool),
+    agent: &str,
+    required: Option<&str>,
+    at: i64,
+) -> Result<(), Error> {
+    let (host, selected, movable) = binding;
+    if selected
+        .is_some_and(|prior| prior.is_empty() != agent.is_empty() || (!movable && prior != agent))
+    {
+        return Err(Error::NoHost);
+    }
+    if let Some(host) = host
+        && required.is_none_or(|name| name == host)
+        && crate::pins::eligible(tx, outpost, host, agent)?
+    {
+        if selected != Some(agent) {
+            crate::fleet::record_agent(tx, worker, agent)?;
+        }
+        return Ok(());
+    }
+    if !movable || !crate::fleet::place_next_worker(tx, worker, outpost, agent, required, -1, at)? {
+        return Err(Error::NoHost);
+    }
+    Ok(())
 }
 
 impl Store for Postgres {
@@ -683,24 +804,79 @@ impl Store for Postgres {
                     "INSERT INTO worker_hosts (worker, outpost, host)
                  SELECT $1, h.outpost, h.host FROM ledgers l JOIN worker_hosts h ON h.worker = l.current
                  WHERE l.issue = $2 AND l.role = $3 AND h.host IS NOT NULL
+                   AND ((NOT EXISTS (SELECT 1 FROM advertised_pins p WHERE p.outpost = h.outpost)
+                         AND (SELECT revision FROM pin_revision) = 0)
+                       OR EXISTS (SELECT 1 FROM available_agents a JOIN worker_placements w ON a.agent = w.agent
+                         WHERE w.worker = l.current AND a.outpost = h.outpost AND a.host = h.host))
                  ON CONFLICT (worker) DO NOTHING",
                     &[&worker.0, &key.issue, &key.role],
                 )
                 .map_err(storage)?;
+                transaction.execute(
+                    "INSERT INTO worker_placements (worker, agent)
+                     SELECT $1, w.agent FROM ledgers l JOIN worker_placements w ON w.worker = l.current
+                     WHERE l.issue = $2 AND l.role = $3 AND EXISTS (SELECT 1 FROM worker_hosts WHERE worker = $1)
+                     ON CONFLICT DO NOTHING",
+                    &[&worker.0, &key.issue, &key.role],
+                ).map_err(storage)?;
             }
             supersede_in(transaction, key, &worker, at)
         })
     }
 
-    fn claim(&self, outpost: &str, command: CommandId, at: i64) -> Result<Option<Answer>, Error> {
+    fn current_offered(&self, outpost: &str, id: CommandId) -> Result<bool, Error> {
+        let mut client = self.lock()?;
+        let issue = client
+            .query_opt(
+                "SELECT c.issue FROM commands c JOIN ledgers l ON l.current = c.worker
+             WHERE c.id = $1 AND c.status = 'offered' AND strpos(c.issue, '#') > 0",
+                &[&signed(id.0)?],
+            )
+            .map_err(storage)?;
+        issue.map_or(Ok(false), |row| {
+            claim_routed(&mut *client, outpost, row.get(0), None, false)
+        })
+    }
+
+    fn claimed_target(&self, worker: &WorkerId) -> Result<Option<ClaimTarget>, Error> {
+        self.lock()?
+            .query_opt(
+                "SELECT w.agent, w.model, w.effort, w.subscription FROM worker_placements w
+             JOIN commands c ON c.worker = w.worker
+             WHERE w.worker = $1 AND w.agent <> '' AND c.status = 'claimed'",
+                &[&worker.0],
+            )
+            .map_err(storage)?
+            .map(|row| {
+                let agent: &str = row.get(0);
+                Ok(ClaimTarget {
+                    kind: jidoka_domain::agent::AgentKind::from_name(agent).ok_or_else(|| {
+                        Error::Storage(format!("unknown claimed Agent kind {agent}"))
+                    })?,
+                    model: row.get(1),
+                    effort: row.get(2),
+                    subscription: row.get(3),
+                })
+            })
+            .transpose()
+    }
+
+    fn claim_for(
+        &self,
+        outpost: &str,
+        command: CommandId,
+        target: Option<&ClaimTarget>,
+        host: Option<&str>,
+        require_advertisement: bool,
+        at: i64,
+    ) -> Result<Option<Answer>, Error> {
         self.transact(|transaction| {
             let id = signed(command.0)?;
             let found = transaction
                 .query_opt(
-                    "SELECT c.issue, c.role, COALESCE(b.outpost, c.claimed_outpost), c.status = 'claimed',
-                            CASE WHEN b.host IS NOT NULL THEN h.name IS NOT NULL END
-                     FROM commands c LEFT JOIN worker_hosts b ON b.worker = c.worker
-                     LEFT JOIN hosts h ON h.outpost = b.outpost AND h.name = b.host
+                    "SELECT c.issue, c.role, c.routed, c.status = 'claimed',
+                            CASE WHEN c.outpost = $2 THEN c.host END, c.agent, c.movable
+                     FROM command_routes c
                      WHERE c.id = $1 AND (c.claimed_outpost IS NULL OR c.claimed_outpost = $2)",
                     &[&id, &outpost],
                 )
@@ -720,7 +896,8 @@ impl Store for Postgres {
             let Some(claim) = after.claim(command) else {
                 return Ok(None);
             };
-            if claim.granted && !claim_mirror_host(transaction, outpost, &key, &claim.worker, found.get(4), at)? {
+            if claim.granted && !claim_host(transaction, outpost, &key, &claim.worker,
+                (found.get(4), found.get(5), found.get(6)), (target.map(|t| t.kind), host, require_advertisement), at)? {
                 return Ok(None);
             }
             let kind = if claim.granted {
@@ -736,6 +913,15 @@ impl Store for Postgres {
                 (at, kind, &body(&key, &claim.worker, command)),
             )?;
             if claim.granted {
+                if found.get::<_, bool>(6) && let Some(target) = target {
+                    transaction.execute(
+                        "INSERT INTO worker_placements (worker, agent, model, effort, subscription)
+                         VALUES ($1, $2, $3, $4, $5)
+                         ON CONFLICT (worker) DO UPDATE SET agent = excluded.agent, model = excluded.model,
+                             effort = excluded.effort, subscription = excluded.subscription",
+                        &[&claim.worker.0, &target.kind.name(), &target.model, &target.effort, &target.subscription],
+                    ).map_err(storage)?;
+                }
                 transaction
                     .execute(
                         "UPDATE commands SET claimed_outpost = $2 WHERE id = $1 AND claimed_outpost IS NULL",
@@ -821,6 +1007,10 @@ impl Store for Postgres {
                             &[&stream, &signed(event.seq)?, &event.at, &event.kind, &event.body],
                         )
                         .map_err(storage)?;
+                    // Placement can depend on this repair before the Driver processes it.
+                    if event.kind == "provisioned" {
+                        crate::failures::provisioned(transaction, outpost, event)?;
+                    }
                 }
             }
             Ok(cursor.up_to())
@@ -857,13 +1047,30 @@ impl Store for Postgres {
         events_of(&rows)
     }
 
+    fn defer_worker_event(&self, outpost: &str, seq: u64) -> Result<bool, Error> {
+        self.transact(|tx| {
+            let stream = crate::enrolments::active_stream(tx, outpost)?;
+            crate::findings::drive_event(tx, &stream, signed(seq)?, true)
+        })
+    }
+
+    fn deferred_worker_events(&self, outpost: &str) -> Result<Vec<Event>, Error> {
+        let mut client = self.lock()?;
+        let stream = crate::enrolments::active_stream(&mut *client, outpost)?;
+        let rows = client.query(
+            "SELECT seq, at, kind, body FROM outpost_events WHERE outpost = $1 AND done_deferred ORDER BY seq",
+            &[&stream],
+        ).map_err(storage)?;
+        events_of(&rows)
+    }
+
     fn done_decision(&self, outpost: &str, seq: u64) -> Result<Option<bool>, Error> {
         let mut client = self.lock()?;
         let stream = crate::enrolments::active_stream(&mut *client, outpost)?;
         let row = client
             .query_opt(
                 "SELECT e.done_accepted FROM outpost_events e JOIN driven d ON d.outpost = e.outpost
-                 WHERE e.outpost = $1 AND e.seq = $2 AND e.kind = 'agent_done' AND d.seq >= e.seq",
+                 WHERE e.outpost = $1 AND e.seq = $2 AND e.kind = 'agent_done' AND NOT e.done_deferred AND d.seq >= e.seq",
                 &[&stream, &signed(seq)?],
             )
             .map_err(storage)?;
@@ -919,9 +1126,7 @@ impl Store for Postgres {
         Ok(self
             .lock()?
             .query_opt(
-                "SELECT COALESCE(b.outpost, c.claimed_outpost)
-                 FROM commands c LEFT JOIN worker_hosts b ON b.worker = c.worker
-                 WHERE c.worker = $1 ORDER BY c.id DESC LIMIT 1",
+                "SELECT routed FROM command_routes WHERE worker = $1 ORDER BY id DESC LIMIT 1",
                 &[&worker.0],
             )
             .map_err(storage)?
@@ -978,28 +1183,64 @@ impl Store for Postgres {
         })
     }
 
+    fn prepare_worker(
+        &self,
+        outpost: &str,
+        request: &jidoka_factory_store::Preparation<'_>,
+        now: &dyn Fn() -> i64,
+    ) -> Result<Option<jidoka_factory_store::PreparationDecision>, Error> {
+        self.transact(|tx| crate::preparation::prepare(tx, outpost, request, now))
+    }
+
+    fn expire_preparations(&self, at: i64) -> Result<(), Error> {
+        self.transact(|tx| crate::preparation::expire(tx, None, at))
+    }
+
     fn current_workers(&self) -> Result<Vec<Current>, Error> {
         let rows = self
             .lock()?
             .query(
-                "SELECT ledgers.current, ledgers.issue, ledgers.role, worker_heard.heard, worker_heard.waiting_until
+                "SELECT ledgers.current, ledgers.issue, ledgers.role, worker_heard.heard, worker_heard.waiting_until,
+                        p.timed_out, CASE WHEN p.phase IN ('preparing','authorized') THEN p.deadline END,
+                        CASE WHEN p.worker IS NOT NULL THEN (
+                            SELECT MIN(f.failure) FROM worker_hosts b JOIN provisioning_faults f
+                              ON f.outpost = b.outpost AND f.host = b.host
+                            WHERE b.worker = p.worker AND
+                              ((f.agent = '' AND f.worker = p.worker)
+                               OR (f.agent <> '' AND f.agent = COALESCE(w.agent, p.agent)))
+                        ) END
                  FROM ledgers LEFT JOIN worker_heard ON worker_heard.worker = ledgers.current
+                 LEFT JOIN worker_preparations p ON p.worker = ledgers.current AND p.phase <> 'started'
+                 LEFT JOIN worker_placements w ON w.worker = ledgers.current
                  WHERE ledgers.current IS NOT NULL ORDER BY ledgers.issue, ledgers.role",
                 &[],
             )
             .map_err(storage)?;
-        Ok(rows
-            .iter()
-            .map(|row| Current {
-                worker: WorkerId(row.get(0)),
-                key: Key {
-                    issue: row.get(1),
-                    role: row.get(2),
-                },
-                heard: row.get(3),
-                waiting_until: row.get(4),
+        rows.iter()
+            .map(|row| {
+                let failure = row
+                    .get::<_, Option<i64>>(7)
+                    .map(unsigned)
+                    .transpose()?
+                    .map(jidoka_factory_store::FailureId);
+                Ok(Current {
+                    worker: WorkerId(row.get(0)),
+                    key: Key {
+                        issue: row.get(1),
+                        role: row.get(2),
+                    },
+                    heard: row.get(3),
+                    waiting_until: row.get(4),
+                    preparation: row.get::<_, Option<bool>>(5).map(|timed_out| {
+                        jidoka_factory_store::PreparationWait {
+                            deadline: row.get(6),
+                            timed_out,
+                            failure,
+                        }
+                    }),
+                })
             })
-            .collect())
+            .collect()
     }
 
     fn touch_outpost(&self, outpost: &str, at: i64, gap: i64) -> Result<(), Error> {
@@ -1029,30 +1270,50 @@ impl Store for Postgres {
             }))
     }
 
-    fn set_kinds(&self, outpost: &str, kinds: &[String]) -> Result<(), Error> {
-        let mut sorted = kinds.to_vec();
-        sorted.sort();
-        sorted.dedup();
-        self.lock()?
-            .execute(
-                "INSERT INTO kinds (outpost, names) VALUES ($1, $2)
-                 ON CONFLICT (outpost) DO UPDATE SET names = excluded.names",
-                &[&outpost, &sorted.join("\n")],
+    fn agent_pins(&self) -> Result<AgentPins, Error> {
+        crate::pins::load(&mut *self.lock()?)
+    }
+
+    fn set_agent_pins(&self, pins: &[AgentPin], at: i64) -> Result<(), Error> {
+        self.transact(|tx| crate::pins::replace(tx, pins, at))
+    }
+
+    fn change_settings(
+        &self,
+        settings: &jidoka_factory_store::Settings,
+        pins: Option<&[AgentPin]>,
+        body: &str,
+        at: i64,
+    ) -> Result<AgentPins, Error> {
+        self.transact(|tx| {
+            if let Some(pins) = pins {
+                crate::pins::replace(tx, pins, at)?;
+            }
+            crate::registry::save_settings(tx, settings)?;
+            tx.execute(
+                "INSERT INTO events (seq, at, kind, body)
+                SELECT COALESCE(MAX(seq), 0) + 1, $1, 'settings_changed', $2 FROM events",
+                &[&at, &body],
             )
             .map_err(storage)?;
-        Ok(())
+            crate::pins::load(tx)
+        })
+    }
+
+    fn advertise(&self, outpost: &str, advertisement: &Advertisement) -> Result<bool, Error> {
+        self.transact(|tx| crate::pins::publish(tx, outpost, advertisement))
+    }
+
+    fn available_hosts(&self, outpost: &str, agent: &str) -> Result<Vec<String>, Error> {
+        crate::pins::hosts(&mut *self.lock()?, outpost, Some(agent))
+    }
+
+    fn set_kinds(&self, outpost: &str, kinds: &[String]) -> Result<(), Error> {
+        self.transact(|tx| crate::pins::save_kinds(tx, outpost, kinds))
     }
 
     fn kinds(&self, outpost: &str) -> Result<Vec<String>, Error> {
-        let row = self
-            .lock()?
-            .query_opt("SELECT names FROM kinds WHERE outpost = $1", &[&outpost])
-            .map_err(storage)?;
-        Ok(row
-            .map_or_else(String::new, |row| row.get::<_, String>(0))
-            .lines()
-            .map(str::to_owned)
-            .collect())
+        crate::pins::kinds(&mut *self.lock()?, outpost)
     }
 
     fn issue(&self, id: &str) -> Result<Option<Issue>, Error> {

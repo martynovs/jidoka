@@ -218,7 +218,7 @@ impl Findings for Postgres {
         upto: u64,
         change: Option<&Advance>,
         findings: Option<&FindingsCommit>,
-        fast_after: Option<i64>,
+        placement: Option<jidoka_factory_store::OutpostPlacement<'_>>,
         at: i64,
     ) -> Result<bool, Error> {
         self.transact(|tx| {
@@ -227,7 +227,7 @@ impl Findings for Postgres {
             } else {
                 let stream = crate::enrolments::active_stream(tx, outpost)?;
                 let seq = signed(upto)?;
-                if !drive_event(tx, &stream, seq)? {
+                if !drive_event(tx, &stream, seq, false)? {
                     return Ok(false);
                 }
                 Some((stream, seq))
@@ -240,8 +240,27 @@ impl Findings for Postgres {
                     return Ok(false);
                 }
                 // Admission released only the outgoing Worker's slot, inside this transaction.
-                if let (Some((_, worker)), Some(fast_after)) = (&change.next, fast_after) {
-                    crate::fleet::place_next_worker(tx, worker, outpost, fast_after, at)?;
+                if let (Some((_, worker)), Some(target)) = (&change.next, placement) {
+                    if target.outpost != outpost
+                        && !crate::engine::claim_routed(
+                            tx,
+                            target.outpost,
+                            &change.issue,
+                            None,
+                            false,
+                        )?
+                    {
+                        return Err(Error::NoHost);
+                    }
+                    crate::fleet::place_next_worker(
+                        tx,
+                        worker,
+                        target.outpost,
+                        target.kind.name(),
+                        target.host,
+                        target.fast_after,
+                        at,
+                    )?;
                 }
                 crate::engine::write_course(tx, change, at)?;
                 if let Some(commit) = findings {
@@ -253,13 +272,31 @@ impl Findings for Postgres {
     }
 }
 
-fn drive_event(tx: &mut postgres::Transaction<'_>, stream: &str, seq: i64) -> Result<bool, Error> {
-    tx.execute(
-        "INSERT INTO driven (outpost, seq)
+pub(crate) fn drive_event(
+    tx: &mut postgres::Transaction<'_>,
+    stream: &str,
+    seq: i64,
+    defer: bool,
+) -> Result<bool, Error> {
+    let next = tx
+        .execute(
+            "INSERT INTO driven (outpost, seq)
          SELECT outpost, seq FROM outpost_events WHERE outpost = $1 AND seq = $2
+           AND (NOT $3 OR kind IN ('agent_done', 'worker_exited'))
            AND COALESCE((SELECT seq FROM driven WHERE outpost = $1), 0) = $2 - 1
          ON CONFLICT (outpost) DO UPDATE SET seq = excluded.seq",
-        &[&stream, &seq],
+            &[&stream, &seq, &defer],
+        )
+        .map_err(storage)?
+        != 0;
+    if next != defer {
+        return Ok(next);
+    }
+    // A retry consumes the deferral marker, not another cursor position.
+    tx.execute(
+        "UPDATE outpost_events SET done_deferred = $3
+         WHERE outpost = $1 AND seq = $2 AND done_deferred <> $3",
+        &[&stream, &seq, &defer],
     )
     .map(|changed| changed != 0)
     .map_err(storage)

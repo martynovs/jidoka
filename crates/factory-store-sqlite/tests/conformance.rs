@@ -42,6 +42,81 @@ fn sqlite_in_a_file_conforms_and_remembers_across_a_restart() {
 }
 
 #[test]
+fn an_upgrade_keeps_hosts_but_requires_fresh_evidence_and_remembers_it_across_restarts() {
+    use jidoka_factory_store::{Advertisement, AgentPin};
+    let path = std::env::temp_dir().join(format!("jidoka-pin-upgrade-{}.db", std::process::id()));
+    {
+        let connection = rusqlite::Connection::open(&path).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE kinds (outpost TEXT PRIMARY KEY, names TEXT NOT NULL);
+             INSERT INTO kinds VALUES ('o1','pi');
+             CREATE TABLE hosts (
+                outpost TEXT NOT NULL, name TEXT NOT NULL, slots INTEGER NOT NULL,
+                faulty_since INTEGER, PRIMARY KEY (outpost, name)
+             );
+             INSERT INTO hosts VALUES ('o1','host',2,NULL);",
+            )
+            .unwrap();
+    }
+    let pin = AgentPin {
+        agent: "pi".into(),
+        tool: "pi".into(),
+        version: "1.12.0".into(),
+    };
+    {
+        let store = Sqlite::open(&path).unwrap();
+        assert_eq!(store.hosts().unwrap().len(), 1);
+        assert_eq!(store.kinds("o1").unwrap().len(), 0);
+        assert_eq!(store.available_hosts("o1", "pi").unwrap().len(), 0);
+        store.set_agent_pins(std::slice::from_ref(&pin), 1).unwrap();
+        let ad = Advertisement {
+            revision: Some(1),
+            kinds: vec!["pi".into()],
+            ..Advertisement::default()
+        };
+        assert!(store.advertise("o1", &ad).unwrap());
+    }
+    {
+        let store = Sqlite::open(&path).unwrap();
+        assert_eq!(store.agent_pins().unwrap().pins, [pin]);
+        assert_eq!(store.available_hosts("o1", "pi").unwrap(), ["host"]);
+    }
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn an_upgrade_keeps_only_unclaimed_workers_in_a_preparation_wait() {
+    let path = std::env::temp_dir().join(format!(
+        "jidoka-preparation-upgrade-{}.db",
+        std::process::id()
+    ));
+    {
+        let connection = rusqlite::Connection::open(&path).unwrap();
+        connection.execute_batch(
+            "CREATE TABLE commands (id INTEGER PRIMARY KEY, issue TEXT, role TEXT, worker TEXT, status TEXT);
+             CREATE TABLE ledgers (issue TEXT, role TEXT, current TEXT, PRIMARY KEY (issue, role));
+             CREATE TABLE worker_hosts (worker TEXT PRIMARY KEY, outpost TEXT NOT NULL, host TEXT NOT NULL);
+             CREATE TABLE hosts (outpost TEXT, name TEXT, slots INTEGER, faulty_since INTEGER, PRIMARY KEY (outpost, name));
+             INSERT INTO hosts VALUES ('o1','a',2,NULL);
+             INSERT INTO commands VALUES (1,'i1','developer','live','claimed'), (2,'i2','developer','new','offered');
+             INSERT INTO ledgers VALUES ('i1','developer','live'), ('i2','developer','new');
+             INSERT INTO worker_hosts VALUES ('live','o1','a'), ('new','o1','a');",
+        ).unwrap();
+    }
+    for _ in 0..2 {
+        let store = Sqlite::open(&path).unwrap();
+        let current = store.current_workers().unwrap();
+        assert_eq!(current[0].worker.0, "live");
+        assert_eq!(current[0].preparation, None);
+        assert_eq!(current[1].worker.0, "new");
+        assert_eq!(current[1].preparation.unwrap().deadline, None);
+        assert_eq!(store.bound().unwrap().len(), 2);
+    }
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
 fn a_file_that_is_not_a_database_is_a_storage_error() {
     let path = std::env::temp_dir().join(format!("jidoka-not-a-db-{}", std::process::id()));
     std::fs::write(

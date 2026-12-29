@@ -36,6 +36,8 @@ fn simple_pipeline() -> Pipeline {
 fn vitals_adv(avail_ram_mb: u64) -> advertise::Request {
     advertise::Request {
         body: wire::Advertised {
+            pin_revision: Some(1),
+            explicit_program: None,
             kinds: vec![wire::AgentKind("codex".to_owned())],
             hosts: Some(vec![wire::HostSlots {
                 name: "h1".to_owned(),
@@ -59,6 +61,16 @@ async fn pressured_host_holds_new_placements_without_closing_running_workers() {
     let store = Arc::new(Sqlite::memory().unwrap());
     let service = Service::new(Arc::clone(&store), "o1".to_owned());
 
+    store
+        .set_agent_pins(
+            &[jidoka_factory_store::AgentPin {
+                agent: "codex".to_owned(),
+                tool: "codex".to_owned(),
+                version: "0.180.0".to_owned(),
+            }],
+            1,
+        )
+        .unwrap();
     // Advertise Host h1 with healthy vitals via Service::advertise.
     service.advertise(vitals_adv(8192)).await.unwrap();
 
@@ -132,6 +144,46 @@ async fn pressured_host_holds_new_placements_without_closing_running_workers() {
         },
         &t
     ));
+}
+
+#[test]
+fn without_a_directory_a_replacement_stays_on_the_original_outpost() {
+    let store = Sqlite::memory().unwrap();
+    let worker = WorkerId("original".to_owned());
+    let key = Key {
+        issue: "p#1".to_owned(),
+        role: "developer".to_owned(),
+    };
+    store.place(&key, worker.clone(), 1).unwrap();
+    for outpost in ["other", "owner"] {
+        store
+            .set_hosts(outpost, &[("a".to_owned(), 1), ("b".to_owned(), 1)])
+            .unwrap();
+        store
+            .set_kinds(outpost, &["claude-code".to_owned()])
+            .unwrap();
+    }
+    store.bind(&worker, "owner", "a").unwrap();
+    store.set_fault("owner", "a", Some(1)).unwrap();
+    let replaced = hosts::replace(
+        &store,
+        &NoFiles,
+        &["other".to_owned(), "owner".to_owned()],
+        &std::collections::BTreeSet::new(),
+        2_000_000,
+    )
+    .unwrap();
+    assert_eq!(replaced, 1);
+    let replacement = store.current_workers().unwrap().remove(0).worker;
+    assert_ne!(replacement, worker);
+    let bound = store
+        .bound()
+        .unwrap()
+        .into_iter()
+        .find(|b| b.worker == replacement)
+        .unwrap();
+    assert_eq!(bound.outpost, "owner");
+    assert_eq!(bound.host.as_deref(), Some("b"));
 }
 
 #[test]

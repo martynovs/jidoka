@@ -266,7 +266,7 @@ async fn serve_polls_the_projects_its_store_holds_and_a_project_it_cannot_reach_
     use clap::Parser as _;
     use jidoka_auth::{Access, Account, ProjectId};
     use jidoka_factory_cli::app::{Cli, run};
-    use jidoka_factory_store::{Fleet as _, People as _, Registry as _};
+    use jidoka_factory_store::{People as _, Registry as _};
     use jidoka_secrets::{Secret, Seed, Vault};
 
     const SEED: &str = "q9ZtwP3xV7mK2dLr8HcBn5YaGfU1eJs4";
@@ -319,8 +319,7 @@ async fn serve_polls_the_projects_its_store_holds_and_a_project_it_cannot_reach_
                 },
             )
             .unwrap();
-        store.set_kinds("o1", &["claude-code".to_owned()]).unwrap();
-        store.set_hosts("o1", &[("host".to_owned(), 1)]).unwrap();
+        advertise_triage(&store, "host");
         store
             .touch_outpost("o1", now, jidoka_factory_cli::silence::LINK)
             .unwrap();
@@ -356,6 +355,42 @@ async fn serve_polls_the_projects_its_store_holds_and_a_project_it_cannot_reach_
     assert!(found, "the first poll registered the issue");
     stop.send(()).unwrap();
     serving.await.unwrap();
+}
+
+#[test]
+fn a_key_lookup_failure_does_not_mask_the_missing_project_token() {
+    use jidoka_factory_store::Registry as _;
+
+    let dir = Dir::new("unreachable-keys");
+    let file = dir.0.join("factory.db");
+    let store = Arc::new(Sqlite::open(&file).unwrap());
+    store
+        .set_project(
+            &ProjectRow {
+                id: "widgets".to_owned(),
+                forge: "forgejo".to_owned(),
+                url: "https://forge.example".to_owned(),
+                repo: "acme/widgets".to_owned(),
+                close_on_completion: true,
+                token_last_four: String::new(),
+            },
+            None,
+        )
+        .unwrap();
+    rusqlite::Connection::open(file)
+        .unwrap()
+        .execute_batch("DROP TABLE forge_keys")
+        .unwrap();
+    let (registered, troubles) = Poller::from_store(store, None).poll();
+    assert_eq!(registered, []);
+    for why in ["forge_keys", "no token"] {
+        assert!(
+            troubles
+                .iter()
+                .any(|trouble| trouble.project == "widgets" && trouble.what.contains(why)),
+            "{troubles:?}"
+        );
+    }
 }
 
 #[test]
@@ -857,6 +892,97 @@ fn an_issue_is_registered_once_an_outpost_says_it_can_run_the_kind_of_triage() {
     assert_eq!(store.commands_after(0, 10).unwrap().len(), 2);
 }
 
+fn advertise_triage(store: &Sqlite, host: &str) {
+    use jidoka_domain::agent::AgentKind;
+    use jidoka_domain::strategy::{Capability, SubscriptionId};
+    use jidoka_factory_store::{Advertisement, AgentPin};
+    let kind = AgentKind::ClaudeCode;
+    store
+        .set_agent_pins(
+            &[AgentPin {
+                agent: kind.name().to_owned(),
+                tool: kind.mise_tool().to_owned(),
+                version: "2.1.358".to_owned(),
+            }],
+            1,
+        )
+        .unwrap();
+    let ad = Advertisement {
+        revision: Some(1),
+        kinds: vec![kind.name().to_owned()],
+        hosts: Some(vec![("0".to_owned(), 1, None), (host.to_owned(), 1, None)]),
+        capabilities: Some(vec![Capability {
+            outpost: "o1".to_owned(),
+            host: host.to_owned(),
+            kind,
+            model: "sonnet".to_owned(),
+            subscription: SubscriptionId::new("one"),
+        }]),
+        ..Advertisement::default()
+    };
+    assert!(store.advertise("o1", &ad).unwrap());
+}
+
+#[test]
+fn triage_waits_for_subscription_quota_without_registering_the_issue() {
+    use jidoka_domain::strategy::{QuotaReport, SubscriptionId};
+    use jidoka_factory_store::{Quotas, RoleCandidate, RoleSetting};
+
+    let dir = Dir::new("triage-quota");
+    let stub = Stub::start(forgejo);
+    stub.model().add(issue("first", true));
+    let store = Arc::new(Sqlite::memory().unwrap());
+    advertise_triage(&store, "a");
+    store
+        .set_role_setting(
+            "global",
+            "triage",
+            &RoleSetting {
+                candidates: Some(vec![RoleCandidate {
+                    kind: "claude-code".to_owned(),
+                    model: "sonnet".to_owned(),
+                    effort: None,
+                    subscription: None,
+                    max_utilization_pct: Some(85),
+                }]),
+                ..RoleSetting::default()
+            },
+        )
+        .unwrap();
+    let list = json!([config(
+        &dir,
+        "forgejo",
+        stub.url(),
+        "acme/widgets",
+        "widgets"
+    )])
+    .to_string();
+    let poller = Poller::new(Arc::clone(&store), projects(&list).unwrap())
+        .with_outposts(vec!["o1".to_owned()]);
+    let quota = |utilization_pct, reported_at_ms| QuotaReport {
+        subscription: SubscriptionId::new("one"),
+        utilization_pct,
+        window: "5h".to_owned(),
+        resets_at_ms: Some(i64::MAX),
+        cooldown_until_ms: None,
+        reported_at_ms,
+    };
+    store.upsert_quotas(&[quota(100, 1)]).unwrap();
+    let (registered, troubles) = poller.poll();
+    assert_eq!(registered, []);
+    assert!(store.issue("widgets#1").unwrap().is_none());
+    assert!(
+        troubles.iter().any(|trouble| trouble.what.contains("quota")
+            && trouble.what.contains(&i64::MAX.to_string())),
+        "{troubles:?}"
+    );
+
+    store.upsert_quotas(&[quota(1, 2)]).unwrap();
+    let (registered, troubles) = poller.poll();
+    assert!(troubles.is_empty(), "{troubles:?}");
+    assert_eq!(registered.first().unwrap().number, 1);
+}
+
 #[test]
 fn the_triage_worker_goes_on_a_host_that_takes_it_and_its_issue_waits_when_none_does() {
     use jidoka_factory_store::Fleet;
@@ -880,9 +1006,8 @@ fn the_triage_worker_goes_on_a_host_that_takes_it_and_its_issue_waits_when_none_
         "widgets"
     )])
     .to_string();
-    store.set_kinds("o1", &["claude-code".to_owned()]).unwrap();
-    // The Outpost o0 says no Hosts and is passed over; o1 has one Host with one slot.
-    store.set_hosts("o1", &[("a".to_owned(), 1)]).unwrap();
+    // o0 has no Hosts. Of o1's Hosts only the second has the required capability.
+    advertise_triage(&store, "a");
     let poller = Poller::new(Arc::clone(&store), projects(&list).unwrap())
         .with_outposts(vec!["o0".to_owned(), "o1".to_owned()]);
     let (registered, troubles) = poller.poll();
@@ -896,18 +1021,170 @@ fn the_triage_worker_goes_on_a_host_that_takes_it_and_its_issue_waits_when_none_
         [("o1", Some("a"))]
     );
     assert_eq!(
-        store
-            .routed_to(jidoka_factory_store::CommandId(1))
-            .unwrap()
-            .as_deref(),
-        Some("o1")
+        store.routed_to(jidoka_factory_store::CommandId(1)).unwrap(),
+        None
     );
 
-    // The Host holds the first Worker, so the next issue waits for room, and is not registered.
+    // The Host holds the first Worker, so the next issue waits rather than using the other Host.
     stub.model().add(issue("second", true));
     let (registered, troubles) = poller.poll();
     assert_eq!(registered.len(), 0);
     assert!(troubles[0].what.contains("takes new work"), "{troubles:?}");
+    store.set_agent_pins(&[], 3).unwrap();
+    let (registered, troubles) = poller.poll();
+    assert_eq!(registered.len(), 0);
+    assert!(troubles[0].what.contains("claude-code"), "{troubles:?}");
+    assert_eq!(store.bound().unwrap(), bound);
+}
+
+#[test]
+fn triage_uses_the_first_candidate_with_room_across_outposts() {
+    use jidoka_domain::agent::AgentKind;
+    use jidoka_domain::strategy::{Capability, SubscriptionId};
+    use jidoka_factory_store::{Advertisement, AgentPin, Fleet, RoleCandidate, RoleSetting};
+
+    let dir = Dir::new("triage-candidates");
+    let stub = Stub::start(forgejo);
+    stub.model().add(issue("first", true));
+    let store = Arc::new(Sqlite::memory().unwrap());
+    let list = json!([config(
+        &dir,
+        "forgejo",
+        stub.url(),
+        "acme/widgets",
+        "widgets"
+    )])
+    .to_string();
+    let poller = Poller::new(Arc::clone(&store), projects(&list).unwrap())
+        .with_outposts(vec!["o1".to_owned(), "o2".to_owned()]);
+    let kinds = [AgentKind::ClaudeCode, AgentKind::Codex];
+    store
+        .set_agent_pins(
+            &kinds.map(|kind| AgentPin {
+                agent: kind.name().to_owned(),
+                tool: kind.mise_tool().to_owned(),
+                version: "1.2.3".to_owned(),
+            }),
+            1,
+        )
+        .unwrap();
+    store
+        .set_role_setting(
+            "global",
+            "triage",
+            &RoleSetting {
+                candidates: Some(
+                    kinds
+                        .map(|kind| RoleCandidate {
+                            kind: kind.name().to_owned(),
+                            model: "model".to_owned(),
+                            effort: None,
+                            subscription: None,
+                            max_utilization_pct: None,
+                        })
+                        .into(),
+                ),
+                ..RoleSetting::default()
+            },
+        )
+        .unwrap();
+    for (outpost, kind) in [("o1", AgentKind::Codex), ("o2", AgentKind::ClaudeCode)] {
+        assert!(
+            store
+                .advertise(
+                    outpost,
+                    &Advertisement {
+                        revision: Some(1),
+                        kinds: vec![kind.name().to_owned()],
+                        hosts: Some(vec![("a".to_owned(), 1, None)]),
+                        capabilities: Some(vec![Capability {
+                            outpost: outpost.to_owned(),
+                            host: "a".to_owned(),
+                            kind,
+                            model: "model".to_owned(),
+                            subscription: SubscriptionId::new("sub"),
+                        }]),
+                        ..Advertisement::default()
+                    }
+                )
+                .unwrap()
+        );
+    }
+    for (number, outpost, kind) in [
+        (1, "o2", AgentKind::ClaudeCode),
+        (2, "o1", AgentKind::Codex),
+    ] {
+        let (registered, troubles) = poller.poll();
+        assert_eq!(registered.len(), 1, "{troubles:?}");
+        let worker = jidoka_factory_store::WorkerId(format!("triage-widgets-{number}"));
+        let target = store
+            .bound()
+            .unwrap()
+            .into_iter()
+            .find(|bound| bound.worker == worker)
+            .unwrap();
+        assert_eq!(target.outpost, outpost);
+        let brief = jidoka_factory_cli::brief::build(
+            &*store,
+            &jidoka_factory_cli::layers::NoFiles,
+            &worker,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(brief.kind, kind);
+        if number == 1 {
+            stub.model().add(issue("second", true));
+        }
+    }
+}
+
+#[test]
+fn a_triage_wait_names_the_failure_that_withheld_its_kind() {
+    use jidoka_factory_store::{Event, Failures};
+
+    let dir = Dir::new("triage-cli");
+    let stub = Stub::start(forgejo);
+    stub.model().add(issue("first", true));
+    let store = Arc::new(Sqlite::memory().unwrap());
+    advertise_triage(&store, "a");
+    store
+        .accept_events(
+            "o1",
+            &[Event {
+                seq: 1,
+                at: 2,
+                kind: "provisioned".to_owned(),
+                body: json!({
+                    "kind": "provisioned", "host": "a", "agent": "claude-code", "revision": 1,
+                    "tool": "claude", "version": "2.1.358", "outcome": "cli_failed",
+                    "duration_ms": 400, "flag": "--permission-mode"
+                })
+                .to_string(),
+            }],
+        )
+        .unwrap();
+    let id = store
+        .provisioning_failure("o1", "claude-code")
+        .unwrap()
+        .unwrap();
+    let list = json!([config(
+        &dir,
+        "forgejo",
+        stub.url(),
+        "acme/widgets",
+        "widgets"
+    )])
+    .to_string();
+    let poller = Poller::new(Arc::clone(&store), projects(&list).unwrap())
+        .with_outposts(vec!["o1".to_owned()]);
+    let (registered, troubles) = poller.poll();
+    assert_eq!(registered.len(), 0);
+    assert!(
+        troubles
+            .iter()
+            .any(|trouble| trouble.what.contains(&format!("Failure {}", id.0))),
+        "{troubles:?}"
+    );
 }
 
 fn triage_done(
@@ -950,6 +1227,7 @@ fn stale_triage_placement_is_refused(store: &Sqlite) {
             HostPlacement {
                 outpost: "o1",
                 host: "a",
+                kind: jidoka_domain::agent::AgentKind::ClaudeCode,
                 fast_after: 0,
             },
             0,
@@ -2009,9 +2287,12 @@ impl jidoka_factory_store::Fleet for Gone {
     ) -> Result<Vec<jidoka_factory_store::Stored>, jidoka_factory_store::Error> {
         Err(gone())
     }
-    fn pending_project_commands_through(
+    fn pending_project_commands(
         &self,
+        _: Option<&str>,
         _: u64,
+        _: u64,
+        _: u32,
     ) -> Result<Vec<jidoka_factory_store::Stored>, jidoka_factory_store::Error> {
         Err(gone())
     }

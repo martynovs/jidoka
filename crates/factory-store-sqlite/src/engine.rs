@@ -10,6 +10,7 @@ use jidoka_factory_store::{
     Advance, Answer, Contact, CourseRow, Current, Error, Event, Findings, Issue, Key, RoleSetting,
     Store, Stored, course_scope,
 };
+use jidoka_factory_store::{Advertisement, AgentPin, AgentPins, ClaimTarget};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
 use crate::directory;
@@ -74,6 +75,16 @@ CREATE TABLE IF NOT EXISTS enrolments (
 CREATE TABLE IF NOT EXISTS sign_ins (
     id TEXT PRIMARY KEY, person INTEGER NOT NULL, method TEXT NOT NULL, created INTEGER NOT NULL, last_seen INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS worker_placements (
+    worker TEXT PRIMARY KEY, agent TEXT NOT NULL, model TEXT, effort TEXT, subscription TEXT
+);
+CREATE TABLE IF NOT EXISTS worker_preparations (
+    worker TEXT PRIMARY KEY, command_id INTEGER NOT NULL, phase TEXT NOT NULL DEFAULT 'waiting',
+    attempt TEXT, host TEXT, agent TEXT, revision INTEGER, deadline INTEGER, timed_out INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS preparation_attempts (
+    worker TEXT NOT NULL, attempt TEXT NOT NULL, PRIMARY KEY (worker, attempt)
+);
 CREATE TABLE IF NOT EXISTS worker_heard (
     worker TEXT PRIMARY KEY, heard INTEGER NOT NULL, waiting_until INTEGER
 );
@@ -87,6 +98,12 @@ CREATE TABLE IF NOT EXISTS failures (
     id INTEGER PRIMARY KEY, kind TEXT NOT NULL, thing TEXT NOT NULL, name TEXT NOT NULL, outpost TEXT, seen_by TEXT,
     events INTEGER NOT NULL, standing TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS provisioning_faults (
+    failure INTEGER NOT NULL, outpost TEXT NOT NULL, host TEXT NOT NULL, agent TEXT NOT NULL,
+    issue TEXT NOT NULL, worktree TEXT NOT NULL, worker TEXT, file INTEGER NOT NULL, detail TEXT NOT NULL,
+    PRIMARY KEY (failure, agent, issue, worktree)
+);
+CREATE INDEX IF NOT EXISTS provisioning_by_host ON provisioning_faults(outpost, host, agent);
 CREATE TABLE IF NOT EXISTS courses (
     issue TEXT PRIMARY KEY, pipeline TEXT NOT NULL, state TEXT NOT NULL, step TEXT,
     legacy INTEGER NOT NULL DEFAULT 0
@@ -301,12 +318,42 @@ CREATE TABLE IF NOT EXISTS manager_projects (
 CREATE TABLE IF NOT EXISTS kinds (
     outpost TEXT PRIMARY KEY, names TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS pin_revision (
+    only_row INTEGER PRIMARY KEY CHECK (only_row = 1), revision BIGINT NOT NULL, pins TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS advertised_pins (
+    outpost TEXT PRIMARY KEY, revision BIGINT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS advertised_agents (
+    outpost TEXT NOT NULL, agent TEXT NOT NULL, PRIMARY KEY (outpost, agent)
+);
+-- Old advertisements had no revision. Preserve running Workers, but not eligibility.
+INSERT INTO worker_preparations (worker, command_id)
+    SELECT c.worker, c.id FROM commands c JOIN ledgers l ON l.current = c.worker
+    WHERE c.status = 'offered' AND NOT EXISTS (SELECT 1 FROM pin_revision)
+    ON CONFLICT DO NOTHING;
+INSERT INTO advertised_pins (outpost, revision)
+    SELECT DISTINCT outpost, -1 FROM hosts WHERE NOT EXISTS (SELECT 1 FROM pin_revision)
+    ON CONFLICT DO NOTHING;
+DELETE FROM kinds WHERE NOT EXISTS (SELECT 1 FROM pin_revision);
+DELETE FROM outpost_capabilities WHERE NOT EXISTS (SELECT 1 FROM pin_revision);
+INSERT INTO pin_revision (only_row, revision, pins) VALUES (1, 0, '[]') ON CONFLICT DO NOTHING;
+CREATE VIEW IF NOT EXISTS available_agents AS
+    SELECT a.outpost, h.name AS host, a.agent, p.revision
+    FROM advertised_agents a JOIN advertised_pins p ON p.outpost = a.outpost
+    JOIN pin_revision r ON r.revision = p.revision
+    JOIN hosts h ON h.outpost = a.outpost
+    WHERE NOT EXISTS (SELECT 1 FROM provisioning_faults f
+        WHERE f.outpost = a.outpost AND f.host = h.name AND f.agent = a.agent AND f.agent <> '')
+    AND (NOT EXISTS (SELECT 1 FROM outpost_capabilities c WHERE c.outpost = a.outpost AND c.kind = a.agent)
+        OR EXISTS (SELECT 1 FROM outpost_capabilities c
+            WHERE c.outpost = a.outpost AND c.kind = a.agent AND c.host = h.name));
 CREATE TABLE IF NOT EXISTS driven (
     outpost TEXT PRIMARY KEY, seq INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS outpost_events (
     outpost TEXT NOT NULL, seq INTEGER NOT NULL, at INTEGER NOT NULL, kind TEXT NOT NULL, body TEXT NOT NULL,
-    done_accepted INTEGER NOT NULL DEFAULT 0,
+    done_accepted INTEGER NOT NULL DEFAULT 0, done_deferred INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (outpost, seq)
 );
 ";
@@ -334,6 +381,11 @@ fn status(text: &str) -> Result<Status, Error> {
         "voided" => Ok(Status::Voided),
         other => Err(Error::Storage(format!("unknown status {other:?}"))),
     }
+}
+
+pub(crate) fn read_unsigned(value: i64, column: usize) -> rusqlite::Result<u64> {
+    u64::try_from(value)
+        .map_err(|_overflow| rusqlite::Error::IntegralValueOutOfRange(column, value))
 }
 
 pub(crate) fn unsigned(value: i64) -> Result<u64, Error> {
@@ -423,6 +475,44 @@ fn migrate_guarded_handoffs(connection: &Connection) -> Result<(), Error> {
         .map_err(storage)
 }
 
+fn migrate_outpost_events(migration: &Connection) -> Result<(), Error> {
+    for column in ["done_accepted", "done_deferred"] {
+        ensure_column(
+            migration,
+            "outpost_events",
+            column,
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
+    }
+    migration.execute_batch(
+        "CREATE INDEX IF NOT EXISTS deferred_done ON outpost_events(outpost, seq) WHERE done_deferred;"
+    ).map_err(storage)
+}
+
+fn migrate_placements(migration: &Connection) -> Result<(), Error> {
+    allow_hostless_bindings(migration)?;
+    for column in ["model", "effort", "subscription"] {
+        ensure_column(migration, "worker_placements", column, "TEXT")?;
+    }
+    // A Host reservation holds a slot, not a claim. Even with the original Agent
+    // still available, the Role's Strategy can now prefer another Subscription.
+    migration.execute_batch(
+        "DROP VIEW IF EXISTS command_routes;
+         CREATE VIEW command_routes AS
+         SELECT c.id, c.worker, c.issue, c.role, c.status, c.claimed_outpost, b.outpost, b.host,
+                COALESCE(w.agent, p.agent) AS agent,
+                c.status = 'offered' OR (COALESCE(p.phase IN ('waiting', 'abandoned'), FALSE)
+                    AND a.agent IS NULL) AS movable,
+                CASE WHEN c.status = 'offered' AND p.phase = 'waiting' AND w.agent <> ''
+                          AND (a.agent IS NULL OR instr(c.issue, '#') > 0)
+                     THEN NULL ELSE COALESCE(b.outpost, c.claimed_outpost) END AS routed
+         FROM commands c LEFT JOIN worker_hosts b ON b.worker = c.worker
+         LEFT JOIN worker_placements w ON w.worker = c.worker
+         LEFT JOIN worker_preparations p ON p.worker = c.worker
+         LEFT JOIN available_agents a ON a.outpost = b.outpost AND a.host = b.host AND a.agent = w.agent;"
+    ).map_err(storage)
+}
+
 impl Sqlite {
     /// A store in memory, which is gone when it is dropped.
     ///
@@ -454,12 +544,7 @@ impl Sqlite {
             .map_err(storage)?;
         migration.execute_batch(SCHEMA).map_err(storage)?;
         ensure_column(&migration, "commands", "claimed_outpost", "TEXT")?;
-        ensure_column(
-            &migration,
-            "outpost_events",
-            "done_accepted",
-            "INTEGER NOT NULL DEFAULT 0",
-        )?;
+        migrate_outpost_events(&migration)?;
         if ensure_column(
             &migration,
             "courses",
@@ -470,45 +555,37 @@ impl Sqlite {
                 .execute("UPDATE courses SET legacy = 1", [])
                 .map_err(storage)?;
         }
-        ensure_column(
-            &migration,
-            "sign_in_forges",
-            "enabled",
-            "BOOLEAN NOT NULL DEFAULT TRUE",
-        )?;
-        ensure_column(&migration, "role_settings", "read_only", "INTEGER")?;
-        ensure_column(&migration, "messages", "head", "TEXT")?;
-        ensure_column(&migration, "messages", "follow_ups", "TEXT")?;
-        ensure_column(
-            &migration,
-            "pipeline_steps",
-            "factory_merge",
-            "INTEGER NOT NULL DEFAULT 0",
-        )?;
-        ensure_column(&migration, "forge_intents", "retired_at", "INTEGER")?;
-        ensure_column(&migration, "merge_progress", "decision", "INTEGER")?;
-        ensure_column(&migration, "merge_progress", "decision_subject", "TEXT")?;
-        allow_hostless_bindings(&migration)?;
-        ensure_column(
-            &migration,
-            "merge_progress",
-            "return_history",
-            "TEXT NOT NULL DEFAULT '[]'",
-        )?;
-        ensure_column(&migration, "merge_progress", "check_head", "TEXT")?;
-        ensure_column(&migration, "merge_progress", "check_since", "INTEGER")?;
-        ensure_column(
-            &migration,
-            "merge_progress",
-            "receipt",
-            "INTEGER NOT NULL DEFAULT 0",
-        )?;
-        ensure_column(&migration, "merge_progress", "legacy_head", "TEXT")?;
-        ensure_column(&migration, "merge_progress", "conflict", "INTEGER")?;
-        ensure_column(&migration, "merge_progress", "conflict_head", "TEXT")?;
-        ensure_column(&migration, "hosts", "avail_ram_mb", "INTEGER")?;
-        ensure_column(&migration, "hosts", "free_disk_mb", "INTEGER")?;
-        ensure_column(&migration, "hosts", "cpu_load_pct", "INTEGER")?;
+        for (table, column, sql_type) in [
+            ("sign_in_forges", "enabled", "BOOLEAN NOT NULL DEFAULT TRUE"),
+            ("role_settings", "read_only", "INTEGER"),
+            ("messages", "head", "TEXT"),
+            ("messages", "follow_ups", "TEXT"),
+            (
+                "pipeline_steps",
+                "factory_merge",
+                "INTEGER NOT NULL DEFAULT 0",
+            ),
+            ("forge_intents", "retired_at", "INTEGER"),
+            ("merge_progress", "decision", "INTEGER"),
+            ("merge_progress", "decision_subject", "TEXT"),
+        ] {
+            ensure_column(&migration, table, column, sql_type)?;
+        }
+        migrate_placements(&migration)?;
+        for (column, sql_type) in [
+            ("return_history", "TEXT NOT NULL DEFAULT '[]'"),
+            ("check_head", "TEXT"),
+            ("check_since", "INTEGER"),
+            ("receipt", "INTEGER NOT NULL DEFAULT 0"),
+            ("legacy_head", "TEXT"),
+            ("conflict", "INTEGER"),
+            ("conflict_head", "TEXT"),
+        ] {
+            ensure_column(&migration, "merge_progress", column, sql_type)?;
+        }
+        for column in ["avail_ram_mb", "free_disk_mb", "cpu_load_pct"] {
+            ensure_column(&migration, "hosts", column, "INTEGER")?;
+        }
         migrate_guarded_handoffs(&migration)?;
         migration.commit().map_err(storage)?;
         Ok(Self {
@@ -625,6 +702,17 @@ fn save(
                     ],
                 )
                 .map_err(storage)?;
+            if record.status != Status::Voided {
+                transaction
+                    .execute(
+                        "INSERT INTO worker_preparations (worker, command_id)
+                     SELECT ?1, ?2 WHERE EXISTS (SELECT 1 FROM pin_revision WHERE revision > 0)
+                        OR EXISTS (SELECT 1 FROM advertised_pins WHERE revision >= 0)
+                     ON CONFLICT (worker) DO NOTHING",
+                        params![record.worker.0, signed(command.0)?],
+                    )
+                    .map_err(storage)?;
+            }
         }
     }
     for worker in after.superseded().difference(before.superseded()) {
@@ -702,7 +790,7 @@ pub(crate) fn adopt_issue_in(
     place_in(transaction, &key, worker, at).map(Some)
 }
 
-fn claim_routed(
+pub(crate) fn claim_routed(
     connection: &Connection,
     outpost: &str,
     issue: &str,
@@ -723,46 +811,90 @@ fn claim_routed(
     }
 }
 
-fn claim_mirror_host(
+pub(crate) fn mirror_access(
+    tx: &Transaction<'_>,
+    outpost: &str,
+    key: &Key,
+) -> Result<Option<bool>, Error> {
+    let Some((project, number)) = key.issue.rsplit_once('#') else {
+        return Ok(None);
+    };
+    if number == "0" && key.role == jidoka_domain::agent::COORDINATOR {
+        return Ok(None);
+    }
+    if !tx
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM project_ssh WHERE project = ?1)",
+            [project],
+            |row| row.get::<_, bool>(0),
+        )
+        .map_err(storage)?
+    {
+        return Ok(None);
+    }
+    Ok(Some(
+        directory::directory_of(directory::load(tx)?, &[])?
+            .routes(outpost, &ProjectId(project.to_owned())),
+    ))
+}
+
+fn claim_host(
     tx: &Transaction<'_>,
     outpost: &str,
     key: &Key,
     worker: &WorkerId,
-    hosted: Option<bool>,
+    binding: (Option<&str>, Option<&str>, bool),
+    requested: (Option<jidoka_domain::agent::AgentKind>, Option<&str>, bool),
     at: i64,
 ) -> Result<bool, Error> {
-    let Some((project, number)) = key.issue.rsplit_once('#') else {
-        return Ok(true);
-    };
-    if number == "0" && key.role == jidoka_domain::agent::COORDINATOR {
-        return Ok(true);
-    }
-    let mirrored: bool = tx
-        .query_row(
-            "SELECT EXISTS (SELECT 1 FROM project_ssh WHERE project = ?1)",
-            [project],
-            |row| row.get(0),
-        )
-        .map_err(storage)?;
-    if !mirrored {
-        return Ok(true);
-    }
-    if !directory::directory_of(directory::load(tx)?, &[])?
-        .routes(outpost, &ProjectId(project.to_owned()))
-    {
-        return Ok(false);
-    }
-    if let Some(available) = hosted {
-        return if available {
-            Ok(true)
-        } else {
-            Err(Error::NoHost)
-        };
-    }
-    if !crate::fleet::place_next_worker(tx, worker, outpost, -1, at)? {
+    let (_, selected, _) = binding;
+    let (kind, required, require_advertisement) = requested;
+    let managed = crate::pins::managed(tx, outpost)?;
+    if require_advertisement && !managed {
         return Err(Error::NoHost);
     }
+    match mirror_access(tx, outpost, key)? {
+        Some(false) => return Ok(false),
+        None if !managed => return Ok(true),
+        _ => {}
+    }
+    let agent = match kind {
+        Some(kind) => kind.name(),
+        None if require_advertisement || (managed && crate::pins::explicit(tx, outpost)?) => "",
+        None => selected.unwrap_or_else(|| jidoka_domain::agent::default_kind(&key.role).name()),
+    };
+    bind_claim(tx, outpost, worker, binding, agent, required, at)?;
     Ok(true)
+}
+
+fn bind_claim(
+    tx: &Transaction<'_>,
+    outpost: &str,
+    worker: &WorkerId,
+    binding: (Option<&str>, Option<&str>, bool),
+    agent: &str,
+    required: Option<&str>,
+    at: i64,
+) -> Result<(), Error> {
+    let (host, selected, movable) = binding;
+    if selected
+        .is_some_and(|prior| prior.is_empty() != agent.is_empty() || (!movable && prior != agent))
+    {
+        return Err(Error::NoHost);
+    }
+    if let Some(host) = host
+        && required.is_none_or(|name| name == host)
+        && crate::pins::eligible(tx, outpost, host, agent)?
+    {
+        if selected != Some(agent) {
+            crate::fleet::record_agent(tx, worker, agent)?;
+        }
+        return Ok(());
+    }
+    if !movable || !crate::fleet::place_next_worker(tx, worker, outpost, agent, required, -1, at)? {
+        return Err(Error::NoHost);
+    }
+    Ok(())
 }
 
 impl Store for Sqlite {
@@ -796,24 +928,89 @@ impl Store for Sqlite {
                     "INSERT INTO worker_hosts (worker, outpost, host)
                  SELECT ?1, h.outpost, h.host FROM ledgers l JOIN worker_hosts h ON h.worker = l.current
                  WHERE l.issue = ?2 AND l.role = ?3 AND h.host IS NOT NULL
+                   AND ((NOT EXISTS (SELECT 1 FROM advertised_pins p WHERE p.outpost = h.outpost)
+                         AND (SELECT revision FROM pin_revision) = 0)
+                       OR EXISTS (SELECT 1 FROM available_agents a JOIN worker_placements w ON a.agent = w.agent
+                         WHERE w.worker = l.current AND a.outpost = h.outpost AND a.host = h.host))
                  ON CONFLICT (worker) DO NOTHING",
                     params![worker.0, key.issue, key.role],
                 )
                 .map_err(storage)?;
+                transaction.execute(
+                    "INSERT INTO worker_placements (worker, agent)
+                     SELECT ?1, w.agent FROM ledgers l JOIN worker_placements w ON w.worker = l.current
+                     WHERE l.issue = ?2 AND l.role = ?3 AND EXISTS (SELECT 1 FROM worker_hosts WHERE worker = ?1)
+                     ON CONFLICT DO NOTHING",
+                    params![worker.0, key.issue, key.role],
+                ).map_err(storage)?;
             }
             supersede_in(transaction, key, &worker, at)
         })
     }
 
-    fn claim(&self, outpost: &str, command: CommandId, at: i64) -> Result<Option<Answer>, Error> {
+    fn current_offered(&self, outpost: &str, id: CommandId) -> Result<bool, Error> {
+        let connection = self.lock()?;
+        let issue = connection
+            .query_row(
+                "SELECT c.issue FROM commands c JOIN ledgers l ON l.current = c.worker
+             WHERE c.id = ?1 AND c.status = 'offered' AND instr(c.issue, '#') > 0",
+                [signed(id.0)?],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(storage)?;
+        issue.map_or(Ok(false), |issue| {
+            claim_routed(&connection, outpost, &issue, None, false)
+        })
+    }
+
+    fn claimed_target(&self, worker: &WorkerId) -> Result<Option<ClaimTarget>, Error> {
+        self.lock()?
+            .query_row(
+                "SELECT w.agent, w.model, w.effort, w.subscription FROM worker_placements w
+             JOIN commands c ON c.worker = w.worker
+             WHERE w.worker = ?1 AND w.agent <> '' AND c.status = 'claimed'",
+                [&worker.0],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(storage)?
+            .map(|(agent, model, effort, subscription)| {
+                Ok(ClaimTarget {
+                    kind: jidoka_domain::agent::AgentKind::from_name(&agent).ok_or_else(|| {
+                        Error::Storage(format!("unknown claimed Agent kind {agent}"))
+                    })?,
+                    model,
+                    effort,
+                    subscription,
+                })
+            })
+            .transpose()
+    }
+
+    fn claim_for(
+        &self,
+        outpost: &str,
+        command: CommandId,
+        target: Option<&ClaimTarget>,
+        host: Option<&str>,
+        require_advertisement: bool,
+        at: i64,
+    ) -> Result<Option<Answer>, Error> {
         self.transact(|transaction| {
             let id = signed(command.0)?;
             let found = transaction
                 .query_row(
-                    "SELECT c.issue, c.role, COALESCE(b.outpost, c.claimed_outpost), c.status = 'claimed',
-                            CASE WHEN b.host IS NOT NULL THEN h.name IS NOT NULL END
-                     FROM commands c LEFT JOIN worker_hosts b ON b.worker = c.worker
-                     LEFT JOIN hosts h ON h.outpost = b.outpost AND h.name = b.host
+                    "SELECT c.issue, c.role, c.routed, c.status = 'claimed',
+                            CASE WHEN c.outpost = ?2 THEN c.host END, c.agent, c.movable
+                     FROM command_routes c
                      WHERE c.id = ?1 AND (c.claimed_outpost IS NULL OR c.claimed_outpost = ?2)",
                     params![id, outpost],
                     |row| {
@@ -824,13 +1021,15 @@ impl Store for Sqlite {
                             },
                             row.get::<_, Option<String>>(2)?,
                             row.get::<_, bool>(3)?,
-                            row.get::<_, Option<bool>>(4)?,
+                            row.get::<_, Option<String>>(4)?,
+                            row.get::<_, Option<String>>(5)?,
+                            row.get::<_, bool>(6)?,
                         ))
                     },
                 )
                 .optional()
                 .map_err(storage)?;
-            let Some((key, routed, claimed, hosted)) = found else {
+            let Some((key, routed, claimed, hosted, selected, movable)) = found else {
                 return Ok(None);
             };
             if !claim_routed(transaction, outpost, &key.issue, routed.as_deref(), claimed)? {
@@ -841,7 +1040,8 @@ impl Store for Sqlite {
             let Some(claim) = after.claim(command) else {
                 return Ok(None);
             };
-            if claim.granted && !claim_mirror_host(transaction, outpost, &key, &claim.worker, hosted, at)? {
+            if claim.granted && !claim_host(transaction, outpost, &key, &claim.worker,
+                (hosted.as_deref(), selected.as_deref(), movable), (target.map(|t| t.kind), host, require_advertisement), at)? {
                 return Ok(None);
             }
             let kind = if claim.granted {
@@ -857,6 +1057,15 @@ impl Store for Sqlite {
                 (at, kind, &body(&key, &claim.worker, command)),
             )?;
             if claim.granted {
+                if movable && let Some(target) = target {
+                    transaction.execute(
+                        "INSERT INTO worker_placements (worker, agent, model, effort, subscription)
+                         VALUES (?1, ?2, ?3, ?4, ?5)
+                         ON CONFLICT (worker) DO UPDATE SET agent = excluded.agent, model = excluded.model,
+                             effort = excluded.effort, subscription = excluded.subscription",
+                        params![claim.worker.0, target.kind.name(), target.model, target.effort, target.subscription],
+                    ).map_err(storage)?;
+                }
                 transaction
                     .execute(
                         "UPDATE commands SET claimed_outpost = ?2 WHERE id = ?1 AND claimed_outpost IS NULL",
@@ -954,6 +1163,10 @@ impl Store for Sqlite {
                             params![&stream, signed(event.seq)?, event.at, event.kind, event.body],
                         )
                         .map_err(storage)?;
+                    // Placement can depend on this repair before the Driver processes it.
+                    if event.kind == "provisioned" {
+                        crate::failures::provisioned(transaction, outpost, event)?;
+                    }
                 }
             }
             Ok(cursor.up_to())
@@ -985,13 +1198,29 @@ impl Store for Sqlite {
         events_of(&mut statement, params![stream, signed(after)?, limit])
     }
 
+    fn defer_worker_event(&self, outpost: &str, seq: u64) -> Result<bool, Error> {
+        self.transact(|tx| {
+            let stream = crate::enrolments::active_stream(tx, outpost)?;
+            crate::findings::drive_event(tx, &stream, signed(seq)?, true)
+        })
+    }
+
+    fn deferred_worker_events(&self, outpost: &str) -> Result<Vec<Event>, Error> {
+        let connection = self.lock()?;
+        let stream = crate::enrolments::active_stream(&connection, outpost)?;
+        let mut statement = connection.prepare(
+            "SELECT seq, at, kind, body FROM outpost_events WHERE outpost = ?1 AND done_deferred ORDER BY seq",
+        ).map_err(storage)?;
+        events_of(&mut statement, [stream])
+    }
+
     fn done_decision(&self, outpost: &str, seq: u64) -> Result<Option<bool>, Error> {
         let connection = self.lock()?;
         let stream = crate::enrolments::active_stream(&connection, outpost)?;
         connection
             .query_row(
                 "SELECT e.done_accepted FROM outpost_events e JOIN driven d ON d.outpost = e.outpost
-                 WHERE e.outpost = ?1 AND e.seq = ?2 AND e.kind = 'agent_done' AND d.seq >= e.seq",
+                 WHERE e.outpost = ?1 AND e.seq = ?2 AND e.kind = 'agent_done' AND NOT e.done_deferred AND d.seq >= e.seq",
                 params![stream, signed(seq)?],
                 |row| row.get(0),
             )
@@ -1048,9 +1277,7 @@ impl Store for Sqlite {
     fn worker_outpost(&self, worker: &WorkerId) -> Result<Option<String>, Error> {
         self.lock()?
             .query_row(
-                "SELECT COALESCE(b.outpost, c.claimed_outpost)
-                 FROM commands c LEFT JOIN worker_hosts b ON b.worker = c.worker
-                 WHERE c.worker = ?1 ORDER BY c.id DESC LIMIT 1",
+                "SELECT routed FROM command_routes WHERE worker = ?1 ORDER BY id DESC LIMIT 1",
                 [&worker.0],
                 |row| row.get::<_, Option<String>>(0),
             )
@@ -1113,12 +1340,35 @@ impl Store for Sqlite {
             .map_err(storage)
     }
 
+    fn prepare_worker(
+        &self,
+        outpost: &str,
+        request: &jidoka_factory_store::Preparation<'_>,
+        now: &dyn Fn() -> i64,
+    ) -> Result<Option<jidoka_factory_store::PreparationDecision>, Error> {
+        self.transact(|tx| crate::preparation::prepare(tx, outpost, request, now))
+    }
+
+    fn expire_preparations(&self, at: i64) -> Result<(), Error> {
+        self.transact(|tx| crate::preparation::expire(tx, None, at))
+    }
+
     fn current_workers(&self) -> Result<Vec<Current>, Error> {
         let connection = self.lock()?;
         let mut statement = connection
             .prepare(
-                "SELECT ledgers.current, ledgers.issue, ledgers.role, worker_heard.heard, worker_heard.waiting_until
+                "SELECT ledgers.current, ledgers.issue, ledgers.role, worker_heard.heard, worker_heard.waiting_until,
+                        p.timed_out, CASE WHEN p.phase IN ('preparing','authorized') THEN p.deadline END,
+                        CASE WHEN p.worker IS NOT NULL THEN (
+                            SELECT MIN(f.failure) FROM worker_hosts b JOIN provisioning_faults f
+                              ON f.outpost = b.outpost AND f.host = b.host
+                            WHERE b.worker = p.worker AND
+                              ((f.agent = '' AND f.worker = p.worker)
+                               OR (f.agent <> '' AND f.agent = COALESCE(w.agent, p.agent)))
+                        ) END
                  FROM ledgers LEFT JOIN worker_heard ON worker_heard.worker = ledgers.current
+                 LEFT JOIN worker_preparations p ON p.worker = ledgers.current AND p.phase <> 'started'
+                 LEFT JOIN worker_placements w ON w.worker = ledgers.current
                  WHERE ledgers.current IS NOT NULL ORDER BY ledgers.issue, ledgers.role",
             )
             .map_err(storage)?;
@@ -1132,6 +1382,18 @@ impl Store for Sqlite {
                     },
                     heard: row.get(3)?,
                     waiting_until: row.get(4)?,
+                    preparation: match row.get(5)? {
+                        Some(timed_out) => Some(jidoka_factory_store::PreparationWait {
+                            deadline: row.get(6)?,
+                            timed_out,
+                            failure: row
+                                .get::<_, Option<i64>>(7)?
+                                .map(|value| read_unsigned(value, 7))
+                                .transpose()?
+                                .map(jidoka_factory_store::FailureId),
+                        }),
+                        None => None,
+                    },
                 })
             })
             .map_err(storage)?
@@ -1168,35 +1430,49 @@ impl Store for Sqlite {
             .map_err(storage)
     }
 
-    fn set_kinds(&self, outpost: &str, kinds: &[String]) -> Result<(), Error> {
-        let mut sorted = kinds.to_vec();
-        sorted.sort();
-        sorted.dedup();
-        self.lock()?
-            .execute(
-                "INSERT INTO kinds (outpost, names) VALUES (?1, ?2)
-                 ON CONFLICT (outpost) DO UPDATE SET names = excluded.names",
-                params![outpost, sorted.join("\n")],
+    fn agent_pins(&self) -> Result<AgentPins, Error> {
+        crate::pins::load(&*self.lock()?)
+    }
+
+    fn set_agent_pins(&self, pins: &[AgentPin], at: i64) -> Result<(), Error> {
+        self.transact(|tx| crate::pins::replace(tx, pins, at))
+    }
+
+    fn change_settings(
+        &self,
+        settings: &jidoka_factory_store::Settings,
+        pins: Option<&[AgentPin]>,
+        body: &str,
+        at: i64,
+    ) -> Result<AgentPins, Error> {
+        self.transact(|tx| {
+            if let Some(pins) = pins {
+                crate::pins::replace(tx, pins, at)?;
+            }
+            crate::registry::save_settings(tx, settings)?;
+            tx.execute(
+                "INSERT INTO events (at, kind, body) VALUES (?1, 'settings_changed', ?2)",
+                params![at, body],
             )
             .map_err(storage)?;
-        Ok(())
+            crate::pins::load(tx)
+        })
+    }
+
+    fn advertise(&self, outpost: &str, advertisement: &Advertisement) -> Result<bool, Error> {
+        self.transact(|tx| crate::pins::publish(tx, outpost, advertisement))
+    }
+
+    fn available_hosts(&self, outpost: &str, agent: &str) -> Result<Vec<String>, Error> {
+        crate::pins::hosts(&*self.lock()?, outpost, Some(agent))
+    }
+
+    fn set_kinds(&self, outpost: &str, kinds: &[String]) -> Result<(), Error> {
+        self.transact(|tx| crate::pins::save_kinds(tx, outpost, kinds))
     }
 
     fn kinds(&self, outpost: &str) -> Result<Vec<String>, Error> {
-        let names: Option<String> = self
-            .lock()?
-            .query_row(
-                "SELECT names FROM kinds WHERE outpost = ?1",
-                params![outpost],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(storage)?;
-        Ok(names
-            .unwrap_or_default()
-            .lines()
-            .map(str::to_owned)
-            .collect())
+        crate::pins::kinds(&*self.lock()?, outpost)
     }
 
     fn issue(&self, id: &str) -> Result<Option<Issue>, Error> {

@@ -135,6 +135,21 @@ fn forge_id(value: Option<String>) -> Result<Option<u64>, Error> {
         .transpose()
 }
 
+pub(crate) fn save_settings(
+    tx: &mut impl postgres::GenericClient,
+    settings: &Settings,
+) -> Result<(), Error> {
+    let polled =
+        i32::try_from(settings.poll_secs).map_err(|error| Error::Storage(error.to_string()))?;
+    tx.execute(
+        "INSERT INTO settings (only_row, poll_secs) VALUES (1, $1)
+             ON CONFLICT (only_row) DO UPDATE SET poll_secs = excluded.poll_secs",
+        &[&polled],
+    )
+    .map_err(storage)?;
+    Ok(())
+}
+
 impl Registry for Postgres {
     fn projects(&self) -> Result<Vec<ProjectRow>, Error> {
         let mut client = self.lock()?;
@@ -461,16 +476,7 @@ impl Registry for Postgres {
     }
 
     fn set_settings(&self, settings: &Settings) -> Result<(), Error> {
-        let polled =
-            i32::try_from(settings.poll_secs).map_err(|error| Error::Storage(error.to_string()))?;
-        self.lock()?
-            .execute(
-                "INSERT INTO settings (only_row, poll_secs) VALUES (1, $1)
-                 ON CONFLICT (only_row) DO UPDATE SET poll_secs = excluded.poll_secs",
-                &[&polled],
-            )
-            .map_err(storage)?;
-        Ok(())
+        save_settings(&mut *self.lock()?, settings)
     }
 
     fn secret(&self, name: &str) -> Result<Option<Sealed>, Error> {

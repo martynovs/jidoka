@@ -208,6 +208,17 @@ impl Worktrees {
         if metadata.parent() != Some(assigned.join("worktrees").as_path()) {
             return Ok(None);
         }
+        Ok(self
+            .registration_matches(&metadata, &assigned, worktree)?
+            .then_some(metadata))
+    }
+
+    fn registration_matches(
+        &self,
+        metadata: &Path,
+        assigned: &Path,
+        worktree: &Path,
+    ) -> Result<bool, String> {
         let user = self.agent_user.as_deref();
         if user.is_some()
             && !agent_command(user, OsStr::new("/bin/sh"))
@@ -217,31 +228,30 @@ impl Worktrees {
                     "jidoka-owner",
                 ])
                 .arg(worktree)
-                .arg(&metadata)
+                .arg(metadata)
                 .status()
                 .map_err(|why| why.to_string())?
                 .success()
         {
-            return Ok(None);
+            return Ok(false);
         }
         let common = Self::read_note(user, &metadata.join("commondir"))?
             .ok_or("linked Worktree has no Clone metadata")?;
         if !std::fs::canonicalize(metadata.join(common.strip_suffix('\n').unwrap_or(&common)))
             .is_ok_and(|common| common == assigned)
         {
-            return Ok(None);
+            return Ok(false);
         }
         // Git follows the checkout's pointer even if it resolves to another linked Worktree in the Clone.
         let Some(backlink) = Self::read_note(user, &metadata.join("gitdir"))? else {
-            return Ok(None);
+            return Ok(false);
         };
         let registered = metadata.join(backlink.strip_suffix('\n').unwrap_or(&backlink));
         let expected = std::fs::canonicalize(worktree).map_err(|why| why.to_string())?;
-        Ok((registered.ends_with(".git")
+        Ok(registered.ends_with(".git")
             && registered.parent().is_some_and(|parent| {
                 std::fs::canonicalize(parent).is_ok_and(|path| path == expected)
             }))
-        .then_some(metadata))
     }
 
     fn commit(&self, dir: &Path, reference: &str) -> Result<String, String> {
@@ -334,28 +344,20 @@ impl Worktrees {
         let user = self.agent_user.as_deref();
         let prior = Self::read_note(user, &note)?;
         let prior = prior.as_deref().and_then(|text| text.split_once('\n'));
-        let suffix = match prior {
-            Some((_, suffix)) if suffix.is_empty() || Self::valid_suffix(suffix) => {
-                suffix.to_owned()
-            }
-            Some(_) => return Err(format!("invalid Worktree suffix in {}", note.display())),
-            None => self.current(dir)?.unwrap_or_default(),
-        };
-        let tree = if suffix.is_empty() {
-            dir.to_path_buf()
-        } else {
-            Self::beside(dir, &suffix)
+        let (tree, suffix) = self.review_location(dir, &note, prior.map(|(_, suffix)| suffix))?;
+        // The Session may predate this Worker. Pin the selected commit before hooks can move HEAD.
+        let remember = |suffix: &str, head: &str| {
+            let value = format!("{worker} {head}\n{suffix}");
+            self.write_note(&note, &value)
         };
         let registered = tree.join(".git").exists() && self.has_checkout(repo, &tree)?;
         if registered
-            && Self::resumable(&tree)
-            && prior.is_some_and(|(previous, _)| previous == worker)
-            && Self::review_pinned(&tree, worker, user)?
+            && let Some((pin, _)) = prior
+            && let Some(head) = self.resume_review(&tree, worker, pin, active)?
         {
-            if Self::in_use(&tree, active) {
-                return Err(
-                    "the review Worktree is already bound to another running terminal".to_owned(),
-                );
+            // Older notes identify only the Worker. Keep its Session resumable offline.
+            if pin == worker {
+                remember(&suffix, &head)?;
             }
             return Ok(tree);
         }
@@ -370,23 +372,79 @@ impl Worktrees {
         } else {
             let suffix = format!("read-only.{worker}.{head}");
             let tree = Self::beside(dir, &suffix);
-            if Self::in_use(&tree, active) {
-                return Err(
-                    "the review Worktree is already bound to another running terminal".to_owned(),
-                );
-            }
-            if !tree.join(".git").exists() {
-                self.make(repo.as_os_str(), &tree, head, None)?;
-            } else if !self.has_checkout(repo, &tree)? || !self.fast_forward_clean(&tree, head) {
-                return Err(format!(
-                    "Worktree {} no longer matches the published commit",
-                    tree.display()
-                ));
-            }
+            Self::require_idle(&tree, active)?;
+            self.checkout_review(repo, &tree, head)?;
             (tree, suffix)
         };
-        self.write_note(&note, &format!("{worker}\n{suffix}"))?;
+        remember(&suffix, head)?;
         Ok(tree)
+    }
+
+    fn resume_review(
+        &self,
+        tree: &Path,
+        worker: &str,
+        pin: &str,
+        active: &BTreeSet<PathBuf>,
+    ) -> Result<Option<String>, String> {
+        let mut selection = pin.splitn(2, ' ');
+        if selection.next() != Some(worker)
+            || !Self::review_pinned(tree, worker, self.agent_user.as_deref())?
+        {
+            return Ok(None);
+        }
+        Self::require_idle(tree, active)?;
+        let head = self.head(tree)?;
+        if let Some(expected) = selection.next()
+            && head != expected
+        {
+            return Err(format!(
+                "review Worktree {} no longer matches the pinned commit {expected}",
+                tree.display()
+            ));
+        }
+        // Hooks can move HEAD even on the first attempt, before a Session exists.
+        Ok(Self::resumable(tree).then_some(head))
+    }
+
+    fn review_location(
+        &self,
+        dir: &Path,
+        note: &Path,
+        prior: Option<&str>,
+    ) -> Result<(PathBuf, String), String> {
+        let suffix = match prior {
+            Some(suffix) if suffix.is_empty() || Self::valid_suffix(suffix) => suffix.to_owned(),
+            Some(_) => return Err(format!("invalid Worktree suffix in {}", note.display())),
+            None => self.current(dir)?.unwrap_or_default(),
+        };
+        let tree = if suffix.is_empty() {
+            dir.to_path_buf()
+        } else {
+            Self::beside(dir, &suffix)
+        };
+        Ok((tree, suffix))
+    }
+
+    fn require_idle(tree: &Path, active: &BTreeSet<PathBuf>) -> Result<(), String> {
+        if Self::in_use(tree, active) {
+            return Err(
+                "the review Worktree is already bound to another running terminal".to_owned(),
+            );
+        }
+        Ok(())
+    }
+
+    fn checkout_review(&self, repo: &Path, tree: &Path, head: &str) -> Result<(), String> {
+        if !tree.join(".git").exists() {
+            self.make(repo.as_os_str(), tree, head, None)?;
+        } else if !self.has_checkout(repo, tree)? || !self.fast_forward_clean(tree, head) {
+            return Err(format!(
+                "Worktree {} no longer matches the published commit",
+                tree.display()
+            ));
+        }
+        Ok(())
     }
 
     fn in_use(tree: &Path, active: &BTreeSet<PathBuf>) -> bool {
@@ -396,10 +454,9 @@ impl Worktrees {
         })
     }
 
-    fn fast_forward_clean(&self, dir: &Path, published: &str) -> bool {
+    pub(crate) fn clean(&self, dir: &Path) -> bool {
         let tree = dir.as_os_str();
-        let clean = self
-            .checkout_git()
+        self.checkout_git()
             .args(in_clone(
                 tree,
                 &[
@@ -411,8 +468,12 @@ impl Worktrees {
                 ],
             ))
             .output()
-            .is_ok_and(|out| out.status.success() && out.stdout.is_empty());
-        clean
+            .is_ok_and(|out| out.status.success() && out.stdout.is_empty())
+    }
+
+    fn fast_forward_clean(&self, dir: &Path, published: &str) -> bool {
+        let tree = dir.as_os_str();
+        self.clean(dir)
             && self.head(dir).is_ok_and(|head| {
                 head == published
                     || self
@@ -566,5 +627,76 @@ impl Worktrees {
 
     pub(crate) fn started_as(dir: &Path, user: Option<&str>) -> std::io::Result<()> {
         agent_files::write(user, &Self::note(dir), b"", false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Worktrees;
+    use std::fs;
+
+    #[test]
+    fn a_standalone_repository_under_worktrees_cannot_claim_a_clone_registration() {
+        let mut random = [0; 8];
+        getrandom::fill(&mut random).expect("temporary name");
+        let base =
+            std::env::temp_dir().join(format!("jidoka-worktree-{:x}", u64::from_ne_bytes(random)));
+        fs::create_dir(&base).expect("temporary directory");
+        let clone = base.join("clone");
+        let tree = base.join("issue");
+        let metadata = clone.join(".git/worktrees/issue");
+        fs::create_dir(&tree).expect("checkout");
+        fs::write(tree.join(".git"), "gitdir: ../clone/.git/worktrees/issue\n")
+            .expect("checkout pointer");
+        let trees = Worktrees::new("git");
+        let check = || trees.checkout_metadata(&clone, &tree);
+        assert_eq!(check(), Ok(None));
+
+        fs::create_dir_all(&metadata).expect("registration directory");
+        assert_eq!(check(), Ok(None));
+        let init = trees
+            .checkout_git()
+            .current_dir(&metadata)
+            .args(["init", "--quiet", "--bare", "--template="])
+            .output()
+            .expect("standalone repository");
+        assert!(init.status.success(), "{:?}", init.stderr);
+        let error = trees
+            .commit_in(&tree, &metadata, "HEAD")
+            .expect_err("an unborn HEAD has no commit");
+        assert!(error.contains(&format!(
+            "cannot identify the commit in Worktree {}",
+            tree.display()
+        )));
+        fs::write(metadata.join("gitdir"), "../../../../issue/.git\n").expect("backlink");
+        assert_eq!(
+            check(),
+            Err("linked Worktree has no Clone metadata".to_owned())
+        );
+        fs::write(metadata.join("commondir"), ".\n").expect("foreign common directory");
+        assert_eq!(check(), Ok(None));
+        let assigned = clone.join(".git").canonicalize().expect("Clone metadata");
+        fs::write(metadata.join("commondir"), "../..\n").expect("common directory");
+        fs::remove_file(metadata.join("gitdir")).expect("remove backlink");
+        assert_eq!(
+            trees.registration_matches(&metadata, &assigned, &tree),
+            Ok(false)
+        );
+        fs::write(metadata.join("gitdir"), [b'x'; 4097]).expect("oversized backlink");
+        let error = trees
+            .registration_matches(&metadata, &assigned, &tree)
+            .expect_err("bounded backlink");
+        assert!(error.contains("gitdir: Agent file exceeds size limit"));
+        fs::write(metadata.join("gitdir"), "../../../../issue/.git\n").expect("restore backlink");
+        assert_eq!(
+            trees.registration_matches(&metadata, &assigned, &tree),
+            Ok(true)
+        );
+        let inaccessible = trees.with_agent_user(Some("invalid/user".to_owned()));
+        assert!(!matches!(
+            inaccessible.registration_matches(&metadata, &assigned, &tree),
+            Ok(true)
+        ));
+        fs::remove_dir_all(base).expect("remove fixture");
     }
 }

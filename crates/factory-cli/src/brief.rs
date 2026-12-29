@@ -5,15 +5,15 @@
 use jidoka_domain::agent::AgentKind;
 use jidoka_domain::pipeline::State;
 use jidoka_domain::strategy::{
-    CandidateOrder, PlacementDecision, Strategy, choose, rotate_candidates,
+    CandidateOrder, Capability, PlacementDecision, Strategy, choose, rotate_candidates,
 };
 use jidoka_factory_store::{
-    Error, Findings, Fleet, Key, ProjectRow, Quotas, Registry, Store, WorkerId,
+    ClaimTarget, Error, Findings, Fleet, Key, ProjectRow, Quotas, Registry, Store, WorkerId,
 };
 
 use crate::coordinator;
 use crate::drive;
-use crate::layers::{Files, resolve};
+use crate::layers::{Files, Resolved, resolve};
 use crate::pipelines;
 use crate::poll::TRIAGE;
 
@@ -238,8 +238,33 @@ pub fn build<S: Store + Registry + Fleet + Quotas + Findings>(
         )?;
     }
     push_review_delta(&mut sections, store, files, &key, worker, read_only)?;
+    push_reporting_sections(&mut sections, store, files, &key, &tools)?;
+    let read_only = resolved.read_only;
+    let target = match store.claimed_target(worker)? {
+        Some(target) => target,
+        None => select_target(store, worker, &key, resolved)?,
+    };
+    Ok(Some(Brief {
+        kind: target.kind,
+        text: sections.join("\n"),
+        tools,
+        model: target.model,
+        effort: target.effort,
+        subscription: target.subscription,
+        read_only,
+        verify_head,
+    }))
+}
+
+fn push_reporting_sections<S: Store>(
+    sections: &mut Vec<String>,
+    store: &S,
+    files: &dyn Files,
+    key: &Key,
+    tools: &[String],
+) -> Result<(), Error> {
     // The answer to an `ask` is not in its result, and nothing wakes an Agent that ended its turn: it is told to read for it.
-    if coordinator::project_of_key(&key).is_none() && tools.iter().any(|tool| tool == "inbox") {
+    if coordinator::project_of_key(key).is_none() && tools.iter().any(|tool| tool == "inbox") {
         sections.push(
             "## Asking\n\nWhen you cannot go on without a decision or data, call `ask`, then stay in your turn and read `inbox` again until the answer is there. Nothing wakes you once your turn has ended, so an answer you did not wait for is never read.\n"
                 .to_owned(),
@@ -254,83 +279,76 @@ pub fn build<S: Store + Registry + Fleet + Quotas + Findings>(
     if !outcomes.is_empty() {
         sections.push(format!("## Reporting\n\n{}\n", outcomes_section(&outcomes)));
     }
-    let read_only = resolved.read_only;
-    let target = select_target(store, worker, &key.issue, &key.role, resolved)?;
-    Ok(Some(Brief {
-        kind: target.kind,
-        text: sections.join("\n"),
-        tools,
-        model: target.model,
-        effort: target.effort,
-        subscription: target.subscription,
-        read_only,
-        verify_head,
-    }))
+    Ok(())
 }
 
-struct Target {
-    kind: AgentKind,
-    model: Option<String>,
-    effort: Option<String>,
-    subscription: Option<String>,
+pub(crate) fn candidate<S: Quotas>(
+    store: &S,
+    key: &Key,
+    mut resolved: Resolved,
+    eligible: impl FnMut(&Capability) -> bool,
+    now: i64,
+) -> Result<PlacementDecision, Error> {
+    let mut scoped = store.capabilities()?;
+    scoped.retain(eligible);
+    if resolved.rotation == CandidateOrder::RotateByIssue {
+        rotate_candidates(&mut resolved.candidates, &key.issue);
+    }
+    let strategy = Strategy {
+        name: key.role.clone(),
+        candidates: resolved.candidates,
+    };
+    Ok(choose(&strategy, &scoped, &store.quotas()?, now))
+}
+
+fn bound_candidate<S: Fleet + Quotas>(
+    store: &S,
+    worker: &WorkerId,
+    key: &Key,
+    resolved: Resolved,
+) -> Result<PlacementDecision, Error> {
+    let bound = store.bound()?.into_iter().find(|b| &b.worker == worker);
+    candidate(
+        store,
+        key,
+        resolved,
+        |cap| {
+            bound.as_ref().is_none_or(|bound| {
+                cap.outpost == bound.outpost
+                    && bound.host.as_ref().is_none_or(|host| cap.host == *host)
+            })
+        },
+        crate::clock::now_ms(),
+    )
 }
 
 fn select_target<S: Fleet + Quotas>(
     store: &S,
     worker: &WorkerId,
-    issue: &str,
-    role: &str,
-    resolved: crate::layers::Resolved,
-) -> Result<Target, Error> {
-    if !resolved.candidates.is_empty() {
-        let all_caps = store.capabilities()?;
-        if !all_caps.is_empty() {
-            let bound = store.bound()?.into_iter().find(|b| &b.worker == worker);
-            let host = bound
-                .as_ref()
-                .and_then(|b| b.host.as_deref().map(|host| (&b.outpost, host)));
-            let scoped: Vec<_> = match host {
-                Some((outpost, host)) => {
-                    let matching: Vec<_> = all_caps
-                        .iter()
-                        .filter(|c| c.outpost == *outpost && c.host == host)
-                        .cloned()
-                        .collect();
-                    if matching.is_empty() {
-                        all_caps
-                    } else {
-                        matching
-                    }
-                }
-                None => all_caps,
-            };
-            let quotas = store.quotas()?;
-            let mut candidates = resolved.candidates;
-            if resolved.rotation == CandidateOrder::RotateByIssue {
-                rotate_candidates(&mut candidates, issue);
-            }
-            let strategy = Strategy {
-                name: role.to_owned(),
-                candidates,
-            };
-            if let PlacementDecision::Place(chosen) =
-                choose(&strategy, &scoped, &quotas, crate::clock::now_ms())
-            {
-                return Ok(Target {
-                    kind: chosen.kind,
-                    model: Some(chosen.model),
-                    effort: chosen.effort,
-                    subscription: Some(chosen.subscription.0),
-                });
-            }
-        }
-    }
-    Ok(Target {
+    key: &Key,
+    mut resolved: Resolved,
+) -> Result<ClaimTarget, Error> {
+    let fallback = ClaimTarget {
         kind: resolved.kind,
-        model: resolved.model,
-        effort: resolved.effort,
-        subscription: resolved.subscription,
-    })
+        model: resolved.model.take(),
+        effort: resolved.effort.take(),
+        subscription: resolved.subscription.take(),
+    };
+    if !resolved.candidates.is_empty()
+        && let PlacementDecision::Place(chosen) = bound_candidate(store, worker, key, resolved)?
+    {
+        return Ok(chosen_target(chosen));
+    }
+    Ok(fallback)
+}
+
+pub(crate) fn chosen_target(chosen: jidoka_domain::strategy::Chosen) -> ClaimTarget {
+    ClaimTarget {
+        kind: chosen.kind,
+        model: Some(chosen.model),
+        effort: chosen.effort,
+        subscription: Some(chosen.subscription.0),
+    }
 }
 
 /// The outcomes of the Step the Course of an issue stands at, when it is a Step of this Role.

@@ -388,6 +388,119 @@ async fn an_outpost_inbox_is_read_by_its_owner_and_the_factory_admins() {
 }
 
 #[tokio::test]
+async fn alerts_name_the_workers_in_their_inbox_waiting_for_a_provisioning_failure() {
+    use jidoka_domain::agent::AgentKind;
+    use jidoka_factory_store::{Advertisement, AgentPin, ClaimTarget, Event, Key, WorkerId};
+
+    let served = serve().await;
+    let store = &served.store;
+    let pin = AgentPin {
+        agent: "claude-code".to_owned(),
+        tool: "claude".to_owned(),
+        version: "1.2.3".to_owned(),
+    };
+    store.set_agent_pins(&[pin], 1).unwrap();
+    assert!(
+        store
+            .advertise(
+                "o1",
+                &Advertisement {
+                    revision: Some(1),
+                    kinds: vec!["claude-code".to_owned()],
+                    hosts: Some(vec![("mac".to_owned(), 2, None)]),
+                    ..Advertisement::default()
+                }
+            )
+            .unwrap()
+    );
+    store
+        .change_directory(&[], 2, "adopt another Project", &mut |directory| {
+            directory.adopt(UserId(BOB), &ProjectId("other".to_owned()))
+        })
+        .unwrap();
+    let target = ClaimTarget {
+        kind: AgentKind::ClaudeCode,
+        model: None,
+        effort: None,
+        subscription: None,
+    };
+    for (issue, worker) in [("widgets#1", "blocked"), ("other#1", "private")] {
+        let key = Key {
+            issue: issue.to_owned(),
+            role: "developer".to_owned(),
+        };
+        let id = store.place(&key, WorkerId(worker.to_owned()), 2).unwrap();
+        assert!(
+            store
+                .claim_for("o1", id, Some(&target), Some("mac"), true, 3)
+                .unwrap()
+                .unwrap()
+                .claim
+                .granted
+        );
+    }
+    store
+        .accept_events(
+            "o1",
+            &[Event {
+                seq: 1,
+                at: 4,
+                kind: "provisioned".to_owned(),
+                body: json!({
+                    "kind": "provisioned", "host": "mac", "agent": "claude-code", "revision": 1,
+                    "tool": "claude", "version": "1.2.3", "outcome": "cli_failed",
+                    "duration_ms": 400, "flag": "--permission-mode"
+                })
+                .to_string(),
+            }],
+        )
+        .unwrap();
+    let failure = store
+        .provisioning_failure("o1", "claude-code")
+        .unwrap()
+        .unwrap();
+    assert_coordinator_wait(store, failure.0).await;
+    let (status, found) = get(&served, "/api/outposts/o1/inbox/messages", Some(BOB)).await;
+    assert_eq!(status, 200);
+    let body = found[0]["body"].as_str().unwrap();
+    assert!(body.contains("Worker private is waiting"));
+    assert!(
+        body.contains(&format!(
+            "Worker blocked is waiting for Failure {}",
+            failure.0
+        )),
+        "{body}"
+    );
+}
+
+async fn assert_coordinator_wait(store: &Arc<Sqlite>, failure: u64) {
+    use jidoka_factory_cli::{coordinator, service::Service};
+    use jidoka_protocol::client::jidoka_link::{Api, read_requests};
+
+    coordinator::ensure(store.as_ref(), "widgets", 5).unwrap();
+    let page = Service::new(Arc::clone(store), "o1".to_owned())
+        .read_requests(read_requests::Request {
+            id: "coordinator-widgets-5".to_owned(),
+            after: Some("0".to_owned()),
+            limit: None,
+        })
+        .await
+        .unwrap();
+    let wait = format!("Worker blocked is waiting for Failure {failure}.");
+    assert!(
+        page.requests
+            .iter()
+            .any(|request| request.body.contains(&wait))
+    );
+    assert!(
+        !page
+            .requests
+            .iter()
+            .any(|request| request.body.contains("Worker private"))
+    );
+}
+
+#[tokio::test]
 async fn the_failures_a_project_was_told_of_are_read_with_read_access() {
     let served = serve().await;
     let worker = Subject {
@@ -699,6 +812,14 @@ fn deciding(served: &Served) -> jidoka_factory_store::MessageId {
                 )
                 .unwrap(),
             ),
+        )
+        .unwrap();
+    served
+        .store
+        .touch_outpost(
+            "o1",
+            jidoka_factory_cli::clock::now_ms(),
+            jidoka_factory_cli::silence::LINK,
         )
         .unwrap();
     let driver =
@@ -1321,6 +1442,12 @@ async fn the_human_inbox_resolves_only_the_input_an_authorized_user_saw() {
         call(&served.base, "POST", &path, Some(DAN), None).await.0,
         204
     );
+    let (status, error) = call(&served.base, "POST", &path, Some(DAN), None).await;
+    assert_eq!(status, 409);
+    assert_eq!(
+        error["message"],
+        "this Input is not open in the human Inbox"
+    );
     let (_, listed) = get(&served, inbox, Some(DAN)).await;
     assert_eq!(listed.as_array().unwrap().len(), 1);
     assert_eq!(
@@ -1338,6 +1465,109 @@ async fn the_human_inbox_resolves_only_the_input_an_authorized_user_saw() {
             .store
             .forge_input_resolved(issue, source, &second)
             .unwrap()
+    );
+}
+
+#[tokio::test]
+async fn a_guarded_decision_needs_both_a_guarded_handoff_and_a_reachable_forge() {
+    let served = serve().await;
+    let ordinary = served
+        .store
+        .send_handoff("widgets", "Review the UI", 10)
+        .unwrap();
+    let guarded = served
+        .store
+        .ensure_guarded_handoff(
+            "widgets",
+            "widgets#1",
+            42,
+            HEAD_A,
+            &[".wrq.toml".to_owned()],
+            "Review CI",
+            11,
+        )
+        .unwrap()
+        .message;
+    for (message, why) in [
+        (ordinary, "this Message is not an open Guarded-path Handoff"),
+        (
+            guarded,
+            "cannot verify the merge request on the Forge; try again later",
+        ),
+    ] {
+        let path = format!("/api/messages/{}/guarded-handoff-decision", message.0);
+        let (status, error) = call(
+            &served.base,
+            "POST",
+            &path,
+            Some(DAN),
+            Some(json!({"headSha": HEAD_A, "approve": true})),
+        )
+        .await;
+        assert_eq!(status, 409);
+        assert_eq!(error["message"], why);
+        assert!(matches!(
+            served.store.message(message).unwrap().unwrap().state,
+            jidoka_factory_store::State::Open
+        ));
+    }
+}
+
+#[tokio::test]
+async fn losing_write_access_during_head_verification_leaves_the_handoff_open() {
+    let revoke = Arc::new(Mutex::new(None::<Arc<Sqlite>>));
+    let on_lookup = Arc::clone(&revoke);
+    let (endpoint, _) = merge_forge(move || {
+        if let Some(store) = on_lookup.lock().unwrap().take() {
+            store
+                .change_directory(&admins(), 12, "withdraw write Access", &mut |directory| {
+                    directory.grant(
+                        UserId(BOB),
+                        &ProjectId("widgets".to_owned()),
+                        UserId(DAN),
+                        Access::Read,
+                    )
+                })
+                .unwrap();
+        }
+    })
+    .await;
+    let served = serve_with_projects(vec![forge_project(&endpoint)]).await;
+    let handoff = served
+        .store
+        .ensure_guarded_handoff(
+            "widgets",
+            "widgets#1",
+            42,
+            HEAD_A,
+            &[".wrq.toml".to_owned()],
+            "Review CI",
+            11,
+        )
+        .unwrap()
+        .message;
+    *revoke.lock().unwrap() = Some(Arc::clone(&served.store));
+    let path = format!("/api/messages/{}/guarded-handoff-decision", handoff.0);
+    let (status, error) = call(
+        &served.base,
+        "POST",
+        &path,
+        Some(DAN),
+        Some(json!({"headSha": HEAD_A, "approve": true})),
+    )
+    .await;
+    assert_eq!(status, 403, "{error}");
+    assert!(matches!(
+        served.store.message(handoff).unwrap().unwrap().state,
+        jidoka_factory_store::State::Open
+    ));
+    assert!(
+        !served
+            .store
+            .guarded_handoff(handoff)
+            .unwrap()
+            .unwrap()
+            .approved
     );
 }
 

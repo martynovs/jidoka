@@ -1986,7 +1986,12 @@ async fn an_outpost_given_no_program_starts_the_agent_of_the_kind_the_factory_sa
     let argv = world.driver.argv(&terminal).unwrap();
     assert_eq!(argv[0], "claude");
     let brief_file = world.work.join(format!("{}.brief.md", name("triage-p-1")));
-    assert!(argv.contains(&brief_file.display().to_string()), "{argv:?}");
+    assert!(
+        argv.windows(2)
+            .any(|pair| pair[0] == "--append-system-prompt"
+                && pair[1].contains(&brief_file.display().to_string())),
+        "{argv:?}"
+    );
     let brief = std::fs::read_to_string(&brief_file).unwrap();
     assert!(brief.contains("Your Role: triage"), "{brief}");
     let config = &argv[argv.iter().position(|a| a == "--mcp-config").unwrap() + 1];

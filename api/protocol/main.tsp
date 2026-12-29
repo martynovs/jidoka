@@ -36,7 +36,7 @@ scalar IssueId extends string;
 @maxLength(64)
 scalar RoleName extends string;
 
-/** The name of a kind of Agent: `claude-code`, `codex` or `pi`. */
+/** An Agent kind from the Factory's toolchain. */
 @minLength(1)
 @maxLength(32)
 scalar AgentKind extends string;
@@ -248,6 +248,25 @@ model ForgeHostKeyVerified {
   worker: WorkerId;
 }
 
+/** A tool installation or CLI verification on a Host. Only a Project tool names a Worker. */
+model Provisioned {
+  kind: "provisioned";
+  host: string;
+  worker?: string;
+  /** Identifies retries of the same preparation, not a Run. */
+  attempt?: string;
+  /** Opaque identity of the prepared Worktree, never its path. */
+  worktree?: string;
+  agent: string;
+  revision: int64;
+  tool: string;
+  version: string;
+  file?: string;
+  flag?: string;
+  outcome: string;
+  duration_ms: int64;
+}
+
 /** What happened. */
 union EventBody {
   worker_started: WorkerStarted,
@@ -265,6 +284,7 @@ union EventBody {
   wrq_finished: WrqFinished,
   forge_host_key_mismatch: ForgeHostKeyMismatch,
   forge_host_key_verified: ForgeHostKeyVerified,
+  provisioned: Provisioned,
 }
 
 /** A recorded change the Outpost observed, with the time it happened on the Host. */
@@ -367,6 +387,10 @@ model QuotaReport {
 
 /** What an Outpost can run and where: the kinds of Agent it can run, the Hosts it has, its model capabilities and real Subscription quota reports. */
 model Advertised {
+  /** Factory revision whose Agent binaries have been verified on this Outpost. */
+  pin_revision?: int64;
+  /** An explicit program takes no Factory Agent capabilities. */
+  explicit_program?: boolean;
   kinds: AgentKind[];
 
   /** The Hosts of the Outpost, as it says them on every pass; an Outpost that does not say keeps the Hosts it said before. */
@@ -392,6 +416,44 @@ model Advertised {
 @route("/advertise")
 @post
 op advertise(@body advertised: Advertised): Advertised;
+
+/** An exact version and its approved mise identifier. */
+model AgentPin {
+  agent: string;
+  tool: string;
+  version: string;
+}
+
+model AgentPins {
+  revision: int64;
+  pins: AgentPin[];
+}
+
+@route("/agent-pins")
+@get
+op readAgentPins(): AgentPins;
+
+/** A single terminal preparation attempt for a claimed Command. */
+model Preparation {
+  worker: string;
+  command: string;
+  attempt: string;
+  revision: int64;
+  agent: string;
+  /** begin, authorize, started or abandon. */
+  action: string;
+}
+
+model PreparationDecision {
+  allowed: boolean;
+  host: string;
+  /** Deadline for launch authorization, in epoch milliseconds. */
+  deadline: int64;
+}
+
+@route("/prepare-worker")
+@post
+op prepareWorker(@body preparation: Preparation): PreparationDecision;
 
 /** Where the work of an issue is kept on the Forge: the address to clone the Project's repository from, and the branch of the issue. */
 model Repository {

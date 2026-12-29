@@ -121,10 +121,15 @@ pub(crate) fn split_restart_suffix(name: &str) -> (&str, u32) {
 /// # Errors
 /// [`Error`] when the store fails.
 pub fn restart_on_exit<S: Store>(store: &S, worker: &WorkerId, at: i64) -> Result<bool, Error> {
-    let Some((key, true)) = store.worker_standing(worker)? else {
+    let Some(one) = store
+        .current_workers()?
+        .into_iter()
+        .find(|one| &one.worker == worker)
+    else {
         return Ok(false);
     };
-    if project_of_key(&key).is_none() {
+    let key = one.key;
+    if one.preparation.is_some() || project_of_key(&key).is_none() {
         return Ok(false);
     }
     let (base, prior) = split_restart_suffix(&worker.0);

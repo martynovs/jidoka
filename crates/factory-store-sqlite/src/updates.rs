@@ -29,6 +29,26 @@ fn read_update_row(row: &Row<'_>) -> rusqlite::Result<UpdateRequestRow> {
     })
 }
 
+pub(crate) fn save_version(
+    tx: &rusqlite::Connection,
+    outpost: &str,
+    version: &str,
+    build_sha: Option<&str>,
+    at: i64,
+) -> Result<(), Error> {
+    tx.execute(
+        "INSERT INTO outpost_versions (outpost, version, build_sha, reported_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (outpost) DO UPDATE SET
+                version = excluded.version,
+                build_sha = excluded.build_sha,
+                reported_at = excluded.reported_at",
+        params![outpost, version, build_sha, at],
+    )
+    .map(drop)
+    .map_err(storage)
+}
+
 impl Updates for Sqlite {
     fn record_outpost_version(
         &self,
@@ -37,18 +57,7 @@ impl Updates for Sqlite {
         build_sha: Option<&str>,
         at: i64,
     ) -> Result<(), Error> {
-        self.lock()?
-            .execute(
-                "INSERT INTO outpost_versions (outpost, version, build_sha, reported_at)
-                 VALUES (?1, ?2, ?3, ?4)
-                 ON CONFLICT (outpost) DO UPDATE SET
-                    version = excluded.version,
-                    build_sha = excluded.build_sha,
-                    reported_at = excluded.reported_at",
-                params![outpost, version, build_sha, at],
-            )
-            .map(drop)
-            .map_err(storage)
+        save_version(&*self.lock()?, outpost, version, build_sha, at)
     }
 
     fn outpost_versions(&self) -> Result<Vec<OutpostVersionRow>, Error> {

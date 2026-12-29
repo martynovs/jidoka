@@ -85,6 +85,159 @@ impl Files for Remembered {
     }
 }
 
+/// Command paging and claims must not queue behind a Project's Forge. A missing or
+/// expired answer withholds just that Project until a later pass observes the refresh.
+pub(crate) struct PlacementFiles {
+    files: Arc<dyn Files>,
+    seen: Mutex<BTreeMap<(String, String), Refresh>>,
+}
+
+struct PlacementReader {
+    files: Arc<PlacementFiles>,
+    outpost: String,
+}
+
+#[derive(Default)]
+struct Refresh {
+    reading: bool,
+    success: Option<(Instant, Option<String>)>,
+    failure: Option<(Instant, String)>,
+    readers: BTreeMap<String, Reader>,
+}
+
+enum Reader {
+    Waiting,
+    Ready,
+    Using(Instant),
+}
+
+impl PlacementFiles {
+    pub(crate) fn new(files: Arc<dyn Files>) -> Arc<Self> {
+        Arc::new(Self {
+            files,
+            seen: Mutex::default(),
+        })
+    }
+
+    pub(crate) fn reader(self: &Arc<Self>, outpost: &str) -> Arc<dyn Files> {
+        Arc::new(PlacementReader {
+            files: Arc::clone(self),
+            outpost: outpost.to_owned(),
+        })
+    }
+}
+
+impl Files for PlacementReader {
+    fn read(&self, project: &str, path: &str) -> Result<Option<String>, String> {
+        let key = (project.to_owned(), path.to_owned());
+        let mut seen = self
+            .files
+            .seen
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let lookup = seen.entry(key.clone()).or_default();
+        if let Some(answer) = lookup.answer(&self.outpost, Instant::now()) {
+            return answer;
+        }
+        if !lookup.reading {
+            lookup.reading = true;
+            let shared = Arc::clone(&self.files);
+            tokio::task::spawn_blocking(move || {
+                let answer =
+                    read_file(&*shared.files, &key.0, &key.1).map_err(|why| why.to_string());
+                let mut seen = shared.seen.lock().unwrap_or_else(PoisonError::into_inner);
+                let lookup = seen.entry(key).or_default();
+                lookup.publish(Instant::now(), answer);
+            });
+        }
+        Err("waiting for Project configuration".to_owned())
+    }
+}
+
+impl Refresh {
+    fn publish(&mut self, now: Instant, answer: Result<Option<String>, String>) {
+        self.reading = false;
+        match answer {
+            Ok(text) => {
+                self.success = Some((now, text));
+                self.failure = None;
+            }
+            Err(why) => {
+                self.failure = Some((now, why));
+                return;
+            }
+        }
+        self.readers.retain(|_, reader| {
+            if matches!(reader, Reader::Using(_)) {
+                return false;
+            }
+            *reader = Reader::Ready;
+            true
+        });
+    }
+
+    fn answer(&mut self, outpost: &str, now: Instant) -> Option<Result<Option<String>, String>> {
+        const KEPT: Duration = Duration::from_secs(5);
+        if let Some((at, text)) = &self.success {
+            // Every waiting Outpost gets its own chance to use a successful refresh,
+            // including the claim immediately following a slow poll or reconnect.
+            let reader = self.readers.get(outpost);
+            let usable = match reader {
+                Some(Reader::Using(first)) => now.duration_since(*first) < KEPT,
+                Some(Reader::Ready) => true,
+                _ => self.failure.is_none() && now.duration_since(*at) < KEPT,
+            };
+            if usable {
+                if !matches!(reader, Some(Reader::Using(_))) {
+                    self.readers.insert(outpost.to_owned(), Reader::Using(now));
+                }
+                return Some(Ok(text.clone()));
+            }
+        }
+        if let Some((at, why)) = &self.failure
+            && now.duration_since(*at) < KEPT
+        {
+            return Some(Err(why.clone()));
+        }
+        self.readers.insert(outpost.to_owned(), Reader::Waiting);
+        None
+    }
+}
+
+#[test]
+fn a_slow_outpost_can_consume_a_completed_refresh_even_if_another_polled_first() {
+    let now = Instant::now();
+    let mut role = Refresh::default();
+    assert_eq!(role.answer("capable", now), None);
+    let answer = Ok(Some("[developer]".to_owned()));
+    role.publish(now, answer.clone());
+    assert_eq!(
+        role.answer("other", now + Duration::from_secs(4)),
+        Some(answer.clone())
+    );
+    let next_pass = now + Duration::from_secs(10);
+    assert_eq!(role.answer("other", next_pass), None);
+    role.publish(next_pass, Err("offline".to_owned()));
+    assert_eq!(
+        role.answer("other", next_pass),
+        Some(Err("offline".to_owned()))
+    );
+    assert_eq!(role.answer("capable", next_pass), Some(answer.clone()));
+    assert_eq!(
+        role.answer("capable", next_pass + Duration::from_secs(1)),
+        Some(answer)
+    );
+    assert_eq!(
+        role.answer("capable", next_pass + Duration::from_secs(10)),
+        None
+    );
+    let later = next_pass + Duration::from_secs(10);
+    assert_eq!(role.answer("capable", later), None);
+    assert_eq!(role.answer("other", later), None);
+    role.publish(later, Ok(None));
+    assert_eq!(role.answer("other", later), Some(Ok(None)));
+}
+
 /// The longest file of a repository that says anything: a longer one is read as no file, so that a repository cannot make the Factory chew on
 /// what it likes.
 pub const MAX_FILE: usize = 256 * 1024;
@@ -140,9 +293,13 @@ pub fn read_file(
 
 /// Report settings syntax errors without copying repository text into the Inbox or logs.
 pub(crate) fn parse_table(text: &str, path: &str) -> Result<toml::Table, String> {
-    toml::from_str(text).map_err(|error: toml::de::Error| match error.span() {
-        Some(span) => format!("{path}: invalid TOML at byte {}", span.start),
-        None => format!("{path}: invalid TOML"),
+    toml::from_str(text).map_err(|error: toml::de::Error| {
+        use std::fmt::Write as _;
+        let mut message = format!("{path}: invalid TOML");
+        if let Some(span) = error.span() {
+            let _written = write!(message, " at byte {}", span.start);
+        }
+        message
     })
 }
 

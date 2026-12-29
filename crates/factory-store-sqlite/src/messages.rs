@@ -133,7 +133,7 @@ pub(crate) fn save(
             .execute(
                 &format!(
                     "INSERT INTO messages ({COLUMNS}, head, follow_ups) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
-                     ON CONFLICT (id) DO UPDATE SET open = excluded.open, replier = excluded.replier, reply = excluded.reply, hidden = excluded.hidden, head = excluded.head, follow_ups = excluded.follow_ups"
+                     ON CONFLICT (id) DO UPDATE SET open = excluded.open, replier = excluded.replier, reply = excluded.reply, hidden = excluded.hidden, body = excluded.body, head = excluded.head, follow_ups = excluded.follow_ups"
                 ),
                 params![
                     signed(id.0)?,

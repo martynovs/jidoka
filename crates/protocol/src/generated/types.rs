@@ -372,6 +372,7 @@ pub enum EventBody {
     WrqFinished(WrqFinished),
     ForgeHostKeyMismatch(ForgeHostKeyMismatch),
     ForgeHostKeyVerified(ForgeHostKeyVerified),
+    Provisioned(Provisioned),
 }
 impl EventBody {
     pub const DESCRIPTION: &'static str = r#"What happened."#;
@@ -777,9 +778,71 @@ fn literal_forgehostkeyverified_kind<'de, D: serde::Deserializer<'de>>(
     one_of(deserializer, &["forge_host_key_verified"])
 }
 
+/// A tool installation or CLI verification on a Host. Only a Project tool names a Worker.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Provisioned {
+    #[serde(rename = "kind", deserialize_with = "literal_provisioned_kind")]
+    pub kind: String,
+    #[serde(rename = "host")]
+    pub host: String,
+    #[serde(rename = "worker", default, skip_serializing_if = "Option::is_none")]
+    pub worker: Option<String>,
+    /// Identifies retries of the same preparation, not a Run.
+    #[serde(rename = "attempt", default, skip_serializing_if = "Option::is_none")]
+    pub attempt: Option<String>,
+    /// Opaque identity of the prepared Worktree, never its path.
+    #[serde(rename = "worktree", default, skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<String>,
+    #[serde(rename = "agent")]
+    pub agent: String,
+    #[serde(rename = "revision")]
+    pub revision: i64,
+    #[serde(rename = "tool")]
+    pub tool: String,
+    #[serde(rename = "version")]
+    pub version: String,
+    #[serde(rename = "file", default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+    #[serde(rename = "flag", default, skip_serializing_if = "Option::is_none")]
+    pub flag: Option<String>,
+    #[serde(rename = "outcome")]
+    pub outcome: String,
+    #[serde(rename = "duration_ms")]
+    pub duration_ms: i64,
+}
+
+impl Provisioned {
+    pub const DESCRIPTION: &'static str =
+        r#"A tool installation or CLI verification on a Host. Only a Project tool names a Worker."#;
+    pub const ATTEMPT_DESCRIPTION: &'static str =
+        r#"Identifies retries of the same preparation, not a Run."#;
+    pub const WORKTREE_DESCRIPTION: &'static str =
+        r#"Opaque identity of the prepared Worktree, never its path."#;
+}
+
+fn literal_provisioned_kind<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<String, D::Error> {
+    one_of(deserializer, &["provisioned"])
+}
+
 /// What an Outpost can run and where: the kinds of Agent it can run, the Hosts it has, its model capabilities and real Subscription quota reports.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Advertised {
+    /// Factory revision whose Agent binaries have been verified on this Outpost.
+    #[serde(
+        rename = "pin_revision",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub pin_revision: Option<i64>,
+    /// An explicit program takes no Factory Agent capabilities.
+    #[serde(
+        rename = "explicit_program",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub explicit_program: Option<bool>,
     #[serde(rename = "kinds")]
     pub kinds: Vec<AgentKind>,
     /// The Hosts of the Outpost, as it says them on every pass; an Outpost that does not say keeps the Hosts it said before.
@@ -805,6 +868,10 @@ pub struct Advertised {
 
 impl Advertised {
     pub const DESCRIPTION: &'static str = r#"What an Outpost can run and where: the kinds of Agent it can run, the Hosts it has, its model capabilities and real Subscription quota reports."#;
+    pub const PIN_REVISION_DESCRIPTION: &'static str =
+        r#"Factory revision whose Agent binaries have been verified on this Outpost."#;
+    pub const EXPLICIT_PROGRAM_DESCRIPTION: &'static str =
+        r#"An explicit program takes no Factory Agent capabilities."#;
     pub const HOSTS_DESCRIPTION: &'static str = r#"The Hosts of the Outpost, as it says them on every pass; an Outpost that does not say keeps the Hosts it said before."#;
     pub const CAPABILITIES_DESCRIPTION: &'static str =
         r#"The `(Host, Agent kind, model, Subscription)` capabilities this Outpost can run."#;
@@ -815,7 +882,7 @@ impl Advertised {
         r#"Optional git commit SHA baked into this Outpost build."#;
 }
 
-/// The name of a kind of Agent: `claude-code`, `codex` or `pi`.
+/// An Agent kind from the Factory's toolchain.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct AgentKind(pub String);
@@ -828,8 +895,7 @@ impl std::fmt::Display for AgentKind {
 impl AgentKind {
     pub const MIN_LENGTH: usize = 1;
     pub const MAX_LENGTH: usize = 32;
-    pub const DESCRIPTION: &'static str =
-        r#"The name of a kind of Agent: `claude-code`, `codex` or `pi`."#;
+    pub const DESCRIPTION: &'static str = r#"An Agent kind from the Factory's toolchain."#;
 }
 
 /// A Host of an Outpost: the name the Outpost gives it, how many Workers it holds at once, and optional live vitals.
@@ -920,6 +986,69 @@ pub struct QuotaReport {
 
 impl QuotaReport {
     pub const DESCRIPTION: &'static str = r#"Real quota utilization report for a named Subscription, shared across all Hosts and compatible Agent kinds."#;
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AgentPins {
+    #[serde(rename = "revision")]
+    pub revision: i64,
+    #[serde(rename = "pins")]
+    pub pins: Vec<AgentPin>,
+}
+
+/// An exact version and its approved mise identifier.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AgentPin {
+    #[serde(rename = "agent")]
+    pub agent: String,
+    #[serde(rename = "tool")]
+    pub tool: String,
+    #[serde(rename = "version")]
+    pub version: String,
+}
+
+impl AgentPin {
+    pub const DESCRIPTION: &'static str = r#"An exact version and its approved mise identifier."#;
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PreparationDecision {
+    #[serde(rename = "allowed")]
+    pub allowed: bool,
+    #[serde(rename = "host")]
+    pub host: String,
+    /// Deadline for launch authorization, in epoch milliseconds.
+    #[serde(rename = "deadline")]
+    pub deadline: i64,
+}
+
+impl PreparationDecision {
+    pub const DEADLINE_DESCRIPTION: &'static str =
+        r#"Deadline for launch authorization, in epoch milliseconds."#;
+}
+
+/// A single terminal preparation attempt for a claimed Command.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Preparation {
+    #[serde(rename = "worker")]
+    pub worker: String,
+    #[serde(rename = "command")]
+    pub command: String,
+    #[serde(rename = "attempt")]
+    pub attempt: String,
+    #[serde(rename = "revision")]
+    pub revision: i64,
+    #[serde(rename = "agent")]
+    pub agent: String,
+    /// begin, authorize, started or abandon.
+    #[serde(rename = "action")]
+    pub action: String,
+}
+
+impl Preparation {
+    pub const DESCRIPTION: &'static str =
+        r#"A single terminal preparation attempt for a claimed Command."#;
+    pub const ACTION_DESCRIPTION: &'static str = r#"begin, authorize, started or abandon."#;
 }
 
 /// What an Outpost needs to start the Agent of a Worker whose start it was granted: the kind of Agent, its Brief and the tools of its Role.

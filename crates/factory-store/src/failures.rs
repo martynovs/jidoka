@@ -1,7 +1,7 @@
-//! The Factory's Failures, kept by the same store as its Messages: an Event of a fault joins or opens a Failure, and opening one sends its Alerts
-//! to the Inboxes concerned in the same transaction; resolving one hides them.
+//! The Factory's Failures and their Alerts: opening a Failure or adding a newly affected
+//! Project tells the Inboxes concerned in the same transaction; resolving it hides the Alerts.
 
-use jidoka_domain::failure::{Failure, Resolution, Standing, Subject, Thing};
+use jidoka_domain::failure::{Failure, ProvisioningOutcome, Resolution, Standing, Subject, Thing};
 
 use crate::{Error, FailureId};
 
@@ -9,6 +9,9 @@ pub use jidoka_domain::failure::{Refusal as FailureRefusal, Reported};
 
 /// The Failures.
 pub trait Failures: Send + Sync {
+    /// The open Failure that withholds an Agent kind from placement on this Outpost.
+    fn provisioning_failure(&self, outpost: &str, agent: &str) -> Result<Option<FailureId>, Error>;
+
     /// An Event of a fault of a kind on a subject. It joins the open Failure of that kind on that subject, or opens one and, in the same
     /// transaction, sends an Alert saying `body` to each Inbox concerned, given the `projects` the fault affects.
     ///
@@ -59,6 +62,119 @@ pub trait Failures: Send + Sync {
         after: FailureId,
         limit: u32,
     ) -> Result<Vec<(FailureId, Failure)>, Error>;
+}
+
+/// An Outpost's typed provisioning Event. Projects come from Worker bindings, never the Event.
+#[derive(serde::Deserialize)]
+pub struct Provisioned<'a> {
+    /// The Host local to the reporting Outpost.
+    pub host: &'a str,
+    /// The Worker preparing its Worktree, absent for Agent installations.
+    pub worker: Option<&'a str>,
+    attempt: Option<&'a str>,
+    worktree: Option<&'a str>,
+    /// Empty only for Project tools.
+    pub agent: &'a str,
+    /// Pin revision observed before provisioning.
+    pub revision: i64,
+    /// The reported result.
+    pub outcome: ProvisioningOutcome,
+    /// The responsible Project file, when known.
+    pub file: Option<&'a str>,
+    tool: &'a str,
+    version: &'a str,
+    flag: Option<&'a str>,
+}
+
+impl Provisioned<'_> {
+    /// A Project report names its preparation and Worktree without exposing an absolute path.
+    /// Agent installations have none of those fields.
+    pub fn valid_source(
+        worker: Option<&str>,
+        attempt: Option<&str>,
+        worktree: Option<&str>,
+        agent: &str,
+        file: Option<&str>,
+    ) -> bool {
+        let hex = |s: &str, len| s.len() == len && s.bytes().all(|b| b.is_ascii_hexdigit());
+        match (worker, attempt, worktree) {
+            (Some(worker), Some(attempt), Some(worktree)) => {
+                !worker.is_empty()
+                    && agent.is_empty()
+                    && hex(attempt, 32)
+                    && hex(worktree, 64)
+                    && file.is_none_or(relative_file)
+            }
+            (None, None, None) => !agent.is_empty() && file.is_none(),
+            _ => false,
+        }
+    }
+
+    /// The Worktree's fault key, empty for an Agent installation.
+    pub fn worktree(&self) -> Result<&str, Error> {
+        if Self::valid_source(
+            self.worker,
+            self.attempt,
+            self.worktree,
+            self.agent,
+            self.file,
+        ) {
+            Ok(self.worktree.unwrap_or_default())
+        } else {
+            Err(Error::Malformed("invalid provisioning source".to_owned()))
+        }
+    }
+
+    /// A stale Agent observation cannot open or clear a current Failure. Pin removal
+    /// itself withdraws the source, even if an Outpost never comes back.
+    pub fn matches_pin(&self, pins: &crate::AgentPins) -> bool {
+        let prerequisite = self.outcome == ProvisioningOutcome::InstallFailed
+            && self.agent == "freehand"
+            && self.tool == "uv"
+            && self.version == "0.14.0";
+        self.revision == pins.revision
+            && self.outcome != ProvisioningOutcome::Withdrawn
+            && pins.pins.iter().any(|pin| {
+                pin.agent == self.agent
+                    && (prerequisite || (pin.tool == self.tool && pin.version == self.version))
+            })
+    }
+
+    /// The information an authorized Inbox needs to correct this installation.
+    pub fn detail(&self) -> String {
+        let mut detail = match self.worker {
+            Some(worker) => format!("Worker {worker}"),
+            None => self.agent.to_owned(),
+        };
+        detail.push_str(match self.outcome {
+            ProvisioningOutcome::CliFailed => ": CLI verification failed for ",
+            _ => ": installation failed for ",
+        });
+        detail.push_str(self.tool);
+        if !self.version.is_empty() {
+            detail.push('@');
+            detail.push_str(self.version);
+        }
+        if let Some(file) = self.file {
+            detail.push_str(" in ");
+            detail.push_str(file);
+        }
+        if let Some(flag) = self.flag {
+            detail.push_str("; missing ");
+            detail.push_str(flag);
+        }
+        detail
+    }
+}
+
+fn relative_file(path: &str) -> bool {
+    path.len() <= 128
+        && path.split('/').all(|part| {
+            !matches!(part, "" | "." | "..")
+                && part
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._+-@".contains(&b))
+        })
 }
 
 /// A Failure as a table keeps it.

@@ -94,15 +94,19 @@ pub struct HostPlacement<'a> {
     pub outpost: &'a str,
     /// The Host's name on that Outpost.
     pub host: &'a str,
+    /// The Agent kind required on this Host.
+    pub kind: AgentKind,
     /// How long the Host may have been faulty and still take this Role; negative requires a healthy Host.
     pub fast_after: i64,
 }
 
-/// An Outpost selected for new work of a Role, not yet assigned to a Host.
+/// An Outpost selected for new work of a Role.
 #[derive(Debug, Clone, Copy)]
 pub struct OutpostPlacement<'a> {
     /// The selected Outpost.
     pub outpost: &'a str,
+    /// A Strategy may require a particular Host rather than any with the kind.
+    pub host: Option<&'a str>,
     /// The Role's required Agent kind.
     pub kind: AgentKind,
     /// How long a Host may have been faulty and still take this Role.
@@ -195,20 +199,29 @@ pub trait Fleet: Send + Sync {
     fn bound(&self) -> Result<Vec<Bound>, Error>;
 
     /// The Commands after a cursor, in order, up to `limit`: those routed to the Outpost and those without a route.
-    /// The caller checks the receiving Outpost's current Project Access for unrouted Project Commands.
+    /// Offers for a different launch mode are excluded. The caller checks Project Access and Strategy eligibility.
     ///
     /// # Errors
     /// [`Error::Storage`] when the database fails.
     fn commands_for(&self, outpost: &str, after: u64, limit: u32) -> Result<Vec<Stored>, Error>;
 
-    /// Current unbound Project Commands still offered at or before the cursor, in order.
-    /// The caller checks the receiving Outpost's current Project Access.
+    /// Up to `limit` current Project offers in `(after, through]`, ordered by Command id.
+    /// For an Outpost, replay offers open to its launch mode. The caller checks current
+    /// Project Access and Strategy eligibility. With no Outpost, list only offers without
+    /// a usable Host reservation, so a placement Wait does not count as Worker silence.
     ///
     /// # Errors
     /// [`Error::Storage`] when the database fails.
-    fn pending_project_commands_through(&self, through: u64) -> Result<Vec<Stored>, Error>;
+    fn pending_project_commands(
+        &self,
+        outpost: Option<&str>,
+        after: u64,
+        through: u64,
+        limit: u32,
+    ) -> Result<Vec<Stored>, Error>;
 
-    /// The Outpost a Command is routed to by a binding or an earlier claim; none for an unrouted or unknown Command.
+    /// The Outpost a Command is restricted to. A managed Agent's unclaimed Project offer
+    /// may still have a Host reservation while its route is open to Strategy selection.
     ///
     /// # Errors
     /// [`Error::Storage`] when the database fails.

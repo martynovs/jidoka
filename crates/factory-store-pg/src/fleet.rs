@@ -43,9 +43,11 @@ pub(crate) fn bind_merge_worker(
                 outpost: &binding.outpost,
                 host,
                 fast_after: binding.fast_after,
+                kind: binding.kind,
             },
             at,
         ),
+        None if crate::pins::managed(tx, &binding.outpost)? => Ok(false),
         None => bind_worker(tx, &binding.worker, &binding.outpost, None),
     }
 }
@@ -59,8 +61,24 @@ fn bind_available_worker(
     let HostPlacement {
         outpost,
         host,
+        kind,
         fast_after,
     } = placement;
+    bind_if_eligible(tx, worker, outpost, host, kind.name(), fast_after, at)
+}
+
+fn bind_if_eligible(
+    tx: &mut Transaction<'_>,
+    worker: &WorkerId,
+    outpost: &str,
+    host: &str,
+    agent: &str,
+    fast_after: i64,
+    at: i64,
+) -> Result<bool, Error> {
+    if !crate::pins::eligible(tx, outpost, host, agent)? {
+        return Ok(false);
+    }
     let eligible = tx
         .query_opt(
             "SELECT h.faulty_since, h.avail_ram_mb, h.free_disk_mb, h.cpu_load_pct
@@ -92,7 +110,26 @@ fn bind_available_worker(
     {
         return Ok(false);
     }
-    bind_worker(tx, worker, outpost, Some(host))
+    if !bind_worker(tx, worker, outpost, Some(host))? {
+        return Ok(false);
+    }
+    record_agent(tx, worker, agent)?;
+    Ok(true)
+}
+
+// A binding may precede the Command and can be released without withdrawing the Agent selection.
+pub(crate) fn record_agent(
+    tx: &mut Transaction<'_>,
+    worker: &WorkerId,
+    agent: &str,
+) -> Result<(), Error> {
+    tx.execute(
+        "INSERT INTO worker_placements (worker, agent) VALUES ($1, $2)
+         ON CONFLICT (worker) DO UPDATE SET agent = excluded.agent",
+        &[&worker.0, &agent],
+    )
+    .map_err(storage)?;
+    Ok(())
 }
 
 /// Place the Worker on an eligible Host; false if the Outpost has not advertised any Hosts.
@@ -100,9 +137,18 @@ pub(crate) fn place_next_worker(
     tx: &mut Transaction<'_>,
     worker: &WorkerId,
     outpost: &str,
+    agent: &str,
+    required: Option<&str>,
     fast_after: i64,
     at: i64,
 ) -> Result<bool, Error> {
+    if let Some(host) = required {
+        return if bind_if_eligible(tx, worker, outpost, host, agent, fast_after, at)? {
+            Ok(true)
+        } else {
+            Err(Error::NoHost)
+        };
+    }
     let names = tx
         .query(
             "SELECT name FROM hosts WHERE outpost = $1 ORDER BY name COLLATE \"C\"",
@@ -110,20 +156,11 @@ pub(crate) fn place_next_worker(
         )
         .map_err(storage)?;
     for name in &names {
-        if bind_available_worker(
-            tx,
-            worker,
-            HostPlacement {
-                outpost,
-                host: name.get(0),
-                fast_after,
-            },
-            at,
-        )? {
+        if bind_if_eligible(tx, worker, outpost, name.get(0), agent, fast_after, at)? {
             return Ok(true);
         }
     }
-    if names.is_empty() {
+    if names.is_empty() && !crate::pins::managed(tx, outpost)? {
         Ok(false)
     } else {
         Err(Error::NoHost)
@@ -143,6 +180,71 @@ fn stored_command(row: &Row) -> Result<Stored, Error> {
         },
         worker: WorkerId(row.get(3)),
     })
+}
+
+pub(crate) fn save_hosts(
+    transaction: &mut impl postgres::GenericClient,
+    outpost: &str,
+    hosts: &[(String, u32, Option<HostVitals>)],
+) -> Result<(), Error> {
+    let mut encoded = Vec::with_capacity(hosts.len());
+    for (name, slots, vitals) in hosts {
+        let ram = vitals
+            .as_ref()
+            .and_then(|v| v.avail_ram_mb)
+            .map(signed)
+            .transpose()?;
+        let disk = vitals
+            .as_ref()
+            .and_then(|v| v.free_disk_mb)
+            .map(signed)
+            .transpose()?;
+        let cpu = vitals
+            .as_ref()
+            .and_then(|v| v.cpu_load_pct)
+            .map(|v| i32::try_from(v).map_err(|e| Error::Storage(e.to_string())))
+            .transpose()?;
+        encoded.push((name, slots_of(*slots)?, ram, disk, cpu));
+    }
+    for (name, slots, ram, disk, cpu) in &encoded {
+        transaction
+            .execute(
+                "INSERT INTO hosts (outpost, name, slots, avail_ram_mb, free_disk_mb, cpu_load_pct)
+                 VALUES ($1, $2, $3, $4, $5, $6)
+                 ON CONFLICT (outpost, name) DO UPDATE SET
+                   slots = excluded.slots,
+                   avail_ram_mb = excluded.avail_ram_mb,
+                   free_disk_mb = excluded.free_disk_mb,
+                   cpu_load_pct = excluded.cpu_load_pct",
+                &[&outpost, name, slots, ram, disk, cpu],
+            )
+            .map_err(storage)?;
+    }
+    let kept: Vec<&String> = encoded.iter().map(|(name, ..)| *name).collect();
+    let known: Vec<String> = transaction
+        .query("SELECT name FROM hosts WHERE outpost = $1", &[&outpost])
+        .map_err(storage)?
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    for name in known.iter().filter(|name| !kept.contains(name)) {
+        transaction
+            .execute(
+                "DELETE FROM worker_hosts WHERE outpost = $1 AND host = $2
+                 AND NOT EXISTS (
+                   SELECT 1 FROM commands c WHERE c.worker = worker_hosts.worker AND c.status = 'claimed'
+                 )",
+                &[&outpost, name],
+            )
+            .map_err(storage)?;
+        transaction
+            .execute(
+                "DELETE FROM hosts WHERE outpost = $1 AND name = $2",
+                &[&outpost, name],
+            )
+            .map_err(storage)?;
+    }
+    Ok(())
 }
 
 impl Fleet for Postgres {
@@ -234,66 +336,7 @@ impl Fleet for Postgres {
         outpost: &str,
         hosts: &[(String, u32, Option<HostVitals>)],
     ) -> Result<(), Error> {
-        let mut encoded = Vec::with_capacity(hosts.len());
-        for (name, slots, vitals) in hosts {
-            let ram = vitals
-                .as_ref()
-                .and_then(|v| v.avail_ram_mb)
-                .map(signed)
-                .transpose()?;
-            let disk = vitals
-                .as_ref()
-                .and_then(|v| v.free_disk_mb)
-                .map(signed)
-                .transpose()?;
-            let cpu = vitals
-                .as_ref()
-                .and_then(|v| v.cpu_load_pct)
-                .map(|v| i32::try_from(v).map_err(|e| Error::Storage(e.to_string())))
-                .transpose()?;
-            encoded.push((name.clone(), slots_of(*slots)?, ram, disk, cpu));
-        }
-        self.transact(|transaction| {
-            for (name, slots, ram, disk, cpu) in &encoded {
-                transaction
-                    .execute(
-                        "INSERT INTO hosts (outpost, name, slots, avail_ram_mb, free_disk_mb, cpu_load_pct)
-                         VALUES ($1, $2, $3, $4, $5, $6)
-                         ON CONFLICT (outpost, name) DO UPDATE SET
-                           slots = excluded.slots,
-                           avail_ram_mb = excluded.avail_ram_mb,
-                           free_disk_mb = excluded.free_disk_mb,
-                           cpu_load_pct = excluded.cpu_load_pct",
-                        &[&outpost, name, slots, ram, disk, cpu],
-                    )
-                    .map_err(storage)?;
-            }
-            let kept: Vec<&String> = encoded.iter().map(|(name, ..)| name).collect();
-            let known: Vec<String> = transaction
-                .query("SELECT name FROM hosts WHERE outpost = $1", &[&outpost])
-                .map_err(storage)?
-                .iter()
-                .map(|row| row.get(0))
-                .collect();
-            for name in known.iter().filter(|name| !kept.contains(name)) {
-                transaction
-                    .execute(
-                        "DELETE FROM worker_hosts WHERE outpost = $1 AND host = $2
-                         AND NOT EXISTS (
-                           SELECT 1 FROM commands c WHERE c.worker = worker_hosts.worker AND c.status = 'claimed'
-                         )",
-                        &[&outpost, name],
-                    )
-                    .map_err(storage)?;
-                transaction
-                    .execute(
-                        "DELETE FROM hosts WHERE outpost = $1 AND name = $2",
-                        &[&outpost, name],
-                    )
-                    .map_err(storage)?;
-            }
-            Ok(())
-        })
+        self.transact(|tx| save_hosts(tx, outpost, hosts))
     }
 
     fn set_fault(&self, outpost: &str, host: &str, since: Option<i64>) -> Result<bool, Error> {
@@ -379,6 +422,7 @@ impl Fleet for Postgres {
         };
         let OutpostPlacement {
             outpost,
+            host: required,
             kind,
             fast_after,
         } = placement;
@@ -409,28 +453,23 @@ impl Fleet for Postgres {
             }) {
                 return Err(Error::NoHost);
             }
-            let kinds = tx
-                .query_opt(
-                    "SELECT names FROM kinds WHERE outpost = $1 FOR SHARE",
-                    &[&outpost],
-                )
-                .map_err(storage)?;
-            if !kinds.is_some_and(|row| {
-                row.get::<_, &str>(0)
-                    .lines()
-                    .any(|name| name == kind.name())
-            }) {
+            if !crate::pins::kinds(tx, outpost)?
+                .iter()
+                .any(|name| name == kind.name())
+            {
                 return Err(Error::NoHost);
             }
             // Release the old slot before looking for room; a failed placement rolls this back.
             supersede_in(tx, key, worker, at)?;
-            if let Some(host) = current_host.get::<_, Option<&str>>(0)
+            if required.is_none()
+                && let Some(host) = current_host.get::<_, Option<&str>>(0)
                 && bind_available_worker(
                     tx,
                     worker,
                     HostPlacement {
                         outpost,
                         host,
+                        kind,
                         fast_after,
                     },
                     at,
@@ -438,7 +477,7 @@ impl Fleet for Postgres {
             {
                 return Ok(true);
             }
-            if !place_next_worker(tx, worker, outpost, fast_after, at)? {
+            if !place_next_worker(tx, worker, outpost, kind.name(), required, fast_after, at)? {
                 bind_worker(tx, worker, outpost, None)?;
             }
             Ok(true)
@@ -469,8 +508,10 @@ impl Fleet for Postgres {
         client
             .query(
                 "SELECT c.id, c.issue, c.role, c.worker
-                 FROM commands c LEFT JOIN worker_hosts b ON b.worker = c.worker
-                 WHERE c.id > $1 AND COALESCE(b.outpost, c.claimed_outpost, $2) = $2
+                 FROM command_routes c
+                 WHERE c.id > $1 AND COALESCE(c.routed, $2) = $2
+                   AND (c.status <> 'offered' OR c.agent IS NULL OR (c.agent = '') = EXISTS (
+                       SELECT 1 FROM advertised_agents WHERE outpost = $2 AND agent = ''))
                  ORDER BY c.id LIMIT $3",
                 &[&after, &outpost, &limit],
             )
@@ -480,18 +521,27 @@ impl Fleet for Postgres {
             .collect()
     }
 
-    fn pending_project_commands_through(&self, through: u64) -> Result<Vec<Stored>, Error> {
+    fn pending_project_commands(
+        &self,
+        outpost: Option<&str>,
+        after: u64,
+        through: u64,
+        limit: u32,
+    ) -> Result<Vec<Stored>, Error> {
         let through = i64::try_from(through).unwrap_or(i64::MAX);
         self.lock()?
             .query(
                 "SELECT c.id, c.issue, c.role, c.worker
                  FROM ledgers AS l
-                 JOIN commands AS c ON c.issue = l.issue AND c.role = l.role AND c.worker = l.current
-                 LEFT JOIN worker_hosts AS b ON b.worker = c.worker
-                 WHERE c.id <= $1 AND c.status = 'offered' AND b.host IS NULL
-                   AND strpos(c.issue, '#') > 0
-                 ORDER BY c.id",
-                &[&through],
+                 JOIN command_routes AS c ON c.issue = l.issue AND c.role = l.role AND c.worker = l.current
+                 WHERE c.id > $1 AND c.id <= $2 AND c.status = 'offered' AND strpos(c.issue, '#') > 0
+                   AND CASE WHEN $4::text IS NULL THEN c.host IS NULL OR (c.routed IS NULL AND NOT EXISTS (
+                           SELECT 1 FROM available_agents a
+                           WHERE a.outpost = c.outpost AND a.host = c.host AND a.agent = c.agent))
+                       ELSE c.routed IS NULL AND (c.agent IS NULL OR (c.agent = '') = EXISTS (
+                           SELECT 1 FROM advertised_agents WHERE outpost = $4 AND agent = '')) END
+                 ORDER BY c.id LIMIT $3",
+                &[&signed(after)?, &through, &i64::from(limit), &outpost],
             )
             .map_err(storage)?
             .iter()
@@ -503,11 +553,7 @@ impl Fleet for Postgres {
         let id = signed(command.0)?;
         let mut client = self.lock()?;
         Ok(client
-            .query_opt(
-                "SELECT COALESCE(b.outpost, c.claimed_outpost)
-                 FROM commands c LEFT JOIN worker_hosts b ON b.worker = c.worker WHERE c.id = $1",
-                &[&id],
-            )
+            .query_opt("SELECT routed FROM command_routes WHERE id = $1", &[&id])
             .map_err(storage)?
             .and_then(|row| row.get(0)))
     }

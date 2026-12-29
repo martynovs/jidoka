@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 
 use crate::directory::{directory_of, load};
-use crate::engine::{Sqlite, signed, storage, unsigned, write_course};
+use crate::engine::{Sqlite, read_unsigned, signed, storage, unsigned, write_course};
 use crate::fleet::bind_merge_worker;
 use crate::intents;
 use crate::managers::authorized_for;
@@ -95,11 +95,6 @@ pub(crate) fn authorize_actor(
         return Err(Error::GuardedAccess);
     }
     Ok(user)
-}
-
-fn read_unsigned(value: i64, column: usize) -> rusqlite::Result<u64> {
-    u64::try_from(value)
-        .map_err(|_overflow| rusqlite::Error::IntegralValueOutOfRange(column, value))
 }
 
 fn progress(
@@ -307,31 +302,7 @@ fn apply_effect(
         )?;
     }
     for subject in effect.retire_handoffs {
-        let Some(message) = tx
-            .query_row(
-                "DELETE FROM merge_handoffs WHERE issue = ?1 AND subject = ?2 RETURNING message",
-                params![issue, subject],
-                |row| row.get::<_, i64>(0),
-            )
-            .optional()
-            .map_err(storage)?
-        else {
-            continue;
-        };
-        let closed = tx
-            .execute(
-                "UPDATE messages SET open = 0 WHERE id = ?1 AND kind = 'handoff' AND open",
-                params![message],
-            )
-            .map_err(storage)?;
-        if closed != 0 {
-            event(
-                tx,
-                at,
-                "merge_handoff_retired",
-                &json!({"id": message, "issue": issue, "subject": subject}),
-            )?;
-        }
+        retire_merge_handoff(tx, issue, subject, at)?;
     }
     if let Some(advance) = effect.advance {
         write_course(tx, advance, at)?;
@@ -345,6 +316,42 @@ fn apply_effect(
         send_worker_reply(tx, project, issue, role, body, at)?;
     }
     Ok(())
+}
+
+fn retire_merge_handoff(
+    tx: &Transaction<'_>,
+    issue: &str,
+    subject: &str,
+    at: i64,
+) -> Result<(), Error> {
+    let message = tx
+        .query_row(
+            "DELETE FROM merge_handoffs WHERE issue = ?1 AND subject = ?2 RETURNING message",
+            params![issue, subject],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()
+        .map_err(storage)?;
+    if let Some(message) = message
+        && close_handoff(tx, message)?
+    {
+        event(
+            tx,
+            at,
+            "merge_handoff_retired",
+            &json!({"id": message, "issue": issue, "subject": subject}),
+        )?;
+    }
+    Ok(())
+}
+
+fn close_handoff(tx: &Transaction<'_>, message: i64) -> Result<bool, Error> {
+    tx.execute(
+        "UPDATE messages SET open = 0 WHERE id = ?1 AND kind = 'handoff' AND open",
+        params![message],
+    )
+    .map(|closed| closed != 0)
+    .map_err(storage)
 }
 
 fn handoff(row: &Row<'_>) -> rusqlite::Result<GuardedHandoff> {
@@ -657,13 +664,7 @@ impl Merges for Sqlite {
                 .map_err(storage)?;
             for message in messages {
                 let message = message.map_err(storage)?;
-                let closed = tx
-                    .execute(
-                        "UPDATE messages SET open = 0 WHERE id = ?1 AND kind = 'handoff' AND open",
-                        params![message],
-                    )
-                    .map_err(storage)?;
-                if closed != 0 {
+                if close_handoff(tx, message)? {
                     event(
                         tx,
                         at,

@@ -7,11 +7,14 @@ use jidoka_domain::agent::AgentKind;
 use jidoka_domain::command::{CommandId, WorkerId};
 use jidoka_domain::message::{Inbox, Kind, Message, State};
 use jidoka_domain::strategy::{Capability, QuotaReport, SubscriptionId};
+use jidoka_factory_store::Advertisement;
 use jidoka_factory_store::{
     Answer, EnrolRefusal as StoreEnrolRefusal, Enrolments, Event, Fleet, Managers, Merges,
     MessageId, Messages, People, Quotas, Registry, Sender, Status, Store, Stored, Updates,
 };
 use jidoka_protocol::client::Error;
+use jidoka_protocol::client::jidoka_link::prepare_worker;
+use jidoka_protocol::client::jidoka_link::read_agent_pins;
 use jidoka_protocol::client::jidoka_link::{
     Api, advertise, answer_request, ask_for_manager, claim, decide_step, enrol, escalate_request,
     manager_decide, manager_inbox, manager_reply, offer_forge_key, read_brief, read_commands,
@@ -24,7 +27,7 @@ use jidoka_protocol::types as wire;
 use jidoka_transport::Endpoint;
 
 use crate::enrolment::RateLimiter;
-use crate::layers::{Files, NoFiles, project_of};
+use crate::layers::{Files, NoFiles, PlacementFiles, project_of};
 use crate::outposts::Outposts;
 use crate::poll::forge_keys;
 use crate::{brief, clock, coordinator, enrolment, managers};
@@ -32,11 +35,20 @@ use crate::{brief, clock, coordinator, enrolment, managers};
 const DEFAULT_PAGE: u32 = 100;
 const MAX_PAGE: u32 = 1000;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Link {
+    Direct,
+    CommandOnly,
+    Managed,
+}
+
 /// The link as one Outpost sees it: every call is the Outpost's own, so the Events it reports are kept as its stream.
 pub struct Service<S> {
     store: Arc<S>,
+    link: Link,
     outpost: String,
     files: Arc<dyn Files>,
+    placement_files: Arc<dyn Files>,
     merge_projects: Option<Arc<crate::poll::Projects>>,
     /// The same files, remembered, for the limits of Workers that Events are heard from.
     limits_files: Arc<dyn Files>,
@@ -69,7 +81,9 @@ impl<
         Self {
             store,
             outpost,
+            link: Link::Direct,
             files: Arc::new(NoFiles),
+            placement_files: Arc::new(NoFiles),
             merge_projects: None,
             limits_files: Arc::new(NoFiles),
             admins: Arc::new(Vec::new()),
@@ -108,7 +122,13 @@ impl<
 
     /// The service, with the repositories of the Projects it can read the configuration of a Role from.
     #[must_use]
-    pub fn with_files(mut self, files: Arc<dyn Files>) -> Self {
+    pub fn with_files(self, files: Arc<dyn Files>) -> Self {
+        let placement = PlacementFiles::new(Arc::clone(&files)).reader(&self.outpost);
+        self.with_sources(files, placement)
+    }
+
+    fn with_sources(mut self, files: Arc<dyn Files>, placement: Arc<dyn Files>) -> Self {
+        self.placement_files = placement;
         self.limits_files = crate::silence::remembering(Arc::clone(&files));
         self.files = files;
         self
@@ -244,29 +264,26 @@ fn worker_inbox_access<S: Store + People>(
     }
 }
 
-fn routed_commands<S: Fleet + People>(
+/// Scan past ineligible offers without charging them against the replay budget.
+/// Return the offers and the space left for newer Commands.
+fn replay_commands<S: Fleet>(
     store: &S,
     outpost: &str,
-    mut after: u64,
+    after: u64,
     limit: u32,
-) -> Result<(Vec<Stored>, u64), jidoka_factory_store::Error> {
-    let mut directory = None;
-    let mut routes = |project: &str| -> Result<bool, jidoka_factory_store::Error> {
-        let directory = match &mut directory {
-            Some(directory) => directory,
-            none => none.insert(store.directory(&[])?),
-        };
-        Ok(directory.routes(outpost, &ProjectId(project.to_owned())))
-    };
+    mut eligible: impl FnMut(&Stored, &str) -> Result<bool, jidoka_factory_store::Error>,
+) -> Result<(Vec<Stored>, u32), jidoka_factory_store::Error> {
     let mut commands = Vec::new();
     let mut forward_limit = limit;
-    if after > 0 {
-        // A newly eligible Outpost can have passed an unbound offer. Leave room for newer Commands
-        // while replaying those still offered and unbound.
-        for stored in store.pending_project_commands_through(after)? {
+    let mut replay = 0;
+    while replay < after && forward_limit > limit / 2 {
+        let pending = store.pending_project_commands(Some(outpost), replay, after, limit)?;
+        let exhausted = pending.len() < limit as usize;
+        for stored in pending {
+            replay = stored.id.0;
             if let Some(project) = project_of(&stored.key.issue)
-                && routes(project)?
                 && store.routed_to(stored.id)?.is_none()
+                && eligible(&stored, project)?
             {
                 commands.push(stored);
                 forward_limit -= 1;
@@ -275,8 +292,39 @@ fn routed_commands<S: Fleet + People>(
                 }
             }
         }
+        if exhausted {
+            break;
+        }
     }
-    let forward_limit = forward_limit.max(1);
+    Ok((commands, forward_limit.max(1)))
+}
+
+fn routed_commands<S: Store + Fleet + People + Quotas>(
+    store: &S,
+    files: &dyn Files,
+    outpost: &str,
+    mut after: u64,
+    limit: u32,
+) -> Result<(Vec<Stored>, u64), jidoka_factory_store::Error> {
+    let mut directory = None;
+    let now = clock::now_ms();
+    let mut eligible =
+        |stored: &Stored, project: &str| -> Result<bool, jidoka_factory_store::Error> {
+            let directory = match &mut directory {
+                Some(directory) => directory,
+                none => none.insert(store.directory(&[])?),
+            };
+            if !directory.routes(outpost, &ProjectId(project.to_owned())) {
+                return Ok(false);
+            }
+            match crate::hosts::claim_target(store, files, outpost, stored, now) {
+                Ok(_) => Ok(true),
+                Err(jidoka_factory_store::Error::NoHost) => Ok(false),
+                Err(error) => Err(error),
+            }
+        };
+    let (mut commands, forward_limit) =
+        replay_commands(store, outpost, after, limit, &mut eligible)?;
     loop {
         let raw = store.commands_for(outpost, after, forward_limit)?;
         let exhausted = raw.len() < forward_limit as usize;
@@ -287,7 +335,7 @@ fn routed_commands<S: Fleet + People>(
                 let allowed = if let Some(bound) = store.routed_to(stored.id)? {
                     bound == outpost
                 } else {
-                    routes(project)?
+                    eligible(&stored, project)?
                 };
                 if !allowed {
                     continue;
@@ -410,6 +458,7 @@ fn kind(body: &wire::EventBody) -> &'static str {
         wire::EventBody::WorkerUsage(_) => "worker_usage",
         wire::EventBody::HostFault(_) => "host_fault",
         wire::EventBody::HostClear(_) => "host_clear",
+        wire::EventBody::Provisioned(_) => "provisioned",
         wire::EventBody::WrqStarted(_) => "wrq_started",
         wire::EventBody::WrqFinished(_) => "wrq_finished",
         wire::EventBody::ForgeHostKeyMismatch(_) => "forge_host_key_mismatch",
@@ -418,6 +467,11 @@ fn kind(body: &wire::EventBody) -> &'static str {
 }
 
 fn stored_event<R>(event: &wire::Event) -> Result<Event, Error<R>> {
+    if let wire::EventBody::Provisioned(provisioned) = &event.body
+        && !crate::faults::valid_provisioning(provisioned)
+    {
+        return Err(Error::Request("invalid provisioning report".to_owned()));
+    }
     let seq = u64::try_from(event.seq.0)
         .map_err(|error| Error::Request(format!("seq {}: {error}", event.seq.0)))?;
     let at = clock::from_rfc3339(&event.at).map_err(Error::Request)?;
@@ -454,10 +508,11 @@ impl<
         let limit = page(request.limit.as_ref())?;
         // Every pass of an Outpost reads the Commands, so this is how the Factory knows the link is up.
         let outpost = self.outpost.clone();
+        let files = Arc::clone(&self.placement_files);
         let (stored, next) = self
             .call(move |store| {
                 store.touch_outpost(&outpost, clock::now_ms(), crate::silence::LINK)?;
-                routed_commands(store, &outpost, after, limit)
+                routed_commands(store, &*files, &outpost, after, limit)
             })
             .await
             .map_err(|message| internal(&message))?;
@@ -472,11 +527,44 @@ impl<
         let id = CommandId(cursor(Some(&request.id), "id")?);
         let at = clock::now_ms();
         let outpost = self.outpost.clone();
+        let files = Arc::clone(&self.placement_files);
+        let require_advertisement = self.link == Link::Managed;
         let answer = self
-            .call(move |store| match store.claim(&outpost, id, at) {
-                Ok(answer) => Ok(Ok(answer)),
-                Err(jidoka_factory_store::Error::NoHost) => Ok(Err(())),
-                Err(error) => Err(error),
+            .call(move |store| {
+                let unavailable = || {
+                    store
+                        .current_offered(&outpost, id)
+                        .map(|offered| if offered { Err(()) } else { Ok(None) })
+                };
+                let commands = store.commands_for(&outpost, id.0.saturating_sub(1), 1)?;
+                let Some(command) = commands.first().filter(|command| command.id == id) else {
+                    return unavailable();
+                };
+                if !worker_inbox_access(
+                    store,
+                    &command.worker,
+                    &outpost,
+                    project_of(&command.key.issue),
+                )? {
+                    return unavailable();
+                }
+                let claim = crate::hosts::claim_target(store, &*files, &outpost, command, at)
+                    .and_then(|(target, host)| {
+                        store.claim_for(
+                            &outpost,
+                            id,
+                            target.as_ref(),
+                            host.as_deref(),
+                            require_advertisement,
+                            at,
+                        )
+                    });
+                match claim {
+                    Ok(None) => unavailable(),
+                    Ok(answer) => Ok(Ok(answer)),
+                    Err(jidoka_factory_store::Error::NoHost) => Ok(Err(())),
+                    Err(error) => Err(error),
+                }
             })
             .await
             .map_err(|message| internal(&message))?;
@@ -509,87 +597,142 @@ impl<
         }
     }
 
+    async fn read_agent_pins(
+        &self,
+        _: read_agent_pins::Request,
+    ) -> Result<read_agent_pins::Answer, read_agent_pins::Error> {
+        let saved = self
+            .call(S::agent_pins)
+            .await
+            .map_err(|why| internal(&why))?;
+        Ok(wire::AgentPins {
+            revision: saved.revision,
+            pins: saved
+                .pins
+                .into_iter()
+                .map(|pin| wire::AgentPin {
+                    agent: pin.agent,
+                    tool: pin.tool,
+                    version: pin.version,
+                })
+                .collect(),
+        })
+    }
+
     async fn advertise(
         &self,
         request: advertise::Request,
     ) -> Result<advertise::Answer, advertise::Error> {
-        let kinds: Vec<String> = request
-            .body
+        let body = request.body;
+        if let Some(unknown) = body
             .kinds
             .iter()
-            .map(|kind| kind.0.clone())
-            .collect();
-        if let Some(unknown) = kinds
-            .iter()
-            .find(|kind| AgentKind::from_name(kind).is_none())
+            .find(|kind| AgentKind::from_name(&kind.0).is_none())
         {
             return Err(Error::Request(format!(
-                "{unknown:?} is not a kind of Agent"
+                "{:?} is not a kind of Agent",
+                unknown.0
             )));
         }
-        let hosts = request.body.hosts.clone();
-        if let Some(hosts) = &hosts {
+        if let Some(hosts) = &body.hosts {
             hosts_are_fit(hosts)?;
         }
-        let wire_caps = request.body.capabilities.clone();
-        let parsed_caps = wire_caps
-            .as_deref()
-            .map(|caps| parse_capabilities(&self.outpost, caps))
-            .transpose()?;
-        let wire_quotas = request.body.quotas.clone();
-        let parsed_quotas = wire_quotas.as_deref().map(parse_quotas).transpose()?;
-        let version = request.body.version.clone();
-        let build_sha = request.body.build_sha.clone();
         let outpost = self.outpost.clone();
-        let recorded = kinds.clone();
-        let said = hosts.clone();
-        let ver_for_store = version.clone();
-        let sha_for_store = build_sha.clone();
-        self.call(move |store| {
-            store.set_kinds(&outpost, &recorded)?;
-            if let Some(hosts) = said {
-                let hosts_with_vitals: Vec<(
-                    String,
-                    u32,
-                    Option<jidoka_factory_store::HostVitals>,
-                )> = hosts
-                    .into_iter()
+        let ad = Advertisement {
+            revision: body.pin_revision,
+            explicit_program: body.explicit_program.unwrap_or(false),
+            unmanaged: self.link == Link::CommandOnly && body.pin_revision.is_none(),
+            kinds: body.kinds.iter().map(|kind| kind.0.clone()).collect(),
+            hosts: body.hosts.as_ref().map(|hosts| {
+                hosts
+                    .iter()
                     .map(|host| {
-                        let vitals = host.vitals.map(|v| jidoka_factory_store::HostVitals {
-                            avail_ram_mb: v.avail_ram_mb,
-                            free_disk_mb: v.free_disk_mb,
-                            cpu_load_pct: v.cpu_load_pct,
-                        });
-                        (host.name, host.slots, vitals)
+                        let vitals =
+                            host.vitals
+                                .as_ref()
+                                .map(|v| jidoka_factory_store::HostVitals {
+                                    avail_ram_mb: v.avail_ram_mb,
+                                    free_disk_mb: v.free_disk_mb,
+                                    cpu_load_pct: v.cpu_load_pct,
+                                });
+                        (host.name.clone(), host.slots, vitals)
                     })
-                    .collect();
-                store.set_hosts_with_vitals(&outpost, &hosts_with_vitals)?;
-            }
-            if let Some(caps) = parsed_caps {
-                store.set_capabilities(&outpost, &caps)?;
-            }
-            if let Some(quotas) = parsed_quotas {
-                store.upsert_quotas(&quotas)?;
-            }
-            if let Some(ver) = ver_for_store {
-                store.record_outpost_version(
+                    .collect()
+            }),
+            capabilities: body
+                .capabilities
+                .as_deref()
+                .map(|caps| parse_capabilities(&outpost, caps))
+                .transpose()?,
+            quotas: parse_quotas(body.quotas.as_deref().unwrap_or_default())?,
+            version: body
+                .version
+                .as_ref()
+                .map(|ver| (ver.clone(), body.build_sha.clone(), clock::now_ms())),
+        };
+        let accepted = self
+            .call(move |store| store.advertise(&outpost, &ad))
+            .await
+            .map_err(|why| internal(&why))?;
+        if !accepted {
+            return Err(Error::Request(
+                "the advertisement must match the current Agent pins and Hosts".to_owned(),
+            ));
+        }
+        Ok(body)
+    }
+
+    async fn prepare_worker(
+        &self,
+        request: prepare_worker::Request,
+    ) -> Result<prepare_worker::Answer, prepare_worker::Error> {
+        use jidoka_domain::provisioning::Action;
+
+        let body = request.body;
+        let command = CommandId(cursor(Some(&body.command), "command")?);
+        let action = match body.action.as_str() {
+            "begin" => Action::Begin,
+            "authorize" => Action::Authorize,
+            "started" => Action::Started,
+            "abandon" => Action::Abandon,
+            _ => return Err(Error::Request("unknown preparation action".to_owned())),
+        };
+        if body.attempt.is_empty()
+            || body.attempt.len() > 128
+            || !body.attempt.bytes().all(|byte| byte.is_ascii_hexdigit())
+        {
+            return Err(Error::Request("invalid preparation attempt".to_owned()));
+        }
+        let outpost = self.outpost.clone();
+        let decision = self
+            .call(move |store| {
+                let worker = WorkerId(body.worker);
+                store.prepare_worker(
                     &outpost,
-                    &ver,
-                    sha_for_store.as_deref(),
-                    clock::now_ms(),
-                )?;
-            }
-            Ok(())
-        })
-        .await
-        .map_err(|message| internal(&message))?;
-        Ok(wire::Advertised {
-            kinds: kinds.into_iter().map(wire::AgentKind).collect(),
-            hosts,
-            capabilities: wire_caps,
-            quotas: wire_quotas,
-            version,
-            build_sha,
+                    &jidoka_factory_store::Preparation {
+                        worker: &worker,
+                        command,
+                        attempt: &body.attempt,
+                        agent: &body.agent,
+                        revision: body.revision,
+                        action,
+                    },
+                    &clock::now_ms,
+                )
+            })
+            .await
+            .map_err(|message| internal(&message))?;
+        Ok(match decision {
+            Some(decision) => wire::PreparationDecision {
+                allowed: true,
+                host: decision.host,
+                deadline: decision.deadline,
+            },
+            None => wire::PreparationDecision {
+                allowed: false,
+                host: String::new(),
+                deadline: 0,
+            },
         })
     }
 
@@ -750,10 +893,15 @@ impl<
                 let Some(project) = coordinator_inbox_project(store, &worker, &outpost)? else {
                     return Ok(None);
                 };
-                read_worker_inbox(store, &outpost, Some(&project), MessageId(after), |after| {
-                    coordinator::requests(store, &project, after, limit)
-                })
-                .map(Some)
+                let (mut rows, next) = read_worker_inbox(
+                    store,
+                    &outpost,
+                    Some(&project),
+                    MessageId(after),
+                    |after| coordinator::requests(store, &project, after, limit),
+                )?;
+                crate::faults::show_preparation_waits(store, &mut rows)?;
+                Ok(Some((rows, next)))
             })
             .await
             .map_err(|message| internal(&message))?
@@ -1381,8 +1529,8 @@ fn wire_enrol_refusal(why: StoreEnrolRefusal) -> wire::EnrolRefusal {
     }
 }
 
-/// Serve the link on `endpoint` to the registered Outposts, each with its own service over the one store, and the repositories of the
-/// Projects for the configuration of a Role that a Project keeps in its own.
+/// Serve the command-only Link for in-process drivers without a managed Agent toolchain.
+/// Use [`serve_as`] for a Factory.
 pub fn serve_with<
     S: Store
         + Messages
@@ -1402,17 +1550,18 @@ pub fn serve_with<
     registered: Outposts,
     files: Arc<dyn Files>,
 ) -> impl std::future::Future<Output = ()> {
-    serve_as(
+    serve_link(
         endpoint,
         store,
         registered,
         files,
         Arc::new(Vec::new()),
         None,
+        Link::CommandOnly,
     )
 }
 
-/// [`serve_with`], knowing the Factory admins that the configuration names, whose Access a Manager of theirs has.
+/// Serve the managed Link for registered Outposts, knowing the Factory admins the configuration names.
 pub async fn serve_as<
     S: Store
         + Messages
@@ -1434,15 +1583,54 @@ pub async fn serve_as<
     admins: Arc<Vec<(String, String)>>,
     merge_projects: Option<Arc<crate::poll::Projects>>,
 ) {
+    serve_link(
+        endpoint,
+        store,
+        registered,
+        files,
+        admins,
+        merge_projects,
+        Link::Managed,
+    )
+    .await;
+}
+
+async fn serve_link<
+    S: Store
+        + Messages
+        + Fleet
+        + Registry
+        + Managers
+        + Merges
+        + People
+        + Enrolments
+        + Quotas
+        + jidoka_factory_store::Findings
+        + Updates
+        + 'static,
+>(
+    endpoint: Endpoint,
+    store: Arc<S>,
+    registered: Outposts,
+    files: Arc<dyn Files>,
+    admins: Arc<Vec<(String, String)>>,
+    merge_projects: Option<Arc<crate::poll::Projects>>,
+    link: Link,
+) {
     let limiter = Arc::new(RateLimiter::default());
+    let placement = (link == Link::Managed).then(|| PlacementFiles::new(Arc::clone(&files)));
     jidoka_transport::serve::<Protocol>(endpoint, move |peer| {
-        Some(handler(Arc::new(
-            Service::new(Arc::clone(&store), peer.to_string())
-                .with_files(Arc::clone(&files))
-                .with_admins(Arc::clone(&admins))
-                .with_merge_projects(merge_projects.clone())
-                .with_enrolment(registered.clone(), Arc::clone(&limiter)),
-        )))
+        let outpost = peer.to_string();
+        let reader = placement
+            .as_ref()
+            .map_or_else(|| Arc::clone(&files), |cache| cache.reader(&outpost));
+        let mut service = Service::new(Arc::clone(&store), outpost)
+            .with_sources(Arc::clone(&files), reader)
+            .with_admins(Arc::clone(&admins))
+            .with_merge_projects(merge_projects.clone())
+            .with_enrolment(registered.clone(), Arc::clone(&limiter));
+        service.link = link;
+        Some(handler(Arc::new(service)))
     })
     .await;
 }

@@ -26,6 +26,8 @@ use crate::otlp;
 use crate::quota::{CapabilitySpec, QuotaProbeSpec};
 use crate::sync::{Mcp, Outpost, Settings};
 
+pub use crate::agent_files::set_helper;
+
 /// The Outpost.
 #[derive(Debug, Parser)]
 #[command(name = "jidoka-outpost", version)]
@@ -212,6 +214,33 @@ pub enum Command {
         /// End of the collected prefix.
         offset: u64,
     },
+    /// Prepare a Worktree in its terminal and wait for permission to start the Run.
+    #[command(hide = true)]
+    AgentPrepare {
+        /// Directory for this attempt's result and launch authorization.
+        directory: PathBuf,
+        /// Identity registered with the Factory.
+        attempt: String,
+        /// Last launch time, in milliseconds since the epoch.
+        deadline: i64,
+    },
+    /// Supervise one isolated mise invocation under the Agents' account.
+    #[command(hide = true)]
+    AgentMise {
+        /// Versioned toolchain directory.
+        root: PathBuf,
+        /// Executable search path for the Agents' user.
+        path: String,
+        /// Arguments after the separator.
+        #[arg(last = true, required = true)]
+        args: Vec<String>,
+    },
+    /// Fence a preparation once its helper, installer and Agent have stopped.
+    #[command(hide = true)]
+    AgentPreparationIdle {
+        /// Directory for the preparation attempt.
+        directory: PathBuf,
+    },
     /// Publish an initialized Clone without replacing an existing directory.
     #[command(hide = true)]
     AgentPublishClone {
@@ -341,84 +370,68 @@ pub async fn run_with_probe(
     run_cli(cli, shutdown, Some(probe_one)).await
 }
 
+fn probe_driver(kind: DriverKind, user: Option<&str>) -> std::result::Result<Probe, DriverError> {
+    match kind {
+        DriverKind::Orca => orca_driver("", None, user).probe(),
+        DriverKind::Hc => hc_driver("", user).probe(),
+    }
+}
+
 async fn run_cli(
     cli: Cli,
     shutdown: impl Future<Output = ()> + Send,
     probe: Option<impl Fn(DriverKind) -> std::result::Result<Probe, DriverError>>,
 ) -> Result<()> {
     let mut out = std::io::stdout();
-    match cli.command {
-        Command::Header { file, raw } => write_header(&file, raw, &mut out),
-        Command::AgentRead {
-            path,
-            offset,
-            limit,
-            skip_line,
-        } => Ok(crate::agent_files::write_read_response(
-            &path, offset, limit, skip_line, &mut out,
-        )?),
-        Command::AgentFindSession { worktree } => {
-            Ok(crate::watchdogs::write_session_path(&worktree, &mut out)?)
+    let Some(args) = dispatch(cli.command, &mut out).await? else {
+        return Ok(());
+    };
+    anyhow::ensure!(
+        args.manager_only || args.agent_user.is_some() || probe.is_some(),
+        "configure --agent-user with a separate non-root user to run Workers, or use --manager-only"
+    );
+    let (args, prepared) = prepare_run(*args, &mut out).await?;
+    if args.manager_only {
+        return run_prepared(args, prepared, &mut out, shutdown, move |owner| {
+            Arc::new(Orca::new(Orca::default_program(), owner, None))
+        })
+        .await;
+    }
+    let user = args.agent_user.clone();
+    let probed = probe_drivers_with(&args.drivers, |kind| {
+        probe
+            .as_ref()
+            .map_or_else(|| probe_driver(kind, user.as_deref()), |probe| probe(kind))
+    })?;
+    let available: Vec<&str> = probed
+        .available
+        .iter()
+        .map(|(kind, _)| kind.name())
+        .collect();
+    tracing::info!(
+        available = ?available,
+        preferred = probed.preferred.name(),
+        "probed terminal drivers"
+    );
+    let state_path = args.work_dir.join("orca-terminals.json");
+    match probed.preferred {
+        DriverKind::Orca => {
+            run_prepared(args, prepared, &mut out, shutdown, move |owner| {
+                Arc::new(orca_driver(owner, Some(state_path), user.as_deref()))
+            })
+            .await
         }
-        Command::AgentStripPi { path, offset } => Ok(crate::watchdogs::write_pi_repair_result(
-            &path, offset, &mut out,
-        )?),
-        Command::AgentPublishClone { staged, clone } => {
-            crate::mirror::publish_clone(&staged, &clone).map_err(Into::into)
-        }
-        Command::Retro { db, postgres, json } => run_retro(db, postgres, json, &mut out).await,
-        Command::Run(args) => {
-            anyhow::ensure!(
-                args.manager_only || args.agent_user.is_some() || probe.is_some(),
-                "configure --agent-user with a separate non-root user to run Workers, or use --manager-only"
-            );
-            let (args, prepared) = prepare_run(*args, &mut out).await?;
-            if args.manager_only {
-                return run_prepared(args, prepared, &mut out, shutdown, move |owner| {
-                    Arc::new(Orca::new(Orca::default_program(), owner, None))
-                })
-                .await;
-            }
-            let user = args.agent_user.clone();
-            let probed = probe_drivers_with(&args.drivers, |kind| {
-                probe.as_ref().map_or_else(
-                    || match kind {
-                        DriverKind::Orca => orca_driver("", None, user.as_deref()).probe(),
-                        DriverKind::Hc => hc_driver("", user.as_deref()).probe(),
-                    },
-                    |probe| probe(kind),
-                )
-            })?;
-            let available: Vec<&str> = probed
-                .available
-                .iter()
-                .map(|(kind, _)| kind.name())
-                .collect();
-            tracing::info!(
-                available = ?available,
-                preferred = probed.preferred.name(),
-                "probed terminal drivers"
-            );
-            let state_path = args.work_dir.join("orca-terminals.json");
-            match probed.preferred {
-                DriverKind::Orca => {
-                    run_prepared(args, prepared, &mut out, shutdown, move |owner| {
-                        Arc::new(orca_driver(owner, Some(state_path), user.as_deref()))
-                    })
-                    .await
-                }
-                DriverKind::Hc => {
-                    run_prepared(args, prepared, &mut out, shutdown, move |owner| {
-                        Arc::new(hc_driver(owner, user.as_deref()))
-                    })
-                    .await
-                }
-            }
+        DriverKind::Hc => {
+            run_prepared(args, prepared, &mut out, shutdown, move |owner| {
+                Arc::new(hc_driver(owner, user.as_deref()))
+            })
+            .await
         }
     }
 }
 
 /// [`run`] with the terminal driver of the caller's choice, given the id of the endpoint that owns its terminals.
+/// Embedders whose executable does not dispatch the Outpost subcommands must call [`set_helper`] first.
 ///
 /// # Errors
 /// What went wrong, with its context.
@@ -440,30 +453,48 @@ pub async fn run_to<D: Driver + 'static>(
     shutdown: impl Future<Output = ()> + Send,
     driver: impl FnOnce(&str) -> Arc<D> + Send,
 ) -> Result<()> {
-    match cli.command {
-        Command::Header { file, raw } => write_header(&file, raw, out)?,
+    let Some(args) = dispatch(cli.command, out).await? else {
+        return Ok(());
+    };
+    let (args, prepared) = prepare_run(*args, out).await?;
+    run_prepared(args, prepared, out, shutdown, driver).await
+}
+
+async fn dispatch(command: Command, out: &mut (dyn Write + Send)) -> Result<Option<Box<Run>>> {
+    match command {
+        Command::Header { file, raw } => return write_header(&file, raw, out).map(|()| None),
         Command::AgentRead {
             path,
             offset,
             limit,
             skip_line,
-        } => crate::agent_files::write_read_response(&path, offset, limit, skip_line, out)?,
+        } => crate::agent_files::write_read_response(&path, offset, limit, skip_line, out),
         Command::AgentFindSession { worktree } => {
-            crate::watchdogs::write_session_path(&worktree, out)?;
+            crate::watchdogs::write_session_path(&worktree, out)
         }
         Command::AgentStripPi { path, offset } => {
-            crate::watchdogs::write_pi_repair_result(&path, offset, out)?;
+            crate::watchdogs::write_pi_repair_result(&path, offset, out)
+        }
+        Command::AgentPrepare {
+            directory,
+            attempt,
+            deadline,
+        } => crate::prepare::run(&directory, attempt, deadline),
+        Command::AgentPreparationIdle { directory } => {
+            out.write_all(&[u8::from(crate::prepare::idle(None, &directory)?)])
+        }
+        Command::AgentMise { root, path, args } => {
+            crate::toolchain::run_mise(&root, &path, &args, out)
         }
         Command::AgentPublishClone { staged, clone } => {
-            crate::mirror::publish_clone(&staged, &clone)?;
+            crate::mirror::publish_clone(&staged, &clone)
         }
-        Command::Retro { db, postgres, json } => run_retro(db, postgres, json, out).await?,
-        Command::Run(args) => {
-            let (args, prepared) = prepare_run(*args, out).await?;
-            run_prepared(args, prepared, out, shutdown, driver).await?;
+        Command::Retro { db, postgres, json } => {
+            return run_retro(db, postgres, json, out).await.map(|()| None);
         }
-    }
-    Ok(())
+        Command::Run(args) => return Ok(Some(args)),
+    }?;
+    Ok(None)
 }
 
 struct Prepared {
@@ -472,61 +503,81 @@ struct Prepared {
     link: Remote,
 }
 
-fn prepare_agent_paths(args: &mut Run) -> Result<()> {
-    if !args.manager_only
-        && let Some(user) = args.agent_user.as_deref()
-    {
-        use std::os::unix::fs::DirBuilderExt as _;
-        if !args.work_dir.try_exists()? {
-            std::fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(&args.work_dir)?;
-        }
-        args.work_dir = crate::agent_files::verify_user(user, &args.work_dir)
-            .context("private Outpost work directory")?;
-        let helper = std::env::current_exe().context("the Outpost's own executable")?;
-        anyhow::ensure!(
-            crate::agent_files::command(Some(user), "/bin/test")
-                .arg("-x")
-                .arg(&helper)
-                .status()?
-                .success(),
-            "the Agents' user must be able to execute {}; install jidoka-outpost in a shared executable directory",
-            helper.display()
+fn prepare_agent_paths(
+    args: &mut Run,
+    verify_user: impl Fn(&str, &Path) -> std::io::Result<PathBuf>,
+    verify_host: impl Fn(&str, &Path) -> std::io::Result<()>,
+    prepare_helper: impl FnOnce(&str) -> Result<()>,
+) -> Result<()> {
+    let Some(user) = args.agent_user.as_deref().filter(|_| !args.manager_only) else {
+        return Ok(());
+    };
+    prepare_private_paths(
+        &mut args.work_dir,
+        &mut args.db,
+        |dir| verify_user(user, dir),
+        || prepare_helper(user),
+    )?;
+    prepare_hosts(&mut args.host, |dir| verify_host(user, dir))
+}
+
+fn prepare_agent_helper(
+    mut test: std::process::Command,
+    install: impl FnOnce(PathBuf) -> std::io::Result<()>,
+) -> Result<()> {
+    let helper = crate::agent_files::helper().context("the Outpost's own executable")?;
+    anyhow::ensure!(
+        test.arg("-x").arg(&helper).status()?.success(),
+        "the Agents' user must be able to execute {}; install jidoka-outpost in a shared executable directory",
+        helper.display()
+    );
+    install(helper).map_err(Into::into)
+}
+
+fn prepare_private_paths(
+    work_dir: &mut PathBuf,
+    db: &mut Option<PathBuf>,
+    verify: impl Fn(&Path) -> std::io::Result<PathBuf>,
+    prepare_helper: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    use std::os::unix::fs::DirBuilderExt as _;
+
+    let mut private = std::fs::DirBuilder::new();
+    private.recursive(true).mode(0o700);
+    if !work_dir.try_exists()? {
+        private.create(work_dir.as_path())?;
+    }
+    *work_dir = verify(work_dir).context("private Outpost work directory")?;
+    prepare_helper()?;
+    if let Some(file) = db {
+        let path = std::path::absolute(file.as_path())?;
+        let parent = path
+            .parent()
+            .context("the Outpost database needs a directory")?;
+        private.create(parent)?;
+        let parent = verify(parent).context("private Outpost database directory")?;
+        let path = parent.join(
+            path.file_name()
+                .context("the Outpost database needs a filename")?,
         );
-        crate::agent_files::set_helper(helper)?;
-        if let Some(db) = &args.db {
-            let path = std::path::absolute(db)?;
-            let parent = path
-                .parent()
-                .context("the Outpost database needs a directory")?;
-            std::fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(parent)?;
-            let parent = crate::agent_files::verify_user(user, parent)
-                .context("private Outpost database directory")?;
-            let path = parent.join(
-                path.file_name()
-                    .context("the Outpost database needs a filename")?,
-            );
-            anyhow::ensure!(
-                !path
-                    .symlink_metadata()
-                    .is_ok_and(|meta| meta.file_type().is_symlink()),
-                "the Outpost database must not be a symlink"
-            );
-            args.db = Some(path);
-        }
-        for host in &mut args.host {
-            host.dir = host
-                .dir
-                .canonicalize()
-                .with_context(|| format!("Host {}", host.name))?;
-            crate::agent_files::verify_host(user, &host.dir)
-                .with_context(|| format!("Host {}", host.name))?;
-        }
+        anyhow::ensure!(
+            !path
+                .symlink_metadata()
+                .is_ok_and(|meta| meta.file_type().is_symlink()),
+            "the Outpost database must not be a symlink"
+        );
+        *file = path;
+    }
+    Ok(())
+}
+
+fn prepare_hosts(hosts: &mut [Host], verify: impl Fn(&Path) -> std::io::Result<()>) -> Result<()> {
+    for host in hosts {
+        host.dir = host
+            .dir
+            .canonicalize()
+            .with_context(|| format!("Host {}", host.name))?;
+        verify(&host.dir).with_context(|| format!("Host {}", host.name))?;
     }
     Ok(())
 }
@@ -536,7 +587,17 @@ async fn prepare_run(mut args: Run, out: &mut (dyn Write + Send)) -> Result<(Run
         !args.agent.is_empty() || args.mcp_bind.is_some(),
         "give a program after `--`, or `--mcp-bind` so that each Worker gets the Agent of its kind"
     );
-    prepare_agent_paths(&mut args)?;
+    prepare_agent_paths(
+        &mut args,
+        crate::agent_files::verify_user,
+        crate::agent_files::verify_host,
+        |user| {
+            prepare_agent_helper(
+                crate::agent_files::command(Some(user), "/bin/test"),
+                crate::agent_files::set_helper,
+            )
+        },
+    )?;
     let (db, postgres) = (args.db.clone(), args.postgres.clone());
     // On a thread of its own: the Postgres client runs a runtime of its own, which cannot start inside this one.
     let store = Arc::new(
@@ -584,13 +645,18 @@ async fn prepare_run(mut args: Run, out: &mut (dyn Write + Send)) -> Result<(Run
     ))
 }
 
-fn agent_state(args: &Run, identity: &str) -> Result<Option<PathBuf>> {
+fn agent_state(
+    args: &Run,
+    identity: &str,
+    home: impl FnOnce(Option<&str>) -> std::io::Result<PathBuf>,
+    create: impl FnOnce(Option<&str>, &Path) -> std::io::Result<()>,
+) -> Result<Option<PathBuf>> {
     let Some(user) = args.agent_user.as_deref().filter(|_| !args.manager_only) else {
         return Ok(None);
     };
-    let home = crate::agent_files::home(Some(user)).context("Agents' home directory")?;
+    let home = home(Some(user)).context("Agents' home directory")?;
     let state = home.join(".local/state/jidoka").join(identity);
-    crate::agent_files::create_dir_all(Some(user), &state).context("Agents' launch state")?;
+    create(Some(user), &state).context("Agents' launch state")?;
     Ok(Some(state))
 }
 
@@ -608,13 +674,19 @@ async fn run_prepared<D: Driver + 'static>(
     } = prepared;
     let identity = endpoint.id().to_string();
     let driver = driver(&identity);
-    let agent_state = agent_state(&args, &identity)?;
     // The terminal driver runs its programs from its own directory: the Workers' directories are named absolutely.
     std::fs::create_dir_all(&args.work_dir).with_context(|| args.work_dir.display().to_string())?;
     let work_dir = args
         .work_dir
         .canonicalize()
         .with_context(|| args.work_dir.display().to_string())?;
+    let agent_state = agent_state(
+        &args,
+        &identity,
+        crate::agent_files::home,
+        crate::agent_files::create_dir_all,
+    )?
+    .unwrap_or_else(|| work_dir.join("agents"));
     let mirrors = Arc::new(
         Mirrors::new(&args.git, work_dir.join("mirrors"))
             .with_agent_user(args.agent_user.clone())
@@ -674,14 +746,8 @@ async fn run_prepared<D: Driver + 'static>(
         )
         .with_manager_only(args.manager_only);
     if !args.manager_only {
-        outpost = outpost
-            .with_agents(crate::agent::provisioned_agents_as(
-                args.agent_user.as_deref(),
-            ))
-            .with_capabilities_and_quotas(args.capability, args.quota_probe);
-        if let (Some(user), Some(state)) = (args.agent_user, agent_state) {
-            outpost = outpost.with_agent_state(user, state);
-        }
+        outpost = outpost.with_capabilities_and_quotas(args.capability, args.quota_probe);
+        outpost = outpost.with_agent_state(args.agent_user, agent_state);
         if !args.host.is_empty() {
             let least = args.min_free_mb.saturating_mul(1024 * 1024);
             outpost = outpost.with_hosts(args.host, Arc::new(DiskFree { least }));
@@ -815,5 +881,164 @@ async fn passes<A: Api, S: OutpostStore + Sessions + 'static, D: Driver + 'stati
         if once {
             return Ok(());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent_files::tests::Scratch;
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+    #[test]
+    fn driver_probes_report_the_configured_agent_user() {
+        for kind in [DriverKind::Orca, DriverKind::Hc] {
+            // An embedded NUL rejects the invocation before any process starts.
+            let error = probe_driver(kind, Some("invalid-agent\0")).unwrap_err();
+            assert!(error.to_string().contains("invalid-agent"), "{error}");
+        }
+    }
+
+    #[test]
+    fn agent_paths_resolve_hosts_and_keep_launch_state_under_the_agents_home() -> Result<()> {
+        fn check_user(user: Option<&str>) {
+            assert_eq!(user, Some("worker"));
+        }
+
+        let dir = Scratch::new()?;
+        let Command::Run(mut args) = Cli::try_parse_from([
+            "jidoka-outpost",
+            "run",
+            "--factory",
+            "local",
+            "--secret-seed",
+            "12345678901234567890123456789012",
+            "--work-dir",
+            dir.0.to_str().context("work directory")?,
+            "--agent-user",
+            "worker",
+        ])?
+        .command
+        else {
+            anyhow::bail!("expected run");
+        };
+        let alias = dir.0.join("alias");
+        symlink(&dir.0, &alias)?;
+        args.db = Some(alias.join("db/outpost"));
+        args.host = vec![Host {
+            name: "west".into(),
+            slots: 1,
+            dir: alias,
+        }];
+        let root = dir.0.canonicalize()?;
+        let mut installed = None;
+        prepare_agent_paths(
+            &mut args,
+            |user, path| {
+                check_user(Some(user));
+                path.canonicalize()
+            },
+            |user, path| {
+                check_user(Some(user));
+                std::fs::create_dir(path.join("worktrees"))
+            },
+            |user| {
+                check_user(Some(user));
+                prepare_agent_helper(std::process::Command::new("/bin/test"), |helper| {
+                    installed = Some(helper);
+                    Ok(())
+                })
+            },
+        )?;
+        anyhow::ensure!(installed == Some(crate::agent_files::helper()?));
+        anyhow::ensure!(args.db == Some(root.join("db/outpost")));
+        anyhow::ensure!(root.join("worktrees").is_dir());
+        let home = root.join("home");
+        let state = agent_state(
+            &args,
+            "endpoint",
+            |user| {
+                check_user(user);
+                Ok(home.clone())
+            },
+            |user, path| {
+                check_user(user);
+                std::fs::create_dir_all(path)
+            },
+        )?
+        .context("missing Agent state")?;
+        anyhow::ensure!(state == home.join(".local/state/jidoka/endpoint") && state.is_dir());
+        Ok(())
+    }
+
+    #[test]
+    fn inaccessible_helper_is_not_installed() {
+        let mut installed = false;
+        let error = prepare_agent_helper(std::process::Command::new("/bin/false"), |_| {
+            installed = true;
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(!installed);
+        assert!(error.to_string().contains("shared executable directory"));
+    }
+
+    #[test]
+    fn private_paths_create_restricted_directories_and_reject_a_dangling_db_link() -> Result<()> {
+        let dir = Scratch::new()?;
+        let mut work = dir.0.join("work");
+        let parent = dir.0.join("database");
+        let mut db = Some(parent.join("outpost"));
+        prepare_private_paths(&mut work, &mut db, Path::canonicalize, || Ok(()))?;
+        let root = dir.0.canonicalize()?;
+        anyhow::ensure!(work == root.join("work"));
+        anyhow::ensure!(db == Some(root.join("database/outpost")));
+        for path in [&work, &parent] {
+            anyhow::ensure!(path.metadata()?.permissions().mode() & 0o077 == 0);
+        }
+
+        symlink("missing", parent.join("outpost"))?;
+        let err =
+            prepare_private_paths(&mut work, &mut db, Path::canonicalize, || Ok(())).unwrap_err();
+        anyhow::ensure!(err.to_string() == "the Outpost database must not be a symlink");
+        Ok(())
+    }
+
+    #[test]
+    fn helper_failure_leaves_the_database_directory_uncreated() -> Result<()> {
+        let dir = Scratch::new()?;
+        let mut work = dir.0.join("work");
+        let parent = dir.0.join("database");
+        let mut db = Some(parent.join("outpost"));
+        let err = prepare_private_paths(&mut work, &mut db, Path::canonicalize, || {
+            anyhow::bail!("helper unavailable")
+        })
+        .unwrap_err();
+        anyhow::ensure!(err.to_string() == "helper unavailable");
+        anyhow::ensure!(work.is_dir());
+        anyhow::ensure!(!parent.try_exists()?);
+        Ok(())
+    }
+
+    #[test]
+    fn host_failure_names_the_host_and_preserves_the_resolved_directory() -> Result<()> {
+        let dir = Scratch::new()?;
+        let alias = dir.0.join("alias");
+        symlink(&dir.0, &alias)?;
+        let mut host = Host {
+            name: "west".into(),
+            slots: 1,
+            dir: alias,
+        };
+        let err = prepare_hosts(std::slice::from_mut(&mut host), |path| {
+            std::fs::File::open(path.join("missing")).map(drop)
+        })
+        .unwrap_err();
+        anyhow::ensure!(err.to_string() == "Host west");
+        anyhow::ensure!(host.dir == dir.0.canonicalize()?);
+        host.dir = dir.0.join("missing");
+        let error = prepare_hosts(std::slice::from_mut(&mut host), |_| Ok(())).unwrap_err();
+        anyhow::ensure!(error.to_string() == "Host west");
+        Ok(())
     }
 }

@@ -12,6 +12,9 @@ fn main() -> anyhow::Result<()> {
         | Command::AgentRead { .. }
         | Command::AgentFindSession { .. }
         | Command::AgentStripPi { .. }
+        | Command::AgentPrepare { .. }
+        | Command::AgentPreparationIdle { .. }
+        | Command::AgentMise { .. }
         | Command::AgentPublishClone { .. } => Builder::new_current_thread(),
         Command::Run(_) | Command::Retro { .. } => Builder::new_multi_thread(),
     };

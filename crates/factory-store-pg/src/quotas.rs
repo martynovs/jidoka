@@ -58,29 +58,68 @@ pub(crate) fn decode_candidates(raw: Option<String>) -> Option<Vec<RoleCandidate
     Some(out)
 }
 
+pub(crate) fn save_capabilities(
+    transaction: &mut impl postgres::GenericClient,
+    outpost: &str,
+    capabilities: &[Capability],
+) -> Result<(), Error> {
+    transaction
+        .execute(
+            "DELETE FROM outpost_capabilities WHERE outpost = $1",
+            &[&outpost],
+        )
+        .map_err(storage)?;
+    for cap in capabilities {
+        let kind = cap.kind.name();
+        let sub = cap.subscription.as_str();
+        transaction
+            .execute(
+                "INSERT INTO outpost_capabilities (outpost, host, kind, model, subscription)
+                 VALUES ($1, $2, $3, $4, $5)
+                 ON CONFLICT (outpost, host, kind, model, subscription) DO NOTHING",
+                &[&outpost, &cap.host, &kind, &cap.model, &sub],
+            )
+            .map_err(storage)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn save_quotas(
+    transaction: &mut impl postgres::GenericClient,
+    reports: &[QuotaReport],
+) -> Result<(), Error> {
+    for report in reports {
+        let sub = report.subscription.as_str();
+        let util = i32::from(report.utilization_pct);
+        transaction
+            .execute(
+                "INSERT INTO subscription_quotas
+                    (subscription, utilization_pct, quota_window, resets_at_ms, cooldown_until_ms, reported_at_ms)
+                 VALUES ($1, $2, $3, $4, $5, $6)
+                 ON CONFLICT (subscription) DO UPDATE SET
+                    utilization_pct = excluded.utilization_pct,
+                    quota_window = excluded.quota_window,
+                    resets_at_ms = excluded.resets_at_ms,
+                    cooldown_until_ms = excluded.cooldown_until_ms,
+                    reported_at_ms = excluded.reported_at_ms
+                 WHERE excluded.reported_at_ms >= subscription_quotas.reported_at_ms",
+                &[
+                    &sub,
+                    &util,
+                    &report.window,
+                    &report.resets_at_ms,
+                    &report.cooldown_until_ms,
+                    &report.reported_at_ms,
+                ],
+            )
+            .map_err(storage)?;
+    }
+    Ok(())
+}
+
 impl Quotas for Postgres {
     fn set_capabilities(&self, outpost: &str, capabilities: &[Capability]) -> Result<(), Error> {
-        self.transact(|transaction| {
-            transaction
-                .execute(
-                    "DELETE FROM outpost_capabilities WHERE outpost = $1",
-                    &[&outpost],
-                )
-                .map_err(storage)?;
-            for cap in capabilities {
-                let kind = cap.kind.name();
-                let sub = cap.subscription.as_str();
-                transaction
-                    .execute(
-                        "INSERT INTO outpost_capabilities (outpost, host, kind, model, subscription)
-                         VALUES ($1, $2, $3, $4, $5)
-                         ON CONFLICT (outpost, host, kind, model, subscription) DO NOTHING",
-                        &[&outpost, &cap.host, &kind, &cap.model, &sub],
-                    )
-                    .map_err(storage)?;
-            }
-            Ok(())
-        })
+        self.transact(|tx| save_capabilities(tx, outpost, capabilities))
     }
 
     fn capabilities(&self) -> Result<Vec<Capability>, Error> {
@@ -88,7 +127,10 @@ impl Quotas for Postgres {
         let rows = client
             .query(
                 "SELECT outpost, host, kind, model, subscription
-                 FROM outpost_capabilities
+                 FROM outpost_capabilities c
+                 WHERE NOT EXISTS (SELECT 1 FROM advertised_pins p WHERE p.outpost = c.outpost)
+                    OR EXISTS (SELECT 1 FROM available_agents a
+                       WHERE a.outpost = c.outpost AND a.host = c.host AND a.agent = c.kind)
                  ORDER BY outpost, host, kind, model, subscription",
                 &[],
             )
@@ -114,35 +156,7 @@ impl Quotas for Postgres {
     }
 
     fn upsert_quotas(&self, reports: &[QuotaReport]) -> Result<(), Error> {
-        self.transact(|transaction| {
-            for report in reports {
-                let sub = report.subscription.as_str();
-                let util = i32::from(report.utilization_pct);
-                transaction
-                    .execute(
-                        "INSERT INTO subscription_quotas
-                            (subscription, utilization_pct, quota_window, resets_at_ms, cooldown_until_ms, reported_at_ms)
-                         VALUES ($1, $2, $3, $4, $5, $6)
-                         ON CONFLICT (subscription) DO UPDATE SET
-                            utilization_pct = excluded.utilization_pct,
-                            quota_window = excluded.quota_window,
-                            resets_at_ms = excluded.resets_at_ms,
-                            cooldown_until_ms = excluded.cooldown_until_ms,
-                            reported_at_ms = excluded.reported_at_ms
-                         WHERE excluded.reported_at_ms >= subscription_quotas.reported_at_ms",
-                        &[
-                            &sub,
-                            &util,
-                            &report.window,
-                            &report.resets_at_ms,
-                            &report.cooldown_until_ms,
-                            &report.reported_at_ms,
-                        ],
-                    )
-                    .map_err(storage)?;
-            }
-            Ok(())
-        })
+        self.transact(|tx| save_quotas(tx, reports))
     }
 
     fn quotas(&self) -> Result<BTreeMap<SubscriptionId, QuotaReport>, Error> {

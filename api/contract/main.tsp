@@ -924,10 +924,20 @@ op setSignInForge(@path name: string, @body setting: SignInForgeSetting): SignIn
 @delete
 op removeSignInForge(@path name: string): Removed | NotSignedIn | Forbidden | SignInForgeNotFound;
 
+/** The approved mise tool and exact version for one kind of Agent on every Host. */
+model AgentPin {
+  agent: string;
+  tool: string;
+  version: string;
+}
+
 /** What the Factory is set to do. */
 model FactorySettings {
   /** Seconds between two polls of the Forges, from 1 to a day. */
   pollSecs: int32;
+
+  /** Replaces all Agent pins when supplied. Omit to keep them, or send an empty list to remove them all. */
+  agentPins?: AgentPin[];
 }
 
 /** What the Factory is set to do; for a Factory admin. */

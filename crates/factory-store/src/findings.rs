@@ -172,13 +172,13 @@ pub trait Findings: Send + Sync {
     /// [`Error::Storage`] when the database fails.
     fn post_merge_actions(&self, issue: &str) -> Result<Vec<PostMergeAction>, Error>;
 
-    /// Consume exactly the next stored Event, committing its Course [`Advance`](crate::Advance)
+    /// Consume the next stored Event or retry a deferred done or exit, committing its Course [`Advance`](crate::Advance)
     /// and [`FindingsCommit`] in the same transaction. An Advance with no visits requires no
     /// existing Course; otherwise its last visit must finish the Step and visit the Course still
     /// stands at. A done must come from the Outpost of a current Worker on the issue. Return
-    /// false for a non-next Event, stale Course or Worker, or a done from the wrong Outpost;
-    /// only a next Event moves the cursor. With `fast_after`, place the next Worker on the first
-    /// eligible Host of the Outpost, if it has Hosts.
+    /// false for an Event neither next nor deferred, stale Course or Worker, or a done from the wrong Outpost;
+    /// only a next Event moves the cursor. With a `placement`, bind the next Worker on
+    /// the selected Outpost, respecting any Host the Strategy requires.
     /// Sequence zero applies an administrative change without consuming an Event.
     ///
     /// # Errors
@@ -190,7 +190,7 @@ pub trait Findings: Send + Sync {
         upto: u64,
         change: Option<&crate::Advance>,
         findings: Option<&FindingsCommit>,
-        fast_after: Option<i64>,
+        placement: Option<crate::OutpostPlacement<'_>>,
         at: i64,
     ) -> Result<bool, Error>;
 }

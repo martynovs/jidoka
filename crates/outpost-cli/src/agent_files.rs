@@ -5,6 +5,7 @@ use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::MetadataExt as _;
 use std::os::unix::net::UnixStream;
+use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::OnceLock;
@@ -13,7 +14,11 @@ use std::time::{Duration, Instant};
 use rustix::fs::{self, AtFlags, FileType, Mode, OFlags, Stat};
 use wait_timeout::ChildExt as _;
 
-static HELPER: OnceLock<PathBuf> = OnceLock::new();
+struct AgentHelper {
+    path: OnceLock<PathBuf>,
+}
+
+static HELPER: AgentHelper = AgentHelper::new();
 const HELPER_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub(crate) fn command(user: Option<&str>, program: impl AsRef<OsStr>) -> Command {
@@ -42,24 +47,67 @@ pub(crate) fn shell_with_path(user: Option<&str>, script: &str) -> io::Result<Co
     Ok(command)
 }
 
-pub(crate) fn set_helper(path: PathBuf) -> io::Result<()> {
-    match HELPER.set(path) {
-        Ok(()) => Ok(()),
-        Err(path) if HELPER.get() == Some(&path) => Ok(()),
-        Err(_) => Err(io::Error::other("Outpost helper path already set")),
-    }
+pub(crate) fn helper() -> io::Result<PathBuf> {
+    HELPER
+        .path
+        .get()
+        .map_or_else(std::env::current_exe, |path| Ok(path.clone()))
+}
+
+/// Set the absolute path to the Outpost executable for an embedded driver.
+///
+/// # Errors
+/// A process must use one executable for all Agent helpers.
+pub fn set_helper(path: PathBuf) -> io::Result<()> {
+    HELPER.set(path)
 }
 
 pub(crate) fn helper_command(user: &str, operation: &str) -> io::Result<Command> {
-    let helper = HELPER
-        .get()
-        .ok_or_else(|| io::Error::other("Outpost helper path not set"))?;
-    let mut command = command(Some(user), helper);
-    command
-        .arg(operation)
-        .stdin(Stdio::null())
-        .stderr(Stdio::null());
-    Ok(command)
+    HELPER.command(user, operation)
+}
+
+impl AgentHelper {
+    const fn new() -> Self {
+        Self {
+            path: OnceLock::new(),
+        }
+    }
+
+    fn set(&self, path: PathBuf) -> io::Result<()> {
+        match self.path.set(path) {
+            Ok(()) => Ok(()),
+            Err(path) if self.path.get() == Some(&path) => Ok(()),
+            Err(_) => Err(io::Error::other("Outpost helper path already set")),
+        }
+    }
+
+    fn command(&self, user: &str, operation: &str) -> io::Result<Command> {
+        let helper = self
+            .path
+            .get()
+            .ok_or_else(|| io::Error::other("Outpost helper path not set"))?;
+        let mut command = command(Some(user), helper);
+        command
+            .arg(operation)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null());
+        Ok(command)
+    }
+
+    fn read_command(
+        &self,
+        user: &str,
+        path: &Path,
+        offset: u64,
+        limit: u64,
+    ) -> io::Result<Command> {
+        let mut command = self.command(user, "agent-read")?;
+        command
+            .arg(std::path::absolute(path)?)
+            .arg(offset.to_string())
+            .arg(limit.to_string());
+        Ok(command)
+    }
 }
 
 struct HelperOutput {
@@ -99,21 +147,37 @@ pub(crate) fn helper_output_with_timeout<T>(
 ) -> io::Result<T> {
     let (socket, writer) = UnixStream::pair()?;
     let deadline = Instant::now() + timeout;
-    let mut child = command.stdout(Stdio::from(OwnedFd::from(writer))).spawn()?;
+    let mut child = command
+        .process_group(0)
+        .stdout(Stdio::from(OwnedFd::from(writer)))
+        .spawn()?;
     drop(command);
     let received = receive(&mut HelperOutput { socket, deadline });
-    let waited = child.try_wait().and_then(|status| {
-        if status.is_some() {
-            Ok(status)
-        } else {
-            child.wait_timeout(deadline.saturating_duration_since(Instant::now()))
-        }
-    });
+    // A descendant can hold stdout open after the group leader exits successfully.
+    // Kill the group before reaping the leader on an output timeout.
+    let waited = if received
+        .as_ref()
+        .is_err_and(|error| error.kind() == ErrorKind::TimedOut)
+    {
+        Ok(None)
+    } else {
+        child.try_wait().and_then(|status| {
+            if status.is_some() {
+                Ok(status)
+            } else {
+                child.wait_timeout(deadline.saturating_duration_since(Instant::now()))
+            }
+        })
+    };
     if let Ok(Some(status)) = waited {
         checked(status, "running Agent helper")?;
         return received;
     }
     // A stalled filesystem must not hold the Outpost while the child is reaped.
+    let _killed = rustix::process::kill_process_group(
+        rustix::process::Pid::from_child(&child),
+        rustix::process::Signal::KILL,
+    );
     drop(child.kill());
     drop(std::thread::Builder::new().spawn(move || drop(child.wait())));
     waited.and(Err(ErrorKind::TimedOut.into()))
@@ -204,6 +268,67 @@ fn named_snapshot_matches(directory: &File, name: &OsStr, expected: &Stat) -> io
     }
 }
 
+impl<'a> RewriteTemp<'a> {
+    fn create(directory: &'a File) -> io::Result<(Self, File)> {
+        let mut random = [0; 16];
+        getrandom::fill(&mut random).map_err(|error| io::Error::other(error.to_string()))?;
+        let name = format!(".jidoka-rewrite-{:032x}", u128::from_ne_bytes(random));
+        let output = File::from(fs::openat(
+            directory,
+            name.as_str(),
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::RUSR | Mode::WUSR,
+        )?);
+        Ok((Self { directory, name }, output))
+    }
+
+    fn sync_and_validate(
+        &self,
+        parent: &Path,
+        parent_snapshot: &Stat,
+        output: &File,
+    ) -> io::Result<bool> {
+        fs::fchmod(output, Mode::RUSR | Mode::WUSR)?;
+        output.sync_all()?;
+
+        let named_parent = match fs::statat(fs::CWD, parent, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(named_parent) => named_parent,
+            Err(rustix::io::Errno::NOENT | rustix::io::Errno::NOTDIR) => return Ok(false),
+            Err(error) => return Err(error.into()),
+        };
+        if !same_inode(parent_snapshot, &named_parent) {
+            return Ok(false);
+        }
+        named_snapshot_matches(self.directory, OsStr::new(&self.name), &fs::fstat(output)?)
+    }
+}
+
+fn source_unchanged(directory: &File, name: &OsStr, snapshot: &Stat) -> io::Result<bool> {
+    match fs::statat(directory, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(actual) if same_snapshot(snapshot, &actual) => Ok(true),
+        Ok(actual) if same_inode(snapshot, &actual) && actual.st_size > snapshot.st_size => {
+            Err(ErrorKind::WouldBlock.into())
+        }
+        Ok(_) | Err(rustix::io::Errno::NOENT) => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn open_rewrite_source(directory: &File, name: &OsStr) -> io::Result<(File, Stat, u64)> {
+    let source = File::from(fs::openat(
+        directory,
+        name,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?);
+    let snapshot = fs::fstat(&source)?;
+    if !FileType::from_raw_mode(snapshot.st_mode).is_file() {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    let len = u64::try_from(snapshot.st_size).map_err(io::Error::other)?;
+    Ok((source, snapshot, len))
+}
+
 pub(crate) fn rewrite_unchanged(
     path: &Path,
     rewrite: impl FnOnce(&mut File, &mut File, u64) -> io::Result<Option<u64>>,
@@ -217,58 +342,19 @@ pub(crate) fn rewrite_unchanged(
         Mode::empty(),
     )?);
     let parent_snapshot = fs::fstat(&directory)?;
-    let mut source = File::from(fs::openat(
-        &directory,
-        name,
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-        Mode::empty(),
-    )?);
-    let snapshot = fs::fstat(&source)?;
-    if !FileType::from_raw_mode(snapshot.st_mode).is_file() {
-        return Err(ErrorKind::InvalidInput.into());
-    }
-    let len = u64::try_from(snapshot.st_size).map_err(io::Error::other)?;
+    let (mut source, snapshot, len) = open_rewrite_source(&directory, name)?;
 
-    let mut random = [0; 16];
-    getrandom::fill(&mut random).map_err(|error| io::Error::other(error.to_string()))?;
-    let temp_name = format!(".jidoka-rewrite-{:032x}", u128::from_ne_bytes(random));
-    let mut output = File::from(fs::openat(
-        &directory,
-        temp_name.as_str(),
-        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::RUSR | Mode::WUSR,
-    )?);
-    let temporary = RewriteTemp {
-        directory: &directory,
-        name: temp_name,
-    };
+    let (temporary, mut output) = RewriteTemp::create(&directory)?;
     let Some(offset) = rewrite(&mut source, &mut output, len)? else {
         return Ok(None);
     };
-    fs::fchmod(&output, Mode::RUSR | Mode::WUSR)?;
-    output.sync_all()?;
-
-    let named_parent = match fs::statat(fs::CWD, parent, AtFlags::SYMLINK_NOFOLLOW) {
-        Ok(named_parent) => named_parent,
-        Err(rustix::io::Errno::NOENT | rustix::io::Errno::NOTDIR) => return Ok(None),
-        Err(error) => return Err(error.into()),
-    };
-    let temp_name = OsStr::new(&temporary.name);
-    if !same_inode(&parent_snapshot, &named_parent)
-        || !named_snapshot_matches(&directory, temp_name, &fs::fstat(&output)?)?
+    if !temporary.sync_and_validate(parent, &parent_snapshot, &output)?
+        || !source_unchanged(&directory, name, &snapshot)?
     {
         return Ok(None);
     }
-    match fs::statat(&directory, name, AtFlags::SYMLINK_NOFOLLOW) {
-        Ok(actual) if same_snapshot(&snapshot, &actual) => {}
-        Ok(actual) if same_inode(&snapshot, &actual) && actual.st_size > snapshot.st_size => {
-            return Err(ErrorKind::WouldBlock.into());
-        }
-        Ok(_) | Err(rustix::io::Errno::NOENT) => return Ok(None),
-        Err(error) => return Err(error.into()),
-    }
     // The writer must be quiescent to exclude a write between validation and rename.
-    fs::renameat(&directory, temp_name, &directory, name)?;
+    fs::renameat(&directory, temporary.name.as_str(), &directory, name)?;
     Ok(Some(offset))
 }
 
@@ -348,15 +434,7 @@ pub(crate) fn write_read_response(
 ) -> io::Result<()> {
     let (cursor, file) = match open_from(path, offset) {
         Ok(opened) => opened,
-        Err(error) => {
-            let code = match error.kind() {
-                ErrorKind::NotFound => 1,
-                ErrorKind::PermissionDenied => 2,
-                ErrorKind::InvalidInput => 3,
-                _ => return Err(error),
-            };
-            return out.write_all(&[code]);
-        }
+        Err(error) => return write_read_error(out, error),
     };
     out.write_all(&[0])?;
     if skip_line {
@@ -368,6 +446,16 @@ pub(crate) fn write_read_response(
         io::copy(&mut file.take(limit), out)?;
     }
     Ok(())
+}
+
+fn write_read_error(out: &mut dyn Write, error: io::Error) -> io::Result<()> {
+    let code = match error.kind() {
+        ErrorKind::NotFound => 1,
+        ErrorKind::PermissionDenied => 2,
+        ErrorKind::InvalidInput => 3,
+        _ => return Err(error),
+    };
+    out.write_all(&[code])
 }
 
 fn write_cursor(out: &mut dyn Write, cursor: FileCursor) -> io::Result<()> {
@@ -405,13 +493,8 @@ fn read_response(mut input: impl Read, limit: u64) -> io::Result<(FileCursor, Ve
     Ok((cursor, contents))
 }
 
-fn read_command(user: &str, path: &Path, offset: u64, limit: u64) -> io::Result<Command> {
-    let mut command = helper_command(user, "agent-read")?;
-    command
-        .arg(std::path::absolute(path)?)
-        .arg(offset.to_string())
-        .arg(limit.to_string());
-    Ok(command)
+fn read_from_helper(command: Command, limit: u64) -> io::Result<(FileCursor, Vec<u8>)> {
+    helper_output(command, |stdout| read_response(stdout, limit))
 }
 
 pub(crate) fn read_from(
@@ -426,9 +509,7 @@ pub(crate) fn read_from(
         file.take(limit).read_to_end(&mut contents)?;
         return Ok((cursor, contents));
     };
-    helper_output(read_command(user, path, offset, limit)?, |stdout| {
-        read_response(stdout, limit)
-    })
+    read_from_helper(HELPER.read_command(user, path, offset, limit)?, limit)
 }
 
 pub(crate) fn scan_for_newline(
@@ -441,7 +522,10 @@ pub(crate) fn scan_for_newline(
         let (cursor, file) = open_from(path, offset)?;
         return scan_newline(file, cursor, offset, limit);
     };
-    let mut command = read_command(user, path, offset, limit)?;
+    scan_with_helper(HELPER.read_command(user, path, offset, limit)?)
+}
+
+fn scan_with_helper(mut command: Command) -> io::Result<(FileCursor, bool)> {
     command.arg("--skip-line");
     helper_output(command, |stdout| {
         let cursor = read_response_cursor(stdout)?;
@@ -474,17 +558,19 @@ pub(crate) fn path(user: Option<&str>) -> io::Result<String> {
     let Some(user) = user else {
         return Ok(std::env::var("PATH").unwrap_or_default());
     };
-    let home = home(Some(user))?;
-    let platform = if cfg!(target_os = "macos") {
-        ":/opt/homebrew/bin"
-    } else {
-        ""
-    };
-    Ok(format!(
-        "{}/.local/bin:{}/bin{platform}:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+    Ok(agent_path(&home(Some(user))?))
+}
+
+fn agent_path(home: &Path) -> String {
+    #[cfg(target_os = "macos")]
+    const HOMEBREW: &str = ":/opt/homebrew/bin";
+    #[cfg(not(target_os = "macos"))]
+    const HOMEBREW: &str = "";
+    format!(
+        "{}/.local/bin:{}/bin{HOMEBREW}:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
         home.display(),
         home.display()
-    ))
+    )
 }
 
 pub(crate) fn which(user: Option<&str>, name: &str) -> Option<PathBuf> {
@@ -502,9 +588,13 @@ pub(crate) fn which(user: Option<&str>, name: &str) -> Option<PathBuf> {
 }
 
 pub(crate) fn verify_host(user: &str, host: &Path) -> io::Result<()> {
+    verify_host_as(Some(user), host)
+}
+
+fn verify_host_as(user: Option<&str>, host: &Path) -> io::Result<()> {
     checked(
         shell(
-            Some(user),
+            user,
             r#"
         set -eu
         test -d "$1" && test -w "$1" && test -x "$1"
@@ -526,7 +616,11 @@ pub(crate) fn verify_host(user: &str, host: &Path) -> io::Result<()> {
 pub(crate) fn home(user: Option<&str>) -> io::Result<PathBuf> {
     let output = shell(user, r#"printf '%s' "$HOME""#).output()?;
     checked(output.status, "reading Agent HOME")?;
-    let home = PathBuf::from(OsString::from_vec(output.stdout));
+    absolute_home(output.stdout)
+}
+
+fn absolute_home(stdout: Vec<u8>) -> io::Result<PathBuf> {
+    let home = PathBuf::from(OsString::from_vec(stdout));
     if !home.is_absolute() {
         return Err(io::Error::new(
             ErrorKind::InvalidData,
@@ -546,8 +640,16 @@ fn uid(user: Option<&str>) -> io::Result<u32> {
 }
 
 pub(crate) fn verify_user(user: &str, protected: &Path) -> io::Result<PathBuf> {
-    let outpost = uid(None)?;
-    let agent = uid(Some(user))?;
+    let user = Some(user);
+    verify_private_directory(user, protected, uid(None)?, uid(user)?)
+}
+
+fn verify_private_directory(
+    user: Option<&str>,
+    protected: &Path,
+    outpost: u32,
+    agent: u32,
+) -> io::Result<PathBuf> {
     if agent == 0 || agent == outpost {
         return Err(io::Error::new(
             ErrorKind::PermissionDenied,
@@ -562,8 +664,18 @@ pub(crate) fn verify_user(user: &str, protected: &Path) -> io::Result<PathBuf> {
         ));
     }
     let protected = protected.canonicalize()?;
+    let mut check = isolation_check(user, &protected);
+    let paths: Vec<_> = protected.ancestors().collect();
+    for dir in paths.into_iter().rev() {
+        check_state_component(&mut check, dir, &protected, outpost)?;
+    }
+    verify_isolation(&mut check)?;
+    Ok(protected)
+}
+
+fn isolation_check(user: Option<&str>, protected: &Path) -> Command {
     let mut check = shell(
-        Some(user),
+        user,
         r#"
         protected=$1
         shift
@@ -579,27 +691,37 @@ pub(crate) fn verify_user(user: &str, protected: &Path) -> io::Result<PathBuf> {
         fi
         "#,
     );
-    check.arg(&protected);
-    let paths: Vec<_> = protected.ancestors().collect();
-    for dir in paths.into_iter().rev() {
-        let metadata = dir.symlink_metadata()?;
-        let owner = metadata.uid();
-        if !metadata.is_dir() || (owner != outpost && (dir == protected || owner != 0)) {
-            return Err(io::Error::new(
-                ErrorKind::PermissionDenied,
-                format!(
-                    "Outpost state path has an untrusted owner or type: {}",
-                    dir.display()
-                ),
-            ));
-        }
-        #[cfg(target_os = "macos")]
-        verify_no_allow_acl(dir)?;
-        // A trusted owner and sticky bit protect the next trusted directory entry.
-        if dir != protected && metadata.mode() & 0o1000 == 0 {
-            check.arg(dir);
-        }
+    check.arg(protected);
+    check
+}
+
+fn check_state_component(
+    check: &mut Command,
+    dir: &Path,
+    protected: &Path,
+    outpost: u32,
+) -> io::Result<()> {
+    let metadata = dir.symlink_metadata()?;
+    let owner = metadata.uid();
+    if !metadata.is_dir() || (owner != outpost && (dir == protected || owner != 0)) {
+        return Err(io::Error::new(
+            ErrorKind::PermissionDenied,
+            format!(
+                "Outpost state path has an untrusted owner or type: {}",
+                dir.display()
+            ),
+        ));
     }
+    #[cfg(target_os = "macos")]
+    verify_no_allow_acl(dir)?;
+    // A trusted owner and sticky bit protect the next trusted directory entry.
+    if dir != protected && metadata.mode() & 0o1000 == 0 {
+        check.arg(dir);
+    }
+    Ok(())
+}
+
+fn verify_isolation(check: &mut Command) -> io::Result<()> {
     let output = check.output()?;
     if output.status.code() == Some(3) {
         return Err(io::Error::new(
@@ -609,8 +731,7 @@ pub(crate) fn verify_user(user: &str, protected: &Path) -> io::Result<PathBuf> {
                 .to_owned(),
         ));
     }
-    checked(output.status, "verifying Outpost state isolation")?;
-    Ok(protected)
+    checked(output.status, "verifying Outpost state isolation")
 }
 
 #[cfg(target_os = "macos")]
@@ -636,15 +757,15 @@ fn verify_no_allow_acl(dir: &Path) -> io::Result<()> {
     clippy::panic_in_result_fn,
     reason = "I/O errors and failed test assertions both fail the test"
 )]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
 
-    struct Scratch(PathBuf);
+    pub(crate) struct Scratch(pub(crate) PathBuf);
 
     impl Scratch {
-        fn new() -> io::Result<Self> {
+        pub(crate) fn new() -> io::Result<Self> {
             let mut random = [0; 8];
             getrandom::fill(&mut random).map_err(|err| io::Error::other(err.to_string()))?;
             let suffix = u64::from_ne_bytes(random);
@@ -658,6 +779,182 @@ mod tests {
         fn drop(&mut self) {
             drop(fs::remove_dir_all(&self.0));
         }
+    }
+
+    #[test]
+    fn read_command_uses_only_the_pinned_helper_as_the_agent() -> io::Result<()> {
+        let helper = AgentHelper::new();
+        let file = Path::new("session with spaces");
+        let error = helper.read_command("agent", file, 11, 42).unwrap_err();
+        assert_eq!(error.to_string(), "Outpost helper path not set");
+
+        let executable = Path::new("/opt/Outpost Helper");
+        helper.set(executable.to_owned())?;
+        helper.set(executable.to_owned())?;
+        let error = helper.set("/other/helper".into()).unwrap_err();
+        assert_eq!(error.to_string(), "Outpost helper path already set");
+
+        let command = helper.read_command("agent", file, 11, 42)?;
+        assert_eq!(command.get_program(), "/usr/bin/sudo");
+        assert_eq!(command.get_current_dir(), Some(Path::new("/")));
+        let absolute = std::path::absolute(file)?;
+        assert!(command.get_args().eq([
+            OsStr::new("-n"),
+            OsStr::new("-H"),
+            OsStr::new("-u"),
+            OsStr::new("agent"),
+            OsStr::new("--"),
+            executable.as_os_str(),
+            OsStr::new("agent-read"),
+            absolute.as_os_str(),
+            OsStr::new("11"),
+            OsStr::new("42"),
+        ]));
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_agent_never_falls_back_to_the_outpost_user() -> io::Result<()> {
+        let dir = Scratch::new()?;
+        // A NUL prevents exec even on a machine with sudo installed.
+        let user = "invalid\0agent";
+        assert_eq!(uid(None)?, dir.0.metadata()?.uid());
+        assert_eq!(
+            verify_user(user, &dir.0).unwrap_err().kind(),
+            ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            verify_host(user, &dir.0).unwrap_err().kind(),
+            ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            path(Some(user)).unwrap_err().kind(),
+            ErrorKind::InvalidInput
+        );
+        assert!(fs::read_dir(&dir.0)?.next().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn agent_search_path_requires_an_absolute_home_and_prefers_its_tools() -> io::Result<()> {
+        for home in ["", "relative"] {
+            let error = absolute_home(home.as_bytes().to_vec()).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidData);
+        }
+        let home = absolute_home(b"/home/test agent".to_vec())?;
+        let path = agent_path(&home);
+        assert!(path.starts_with("/home/test agent/.local/bin:/home/test agent/bin:"));
+        assert_eq!(
+            path.contains(":/opt/homebrew/bin:"),
+            cfg!(target_os = "macos")
+        );
+        assert!(path.ends_with(":/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"));
+        Ok(())
+    }
+
+    #[test]
+    fn isolation_distinguishes_inaccessible_state_from_a_failed_check() -> io::Result<()> {
+        let dir = Scratch::new()?;
+        verify_isolation(&mut isolation_check(None, &dir.0.join("missing")))?;
+        let error = verify_isolation(&mut shell(None, "exit 2")).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .starts_with("verifying Outpost state isolation failed:")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn host_setup_creates_both_directories_but_rejects_a_file_in_their_place() -> io::Result<()> {
+        let dir = Scratch::new()?;
+        let host = dir.0.join("Host directory");
+        fs::create_dir(&host)?;
+        verify_host_as(None, &host)?;
+        assert!(host.join("repos").is_dir());
+        let worktrees = host.join("worktrees");
+        fs::remove_dir(&worktrees)?;
+        fs::write(&worktrees, b"existing")?;
+        let error = verify_host_as(None, &host).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .starts_with("verifying Agents' Host directories failed:")
+        );
+        assert_eq!(fs::read(worktrees)?, b"existing");
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_root_and_the_outpost_before_inspecting_state() -> io::Result<()> {
+        let dir = Scratch::new()?;
+        let missing = dir.0.join("missing");
+        for agent in [0, 1001] {
+            let err = verify_private_directory(None, &missing, 1001, agent).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::PermissionDenied);
+        }
+        let err = verify_private_directory(None, &missing, 1001, 1002).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NotFound);
+        Ok(())
+    }
+
+    #[test]
+    fn state_must_be_a_real_directory_owned_by_the_outpost() -> io::Result<()> {
+        let dir = Scratch::new()?;
+        let alias = dir.0.join("alias");
+        std::os::unix::fs::symlink(&dir.0, &alias)?;
+        let owner = dir.0.metadata()?.uid();
+        let err = verify_private_directory(None, &alias, 1001, 1002).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        let mut check = isolation_check(None, &dir.0);
+        let err = check_state_component(&mut check, &dir.0, &dir.0, owner ^ 1).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::PermissionDenied);
+        assert!(err.to_string().contains("untrusted owner or type"));
+        let agent = if owner == 1001 { 1002 } else { 1001 };
+        let err = verify_private_directory(None, &dir.0, owner, agent).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::PermissionDenied);
+        Ok(())
+    }
+
+    #[test]
+    fn sticky_parent_protects_entries_but_not_access_to_state() -> io::Result<()> {
+        let dir = Scratch::new()?;
+        let state = dir.0.join("private state");
+        fs::create_dir(&state)?;
+        let owner = state.metadata()?.uid();
+        for (mode, denial, path) in [
+            (0o700, "replace entries in", &dir.0),
+            (0o1700, "access", &state),
+        ] {
+            fs::set_permissions(&dir.0, fs::Permissions::from_mode(mode))?;
+            let mut check = isolation_check(None, &state);
+            check_state_component(&mut check, &dir.0, &state, owner)?;
+            check_state_component(&mut check, &state, &state, owner)?;
+            let err = verify_isolation(&mut check).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::PermissionDenied);
+            assert_eq!(
+                err.to_string(),
+                format!("the Agents can {denial} {}", path.display())
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn output_timeout_kills_descendants_after_the_leader_exits() -> io::Result<()> {
+        // The background sleeper inherits both streams. EOF on the independent
+        // stderr socket proves it stopped, without polling a possibly zombie PID.
+        let (mut witness, writer) = UnixStream::pair()?;
+        witness.set_read_timeout(Some(Duration::from_secs(1)))?;
+        let mut command = shell(None, "sleep 4 & exit 0");
+        command.stderr(Stdio::from(OwnedFd::from(writer)));
+
+        let result = helper_output_with_timeout(command, Duration::from_millis(500), |output| {
+            output.read(&mut [0])
+        });
+        assert!(matches!(result, Err(error) if error.kind() == ErrorKind::TimedOut));
+        assert_eq!(witness.read(&mut [0])?, 0);
+        Ok(())
     }
 
     #[test]
@@ -699,6 +996,128 @@ mod tests {
         assert!(
             matches!(read_response(response.as_slice(), 3), Err(err) if err.kind() == ErrorKind::InvalidInput)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn helper_reads_and_scans_share_file_identity_but_not_payloads() -> io::Result<()> {
+        let dir = Scratch::new()?;
+        let path = dir.0.join("session");
+        let response = dir.0.join("response");
+        fs::write(&path, b"abc\ndef")?;
+        write_read_response(&path, 1, 6, false, &mut File::create(&response)?)?;
+        let mut read = Command::new("/bin/cat");
+        read.arg(&response);
+        let (cursor, bytes) = read_from_helper(read, 2)?;
+        assert_eq!(cursor.offset, 1);
+        assert_eq!(bytes, b"bc");
+
+        for (offset, limit, next, found) in [(1, 2, 3, false), (1, 3, 4, true), (9, 3, 0, false)] {
+            write_read_response(&path, offset, limit, true, &mut File::create(&response)?)?;
+            let mut scan = shell(None, r#"test "$2" = --skip-line && exec /bin/cat "$1""#);
+            scan.arg(&response);
+            let (after, reached) = scan_with_helper(scan)?;
+            assert_eq!(after.identity, cursor.identity);
+            assert_eq!((after.offset, reached), (next, found));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn read_protocol_distinguishes_access_errors_from_corrupt_responses() -> io::Result<()> {
+        for (code, expected) in [(1, ErrorKind::NotFound), (2, ErrorKind::PermissionDenied)] {
+            let mut response = Vec::new();
+            write_read_error(&mut response, expected.into())?;
+            assert_eq!(response, [code]);
+            let error = read_response(response.as_slice(), 10).unwrap_err();
+            assert_eq!(error.kind(), expected);
+        }
+        let error = read_response([4].as_slice(), 10).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidData);
+        let error = read_response([0, 1].as_slice(), 10).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::UnexpectedEof);
+
+        let dir = Scratch::new()?;
+        let file = dir.0.join("file");
+        fs::write(&file, b"data")?;
+        let mut response = Vec::new();
+        let error =
+            write_read_response(&file.join("child"), 0, 1, false, &mut response).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::NotADirectory);
+        assert_eq!(response, b"");
+        Ok(())
+    }
+
+    #[test]
+    fn rewrite_snapshot_checks_distinguish_missing_entries_from_lookup_errors() -> io::Result<()> {
+        let dir = Scratch::new()?;
+        let directory = File::open(&dir.0)?;
+        let name = OsStr::new("record");
+        let path = dir.0.join(name);
+        let record = File::create(&path)?;
+        let snapshot = rustix::fs::fstat(&record)?;
+        fs::remove_file(path)?;
+        assert!(!named_snapshot_matches(&directory, name, &snapshot)?);
+        assert!(!source_unchanged(&directory, name, &snapshot)?);
+        for result in [
+            named_snapshot_matches(&record, name, &snapshot),
+            source_unchanged(&record, name, &snapshot),
+        ] {
+            assert_eq!(result.unwrap_err().kind(), ErrorKind::NotADirectory);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn atomic_rewrite_rejects_a_replaced_or_unresolvable_parent() -> io::Result<()> {
+        let dir = Scratch::new()?;
+        let root = dir.0.join("root");
+        let moved = dir.0.join("moved");
+        let parent = root.join("sessions");
+        let path = parent.join("record");
+        fs::create_dir_all(&parent)?;
+        fs::write(&path, b"old")?;
+        let result = rewrite_unchanged(&path, |_, output, _| {
+            output.write_all(b"new")?;
+            fs::rename(&root, &moved)?;
+            fs::create_dir_all(&parent)?;
+            fs::write(&path, b"replacement")?;
+            Ok(Some(3))
+        })?;
+        assert_eq!(result, None);
+        assert_eq!(fs::read(&path)?, b"replacement");
+        assert_eq!(fs::read(moved.join("sessions/record"))?, b"old");
+
+        let error = rewrite_unchanged(&path, |_, _, _| {
+            fs::rename(&root, dir.0.join("saved"))?;
+            std::os::unix::fs::symlink(&root, &root)?;
+            Ok(Some(3))
+        })
+        .unwrap_err();
+        assert_eq!(
+            error.raw_os_error(),
+            Some(rustix::io::Errno::LOOP.raw_os_error())
+        );
+        assert_eq!(fs::read_dir(dir.0.join("saved/sessions"))?.count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn atomic_rewrite_abandons_a_moved_parent_and_removes_the_temporary() -> io::Result<()> {
+        let dir = Scratch::new()?;
+        let parent = dir.0.join("sessions");
+        let moved = dir.0.join("moved");
+        fs::create_dir(&parent)?;
+        let path = parent.join("record");
+        fs::write(&path, b"old")?;
+        let result = rewrite_unchanged(&path, |_, output, _| {
+            output.write_all(b"new")?;
+            fs::rename(&parent, &moved)?;
+            Ok(Some(3))
+        })?;
+        assert_eq!(result, None);
+        assert_eq!(fs::read(moved.join("record"))?, b"old");
+        assert_eq!(fs::read_dir(moved)?.count(), 1);
         Ok(())
     }
 

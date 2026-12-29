@@ -11,10 +11,7 @@ use jidoka_domain::agent::AgentKind;
 
 use crate::agent_files;
 
-/// The kinds of Agent this Outpost knows how to start.
-pub const ADVERTISED: [AgentKind; 6] = AgentKind::ALL;
-
-/// The executable name of an Agent kind on `PATH`.
+/// The executable the pinned mise tool must supply.
 #[must_use]
 pub const fn binary_name(kind: AgentKind) -> &'static str {
     match kind {
@@ -33,171 +30,90 @@ pub const fn supports_read_only(kind: AgentKind) -> bool {
     !matches!(kind, AgentKind::Freehand)
 }
 
-/// CLI flags required on an Agent binary's `--help` output to enforce `read_only` Roles.
-#[must_use]
-pub const fn read_only_flags(kind: AgentKind) -> &'static [&'static str] {
+const MCP_CONFIG: &str = "--mcp-config";
+const PERMISSION_MODE: &str = "--permission-mode";
+const DISALLOWED: &str = "--disallowedTools";
+const ALLOWED: &str = "--allowedTools";
+const SKIP_PERMISSIONS: &str = "--dangerously-skip-permissions";
+const MODEL: &str = "--model";
+const EFFORT: &str = "--effort";
+const CONTINUE: &str = "--continue";
+const SANDBOX: &str = "--sandbox";
+const APPROVAL: &str = "--ask-for-approval";
+const BYPASS: &str = "--dangerously-bypass-approvals-and-sandbox";
+const CONFIG: &str = "-c";
+const CODEX_MODEL: &str = "-m";
+const LAST: &str = "--last";
+const TOOLS: &str = "--tools";
+const APPROVE: &str = "--approve";
+const SESSION: &str = "--session-id";
+const EXTENSION: &str = "-e";
+const SYSTEM_PROMPT: &str = "--append-system-prompt";
+const THINKING: &str = "--thinking";
+const SETTINGS: &str = "--settings";
+const INTERACTIVE: &str = "-i";
+const STANDALONE: &str = "--standalone";
+const AUTO: &str = "--auto";
+const PROMPT: &str = "--prompt";
+const FREEHAND_CONTINUE: &str = "-c";
+const FREEHAND_PROMPT: &str = "-p";
+
+/// Check the union of fresh, resumed, model-specific and supported read-only launches.
+/// A subcommand's switches are not necessarily valid at the top level, or vice versa.
+pub(crate) fn required_flags(kind: AgentKind) -> &'static [&'static str] {
     match kind {
-        AgentKind::ClaudeCode => &["--permission-mode", "--disallowedTools", "--allowedTools"],
-        AgentKind::Codex => &["--sandbox", "--ask-for-approval"],
-        AgentKind::Pi => &["--tools"],
-        AgentKind::Agy => &["--sandbox"],
-        AgentKind::OpenCode => &["--standalone", "--prompt"],
-        AgentKind::Freehand => &[],
+        AgentKind::ClaudeCode => &[
+            MCP_CONFIG,
+            PERMISSION_MODE,
+            DISALLOWED,
+            ALLOWED,
+            SKIP_PERMISSIONS,
+            SYSTEM_PROMPT,
+            MODEL,
+            EFFORT,
+            CONTINUE,
+        ],
+        AgentKind::Codex => &[SANDBOX, APPROVAL, BYPASS, CONFIG, CODEX_MODEL],
+        AgentKind::Pi => &[
+            TOOLS,
+            APPROVE,
+            SESSION,
+            EXTENSION,
+            SYSTEM_PROMPT,
+            MODEL,
+            THINKING,
+        ],
+        AgentKind::Agy => &[
+            SANDBOX,
+            SKIP_PERMISSIONS,
+            SETTINGS,
+            MODEL,
+            EFFORT,
+            INTERACTIVE,
+            CONTINUE,
+        ],
+        AgentKind::OpenCode => &[STANDALONE, AUTO, PROMPT, CONTINUE],
+        AgentKind::Freehand => &[MODEL, EFFORT, FREEHAND_PROMPT, FREEHAND_CONTINUE],
     }
 }
 
-/// Verify that `kind` can run a `read_only` Role, searching `dirs` for its binary.
-///
-/// # Errors
-/// Describes why `kind` cannot enforce `read_only`.
-pub fn verify_read_only_in(kind: AgentKind, dirs: &[PathBuf]) -> Result<(), String> {
-    if !supports_read_only(kind) {
-        return Err(format!(
-            "{} does not support structural read_only Role enforcement",
-            kind.name()
-        ));
+pub(crate) fn subcommand_flags(kind: AgentKind) -> Option<(&'static str, &'static str)> {
+    match kind {
+        AgentKind::Codex => Some(("resume", LAST)),
+        AgentKind::Agy => Some(("usage", "--json")),
+        _ => None,
     }
-    let name = binary_name(kind);
-    if let Some(binary) = dirs
-        .iter()
-        .map(|dir| dir.join(name))
-        .find(|candidate| is_executable(candidate))
-    {
-        verify_binary_flags(kind, &binary).map_err(|missing| {
-            format!(
-                "{} ({}) is missing read_only CLI flag(s): {}",
-                kind.name(),
-                binary.display(),
-                missing.join(", ")
-            )
-        })?;
-    }
-    Ok(())
 }
 
-/// Verify that `kind` can run a `read_only` Role: refuses unsupported Agent kinds fail-closed,
-/// and when the binary is present on `PATH`, verifies its `--help` lists every required flag.
-///
-/// # Errors
-/// Describes why `kind` cannot enforce `read_only`.
-pub fn verify_read_only_support(kind: AgentKind) -> Result<(), String> {
-    let dirs: Vec<PathBuf> = std::env::var_os("PATH")
-        .map(|paths| std::env::split_paths(&paths).collect())
-        .unwrap_or_default();
-    verify_read_only_in(kind, &dirs)
-}
-
-pub(crate) fn verify_read_only_support_as(
-    user: Option<&str>,
-    kind: AgentKind,
-) -> Result<(), String> {
-    let Some(user) = user else {
-        return verify_read_only_support(kind);
-    };
-    if read_only_flags(kind).is_empty() {
-        return Err(format!("{} cannot enforce read_only", kind.name()));
-    }
-    let binary = agent_files::which(Some(user), binary_name(kind))
-        .ok_or_else(|| format!("{} is not on the Agents' PATH", kind.name()))?;
-    let output = agent_files::shell_with_path(Some(user), "exec \"$1\" --help")
-        .map_err(|error| error.to_string())?
-        .arg(&binary)
-        .output()
-        .map_err(|error| format!("{}: {error}", binary.display()))?;
-    let help = format!(
-        "{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    check_help_flags(kind, &help).map_err(|missing| {
-        format!(
-            "{} is missing read_only CLI flag(s): {}",
-            binary.display(),
-            missing.join(", ")
-        )
+pub(crate) fn lists_option(help: &str, flag: &str) -> bool {
+    // Only the leading declaration and its aliases count, never usage examples or prose.
+    help.lines().any(|line| {
+        line.split_whitespace()
+            .map(|part| part.trim_matches(['│', '┃', ',', '|']))
+            .skip_while(|part| part.is_empty())
+            .take_while(|part| part.starts_with('-') || part.is_empty())
+            .any(|part| part.split(['=', ',', '|', '[']).any(|name| name == flag))
     })
-}
-
-/// Verify that `help_output` lists every CLI flag required to enforce `read_only` for `kind`.
-///
-/// # Errors
-/// Returns the missing CLI flags when any required flag is absent from `help_output`.
-pub fn check_help_flags(kind: AgentKind, help_output: &str) -> Result<(), Vec<&'static str>> {
-    let missing: Vec<&'static str> = read_only_flags(kind)
-        .iter()
-        .copied()
-        .filter(|flag| !help_output.contains(flag))
-        .collect();
-    if missing.is_empty() {
-        Ok(())
-    } else {
-        Err(missing)
-    }
-}
-
-/// Run `<binary> --help` and verify every `read_only` CLI flag required for `kind` is advertised.
-///
-/// # Errors
-/// Returns the missing CLI flags (or all required flags if the binary failed to run).
-pub fn verify_binary_flags(kind: AgentKind, binary: &Path) -> Result<(), Vec<&'static str>> {
-    let Ok(output) = std::process::Command::new(binary).arg("--help").output() else {
-        return Err(read_only_flags(kind).to_vec());
-    };
-    let combined = format!(
-        "{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    check_help_flags(kind, &combined)
-}
-
-/// The Agent kinds whose executable is present on `PATH`.
-#[must_use]
-pub fn provisioned_agents() -> Vec<AgentKind> {
-    let dirs: Vec<PathBuf> = std::env::var_os("PATH")
-        .map(|paths| std::env::split_paths(&paths).collect())
-        .unwrap_or_default();
-    provisioned_agents_in(&dirs)
-}
-
-pub(crate) fn provisioned_agents_as(user: Option<&str>) -> Vec<AgentKind> {
-    if user.is_none() {
-        return provisioned_agents();
-    }
-    ADVERTISED
-        .into_iter()
-        .filter(|&kind| agent_files::which(user, binary_name(kind)).is_some())
-        .collect()
-}
-
-/// The Agent kinds whose executable is present in any directory of `dirs`.
-#[must_use]
-pub fn provisioned_agents_in(dirs: &[PathBuf]) -> Vec<AgentKind> {
-    ADVERTISED
-        .into_iter()
-        .filter(|&kind| {
-            dirs.iter()
-                .any(|dir| is_executable(&dir.join(binary_name(kind))))
-        })
-        .collect()
-}
-
-fn is_executable(path: &Path) -> bool {
-    let Ok(meta) = std::fs::metadata(path) else {
-        return false;
-    };
-    if !meta.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        meta.permissions().mode() & 0o111 != 0
-    }
-    #[cfg(not(unix))]
-    {
-        true
-    }
 }
 
 /// What an Agent is started with.
@@ -323,7 +239,7 @@ pub fn command(kind: AgentKind, launch: &Launch<'_>) -> (Vec<String>, BTreeMap<S
         );
         match kind {
             AgentKind::ClaudeCode => {
-                argv.insert(1, "--continue".to_owned());
+                argv.insert(1, CONTINUE.to_owned());
                 argv.push(
                     "Go on with the work described in your Brief, from where the conversation stands."
                         .to_owned(),
@@ -338,15 +254,15 @@ pub fn command(kind: AgentKind, launch: &Launch<'_>) -> (Vec<String>, BTreeMap<S
             }
             AgentKind::Codex => {
                 argv.push("resume".to_owned());
-                argv.push("--last".to_owned());
+                argv.push(LAST.to_owned());
                 argv.push(brief_resume);
             }
             AgentKind::Agy | AgentKind::OpenCode => {
-                argv.insert(1, "--continue".to_owned());
+                argv.insert(1, CONTINUE.to_owned());
                 argv.push(brief_resume);
             }
             AgentKind::Freehand => {
-                argv.insert(1, "-c".to_owned());
+                argv.insert(1, FREEHAND_CONTINUE.to_owned());
                 argv.push(brief_resume);
             }
         }
@@ -361,7 +277,7 @@ fn non_empty(value: Option<&str>) -> Option<&str> {
 fn started(kind: AgentKind, launch: &Launch<'_>) -> (Vec<String>, BTreeMap<String, String>) {
     let brief = launch.brief.display().to_string();
     match kind {
-        AgentKind::ClaudeCode => started_claude(launch, brief),
+        AgentKind::ClaudeCode => started_claude(launch, &brief),
         AgentKind::Codex => started_codex(launch, &brief),
         AgentKind::Pi => started_pi(launch, brief),
         AgentKind::Agy => started_agy(launch, &brief),
@@ -370,10 +286,10 @@ fn started(kind: AgentKind, launch: &Launch<'_>) -> (Vec<String>, BTreeMap<Strin
     }
 }
 
-fn started_claude(launch: &Launch<'_>, brief: String) -> (Vec<String>, BTreeMap<String, String>) {
+fn started_claude(launch: &Launch<'_>, brief: &str) -> (Vec<String>, BTreeMap<String, String>) {
     let mut argv = vec![
         "claude".to_owned(),
-        "--mcp-config".to_owned(),
+        MCP_CONFIG.to_owned(),
         // The configuration is inline JSON: the endpoint, and the helper that prints the bearer.
         serde_json::json!({"mcpServers": {"jidoka": {
             "type": "http",
@@ -385,28 +301,31 @@ fn started_claude(launch: &Launch<'_>, brief: String) -> (Vec<String>, BTreeMap<
     ];
     if launch.read_only {
         argv.extend([
-            "--permission-mode".to_owned(),
+            PERMISSION_MODE.to_owned(),
             "dontAsk".to_owned(),
-            "--disallowedTools".to_owned(),
+            DISALLOWED.to_owned(),
             "Bash,Edit,Write,NotebookEdit".to_owned(),
-            "--allowedTools".to_owned(),
+            ALLOWED.to_owned(),
             "Read,Glob,Grep,mcp__jidoka__*".to_owned(),
         ]);
     } else {
         // No permission prompt waits for a person: the Agent works unrestricted, on a machine and in a Worktree that are its own.
         argv.extend([
-            "--dangerously-skip-permissions".to_owned(),
-            "--allowedTools".to_owned(),
+            SKIP_PERMISSIONS.to_owned(),
+            ALLOWED.to_owned(),
             "mcp__jidoka__*".to_owned(),
         ]);
     }
-    argv.extend(["--append-system-prompt-file".to_owned(), brief]);
+    argv.extend([
+        SYSTEM_PROMPT.to_owned(),
+        format!("Your Brief is in {brief}: read it first, and follow it."),
+    ]);
     if let Some(model) = launch.model {
-        argv.push("--model".to_owned());
+        argv.push(MODEL.to_owned());
         argv.push(model.to_owned());
     }
     if let Some(effort) = launch.effort {
-        argv.push("--effort".to_owned());
+        argv.push(EFFORT.to_owned());
         argv.push(effort.to_owned());
     }
     argv.push("Begin the work described in your Brief.".to_owned());
@@ -426,47 +345,47 @@ fn started_codex(launch: &Launch<'_>, brief: &str) -> (Vec<String>, BTreeMap<Str
     let mut argv = vec!["codex".to_owned()];
     if launch.read_only {
         argv.extend([
-            "--sandbox".to_owned(),
+            SANDBOX.to_owned(),
             "read-only".to_owned(),
-            "--ask-for-approval".to_owned(),
+            APPROVAL.to_owned(),
             "never".to_owned(),
         ]);
     } else {
         // No approval and no sandbox: the Agent works unrestricted, and its Worktree is trusted without a dialog.
-        argv.push("--dangerously-bypass-approvals-and-sandbox".to_owned());
+        argv.push(BYPASS.to_owned());
     }
     argv.extend([
-        "-c".to_owned(),
+        CONFIG.to_owned(),
         format!(
             "projects={{{}={{trust_level=\"trusted\"}}}}",
             serde_json::to_string(&launch.directory.display().to_string()).unwrap_or_default()
         ),
-        "-c".to_owned(),
+        CONFIG.to_owned(),
         setting("mcp_servers.jidoka.url", launch.mcp_url),
-        "-c".to_owned(),
+        CONFIG.to_owned(),
         setting(
             "mcp_servers.jidoka.http_headers_helper",
             launch.bearer_helper,
         ),
-        "-c".to_owned(),
+        CONFIG.to_owned(),
         "mcp_servers.jidoka.default_tools_approval_mode=\"approve\"".to_owned(),
-        "-c".to_owned(),
+        CONFIG.to_owned(),
         "check_for_update_on_startup=false".to_owned(),
     ]);
     // Codex exports its logs where its own configuration says, and only its logs: no metrics exporter is named.
     if let Some(url) = launch.telemetry {
-        argv.push("-c".to_owned());
+        argv.push(CONFIG.to_owned());
         argv.push(format!(
             "otel.exporter={{otlp-http={{endpoint={},protocol=\"json\"}}}}",
             serde_json::to_string(&format!("{url}/v1/logs")).unwrap_or_default()
         ));
     }
     if let Some(model) = launch.model {
-        argv.push("-m".to_owned());
+        argv.push(CODEX_MODEL.to_owned());
         argv.push(model.to_owned());
     }
     if let Some(effort) = launch.effort {
-        argv.push("-c".to_owned());
+        argv.push(CONFIG.to_owned());
         argv.push(setting("model_reasoning_effort", effort));
     }
     // Codex takes the Brief as its first prompt: it is told where the file is.
@@ -479,25 +398,25 @@ fn started_codex(launch: &Launch<'_>, brief: &str) -> (Vec<String>, BTreeMap<Str
 fn started_pi(launch: &Launch<'_>, brief: String) -> (Vec<String>, BTreeMap<String, String>) {
     let mut argv = vec!["pi".to_owned()];
     if launch.read_only {
-        argv.extend(["--tools".to_owned(), "read,grep,find,ls".to_owned()]);
+        argv.extend([TOOLS.to_owned(), "read,grep,find,ls".to_owned()]);
     } else {
         // No dialog may wait for a person: the Worktree's own files are trusted, and the Agent works unrestricted.
-        argv.push("--approve".to_owned());
+        argv.push(APPROVE.to_owned());
     }
     argv.extend([
-        "--session-id".to_owned(),
+        SESSION.to_owned(),
         launch.session.to_owned(),
-        "-e".to_owned(),
+        EXTENSION.to_owned(),
         launch.extension.display().to_string(),
-        "--append-system-prompt".to_owned(),
+        SYSTEM_PROMPT.to_owned(),
         brief,
     ]);
     if let Some(model) = launch.model {
-        argv.push("--model".to_owned());
+        argv.push(MODEL.to_owned());
         argv.push(model.to_owned());
     }
     if let Some(effort) = launch.effort {
-        argv.push("--thinking".to_owned());
+        argv.push(THINKING.to_owned());
         argv.push(effort.to_owned());
     }
     argv.push("Begin the work described in your Brief.".to_owned());
@@ -525,20 +444,20 @@ fn started_agy(launch: &Launch<'_>, brief: &str) -> (Vec<String>, BTreeMap<Strin
     .to_string();
     let mut argv = vec!["agy".to_owned()];
     if launch.read_only {
-        argv.extend(["--sandbox".to_owned(), "read-only".to_owned()]);
+        argv.extend([SANDBOX.to_owned(), "read-only".to_owned()]);
     } else {
-        argv.push("--dangerously-skip-permissions".to_owned());
+        argv.push(SKIP_PERMISSIONS.to_owned());
     }
-    argv.extend(["--settings".to_owned(), settings]);
+    argv.extend([SETTINGS.to_owned(), settings]);
     if let Some(model) = launch.model {
-        argv.push("--model".to_owned());
+        argv.push(MODEL.to_owned());
         argv.push(model.to_owned());
     }
     if let Some(effort) = launch.effort {
-        argv.push("--effort".to_owned());
+        argv.push(EFFORT.to_owned());
         argv.push(effort.to_owned());
     }
-    argv.push("-i".to_owned());
+    argv.push(INTERACTIVE.to_owned());
     argv.push(format!(
         "Your Brief is in {brief}: read it first, and follow it."
     ));
@@ -583,12 +502,13 @@ fn started_opencode(launch: &Launch<'_>, brief: &str) -> (Vec<String>, BTreeMap<
         );
     }
     env.insert("OPENCODE_CONFIG_CONTENT".to_owned(), config);
-    let mut argv = vec!["opencode".to_owned(), "--standalone".to_owned()];
+    env.insert("OPENCODE_DISABLE_AUTOUPDATE".to_owned(), "1".to_owned());
+    let mut argv = vec!["opencode".to_owned(), STANDALONE.to_owned()];
     if !launch.read_only {
-        argv.push("--auto".to_owned());
+        argv.push(AUTO.to_owned());
     }
     argv.extend([
-        "--prompt".to_owned(),
+        PROMPT.to_owned(),
         format!("Your Brief is in {brief}: read it first, and follow it."),
     ]);
     (argv, env)
@@ -597,14 +517,14 @@ fn started_opencode(launch: &Launch<'_>, brief: &str) -> (Vec<String>, BTreeMap<
 fn started_freehand(launch: &Launch<'_>, brief: &str) -> (Vec<String>, BTreeMap<String, String>) {
     let mut argv = vec!["freehand".to_owned()];
     if let Some(model) = launch.model {
-        argv.push("--model".to_owned());
+        argv.push(MODEL.to_owned());
         argv.push(model.to_owned());
     }
     if let Some(effort) = launch.effort {
-        argv.push("--effort".to_owned());
+        argv.push(EFFORT.to_owned());
         argv.push(effort.to_owned());
     }
-    argv.push("-p".to_owned());
+    argv.push(FREEHAND_PROMPT.to_owned());
     argv.push(format!(
         "Your Brief is in {brief}: read it first, and follow it."
     ));
@@ -720,6 +640,37 @@ fn git_common_dir(user: Option<&str>, worktree: &Path) -> io::Result<Option<Path
         Err(err) if err.kind() == ErrorKind::NotFound => Ok(Some(git_dir)),
         Err(err) => Err(err),
     }
+}
+
+#[test]
+fn agy_plugin_requires_a_readable_git_layout_before_writing_configuration() {
+    use crate::agent_files::tests::Scratch;
+    use std::fs;
+
+    let tree = Scratch::new().unwrap();
+    let git = tree.0.join("metadata");
+    fs::create_dir(&git).unwrap();
+    let prepare = || prepare_agy_plugin(&tree.0, "http://127.0.0.1:9/mcp", "tok", &[]);
+    let dot_git = tree.0.join(".git");
+    std::os::unix::fs::symlink(".git", &dot_git).unwrap();
+    let error = prepare().unwrap_err();
+    assert_eq!(
+        error.raw_os_error(),
+        Some(rustix::io::Errno::LOOP.raw_os_error())
+    );
+    fs::remove_file(&dot_git).unwrap();
+    fs::write(&dot_git, "gitdir: metadata\n").unwrap();
+
+    let common = git.join("commondir");
+    fs::create_dir(&common).unwrap();
+    assert_eq!(prepare().unwrap_err().kind(), ErrorKind::InvalidInput);
+    assert!(!tree.0.join(".agents").exists());
+    fs::remove_dir(common).unwrap();
+    prepare().unwrap();
+    assert_eq!(
+        fs::read_to_string(git.join("info/exclude")).unwrap(),
+        "/.agents/plugins/jidoka/\n"
+    );
 }
 
 fn ensure_git_excluded(user: Option<&str>, worktree: &Path, pattern: &str) -> io::Result<()> {

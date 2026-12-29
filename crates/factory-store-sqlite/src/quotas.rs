@@ -59,33 +59,70 @@ pub(crate) fn decode_candidates(raw: Option<String>) -> Option<Vec<RoleCandidate
     Some(out)
 }
 
-impl Quotas for Sqlite {
-    fn set_capabilities(&self, outpost: &str, capabilities: &[Capability]) -> Result<(), Error> {
-        let mut connection = self.lock()?;
-        let transaction = connection.transaction().map_err(storage)?;
+pub(crate) fn save_capabilities(
+    transaction: &rusqlite::Connection,
+    outpost: &str,
+    capabilities: &[Capability],
+) -> Result<(), Error> {
+    transaction
+        .execute(
+            "DELETE FROM outpost_capabilities WHERE outpost = ?1",
+            params![outpost],
+        )
+        .map_err(storage)?;
+    for cap in capabilities {
         transaction
             .execute(
-                "DELETE FROM outpost_capabilities WHERE outpost = ?1",
-                params![outpost],
+                "INSERT INTO outpost_capabilities (outpost, host, kind, model, subscription)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT (outpost, host, kind, model, subscription) DO NOTHING",
+                params![
+                    outpost,
+                    &cap.host,
+                    cap.kind.name(),
+                    &cap.model,
+                    cap.subscription.as_str(),
+                ],
             )
             .map_err(storage)?;
-        for cap in capabilities {
-            transaction
-                .execute(
-                    "INSERT INTO outpost_capabilities (outpost, host, kind, model, subscription)
-                     VALUES (?1, ?2, ?3, ?4, ?5)
-                     ON CONFLICT (outpost, host, kind, model, subscription) DO NOTHING",
-                    params![
-                        outpost,
-                        &cap.host,
-                        cap.kind.name(),
-                        &cap.model,
-                        cap.subscription.as_str(),
-                    ],
-                )
-                .map_err(storage)?;
-        }
-        transaction.commit().map_err(storage)
+    }
+    Ok(())
+}
+
+pub(crate) fn save_quotas(
+    transaction: &rusqlite::Connection,
+    reports: &[QuotaReport],
+) -> Result<(), Error> {
+    for report in reports {
+        transaction
+            .execute(
+                "INSERT INTO subscription_quotas
+                    (subscription, utilization_pct, quota_window, resets_at_ms, cooldown_until_ms, reported_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT (subscription) DO UPDATE SET
+                    utilization_pct = excluded.utilization_pct,
+                    quota_window = excluded.quota_window,
+                    resets_at_ms = excluded.resets_at_ms,
+                    cooldown_until_ms = excluded.cooldown_until_ms,
+                    reported_at_ms = excluded.reported_at_ms
+                 WHERE excluded.reported_at_ms >= subscription_quotas.reported_at_ms",
+                params![
+                    report.subscription.as_str(),
+                    i64::from(report.utilization_pct),
+                    &report.window,
+                    report.resets_at_ms,
+                    report.cooldown_until_ms,
+                    report.reported_at_ms,
+                ],
+            )
+            .map_err(storage)?;
+    }
+    Ok(())
+}
+
+impl Quotas for Sqlite {
+    fn set_capabilities(&self, outpost: &str, capabilities: &[Capability]) -> Result<(), Error> {
+        self.transact(|tx| save_capabilities(tx, outpost, capabilities))
     }
 
     fn capabilities(&self) -> Result<Vec<Capability>, Error> {
@@ -93,7 +130,10 @@ impl Quotas for Sqlite {
         let mut stmt = connection
             .prepare(
                 "SELECT outpost, host, kind, model, subscription
-                 FROM outpost_capabilities
+                 FROM outpost_capabilities c
+                 WHERE NOT EXISTS (SELECT 1 FROM advertised_pins p WHERE p.outpost = c.outpost)
+                    OR EXISTS (SELECT 1 FROM available_agents a
+                       WHERE a.outpost = c.outpost AND a.host = c.host AND a.agent = c.kind)
                  ORDER BY outpost, host, kind, model, subscription",
             )
             .map_err(storage)?;
@@ -125,33 +165,7 @@ impl Quotas for Sqlite {
     }
 
     fn upsert_quotas(&self, reports: &[QuotaReport]) -> Result<(), Error> {
-        let mut connection = self.lock()?;
-        let transaction = connection.transaction().map_err(storage)?;
-        for report in reports {
-            transaction
-                .execute(
-                    "INSERT INTO subscription_quotas
-                        (subscription, utilization_pct, quota_window, resets_at_ms, cooldown_until_ms, reported_at_ms)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-                     ON CONFLICT (subscription) DO UPDATE SET
-                        utilization_pct = excluded.utilization_pct,
-                        quota_window = excluded.quota_window,
-                        resets_at_ms = excluded.resets_at_ms,
-                        cooldown_until_ms = excluded.cooldown_until_ms,
-                        reported_at_ms = excluded.reported_at_ms
-                     WHERE excluded.reported_at_ms >= subscription_quotas.reported_at_ms",
-                    params![
-                        report.subscription.as_str(),
-                        i64::from(report.utilization_pct),
-                        &report.window,
-                        report.resets_at_ms,
-                        report.cooldown_until_ms,
-                        report.reported_at_ms,
-                    ],
-                )
-                .map_err(storage)?;
-        }
-        transaction.commit().map_err(storage)
+        self.transact(|tx| save_quotas(tx, reports))
     }
 
     fn quotas(&self) -> Result<BTreeMap<SubscriptionId, QuotaReport>, Error> {

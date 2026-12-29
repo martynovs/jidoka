@@ -30,6 +30,9 @@ use jidoka_protocol::client::jidoka_link::{
 use jidoka_protocol::types as wire;
 use jidoka_testkit::FakeDriver;
 
+#[path = "contract/provisioning.rs"]
+mod provisioning;
+
 /// A Factory that answers each operation with a function of the test's choosing.
 struct Link {
     read_commands:
@@ -43,6 +46,7 @@ struct Link {
     read_brief: fn() -> Result<read_brief::Answer, read_brief::Error>,
     read_replies: fn() -> Result<read_replies::Answer, read_replies::Error>,
     forge: Option<wire::ForgeKeyStatus>,
+    provisioning: Option<Arc<provisioning::Factory>>,
 }
 
 impl Link {
@@ -122,6 +126,8 @@ fn silent() -> Link {
                 quotas: request.body.quotas.clone(),
                 version: request.body.version.clone(),
                 build_sha: request.body.build_sha.clone(),
+                pin_revision: request.body.pin_revision,
+                explicit_program: request.body.explicit_program,
             })
         },
         read_brief: || Err(LinkError::Refused(read_brief::Refusal::Status404)),
@@ -132,10 +138,42 @@ fn silent() -> Link {
             })
         },
         forge: None,
+        provisioning: None,
     }
 }
 
 impl Api for Link {
+    fn read_agent_pins(
+        &self,
+        _: jidoka_protocol::client::jidoka_link::read_agent_pins::Request,
+    ) -> impl Future<
+        Output = Result<
+            wire::AgentPins,
+            jidoka_protocol::client::jidoka_link::read_agent_pins::Error,
+        >,
+    > + Send {
+        ready(Ok(self
+            .provisioning
+            .as_ref()
+            .unwrap()
+            .pins
+            .lock()
+            .unwrap()
+            .clone()))
+    }
+
+    fn prepare_worker(
+        &self,
+        request: jidoka_protocol::client::jidoka_link::prepare_worker::Request,
+    ) -> impl Future<
+        Output = Result<
+            wire::PreparationDecision,
+            jidoka_protocol::client::jidoka_link::prepare_worker::Error,
+        >,
+    > + Send {
+        ready(self.provisioning.as_ref().unwrap().decide(&request.body))
+    }
+
     fn read_commands(
         &self,
         request: read_commands::Request,
@@ -154,7 +192,13 @@ impl Api for Link {
         &self,
         request: report_events::Request,
     ) -> impl Future<Output = Result<report_events::Answer, report_events::Error>> + Send {
-        ready((self.report_events)(&request))
+        let answer = (self.report_events)(&request);
+        if let Some(factory) = &self.provisioning
+            && answer.is_ok()
+        {
+            factory.received.lock().unwrap().extend(request.body.events);
+        }
+        ready(answer)
     }
 
     fn read_held(
@@ -168,6 +212,18 @@ impl Api for Link {
         &self,
         _: read_superseded::Request,
     ) -> impl Future<Output = Result<read_superseded::Answer, read_superseded::Error>> + Send {
+        if let Some(factory) = &self.provisioning
+            && let Some(finish) = factory.on_supersede.lock().unwrap().take()
+        {
+            finish();
+            return ready(Ok(wire::SupersededPage {
+                superseded: vec![wire::Superseded {
+                    seq: cursor(1),
+                    worker: wire::WorkerId("w1".to_owned()),
+                }],
+                next: cursor(1),
+            }));
+        }
         ready((self.read_superseded)())
     }
 
@@ -1235,6 +1291,198 @@ async fn an_agent_works_in_the_directory_of_the_host_the_factory_bound_it_to_whe
     drop(std::fs::remove_dir_all(root));
 }
 
+fn record_previous_open(state: &Path, tree: &Path) {
+    use jidoka_outpost_cli::sync::terminal_name;
+    let pending = state.join("pending-opens");
+    std::fs::create_dir_all(&pending).unwrap();
+    let owner = terminal_name(&WorkerId("previous".to_owned()));
+    std::fs::write(
+        pending.join(format!("{owner}.json")),
+        serde_json::json!({"worker": "previous", "cwd": tree, "worktree": true}).to_string(),
+    )
+    .unwrap();
+}
+
+fn claimed_store() -> Arc<Sqlite> {
+    let store = Arc::new(Sqlite::memory().unwrap());
+    let worker = WorkerId("w1".to_owned());
+    store
+        .record_commands(
+            &[Known {
+                id: CommandId(1),
+                worker: worker.clone(),
+                issue: "i1".to_owned(),
+                role: "developer".to_owned(),
+            }],
+            1,
+        )
+        .unwrap();
+    store
+        .receive(
+            &Claim {
+                id: CommandId(1),
+                worker,
+                granted: true,
+            },
+            1,
+        )
+        .unwrap();
+
+    store
+}
+
+#[tokio::test]
+async fn a_restart_checks_the_worktree_of_the_host_assigned_after_the_claim() {
+    use jidoka_outpost_cli::hosts::Host;
+    use jidoka_outpost_cli::sync::terminal_name;
+
+    static ASSIGNED: AtomicBool = AtomicBool::new(false);
+    let root = fresh_root().with_extension("assigned-host");
+    let host = Host {
+        name: "big".to_owned(),
+        slots: 1,
+        dir: root.join("big"),
+    };
+    let mut link = silent();
+    link.provisioning = Some(Arc::new(provisioning::Factory::new()));
+    link.claim = |_| {
+        ASSIGNED.store(true, Ordering::Relaxed);
+        Ok(wire::ClaimGranted {
+            command: start("1", "w1"),
+        })
+    };
+    link.read_brief = || {
+        Ok(wire::Brief {
+            host: ASSIGNED.load(Ordering::Relaxed).then(|| "big".to_owned()),
+            ..forge_brief(&fresh_root(), None)
+        })
+    };
+
+    // A previous open blocks this Worktree only on the newly assigned Host.
+    let tree = host
+        .dir
+        .join("worktrees")
+        .join(terminal_name(&WorkerId("i1-developer".to_owned())));
+    record_previous_open(&root, &tree);
+
+    let driver = Arc::new(FakeDriver::default());
+    let store = claimed_store();
+    let outpost = Outpost::new(
+        link,
+        Arc::clone(&store),
+        Arc::clone(&driver),
+        Settings {
+            work_dir: root.clone(),
+            ..settings()
+        },
+    )
+    .with_hosts(vec![host], Arc::new(Well))
+    .with_worktrees(Worktrees::new("git"))
+    .with_agent_state(Some("agent".to_owned()), root.join("agents"));
+    let error = outpost.pass().await.unwrap_err();
+    assert!(
+        matches!(error, Error::Driver(why) if why.contains("no terminal with a trusted identity"))
+    );
+    let events = store.events_after(0, 10).unwrap();
+    assert!(events.iter().any(|event| event.kind == "worker_start_failed"
+        && event.body.contains("opening Worker previous could not be confirmed (its Worktree may still be in use)")));
+    assert_eq!(driver.started(), 0);
+    drop(std::fs::remove_dir_all(root));
+}
+
+#[tokio::test]
+async fn a_custom_program_cannot_bypass_a_review_or_a_missing_worktree_binding() {
+    let root = fresh_root().with_extension("custom-worktree");
+    let driver = Arc::new(FakeDriver::default());
+    let restart = |link| {
+        Outpost::new(
+            link,
+            claimed_store(),
+            Arc::clone(&driver),
+            Settings {
+                work_dir: root.join("private"),
+                ..settings()
+            },
+        )
+        .with_worktrees(Worktrees::new("git"))
+    };
+    let review = Link {
+        read_brief: || Ok(review_brief(&fresh_root())),
+        ..silent()
+    };
+    let error = restart(review).pass().await.unwrap_err();
+    assert!(matches!(error, Error::Driver(why) if why.contains("cannot enforce a read_only Role")));
+    let unbound = Link {
+        read_brief: || Ok(brief_of("claude-code")),
+        ..silent()
+    };
+    let error = restart(unbound)
+        .with_agent_state(Some("invalid/user".to_owned()), root.join("agents"))
+        .pass()
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, Error::Driver(why) if why.contains("did not provide the Project's Worktree binding"))
+    );
+    assert_eq!(driver.started(), 0);
+    drop(std::fs::remove_dir_all(root));
+}
+
+#[tokio::test]
+async fn a_restart_waits_for_a_host_but_reports_a_refused_reassignment_or_link_failure() {
+    let root = fresh_root().with_extension("reclaim-host");
+    let store = claimed_store();
+    let driver = Arc::new(FakeDriver::default());
+    // The old terminal is gone. A managed Agent cannot start in a fallback directory.
+    let restart = |link| {
+        Outpost::new(
+            link,
+            Arc::clone(&store),
+            Arc::clone(&driver),
+            Settings {
+                work_dir: root.join("private"),
+                ..settings()
+            },
+        )
+        .with_worktrees(Worktrees::new("git"))
+        .with_agent_state(Some("agent".to_owned()), root.join("agents"))
+    };
+    let unassigned = || Link {
+        read_brief: || Ok(forge_brief(&fresh_root(), None)),
+        ..silent()
+    };
+    let mut waiting = unassigned();
+    waiting.claim = |_| {
+        Err(LinkError::Refused(claim::Refusal::Status409(wire::Anon1 {
+            reason: wire::RefusalReason::NoHost,
+        })))
+    };
+    restart(waiting).pass().await.unwrap();
+
+    // A grant without a Host in the refreshed Brief is still a wait, not a failed start.
+    let mut granted = unassigned();
+    granted.claim = |_| {
+        Ok(wire::ClaimGranted {
+            command: start("1", "w1"),
+        })
+    };
+    restart(granted).pass().await.unwrap();
+    assert_eq!(
+        store.events_after(1, 10).unwrap(),
+        Vec::<jidoka_outpost_store::Event>::new()
+    );
+
+    let mut down = unassigned();
+    down.claim = |_| Err(LinkError::Request("offline".to_owned()));
+    assert!(matches!(restart(down).pass().await, Err(Error::Link(why)) if why.contains("offline")));
+    let error = restart(unassigned()).pass().await.unwrap_err();
+    assert!(
+        matches!(error, Error::Driver(why) if why == "the Factory refused to reassign this Worker's Host")
+    );
+    assert_eq!(driver.started(), 0);
+    drop(std::fs::remove_dir_all(root));
+}
+
 fn worktree_outpost<D: Driver + 'static>(
     root: &Path,
     driver: &Arc<D>,
@@ -1318,6 +1566,199 @@ async fn an_agent_works_in_the_worktree_of_its_issue_and_role_which_is_made_once
             .any(|arg| arg == "--continue")
     );
     assert_eq!(std::fs::read_to_string(file).unwrap(), "local work");
+    drop(std::fs::remove_dir_all(root));
+}
+
+#[tokio::test]
+async fn an_unconfirmed_open_holds_even_a_suffixed_worktree_before_contacting_the_forge() {
+    use jidoka_outpost_cli::sync::terminal_name;
+
+    let root = fresh_root().with_extension("pending-suffixed-worktree");
+    let tree = root
+        .join("work/worktrees")
+        .join(terminal_name(&WorkerId("i1-developer".to_owned())))
+        .with_extension("mirror.old");
+    record_previous_open(&root.join("work"), &tree);
+
+    let driver = Arc::new(FakeDriver::default());
+    let store = Arc::new(Sqlite::memory().unwrap());
+    let link = granting(|| Ok(forge_brief(&fresh_root(), None)));
+    let error = worktree_process(&root, &driver, Arc::clone(&store), link)
+        .pass()
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, Error::Driver(why) if why.contains("no terminal with a trusted identity"))
+    );
+    let events = store.events_after(0, 10).unwrap();
+    assert!(events.iter().any(|event| event.kind == "worker_start_failed"
+         && event.body.contains("opening Worker previous could not be confirmed (its Worktree may still be in use)")));
+    assert_eq!(driver.started(), 0);
+    drop(std::fs::remove_dir_all(root));
+}
+
+fn legacy_worktree(root: &Path) -> (String, PathBuf, PathBuf) {
+    use jidoka_outpost_cli::sync::terminal_name;
+
+    let url = forge_with_branch(root);
+    let legacy = root
+        .join("work/repos")
+        .join(terminal_name(&WorkerId(url.clone())));
+    let tree = root
+        .join("work/worktrees")
+        .join(terminal_name(&WorkerId("i1-developer".to_owned())));
+    git(root, &["clone", "--quiet", &url, legacy.to_str().unwrap()]);
+    git(
+        &legacy,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "jidoka/1-developer",
+            tree.to_str().unwrap(),
+            "HEAD",
+        ],
+    );
+    std::fs::write(tree.join("leftover"), "local work").unwrap();
+    (url, legacy, tree)
+}
+
+#[tokio::test]
+async fn a_legacy_worktree_is_converted_only_when_identified_and_idle() {
+    const NAME: &str = "legacy-worktree";
+    let root = fresh_root().with_extension(NAME);
+    let (url, legacy, tree) = legacy_worktree(&root);
+    let link =
+        || granting(|| Ok(forge_brief(&fresh_root().with_extension(NAME), None))).with_forge(&root);
+
+    git(
+        &legacy,
+        &["remote", "set-url", "origin", "another-repository"],
+    );
+    let idle = Arc::new(FakeDriver::default());
+    let error = worktree_outpost(&root, &idle, link())
+        .pass()
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, Error::Driver(why) if why == "git: the existing Clone cannot be identified for safe conversion")
+    );
+    assert_eq!(
+        git(&legacy, &["remote", "get-url", "origin"]),
+        "another-repository"
+    );
+
+    git(&legacy, &["remote", "set-url", "origin", &url]);
+    let active = Arc::new(FakeDriver::default());
+    let terminal = active
+        .open(&Open {
+            name: "existing".to_owned(),
+            argv: vec!["agent".to_owned()],
+            cwd: tree.clone(),
+            env: BTreeMap::new(),
+            labels: BTreeMap::new(),
+        })
+        .unwrap();
+    let error = worktree_outpost(&root, &active, link())
+        .pass()
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, Error::Driver(why) if why.contains("the legacy Clone may have an active Worktree"))
+    );
+    assert_eq!(git(&legacy, &["remote", "get-url", "origin"]), url);
+    active.close(&terminal).unwrap();
+
+    worktree_outpost(&root, &idle, link()).pass().await.unwrap();
+    assert_eq!(idle.list().unwrap().remove(0).cwd, tree);
+    assert_eq!(git(&legacy, &["remote"]), "");
+    assert_eq!(
+        std::fs::read_to_string(tree.join("leftover")).unwrap(),
+        "local work"
+    );
+
+    // A recorded Project alone cannot authorize conversion after the Clone acquires a different origin.
+    git(&legacy, &["remote", "add", "origin", "another-repository"]);
+    let restarted = Arc::new(FakeDriver::default());
+    let error = worktree_outpost(&root, &restarted, granting_next(link()))
+        .pass()
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, Error::Driver(why) if why.contains("cannot be identified for safe conversion"))
+    );
+    assert_eq!(
+        git(&legacy, &["remote", "get-url", "origin"]),
+        "another-repository"
+    );
+    drop(std::fs::remove_dir_all(root));
+}
+
+#[tokio::test]
+async fn projects_sharing_a_repository_do_not_share_the_legacy_worktree() {
+    use jidoka_outpost_cli::sync::terminal_name;
+
+    const NAME: &str = "shared-legacy-worktree";
+    fn second_start() -> wire::Command {
+        let mut command = start("2", "w2");
+        if let wire::CommandBody::StartWorker(start) = &mut command.body {
+            start.issue = wire::IssueId("other#1".to_owned());
+        }
+        command
+    }
+
+    let root = fresh_root().with_extension(NAME);
+    let (url, legacy, _) = legacy_worktree(&root);
+    git(&legacy, &["remote", "set-url", "origin", &url]);
+    let link =
+        || granting(|| Ok(forge_brief(&fresh_root().with_extension(NAME), None))).with_forge(&root);
+    let driver = Arc::new(FakeDriver::default());
+    worktree_outpost(&root, &driver, link())
+        .pass()
+        .await
+        .unwrap();
+
+    // The old layout put both Projects' Worktrees in a single Clone named by URL.
+    let occupied = root
+        .join("work/worktrees")
+        .join(terminal_name(&WorkerId("other#1-developer".to_owned())));
+    git(
+        &legacy,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            occupied.to_str().unwrap(),
+            "HEAD",
+        ],
+    );
+    std::fs::write(occupied.join("leftover"), "private work").unwrap();
+    for _ in 0..2 {
+        let mut second = link();
+        second.read_commands = |_| {
+            Ok(wire::CommandPage {
+                commands: vec![second_start()],
+                next: cursor(2),
+            })
+        };
+        second.claim = |_| {
+            Ok(wire::ClaimGranted {
+                command: second_start(),
+            })
+        };
+        let other = Arc::new(FakeDriver::default());
+        worktree_outpost(&root, &other, second)
+            .pass()
+            .await
+            .unwrap();
+        let terminal = other.list().unwrap().remove(0);
+        assert_eq!(terminal.cwd, occupied.with_extension("mirror"));
+        assert!(!terminal.cwd.join("leftover").exists());
+        assert_eq!(
+            std::fs::read_to_string(occupied.join("leftover")).unwrap(),
+            "private work"
+        );
+    }
     drop(std::fs::remove_dir_all(root));
 }
 
@@ -1467,6 +1908,87 @@ fn forge_with_branch(root: &std::path::Path) -> String {
         &["push", "--quiet", "origin", "HEAD:main", "HEAD:jidoka/1"],
     );
     root.join("forge.git").display().to_string()
+}
+
+#[tokio::test]
+async fn forge_host_key_events_follow_the_worker_through_start_and_retirement() {
+    use std::os::unix::fs::PermissionsExt;
+
+    const NAME: &str = "ssh-worker-lifecycle";
+    let root = fresh_root().with_extension(NAME);
+    forge_with_branch(&root);
+    // Keep the Mirror's SSH route, but serve its fetch from the local Forge when trusted.
+    let git = root.join("fixture-git");
+    std::fs::write(
+        &git,
+        r#"#!/bin/sh
+if [ "$GIT_ALLOW_PROTOCOL" = ssh ]; then
+    root=${0%/*}
+    if [ -f "$root/changed-key" ]; then
+        echo 'Host key verification failed.' >&2
+        exit 128
+    fi
+    export GIT_ALLOW_PROTOCOL=file
+    exec git -c "url.$root/forge.git.insteadOf=ssh://forge.example/project" "$@"
+fi
+exec git "$@"
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let driver = Arc::new(FakeDriver::default());
+    let process = |link: Link, store: &Arc<Sqlite>| {
+        let mut link = link.with_forge(&root);
+        link.forge.as_mut().unwrap().route.ssh_url = "ssh://forge.example/project".to_owned();
+        let mirrors = Mirrors::new(&git, root.join("work/mirrors"));
+        worktree_process(&root, &driver, Arc::clone(store), link)
+            .with_git(Arc::new(WorkerGit::new(Arc::new(mirrors))))
+    };
+    let start = || granting(|| Ok(forge_brief(&fresh_root().with_extension(NAME), None)));
+    let changed = root.join("changed-key");
+    std::fs::write(&changed, "").unwrap();
+    let refused = Arc::new(Sqlite::memory().unwrap());
+    let error = process(start(), &refused).pass().await.unwrap_err();
+    assert!(matches!(error, Error::Driver(why) if why.contains("forge host key mismatch")));
+    assert_eq!(driver.started(), 0);
+    let mismatch = |event: &Event| {
+        event.kind == "forge_host_key_mismatch"
+            && event.body.contains("Host key verification failed.")
+            && event.body.contains("\"worker\":\"w1\"")
+    };
+    assert!(refused.events_after(0, 20).unwrap().iter().any(mismatch));
+
+    std::fs::remove_file(&changed).unwrap();
+    let store = Arc::new(Sqlite::memory().unwrap());
+    let outpost = process(start(), &store);
+    assert_eq!(outpost.pass().await.unwrap().started, 1);
+    let tree = driver.list().unwrap().remove(0).cwd;
+    let verified = || {
+        store
+            .events_after(0, 30)
+            .unwrap()
+            .into_iter()
+            .filter(|event| {
+                event.kind == "forge_host_key_verified" && event.body == r#"{"worker":"w1"}"#
+            })
+            .count()
+    };
+    assert_eq!(verified(), 1);
+    std::fs::write(&changed, "").unwrap();
+    store
+        .reconcile(&[(1, WorkerId("w1".to_owned()))], 1)
+        .unwrap();
+    assert_eq!(outpost.pass().await.unwrap().stopped, 1);
+    assert!(tree.exists());
+    assert!(store.events_after(0, 30).unwrap().iter().any(mismatch));
+    assert_eq!(verified(), 1);
+    drop(outpost);
+
+    std::fs::remove_file(changed).unwrap();
+    process(silent(), &store).pass().await.unwrap();
+    assert_eq!(verified(), 2);
+    assert!(!tree.exists());
+    drop(std::fs::remove_dir_all(&root));
 }
 
 const SWEEP_ROLES: [&str; 5] = ["developer", "planner", "merger", "triage", "reviewer"];
@@ -1969,6 +2491,8 @@ async fn outpost_advertises_configured_capabilities_and_probed_quotas() {
             quotas: request.body.quotas.clone(),
             version: request.body.version.clone(),
             build_sha: request.body.build_sha.clone(),
+            pin_revision: request.body.pin_revision,
+            explicit_program: request.body.explicit_program,
         })
     };
 
@@ -2122,9 +2646,14 @@ async fn a_read_only_agent_starts_at_the_force_pushed_commit_without_touching_th
     assert!(!argv.iter().any(|arg| arg == "--continue"));
     let at = argv
         .iter()
-        .position(|arg| arg == "--append-system-prompt-file")
+        .position(|arg| arg == "--append-system-prompt")
         .unwrap();
-    let text = std::fs::read_to_string(&argv[at + 1]).unwrap();
+    let path = argv[at + 1]
+        .strip_prefix("Your Brief is in ")
+        .unwrap()
+        .strip_suffix(": read it first, and follow it.")
+        .unwrap();
+    let text = std::fs::read_to_string(path).unwrap();
     assert!(text.contains(&published), "{text}");
     assert!(!text.contains(&old_head), "{text}");
     assert!(text.contains("`head_sha`"), "{text}");
@@ -2179,9 +2708,123 @@ async fn assert_returned_review_resumes_offline(
     );
 }
 
+fn review_selection(tree: &std::path::Path) -> PathBuf {
+    tree.parent()
+        .unwrap()
+        .read_dir()
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.extension().is_some_and(|ext| ext == "read-only-current"))
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_pinned_review_never_takes_an_active_or_dirty_checkout_on_retry() {
+    let root = fresh_root().with_extension("busy-review");
+    forge_with_branch(&root);
+    let brief = || Ok(review_brief(&fresh_root().with_extension("busy-review")));
+    let first = Arc::new(FakeDriver::default());
+    review_outpost(&root, &first, false, brief)
+        .pass()
+        .await
+        .unwrap();
+    let tree = first.list().unwrap().remove(0).cwd;
+    let retry = Arc::new(FakeDriver::default());
+    let other = retry
+        .open(&Open {
+            name: "other".to_owned(),
+            cwd: tree.clone(),
+            labels: std::collections::BTreeMap::new(),
+            env: std::collections::BTreeMap::new(),
+            argv: vec!["agent".to_owned()],
+        })
+        .unwrap();
+    let error = review_outpost(&root, &retry, false, brief)
+        .pass()
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::Driver(why) if why.contains("already bound")));
+    retry.close(&other).unwrap();
+
+    let fresh = || {
+        Ok(wire::Brief {
+            read_only: Some(true),
+            ..forge_brief(&fresh_root().with_extension("busy-review"), Some(true))
+        })
+    };
+    let note = review_selection(&tree);
+    let selection = std::fs::read_to_string(&note).unwrap();
+    let (_, suffix) = selection.split_once('\n').unwrap();
+    std::fs::write(&note, "another-worker\n../outside").unwrap();
+    let error = review_outpost(&root, &retry, false, fresh)
+        .pass()
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::Driver(why) if why.contains("invalid Worktree suffix")));
+    std::fs::write(&note, format!("another-worker\n{suffix}")).unwrap();
+    std::fs::write(tree.join("leftover"), "keep").unwrap();
+    let error = review_outpost(&root, &retry, false, fresh)
+        .pass()
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::Driver(why) if why.contains("published commit")));
+    assert_eq!(
+        std::fs::read_to_string(tree.join("leftover")).unwrap(),
+        "keep"
+    );
+    drop(std::fs::remove_dir_all(&root));
+}
+
+#[tokio::test]
+async fn retrying_a_review_refuses_a_clean_head_change_in_a_reused_worktree() {
+    let root = fresh_root().with_extension("moved-head");
+    forge_with_branch(&root);
+    let brief = || Ok(review_brief(&fresh_root().with_extension("moved-head")));
+    let first = Arc::new(FakeDriver::default());
+    review_outpost(&root, &first, false, brief)
+        .pass()
+        .await
+        .unwrap();
+    let tree = first.list().unwrap().remove(0).cwd;
+    let review = Arc::new(FakeDriver::default());
+    review_outpost(&root, &review, true, brief)
+        .pass()
+        .await
+        .unwrap();
+    assert_eq!(review.list().unwrap().remove(0).cwd, tree);
+
+    let expected = git(&tree, &["rev-parse", "HEAD"]);
+    let note = review_selection(&tree);
+    let selection = std::fs::read_to_string(&note).unwrap();
+    let (owner, suffix) = selection.split_once('\n').unwrap();
+    let (worker, _) = owner.split_once(' ').unwrap();
+    std::fs::write(&note, format!("{worker}\n{suffix}")).unwrap();
+    let legacy = Arc::new(FakeDriver::default());
+    review_outpost(&root, &legacy, true, brief)
+        .pass()
+        .await
+        .unwrap();
+    assert_eq!(legacy.list().unwrap().remove(0).cwd, tree);
+    git(&tree, &["commit", "--quiet", "--allow-empty", "-m", "hook"]);
+    let moved = git(&tree, &["rev-parse", "HEAD"]);
+    let retry = Arc::new(FakeDriver::default());
+    let error = review_outpost(&root, &retry, true, brief)
+        .pass()
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&error, Error::Driver(why) if why.contains(&expected)),
+        "{error}"
+    );
+    assert_eq!(retry.list().unwrap().len(), 0);
+    assert_eq!(git(&tree, &["rev-parse", "HEAD"]), moved);
+    drop(std::fs::remove_dir_all(&root));
+}
+
 enum FirstReviewOpenFailure {
     Refused,
     LostReply,
+    ListedAfterLostReply,
     NotStarted,
 }
 
@@ -2217,6 +2860,10 @@ impl Driver for FailFirstReviewOpen {
             Some(FirstReviewOpenFailure::LostReply) => {
                 self.inner.open(open)?;
                 self.missing_listing.store(true, Ordering::Relaxed);
+                Err(broken())
+            }
+            Some(FirstReviewOpenFailure::ListedAfterLostReply) => {
+                self.inner.open(open)?;
                 Err(broken())
             }
             Some(FirstReviewOpenFailure::NotStarted) => {
@@ -2332,6 +2979,25 @@ async fn assert_review_retry(
             .any(|arg| arg == "--continue")
     );
     drop(std::fs::remove_dir_all(&root));
+}
+
+#[tokio::test]
+async fn a_review_adopts_a_listed_terminal_immediately_after_a_lost_open_reply() {
+    const NAME: &str = "listed-review";
+    let root = fresh_root().with_extension(NAME);
+    forge_with_branch(&root);
+    let driver = Arc::new(FailFirstReviewOpen::new(
+        FirstReviewOpenFailure::ListedAfterLostReply,
+    ));
+    let outpost = review_outpost(&root, &driver, false, || {
+        Ok(review_brief(&fresh_root().with_extension(NAME)))
+    });
+    assert_eq!(outpost.pass().await.unwrap().started, 1);
+    let terminal = driver.list().unwrap().remove(0);
+    assert_eq!(terminal.labels["worker"], "w1");
+    assert_eq!(outpost.pass().await.unwrap().started, 0);
+    assert_eq!(driver.list().unwrap(), vec![terminal]);
+    drop(std::fs::remove_dir_all(root));
 }
 
 #[tokio::test]
@@ -3367,6 +4033,8 @@ async fn advertise_reports_sampled_host_vitals() {
                 quotas: None,
                 version: None,
                 build_sha: None,
+                pin_revision: request.body.pin_revision,
+                explicit_program: request.body.explicit_program,
             })
         },
         ..silent()

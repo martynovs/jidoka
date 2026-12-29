@@ -607,7 +607,9 @@ impl<S: Backing + 'static> jidoka_api::ListInbox for Ui<S> {
                 let open = flag(input.open.as_ref(), "open", false)?;
                 let project = input.project;
                 let found = blocking(&store, move |store| {
-                    let rows = store.inbox(Some(&project), &inbox, open, MessageId(after), PAGE)?;
+                    let mut rows =
+                        store.inbox(Some(&project), &inbox, open, MessageId(after), PAGE)?;
+                    crate::faults::show_preparation_waits(store, &mut rows)?;
                     rows.into_iter()
                         .map(|(id, message)| {
                             let extras = store.message_extras(id)?;
@@ -659,7 +661,15 @@ impl<S: Backing + 'static> jidoka_api::ListOutpostInbox for Ui<S> {
                     let after = cursor(input.after.as_ref(), "after")?;
                     let id = input.id;
                     let found = blocking(&store, move |store| {
-                        store.inbox(None, &Inbox::Outpost(id), false, MessageId(after), PAGE)
+                        let mut rows = store.inbox(
+                            None,
+                            &Inbox::Outpost(id),
+                            false,
+                            MessageId(after),
+                            PAGE,
+                        )?;
+                        crate::faults::show_preparation_waits(store, &mut rows)?;
+                        Ok(rows)
                     })
                     .await?;
                     found

@@ -7,7 +7,7 @@ pub use jidoka_domain::message::{
 use jidoka_auth::UserId;
 use jidoka_domain::pipeline::{Course, Outcome, Pipeline, State as CourseState, StepName};
 
-use crate::AccessRefusal;
+use crate::{AccessRefusal, Advertisement, AgentPin, AgentPins};
 use crate::{
     Admins, Bound, CancelEnrolment, Directory, EnrolRefusal, Enrolment, Enrolments, Failures,
     Fleet, ForgeIdentity, ForgeKey, ForgeKeyReceipt, ForgeRow, ForgeSsh, HostRow, Manager,
@@ -144,6 +144,8 @@ pub struct Current {
     pub heard: Option<i64>,
     /// Until when a Decision request it asked makes it not silent; none if it asked none.
     pub waiting_until: Option<i64>,
+    /// A Wait for confirmed launch; unlike accepted done, this still occupies the Host's slot.
+    pub preparation: Option<crate::PreparationWait>,
 }
 
 /// When an Outpost called the Factory.
@@ -268,6 +270,19 @@ pub enum Error {
     Storage(String),
 }
 
+/// The Agent selected by the Factory when an Outpost claims a Command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClaimTarget {
+    /// The Agent kind selected on the claimed Host.
+    pub kind: jidoka_domain::agent::AgentKind,
+    /// The selected model, or the Agent's default.
+    pub model: Option<String>,
+    /// The selected effort, or the Agent's default.
+    pub effort: Option<String>,
+    /// The selected Subscription, if any.
+    pub subscription: Option<String>,
+}
+
 /// The Factory's store.
 pub trait Store: Send + Sync {
     /// Make `worker` the first current Worker of `key` and record its start, with an Event.
@@ -288,7 +303,29 @@ pub trait Store: Send + Sync {
     ///
     /// # Errors
     /// [`Error::Storage`] when the database fails.
-    fn claim(&self, outpost: &str, id: CommandId, at: i64) -> Result<Option<Answer>, Error>;
+    fn claim(&self, outpost: &str, id: CommandId, at: i64) -> Result<Option<Answer>, Error> {
+        self.claim_for(outpost, id, None, None, false, at)
+    }
+
+    /// Whether this Outpost has Project Access to an offer still awaiting a claim,
+    /// even if the offer's route changed after delivery.
+    fn current_offered(&self, outpost: &str, id: CommandId) -> Result<bool, Error>;
+
+    /// The claimed Agent selection, unaffected by later quota reports.
+    fn claimed_target(&self, worker: &WorkerId) -> Result<Option<ClaimTarget>, Error>;
+
+    /// Claim after resolving the Agent and any Host required by the Strategy.
+    /// On a live Link no target means an explicit program. Recheck the advertisement
+    /// inside the transaction, even before the first pin has been set.
+    fn claim_for(
+        &self,
+        outpost: &str,
+        id: CommandId,
+        target: Option<&ClaimTarget>,
+        host: Option<&str>,
+        require_advertisement: bool,
+        at: i64,
+    ) -> Result<Option<Answer>, Error>;
 
     /// Register an issue that the Factory has no record of, and in the same transaction make `worker` the first current Worker of `role` on
     /// it, with an Event for each. `None` when the issue was registered before: nothing is written.
@@ -338,6 +375,19 @@ pub trait Store: Send + Sync {
     /// # Errors
     /// [`Error::Storage`] when the database fails.
     fn outpost_events(&self, outpost: &str, after: u64, limit: u32) -> Result<Vec<Event>, Error>;
+
+    /// Advance past the next pending done or its Worker's exit without deciding it or releasing
+    /// the slot. Return false for another Event kind or a sequence other than the next one.
+    ///
+    /// # Errors
+    /// [`Error::Storage`] when the database fails.
+    fn defer_worker_event(&self, outpost: &str, seq: u64) -> Result<bool, Error>;
+
+    /// Deferred done and exit Events, in stream order so a done is decided before its exit.
+    ///
+    /// # Errors
+    /// [`Error::Storage`] when the database fails.
+    fn deferred_worker_events(&self, outpost: &str) -> Result<Vec<Event>, Error>;
 
     /// Whether this exact done Event advanced a Course, or `None` while the Event is undecided.
     ///
@@ -418,6 +468,28 @@ pub trait Store: Send + Sync {
     /// [`Error::Storage`] when the database fails.
     fn issue(&self, id: &str) -> Result<Option<Issue>, Error>;
 
+    /// Read all Factory pins and their revision together.
+    fn agent_pins(&self) -> Result<AgentPins, Error>;
+
+    /// Replace the pins and withdraw advertisements of obsolete revisions.
+    fn set_agent_pins(&self, pins: &[AgentPin], at: i64) -> Result<(), Error>;
+
+    /// Write Factory settings, any supplied pins and the settings Event together.
+    fn change_settings(
+        &self,
+        settings: &Settings,
+        pins: Option<&[AgentPin]>,
+        body: &str,
+        at: i64,
+    ) -> Result<AgentPins, Error>;
+
+    /// Publish this Outpost's advertisement atomically. False for an obsolete or invalid advertisement.
+    fn advertise(&self, outpost: &str, advertisement: &Advertisement) -> Result<bool, Error>;
+
+    /// Host names on which this Agent is currently available, in placement order.
+    /// An empty Agent name selects only Hosts advertising an explicit program.
+    fn available_hosts(&self, outpost: &str, agent: &str) -> Result<Vec<String>, Error>;
+
     /// Record which kinds of Agent an Outpost says it can run, replacing what it said before.
     ///
     /// # Errors
@@ -450,6 +522,18 @@ pub trait Store: Send + Sync {
     /// [`Error::Storage`] when the database fails.
     fn unwait(&self, worker: &WorkerId, at: i64) -> Result<(), Error>;
 
+    /// Advance the attempt under the same lock as claims, Host changes and pins. None denies it.
+    /// Read the clock inside the transaction: waiting for the writer can cross the deadline.
+    fn prepare_worker(
+        &self,
+        outpost: &str,
+        request: &crate::Preparation<'_>,
+        now: &dyn Fn() -> i64,
+    ) -> Result<Option<crate::PreparationDecision>, Error>;
+
+    /// Record each outstanding preparation timeout once without releasing its Wait.
+    fn expire_preparations(&self, at: i64) -> Result<(), Error>;
+
     /// Every Worker that is the current one for a Role on an issue, in the order of issue and Role.
     ///
     /// # Errors
@@ -468,7 +552,7 @@ pub trait Store: Send + Sync {
     /// [`Error::Storage`] when the database fails.
     fn outpost_contact(&self, outpost: &str) -> Result<Option<Contact>, Error>;
 
-    /// Consume the next stored Event without Findings, with the same cursor and Course checks
+    /// Consume the next stored Event or a deferred done without Findings, with the same cursor and Course checks
     /// as [`crate::Findings::advance_with_findings`]. Sequence zero writes an administrative
     /// change without moving the cursor.
     ///
@@ -854,6 +938,10 @@ impl People for Dynamic {
 }
 
 impl Failures for Dynamic {
+    fn provisioning_failure(&self, outpost: &str, agent: &str) -> Result<Option<FailureId>, Error> {
+        self.0.provisioning_failure(outpost, agent)
+    }
+
     fn report_failure(
         &self,
         kind: &str,
@@ -1034,8 +1122,25 @@ impl Store for Dynamic {
         self.0.supersede(key, worker, at)
     }
 
-    fn claim(&self, outpost: &str, id: CommandId, at: i64) -> Result<Option<Answer>, Error> {
-        self.0.claim(outpost, id, at)
+    fn claim_for(
+        &self,
+        outpost: &str,
+        id: CommandId,
+        target: Option<&ClaimTarget>,
+        host: Option<&str>,
+        require_advertisement: bool,
+        at: i64,
+    ) -> Result<Option<Answer>, Error> {
+        self.0
+            .claim_for(outpost, id, target, host, require_advertisement, at)
+    }
+
+    fn current_offered(&self, outpost: &str, id: CommandId) -> Result<bool, Error> {
+        self.0.current_offered(outpost, id)
+    }
+
+    fn claimed_target(&self, worker: &WorkerId) -> Result<Option<ClaimTarget>, Error> {
+        self.0.claimed_target(worker)
     }
 
     fn adopt_issue(
@@ -1070,6 +1175,14 @@ impl Store for Dynamic {
 
     fn outpost_events(&self, outpost: &str, after: u64, limit: u32) -> Result<Vec<Event>, Error> {
         self.0.outpost_events(outpost, after, limit)
+    }
+
+    fn defer_worker_event(&self, outpost: &str, seq: u64) -> Result<bool, Error> {
+        self.0.defer_worker_event(outpost, seq)
+    }
+
+    fn deferred_worker_events(&self, outpost: &str) -> Result<Vec<Event>, Error> {
+        self.0.deferred_worker_events(outpost)
     }
 
     fn done_decision(&self, outpost: &str, seq: u64) -> Result<Option<bool>, Error> {
@@ -1130,6 +1243,32 @@ impl Store for Dynamic {
         self.0.issue(id)
     }
 
+    fn agent_pins(&self) -> Result<AgentPins, Error> {
+        self.0.agent_pins()
+    }
+
+    fn set_agent_pins(&self, pins: &[AgentPin], at: i64) -> Result<(), Error> {
+        self.0.set_agent_pins(pins, at)
+    }
+
+    fn change_settings(
+        &self,
+        settings: &Settings,
+        pins: Option<&[AgentPin]>,
+        body: &str,
+        at: i64,
+    ) -> Result<AgentPins, Error> {
+        self.0.change_settings(settings, pins, body, at)
+    }
+
+    fn advertise(&self, outpost: &str, advertisement: &Advertisement) -> Result<bool, Error> {
+        self.0.advertise(outpost, advertisement)
+    }
+
+    fn available_hosts(&self, outpost: &str, agent: &str) -> Result<Vec<String>, Error> {
+        self.0.available_hosts(outpost, agent)
+    }
+
     fn set_kinds(&self, outpost: &str, kinds: &[String]) -> Result<(), Error> {
         self.0.set_kinds(outpost, kinds)
     }
@@ -1147,6 +1286,19 @@ impl Store for Dynamic {
     }
     fn unwait(&self, worker: &WorkerId, at: i64) -> Result<(), Error> {
         self.0.unwait(worker, at)
+    }
+
+    fn prepare_worker(
+        &self,
+        outpost: &str,
+        request: &crate::Preparation<'_>,
+        now: &dyn Fn() -> i64,
+    ) -> Result<Option<crate::PreparationDecision>, Error> {
+        self.0.prepare_worker(outpost, request, now)
+    }
+
+    fn expire_preparations(&self, at: i64) -> Result<(), Error> {
+        self.0.expire_preparations(at)
     }
 
     fn current_workers(&self) -> Result<Vec<Current>, Error> {
@@ -1241,8 +1393,15 @@ impl Fleet for Dynamic {
         self.0.commands_for(outpost, after, limit)
     }
 
-    fn pending_project_commands_through(&self, through: u64) -> Result<Vec<Stored>, Error> {
-        self.0.pending_project_commands_through(through)
+    fn pending_project_commands(
+        &self,
+        outpost: Option<&str>,
+        after: u64,
+        through: u64,
+        limit: u32,
+    ) -> Result<Vec<Stored>, Error> {
+        self.0
+            .pending_project_commands(outpost, after, through, limit)
     }
 
     fn routed_to(&self, command: CommandId) -> Result<Option<String>, Error> {
@@ -1641,10 +1800,10 @@ impl crate::Findings for Dynamic {
         upto: u64,
         change: Option<&Advance>,
         findings: Option<&crate::FindingsCommit>,
-        fast_after: Option<i64>,
+        placement: Option<crate::OutpostPlacement<'_>>,
         at: i64,
     ) -> Result<bool, Error> {
         self.0
-            .advance_with_findings(outpost, upto, change, findings, fast_after, at)
+            .advance_with_findings(outpost, upto, change, findings, placement, at)
     }
 }

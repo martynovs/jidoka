@@ -8,7 +8,7 @@ use irpc::{Client, Service};
 
 /// The protocol name of the Factory-Outpost link: both sides pass it in the handshake, and it changes with the contract, since the two sides
 /// are regenerated and deployed together.
-pub const ALPN: &[u8] = b"jidoka/outpost-link/1";
+pub const ALPN: &[u8] = b"jidoka/outpost-link/2";
 
 /// Why the link could not be made.
 #[derive(Debug, thiserror::Error)]

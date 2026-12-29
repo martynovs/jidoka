@@ -112,6 +112,8 @@ pub struct MergeWorkerBinding {
     pub outpost: String,
     /// Its selected Host, or none if the Outpost has not registered any Hosts.
     pub host: Option<String>,
+    /// The required kind of Agent on the selected Host.
+    pub kind: jidoka_domain::agent::AgentKind,
     /// How long a fault on the selected Host may last before this Role cannot be placed.
     pub fast_after: i64,
 }

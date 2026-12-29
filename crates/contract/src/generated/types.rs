@@ -1924,12 +1924,33 @@ pub struct FactorySettings {
     /// Seconds between two polls of the Forges, from 1 to a day.
     #[serde(rename = "pollSecs")]
     pub poll_secs: i32,
+    /// Replaces all Agent pins when supplied. Omit to keep them, or send an empty list to remove them all.
+    #[schema(value_type = Vec<AgentPin>, required = false)]
+    #[serde(rename = "agentPins", default, skip_serializing_if = "Option::is_none")]
+    pub agent_pins: Option<Vec<AgentPin>>,
 }
 
 impl FactorySettings {
     pub const DESCRIPTION: &'static str = r#"What the Factory is set to do."#;
     pub const POLL_SECS_DESCRIPTION: &'static str =
         r#"Seconds between two polls of the Forges, from 1 to a day."#;
+    pub const AGENT_PINS_DESCRIPTION: &'static str = r#"Replaces all Agent pins when supplied. Omit to keep them, or send an empty list to remove them all."#;
+}
+
+/// The approved mise tool and exact version for one kind of Agent on every Host.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct AgentPin {
+    #[serde(rename = "agent")]
+    pub agent: String,
+    #[serde(rename = "tool")]
+    pub tool: String,
+    #[serde(rename = "version")]
+    pub version: String,
+}
+
+impl AgentPin {
+    pub const DESCRIPTION: &'static str =
+        r#"The approved mise tool and exact version for one kind of Agent on every Host."#;
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]

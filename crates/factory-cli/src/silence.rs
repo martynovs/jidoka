@@ -334,6 +334,14 @@ pub fn sweep_with_wrq_busy<S: Store + Failures + Messages + Fleet + Registry>(
 ) -> Result<(), Error> {
     let mut current = store.current_workers()?;
     self::outposts(store, outposts, &current, now)?;
+    if current.iter().any(|one| {
+        one.preparation.is_some_and(|wait| {
+            !wait.timed_out && wait.deadline.is_some_and(|deadline| now >= deadline)
+        })
+    }) {
+        store.expire_preparations(now)?;
+    }
+    current.retain(|one| one.preparation.is_none());
     let bindings = store.bound()?;
     omit_host_waits(store, &mut current, &bindings, now)?;
     let links = Links::of(store, outposts, now)?;
@@ -392,7 +400,7 @@ fn omit_host_waits<S: Store + Fleet + Registry>(
         .map(|host| (host.outpost.as_str(), host.name.as_str()))
         .collect();
     let mut waiting: BTreeSet<_> = store
-        .pending_project_commands_through(u64::MAX)?
+        .pending_project_commands(None, 0, u64::MAX, u32::MAX)?
         .into_iter()
         .map(|offer| offer.worker)
         .collect();
@@ -479,6 +487,7 @@ pub(crate) fn respond_to_silent_except<S: Store + Failures>(
         };
         let first_seen = *seen.entry(one.worker.clone()).or_insert(now);
         if pending.contains(&one.worker.0)
+            || one.preparation.is_some()
             || one.waiting_until == Some(FOREVER)
             || now.saturating_sub(first_seen) < grace_ms
         {
@@ -528,7 +537,7 @@ pub fn restart_on_exit<S: Store + Failures>(
     if coordinator::project_of_key(&one.key).is_some() {
         return Ok(false);
     }
-    if one.waiting_until == Some(FOREVER) {
+    if one.preparation.is_some() || one.waiting_until == Some(FOREVER) {
         return Ok(false);
     }
     if let Some(course) = store.course(&one.key.issue)? {

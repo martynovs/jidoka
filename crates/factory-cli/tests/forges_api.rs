@@ -618,9 +618,12 @@ impl jidoka_factory_store::Fleet for Gone {
     ) -> Result<Vec<jidoka_factory_store::Stored>, jidoka_factory_store::Error> {
         Err(gone())
     }
-    fn pending_project_commands_through(
+    fn pending_project_commands(
         &self,
+        _: Option<&str>,
         _: u64,
+        _: u64,
+        _: u32,
     ) -> Result<Vec<jidoka_factory_store::Stored>, jidoka_factory_store::Error> {
         Err(gone())
     }

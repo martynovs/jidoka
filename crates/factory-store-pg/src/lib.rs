@@ -12,6 +12,8 @@ mod managers;
 mod merges;
 mod messages;
 mod pendings;
+mod pins;
+mod preparation;
 mod quotas;
 mod registry;
 mod signins;

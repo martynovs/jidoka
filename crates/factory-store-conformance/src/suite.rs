@@ -85,11 +85,14 @@ pub fn conformance<
     what_was_written_is_what_is_read_back(&make());
     roles_of_one_issue_are_kept_apart(&make());
     what_an_outpost_can_run_is_what_it_last_said(&make());
+    only_a_current_verified_kind_can_take_a_slot(&make());
+    changing_advertisements(&make);
     a_layer_says_of_a_role_what_it_was_last_told(&make());
     a_layer_holds_pipelines_by_name(&make());
     the_projects_are_kept_with_their_sealed_tokens_and_a_key_is_rotated_all_together(&make());
     forge_key_rotation_is_scoped_and_keeps_late_forge_ids(&make());
     a_project_worker_claim_waits_for_an_authorized_named_host(&make());
+    a_claim_retry_requires_current_mirror_access(&make());
     forge_keys_retire_with_routing_and_guard_project_removal(&make());
     a_project_with_work_and_no_known_repository_cannot_be_bound(&make());
     the_forges_to_sign_in_with_are_kept_with_their_sealed_secrets(&make());
@@ -110,12 +113,17 @@ pub fn conformance<
     messages_are_delivered_to_an_inbox_and_read_in_order(&make());
     a_failure_is_one_record_whose_alerts_hide_when_it_is_resolved(&make());
     hosts_of_one_name_on_two_outposts_are_two_failures(&make());
+    installation_failures_share_a_host_but_not_project_diagnostics(&make());
+    a_replacement_in_another_worktree_cannot_clear_the_original_fault(&make());
+    only_the_current_freehand_prerequisite_can_report_an_install_failure(&make());
     a_project_reads_the_failures_it_was_told_of(&make());
     the_directory_is_kept_whole(&make());
     a_course_that_reaches_an_optional_step_asks_and_the_decision_moves_the_course_with_the_reply(
         &make(),
     );
     what_was_heard_of_the_current_workers_only_moves_forward(&make());
+    preparation_requires_the_claim_host_and_current_pin(&make());
+    only_confirmed_launch_ends_the_preparation_wait(&make());
     a_change_is_recorded_as_an_event_of_its_kind(&make());
     an_outposts_last_call_only_moves_forward(&make());
     a_passkey_is_registered_with_its_record_and_the_record_goes_with_it(&make());
@@ -703,6 +711,544 @@ fn the_end_of_a_course_closes_the_workers_of_its_issue(store: &impl Store) {
     assert_eq!(kinds(store).len(), before + 4);
 }
 
+fn only_a_current_verified_kind_can_take_a_slot(store: &(impl Store + Fleet + Quotas)) {
+    use jidoka_factory_store::{Advertisement, AgentPin, HostPlacement};
+    let pin = AgentPin {
+        agent: "codex".to_owned(),
+        tool: "codex".to_owned(),
+        version: "0.180.0".to_owned(),
+    };
+    let pins = std::slice::from_ref(&pin);
+    store.set_agent_pins(pins, 1).unwrap();
+    store.set_agent_pins(pins, 2).unwrap();
+    assert_eq!(store.agent_pins().unwrap().revision, 1);
+    let mut ad = Advertisement {
+        revision: Some(1),
+        hosts: Some(vec![("a".to_owned(), 2, None), ("b".to_owned(), 2, None)]),
+        kinds: vec!["codex".to_owned()],
+        capabilities: Some(vec![Capability {
+            outpost: "o1".to_owned(),
+            host: "b".to_owned(),
+            kind: AgentKind::Codex,
+            model: "m".to_owned(),
+            subscription: SubscriptionId::new("one"),
+        }]),
+        ..Advertisement::default()
+    };
+    assert!(store.advertise("o1", &ad).unwrap());
+    assert_eq!(store.available_hosts("o1", "codex").unwrap(), ["b"]);
+    let place = |host, number| {
+        store.adopt_placed_issue(
+            &Issue {
+                project: "p".to_owned(),
+                number,
+                title: "title".to_owned(),
+            },
+            "developer",
+            &worker(&format!("w{number}")),
+            HostPlacement {
+                outpost: "o1",
+                host,
+                kind: AgentKind::Codex,
+                fast_after: 0,
+            },
+            3,
+        )
+    };
+    assert!(matches!(place("a", 1), Err(Error::NoHost)));
+    assert!(place("b", 1).unwrap().is_some());
+    let replace = |host| {
+        store.replace_on_host(
+            &key("p#1"),
+            &worker("w1"),
+            &worker("replacement"),
+            HostPlacement {
+                outpost: "o1",
+                host,
+                kind: AgentKind::Codex,
+                fast_after: 0,
+            },
+            3,
+        )
+    };
+    assert!(matches!(replace("a"), Err(Error::NoHost)));
+    assert!(replace("b").unwrap());
+    assert!(!replace("b").unwrap());
+    assert_eq!(
+        store.worker_standing(&worker("replacement")).unwrap(),
+        Some((key("p#1"), true))
+    );
+    ad.kinds.clear();
+    assert!(!store.advertise("o1", &ad).unwrap());
+    assert_eq!(store.kinds("o1").unwrap(), ["codex"]);
+    ad.kinds.push("codex".to_owned());
+    ad.hosts = Some(vec![("a".to_owned(), 1, None)]);
+    assert!(!store.advertise("o1", &ad).unwrap());
+    assert_eq!(store.hosts().unwrap().len(), 2);
+    let mut changed = pin;
+    "0.181.0".clone_into(&mut changed.version);
+    let body = r#"{"pollSecs":45}"#;
+    let saved = store
+        .change_settings(&Settings { poll_secs: 45 }, Some(&[changed]), body, 4)
+        .unwrap();
+    assert_eq!(saved.revision, 2);
+    assert_eq!(saved, store.agent_pins().unwrap());
+    assert_eq!(store.events(0, 100).unwrap().last().unwrap().body, body);
+    assert_eq!(store.available_hosts("o1", "codex").unwrap().len(), 0);
+    assert!(matches!(place("b", 2), Err(Error::NoHost)));
+    assert!(store.issue("p#2").unwrap().is_none());
+    assert_eq!(store.capabilities().unwrap().len(), 0);
+    assert!(!store.advertise("o1", &ad).unwrap());
+    assert_eq!(store.kinds("o1").unwrap().len(), 0);
+}
+
+fn changing_advertisements<
+    S: Store + Fleet + Quotas + People + Failures + jidoka_factory_store::Findings,
+>(
+    make: &impl Fn() -> S,
+) {
+    deferred_done_keeps_the_slot_and_retries_without_rewinding(&make());
+    a_live_claim_waits_for_the_first_advertisement(&make());
+    omitted_capabilities_keep_host_restrictions(&make());
+    a_cli_failure_blocks_the_offer_until_another_host_takes_it(&make());
+    an_explicit_program_cannot_take_a_factory_placement(&make());
+    an_unclaimed_offer_can_move_to_another_eligible_outpost(&make());
+    only_reconciled_attempts_can_move_and_done_does_not_hide_a_launch(&make());
+}
+
+fn claim_target(kind: AgentKind) -> jidoka_factory_store::ClaimTarget {
+    jidoka_factory_store::ClaimTarget {
+        kind,
+        model: Some("m".to_owned()),
+        effort: Some("high".to_owned()),
+        subscription: Some("one".to_owned()),
+    }
+}
+
+fn preparation_hosts() -> jidoka_factory_store::Advertisement {
+    jidoka_factory_store::Advertisement {
+        revision: Some(1),
+        kinds: vec!["claude-code".to_owned()],
+        hosts: Some(vec![("a".to_owned(), 1, None), ("b".to_owned(), 1, None)]),
+        ..jidoka_factory_store::Advertisement::default()
+    }
+}
+
+fn a_live_claim_waits_for_the_first_advertisement(store: &(impl Store + Fleet)) {
+    let command = store.place(&key("i1"), worker("w1"), 1).unwrap();
+    let claim = |at| store.claim_for("o1", command, None, None, true, at);
+    assert!(matches!(claim(2), Err(Error::NoHost)));
+    assert_eq!(store.routed_to(command).unwrap(), None);
+
+    let ad = jidoka_factory_store::Advertisement {
+        revision: Some(0),
+        explicit_program: true,
+        hosts: Some(vec![("a".to_owned(), 1, None)]),
+        ..jidoka_factory_store::Advertisement::default()
+    };
+    assert!(store.advertise("o1", &ad).unwrap());
+    assert!(claim(3).unwrap().unwrap().claim.granted);
+    assert_eq!(store.bound().unwrap()[0].host.as_deref(), Some("a"));
+}
+
+fn omitted_capabilities_keep_host_restrictions(store: &(impl Store + Quotas + Fleet)) {
+    store.set_hosts("o1", &[("a".to_owned(), 1)]).unwrap();
+    assert_eq!(store.available_hosts("o1", "").unwrap().len(), 0);
+    pin_for_preparation(store, "1.2.3", 1);
+    let mut ad = preparation_hosts();
+    ad.capabilities = Some(vec![Capability {
+        outpost: "o1".to_owned(),
+        host: "a".to_owned(),
+        kind: AgentKind::ClaudeCode,
+        model: "m".to_owned(),
+        subscription: SubscriptionId::new("one"),
+    }]);
+    assert!(store.advertise("o1", &ad).unwrap());
+    ad.capabilities = None;
+    assert!(store.advertise("o1", &ad).unwrap());
+    assert_eq!(store.available_hosts("o1", "claude-code").unwrap(), ["a"]);
+    assert_eq!(store.capabilities().unwrap().len(), 1);
+    pin_for_preparation(store, "1.2.4", 2);
+    assert_eq!(store.capabilities().unwrap().len(), 0);
+    assert!(!store.advertise("o1", &ad).unwrap());
+    ad.revision = Some(2);
+    assert!(store.advertise("o1", &ad).unwrap());
+    assert_eq!(store.available_hosts("o1", "claude-code").unwrap(), ["a"]);
+    ad.capabilities = Some(Vec::new());
+    assert!(store.advertise("o1", &ad).unwrap());
+    assert_eq!(
+        store.available_hosts("o1", "claude-code").unwrap(),
+        ["a", "b"]
+    );
+    assert_eq!(store.capabilities().unwrap().len(), 0);
+}
+
+fn offered_on_a(store: &(impl Store + Fleet + People)) -> CommandId {
+    merge_access(store);
+    pin_for_preparation(store, "1.2.3", 1);
+    assert!(store.advertise("o1", &preparation_hosts()).unwrap());
+    store
+        .adopt_placed_issue(
+            &Issue {
+                project: "widgets".to_owned(),
+                number: 1,
+                title: "title".to_owned(),
+            },
+            "developer",
+            &worker("w1"),
+            jidoka_factory_store::HostPlacement {
+                outpost: "o1",
+                host: "a",
+                kind: AgentKind::ClaudeCode,
+                fast_after: 0,
+            },
+            2,
+        )
+        .unwrap()
+        .unwrap()
+}
+
+fn a_cli_failure_blocks_the_offer_until_another_host_takes_it(
+    store: &(impl Store + Fleet + People + Failures),
+) {
+    let command = offered_on_a(store);
+    store.accept_events("o1", &[Event {
+        seq: 1,
+        at: 3,
+        kind: "provisioned".to_owned(),
+        body: r#"{"kind":"provisioned","host":"a","agent":"claude-code","revision":1,"tool":"claude","version":"1.2.3","flag":"--flag","outcome":"cli_failed","duration_ms":9}"#.to_owned(),
+    }]).unwrap();
+    let failure = store
+        .provisioning_failure("o1", "claude-code")
+        .unwrap()
+        .unwrap();
+    let wait = || {
+        store
+            .current_workers()
+            .unwrap()
+            .pop()
+            .unwrap()
+            .preparation
+            .unwrap()
+    };
+    assert_eq!(wait().failure, Some(failure));
+    assert!(matches!(
+        store.claim_for(
+            "o1",
+            command,
+            Some(&claim_target(AgentKind::ClaudeCode)),
+            Some("a"),
+            true,
+            4
+        ),
+        Err(Error::NoHost)
+    ));
+    assert!(
+        store
+            .claim("o1", command, 5)
+            .unwrap()
+            .unwrap()
+            .claim
+            .granted
+    );
+    assert_eq!(store.bound().unwrap()[0].host.as_deref(), Some("b"));
+    assert_eq!(wait().failure, None);
+    assert_eq!(store.superseded_after(0, 10).unwrap().len(), 0);
+}
+
+fn an_explicit_program_cannot_take_a_factory_placement(store: &(impl Store + Fleet + People)) {
+    use jidoka_domain::provisioning::Action;
+    use jidoka_factory_store::Preparation;
+    let command = offered_on_a(store);
+    let mut explicit = preparation_hosts();
+    explicit.kinds.clear();
+    explicit.explicit_program = true;
+    explicit.hosts = Some(vec![("b".to_owned(), 1, None)]);
+    assert!(store.advertise("o1", &explicit).unwrap());
+    // Losing the reservation does not turn a Factory placement into an explicit program.
+    let other = store.place(&key("widgets#2"), worker("other"), 3).unwrap();
+    assert_eq!(store.commands_for("o1", 0, 1).unwrap()[0].id, other);
+    assert_eq!(
+        store
+            .pending_project_commands(Some("o1"), 0, other.0, 1)
+            .unwrap()[0]
+            .id,
+        other
+    );
+    let claim = || store.claim_for("o1", command, None, None, true, 3);
+    assert!(matches!(claim(), Err(Error::NoHost)));
+    explicit.hosts = None;
+    assert!(store.advertise("o1", &preparation_hosts()).unwrap());
+    assert!(
+        store
+            .claim("o1", command, 4)
+            .unwrap()
+            .unwrap()
+            .claim
+            .granted
+    );
+    assert!(store.advertise("o1", &explicit).unwrap());
+    assert!(matches!(claim(), Err(Error::NoHost)));
+    let wrong_program = Preparation {
+        worker: &worker("w1"),
+        command,
+        attempt: "ab",
+        agent: "",
+        revision: 1,
+        action: Action::Begin,
+    };
+    assert_eq!(
+        store.prepare_worker("o1", &wrong_program, &|| 5).unwrap(),
+        None
+    );
+    let mut pins = store.agent_pins().unwrap().pins;
+    pins.push(jidoka_factory_store::AgentPin {
+        agent: "codex".to_owned(),
+        tool: "codex".to_owned(),
+        version: "1.2.3".to_owned(),
+    });
+    store.set_agent_pins(&pins, 6).unwrap();
+    let mut both = preparation_hosts();
+    both.revision = Some(2);
+    both.kinds.push("codex".to_owned());
+    assert!(store.advertise("o1", &both).unwrap());
+    let wrong_kind = Preparation {
+        agent: "codex",
+        revision: 2,
+        ..wrong_program
+    };
+    assert_eq!(
+        store.prepare_worker("o1", &wrong_kind, &|| 7).unwrap(),
+        None
+    );
+    let matching = Preparation {
+        agent: "claude-code",
+        ..wrong_kind
+    };
+    assert!(
+        store
+            .prepare_worker("o1", &matching, &|| 8)
+            .unwrap()
+            .is_some()
+    );
+}
+
+fn an_unclaimed_offer_can_move_to_another_eligible_outpost(store: &(impl Store + Fleet + People)) {
+    let command = offered_on_a(store);
+    store
+        .change_directory(&[], 3, "add another Outpost", &mut |directory| {
+            let owner = directory.outposts()["o1"];
+            directory.register_outpost(owner, "o2")
+        })
+        .unwrap();
+    let mut pins = store.agent_pins().unwrap().pins;
+    pins.push(jidoka_factory_store::AgentPin {
+        agent: "codex".to_owned(),
+        tool: "codex".to_owned(),
+        version: "1.2.3".to_owned(),
+    });
+    store.set_agent_pins(&pins, 3).unwrap();
+    let mut preferred = preparation_hosts();
+    preferred.revision = Some(2);
+    assert!(store.advertise("o1", &preferred).unwrap());
+    let mut fallback = preparation_hosts();
+    fallback.revision = Some(2);
+    fallback.kinds = vec!["codex".to_owned()];
+    assert!(store.advertise("o2", &fallback).unwrap());
+    // The preferred Agent is still installed. A cooldown can still change which
+    // Outpost should take this offer, without a change in advertisements.
+    assert_eq!(store.commands_for("o2", 0, 1).unwrap()[0].id, command);
+    assert!(store.current_offered("o2", command).unwrap());
+    assert!(!store.current_offered("o3", command).unwrap());
+    assert_eq!(store.claimed_target(&worker("w1")).unwrap(), None);
+    assert_eq!(store.routed_to(command).unwrap(), None);
+    let next = store.place(&key("widgets#2"), worker("other"), 3).unwrap();
+    let replay = |after, through| {
+        store
+            .pending_project_commands(Some("o2"), after, through, 1)
+            .unwrap()
+    };
+    let first = replay(0, next.0);
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].id, command);
+    assert_eq!(
+        store.pending_project_commands(None, 0, next.0, 1).unwrap()[0].id,
+        next
+    );
+    assert_eq!(replay(command.0, command.0).len(), 0);
+    assert_eq!(replay(command.0, next.0)[0].id, next);
+    assert!(
+        store
+            .claim_for(
+                "o2",
+                command,
+                Some(&claim_target(AgentKind::Codex)),
+                Some("b"),
+                true,
+                4
+            )
+            .unwrap()
+            .unwrap()
+            .claim
+            .granted
+    );
+    assert_eq!(store.routed_to(command).unwrap().as_deref(), Some("o2"));
+    assert_eq!(store.bound().unwrap()[0].host.as_deref(), Some("b"));
+    assert!(!store.current_offered("o1", command).unwrap());
+    let claimed = || store.claimed_target(&worker("w1")).unwrap();
+    assert_eq!(claimed(), Some(claim_target(AgentKind::Codex)));
+    let mut changed = claim_target(AgentKind::Codex);
+    changed.subscription = Some("two".to_owned());
+    assert!(
+        store
+            .claim_for("o2", command, Some(&changed), Some("b"), true, 5)
+            .unwrap()
+            .unwrap()
+            .claim
+            .granted
+    );
+    assert_eq!(claimed(), Some(claim_target(AgentKind::Codex)));
+    assert_eq!(store.claim("o1", command, 5).unwrap(), None);
+}
+
+fn only_reconciled_attempts_can_move_and_done_does_not_hide_a_launch(
+    store: &(impl Store + Fleet + People),
+) {
+    use jidoka_domain::provisioning::Action;
+    use jidoka_factory_store::Preparation;
+    let command = offered_on_a(store);
+    let worker_id = worker("w1");
+    assert!(
+        store
+            .claim("o1", command, 3)
+            .unwrap()
+            .unwrap()
+            .claim
+            .granted
+    );
+    let step = |attempt, action, at| {
+        store
+            .prepare_worker(
+                "o1",
+                &Preparation {
+                    worker: &worker_id,
+                    command,
+                    attempt,
+                    agent: "claude-code",
+                    revision: 1,
+                    action,
+                },
+                &|| at,
+            )
+            .unwrap()
+    };
+    let claim_on = |host, at| {
+        store.claim_for(
+            "o1",
+            command,
+            Some(&claim_target(AgentKind::ClaudeCode)),
+            Some(host),
+            true,
+            at,
+        )
+    };
+    assert_eq!(step("aa", Action::Begin, 4).unwrap().host, "a");
+    assert!(matches!(claim_on("b", 5), Err(Error::NoHost)));
+    assert!(step("aa", Action::Authorize, 6).is_some());
+    let mut lost = preparation_hosts();
+    lost.hosts = Some(vec![("b".to_owned(), 1, None)]);
+    assert!(store.advertise("o1", &lost).unwrap());
+    assert!(matches!(claim_on("b", 7), Err(Error::NoHost)));
+    assert!(step("aa", Action::Abandon, 8).is_some());
+    assert!(claim_on("b", 9).unwrap().unwrap().claim.granted);
+    assert_eq!(step("bb", Action::Begin, 10).unwrap().host, "b");
+    assert!(step("bb", Action::Authorize, 11).is_some());
+    store.hear(&worker_id, 12, Some(i64::MAX)).unwrap();
+    assert!(step("bb", Action::Started, 13).is_some());
+    let current = store.current_workers().unwrap().pop().unwrap();
+    assert_eq!(current.waiting_until, Some(i64::MAX));
+    assert_eq!(current.preparation, None);
+    assert_eq!(step("cc", Action::Begin, 14), None);
+    assert!(store.advertise("o1", &preparation_hosts()).unwrap());
+    assert!(matches!(claim_on("a", 15), Err(Error::NoHost)));
+    assert_eq!(store.bound().unwrap()[0].host.as_deref(), Some("b"));
+    store
+        .supersede(&key("widgets#1"), worker("w2"), 16)
+        .unwrap();
+    assert_eq!(step("bb", Action::Started, 17), None);
+}
+
+fn deferred_done_keeps_the_slot_and_retries_without_rewinding(
+    store: &(impl Store + Fleet + People + jidoka_factory_store::Findings),
+) {
+    let command = offered_on_a(store);
+    assert!(
+        store
+            .claim("o1", command, 3)
+            .unwrap()
+            .unwrap()
+            .claim
+            .granted
+    );
+    let done = Event {
+        seq: 1,
+        at: 4,
+        kind: "agent_done".to_owned(),
+        body: r#"{"worker":"w1","outcome":"dev"}"#.to_owned(),
+    };
+    let exit = Event {
+        seq: 2,
+        at: 5,
+        kind: "worker_exited".to_owned(),
+        body: r#"{"worker":"w1"}"#.to_owned(),
+    };
+    store
+        .accept_events("o1", &[done.clone(), exit.clone(), event(3)])
+        .unwrap();
+    assert!(!store.defer_worker_event("o1", 2).unwrap());
+    assert!(store.defer_worker_event("o1", 1).unwrap());
+    assert!(!store.defer_worker_event("o1", 1).unwrap());
+    assert!(store.defer_worker_event("o1", 2).unwrap());
+    assert!(!store.defer_worker_event("o1", 3).unwrap());
+    store.advance("o1", 3, None, 5).unwrap();
+    assert_eq!(store.driven("o1").unwrap(), 3);
+    assert_eq!(store.done_decision("o1", 1).unwrap(), None);
+    assert_eq!(store.deferred_worker_events("o2").unwrap().len(), 0);
+
+    let pipeline = jidoka_domain::pipeline::dev();
+    let change = Advance {
+        issue: "widgets#1".to_owned(),
+        course: CourseRow::of("dev", &pipeline, &Course::begin(&pipeline)),
+        next: Some(("planner".to_owned(), worker("w2"))),
+        close: false,
+        decision: None,
+    };
+    let placement = jidoka_factory_store::OutpostPlacement {
+        outpost: "o1",
+        host: Some("a"),
+        kind: AgentKind::ClaudeCode,
+        fast_after: -1,
+    };
+    let retry = || store.advance_with_findings("o1", 1, Some(&change), None, Some(placement), 7);
+    store.set_fault("o1", "a", Some(6)).unwrap();
+    assert!(matches!(retry(), Err(Error::NoHost)));
+    assert_eq!(
+        store.deferred_worker_events("o1").unwrap(),
+        [done, exit.clone()]
+    );
+    assert_eq!(store.current_workers().unwrap()[0].waiting_until, None);
+    assert_eq!(store.done_decision("o1", 1).unwrap(), None);
+    store.set_fault("o1", "a", None).unwrap();
+    assert!(retry().unwrap());
+    assert!(!retry().unwrap());
+    assert_eq!(store.done_decision("o1", 1).unwrap(), Some(true));
+    assert_eq!(store.deferred_worker_events("o1").unwrap(), [exit]);
+    store.advance("o1", 2, None, 8).unwrap();
+    assert_eq!(store.driven("o1").unwrap(), 3);
+    assert_eq!(store.deferred_worker_events("o1").unwrap().len(), 0);
+    assert_eq!(store.course("widgets#1").unwrap(), Some(change.course));
+}
+
 fn what_an_outpost_can_run_is_what_it_last_said(store: &impl Store) {
     assert_eq!(store.kinds("o1").unwrap(), Vec::<String>::new());
     store
@@ -1048,6 +1594,34 @@ fn a_project_worker_claim_waits_for_an_authorized_named_host(
         outpost: "o2".to_owned(),
         host: Some("replacement".to_owned()),
     }));
+}
+
+fn a_claim_retry_requires_current_mirror_access(store: &(impl Registry + People + Store + Fleet)) {
+    use jidoka_auth::Access;
+
+    store
+        .set_project_with_ssh(&ssh_project("widgets"), None, Some(&ssh_route("widgets")))
+        .unwrap();
+    let (admin, writer, project) = merge_access(store);
+    store.set_hosts("o1", &[("a".to_owned(), 1)]).unwrap();
+    let command = store.place(&key("widgets#1"), worker("w1"), 3).unwrap();
+    assert!(
+        store
+            .claim("o1", command, 4)
+            .unwrap()
+            .unwrap()
+            .claim
+            .granted
+    );
+
+    let admins = [("forge".to_owned(), "root".to_owned())];
+    store
+        .change_directory(&admins, 5, "withdraw write Access", &mut |directory| {
+            directory.grant(admin, &project, writer, Access::Read)
+        })
+        .unwrap();
+    assert_eq!(store.routed_to(command).unwrap().as_deref(), Some("o1"));
+    assert_eq!(store.claim("o1", command, 6).unwrap(), None);
 }
 
 fn forge_key_rotation_is_scoped_and_keeps_late_forge_ids(store: &(impl Registry + People)) {
@@ -1955,6 +2529,233 @@ fn a_failure_is_one_record_whose_alerts_hide_when_it_is_resolved(
     );
 }
 
+fn installation(seq: u64, worker: &str, worktree: u64, outcome: &str) -> Event {
+    Event {
+        seq,
+        at: 2,
+        kind: "provisioned".to_owned(),
+        body: format!(
+            r#"{{"kind":"provisioned","worker":"{worker}","attempt":"{seq:032x}","worktree":"{worktree:064x}","host":"h","agent":"","revision":0,"tool":"{worker}-tool","version":"1.0.0","file":".mise/conf.d/{worker}.toml","outcome":"{outcome}","duration_ms":900}}"#
+        ),
+    }
+}
+
+fn a_replacement_in_another_worktree_cannot_clear_the_original_fault(
+    store: &(impl Store + Messages + Failures + Fleet),
+) {
+    pin_for_preparation(store, "1.2.3", 1);
+    store.set_hosts("o1", &[("h".to_owned(), 2)]).unwrap();
+    let issue = key("widgets#1");
+    store.place(&issue, worker("first"), 1).unwrap();
+    store.bind(&worker("first"), "o1", "h").unwrap();
+    let mut invalid = installation(1, "first", 1, "install_failed");
+    invalid.body = invalid.body.replace(".mise/conf.d", "../elsewhere");
+    assert!(matches!(
+        store.accept_events("o1", &[invalid]),
+        Err(Error::Malformed(_))
+    ));
+    assert_eq!(store.held("o1").unwrap(), 0);
+    let report = |seq, name, tree, result| {
+        store
+            .accept_events("o1", &[installation(seq, name, tree, result)])
+            .unwrap();
+    };
+    report(1, "first", 1, "install_failed");
+    let id = store.failures(None, true, FailureId(0), 10).unwrap()[0].0;
+    store.supersede(&issue, worker("next"), 3).unwrap();
+    store.bind(&worker("next"), "o1", "h").unwrap();
+    let waiting = || {
+        store.current_workers().unwrap()[0]
+            .preparation
+            .as_ref()
+            .unwrap()
+            .failure
+    };
+    assert_eq!(waiting(), None);
+    report(2, "next", 2, "install_failed");
+    assert_eq!(waiting(), Some(id));
+    report(3, "next", 2, "installed");
+    assert_eq!(waiting(), None);
+    assert_eq!(store.failure(id).unwrap().unwrap().standing, Standing::Open);
+    let notices = store
+        .inbox(Some("widgets"), &Inbox::Human, false, MessageId(0), 10)
+        .unwrap();
+    assert!(notices[0].1.body.contains(".mise/conf.d/first.toml"));
+    assert!(!notices[0].1.body.contains("next.toml"));
+    report(4, "next", 1, "withdrawn");
+    assert_eq!(
+        store.failure(id).unwrap().unwrap().standing,
+        Standing::Resolved(Resolution::Cleared)
+    );
+}
+
+fn only_the_current_freehand_prerequisite_can_report_an_install_failure(
+    store: &(impl Store + Messages + Failures),
+) {
+    let pins = [AgentKind::Freehand, AgentKind::Codex].map(|kind| jidoka_factory_store::AgentPin {
+        agent: kind.name().to_owned(),
+        tool: kind.mise_tool().to_owned(),
+        version: "1.2.3".to_owned(),
+    });
+    store.set_agent_pins(&pins, 1).unwrap();
+    let revision = store.agent_pins().unwrap().revision;
+    let report = |seq, agent: &str, revision: i64, tool: &str, version: &str, outcome: &str| {
+        let event = Event {
+            seq,
+            at: 2,
+            kind: "provisioned".to_owned(),
+            body: format!(
+                r#"{{"kind":"provisioned","host":"h","agent":"{agent}","revision":{revision},"tool":"{tool}","version":"{version}","outcome":"{outcome}","duration_ms":900}}"#
+            ),
+        };
+        store.accept_events("o1", &[event]).unwrap();
+    };
+    report(
+        1,
+        "freehand",
+        revision - 1,
+        "uv",
+        "0.14.0",
+        "install_failed",
+    );
+    report(2, "codex", revision, "uv", "0.14.0", "install_failed");
+    report(3, "freehand", revision, "uv", "0.14.1", "install_failed");
+    report(4, "freehand", revision, "other", "0.14.0", "install_failed");
+    report(5, "freehand", revision, "uv", "0.14.0", "cli_failed");
+    assert_eq!(
+        store.failures(None, true, FailureId(0), 10).unwrap().len(),
+        0
+    );
+    report(6, "freehand", revision, "uv", "0.14.0", "install_failed");
+    let waiting = || store.provisioning_failure("o1", "freehand").unwrap();
+    let id = waiting().unwrap();
+    let notices = store
+        .inbox(
+            None,
+            &Inbox::Outpost("o1".to_owned()),
+            false,
+            MessageId(0),
+            10,
+        )
+        .unwrap();
+    assert!(notices[0].1.body.contains("uv@0.14.0"));
+    report(7, "freehand", revision, "uv", "0.14.0", "installed");
+    assert_eq!(waiting(), Some(id));
+    report(
+        8,
+        "freehand",
+        revision,
+        "pipx:freehand-ai",
+        "1.2.3",
+        "installed",
+    );
+    assert_eq!(waiting(), None);
+}
+
+fn installation_failures_share_a_host_but_not_project_diagnostics(
+    store: &(impl Store + Messages + Failures + Fleet),
+) {
+    store
+        .set_agent_pins(
+            &[jidoka_factory_store::AgentPin {
+                agent: "codex".to_owned(),
+                tool: "codex".to_owned(),
+                version: "1.2.3".to_owned(),
+            }],
+            1,
+        )
+        .unwrap();
+    store.set_hosts("o1", &[("h".to_owned(), 3)]).unwrap();
+    for project in ["widgets", "gadgets"] {
+        let w = worker(project);
+        store
+            .place(&key(&format!("{project}#1")), w.clone(), 1)
+            .unwrap();
+        store.bind(&w, "o1", "h").unwrap();
+    }
+    let waiting_on = |name| {
+        store
+            .current_workers()
+            .unwrap()
+            .into_iter()
+            .find(|current| current.worker == worker(name))
+            .unwrap()
+            .preparation
+            .unwrap()
+            .failure
+    };
+    let alerts = |project, inbox| {
+        store
+            .inbox(project, &inbox, false, MessageId(0), 10)
+            .unwrap()
+    };
+    let reports = [
+        installation(1, "widgets", 1, "install_failed"),
+        installation(2, "gadgets", 2, "install_failed"),
+    ];
+    store.accept_events("o2", &reports).unwrap();
+    store.accept_events("o1", &reports).unwrap();
+    store.accept_events("o1", &reports).unwrap();
+    let failures = store.failures(None, true, FailureId(0), 10).unwrap();
+    assert_eq!(failures.len(), 1);
+    let (id, fault) = &failures[0];
+    assert_eq!(fault.kind, "install_failed");
+    assert_eq!(fault.subject.thing, Thing::Host);
+    assert_eq!(fault.subject.seen_by, None);
+    assert_eq!(fault.events, 2);
+    let outpost = Inbox::Outpost("o1".to_owned());
+    let owner = alerts(None, outpost.clone());
+    assert_eq!(owner.len(), 1);
+    assert!(owner[0].1.body.contains("widgets.toml"));
+    assert!(owner[0].1.body.contains("gadgets.toml"));
+    for (project, other) in [("widgets", "gadgets"), ("gadgets", "widgets")] {
+        assert_eq!(waiting_on(project), Some(*id));
+        assert_eq!(
+            store
+                .project_failures(project, true, FailureId(0), 10)
+                .unwrap(),
+            failures
+        );
+        assert_private_alerts(store, *id, project, other);
+    }
+    store
+        .accept_events("o1", &[installation(3, "widgets", 1, "installed")])
+        .unwrap();
+    assert_eq!(waiting_on("widgets"), None);
+    assert_eq!(waiting_on("gadgets"), Some(*id));
+    assert_eq!(
+        store.failure(*id).unwrap().unwrap().standing,
+        Standing::Open
+    );
+    let owner = alerts(None, outpost.clone());
+    assert!(!owner[0].1.body.contains("widgets.toml"));
+    assert!(owner[0].1.body.contains("gadgets.toml"));
+    store
+        .accept_events("o1", &[installation(4, "gadgets", 2, "withdrawn")])
+        .unwrap();
+    assert_eq!(
+        store.failure(*id).unwrap().unwrap().standing,
+        Standing::Resolved(Resolution::Cleared)
+    );
+    assert_eq!(alerts(None, outpost).len(), 0);
+    assert_eq!(alerts(Some("gadgets"), Inbox::Coordinator).len(), 0);
+    assert_eq!(alerts(Some("widgets"), Inbox::Human).len(), 0);
+}
+
+fn assert_private_alerts(store: &impl Messages, id: FailureId, project: &str, other: &str) {
+    for inbox in [Inbox::Human, Inbox::Coordinator] {
+        let messages = store
+            .inbox(Some(project), &inbox, false, MessageId(0), 10)
+            .unwrap();
+        assert_eq!(messages.len(), 1);
+        let alert = &messages[0].1;
+        assert_eq!(alert.failure, Some(id));
+        assert!(alert.body.contains(&format!("{project}.toml")));
+        assert!(alert.body.contains(&format!("{project}-tool@1.0.0")));
+        assert!(!alert.body.contains(other));
+    }
+}
+
 fn hosts_of_one_name_on_two_outposts_are_two_failures(store: &(impl Store + Messages + Failures)) {
     let host = |outpost: &str| Subject {
         thing: Thing::Host,
@@ -2162,6 +2963,236 @@ fn a_course_that_reaches_an_optional_step_asks_and_the_decision_moves_the_course
         Err(Error::Message(MessageRefusal::NotOpen))
     ));
     assert_eq!(store.course("p#1").unwrap().unwrap().state, at("polish"));
+}
+
+fn pin_for_preparation(store: &impl Store, version: &str, at: i64) {
+    let kind = AgentKind::ClaudeCode;
+    let pin = jidoka_factory_store::AgentPin {
+        agent: kind.name().to_owned(),
+        tool: kind.mise_tool().to_owned(),
+        version: version.to_owned(),
+    };
+    store.set_agent_pins(&[pin], at).unwrap();
+}
+
+fn preparation_requires_the_claim_host_and_current_pin(store: &(impl Store + Fleet)) {
+    use jidoka_domain::provisioning::Action;
+    use jidoka_factory_store::{Advertisement, Preparation};
+
+    let kind = AgentKind::ClaudeCode;
+    let ad = Advertisement {
+        revision: Some(1),
+        kinds: vec![kind.name().to_owned()],
+        hosts: Some(vec![("a".to_owned(), 1, None), ("b".to_owned(), 1, None)]),
+        ..Advertisement::default()
+    };
+    pin_for_preparation(store, "1.2.3", 1);
+    assert!(store.advertise("o1", &ad).unwrap());
+    let worker_id = worker("w1");
+    let command = store.place(&key("i1"), worker_id.clone(), 2).unwrap();
+    store.bind(&worker_id, "o1", "a").unwrap();
+    let begin = Preparation {
+        worker: &worker_id,
+        command,
+        attempt: "af",
+        agent: kind.name(),
+        revision: 1,
+        action: Action::Begin,
+    };
+    let prepare = |request, at| store.prepare_worker("o1", &request, &|| at).unwrap();
+    assert_eq!(prepare(begin, 3), None);
+    assert!(
+        store
+            .claim_for("o1", command, Some(&claim_target(kind)), None, true, 4)
+            .unwrap()
+            .unwrap()
+            .claim
+            .granted
+    );
+    assert_eq!(store.prepare_worker("o2", &begin, &|| 5).unwrap(), None);
+    assert_eq!(
+        prepare(
+            Preparation {
+                command: CommandId(command.0 + 1),
+                ..begin
+            },
+            5
+        ),
+        None
+    );
+    assert_eq!(prepare(Preparation { agent: "", ..begin }, 5), None);
+    let admitted = prepare(begin, 5).unwrap();
+    assert_eq!(admitted.host, "a");
+    assert_eq!(prepare(begin, 6), Some(admitted));
+    check_authorization(store, begin, ad);
+}
+
+fn check_authorization(
+    store: &(impl Store + Fleet),
+    begin: jidoka_factory_store::Preparation<'_>,
+    mut ad: jidoka_factory_store::Advertisement,
+) {
+    use jidoka_domain::provisioning::Action;
+    use jidoka_factory_store::Preparation;
+    let worker_id = begin.worker;
+    let prepare = |request, at| store.prepare_worker("o1", &request, &|| at).unwrap();
+    let authorize = Preparation {
+        action: Action::Authorize,
+        ..begin
+    };
+    assert_eq!(
+        prepare(
+            Preparation {
+                attempt: "ba",
+                ..authorize
+            },
+            7
+        ),
+        None
+    );
+    assert_eq!(
+        prepare(
+            Preparation {
+                agent: "",
+                ..authorize
+            },
+            7
+        ),
+        None
+    );
+    store.bind(worker_id, "o1", "b").unwrap();
+    assert_eq!(prepare(authorize, 8), None);
+    store.bind(worker_id, "o1", "a").unwrap();
+    pin_for_preparation(store, "1.2.4", 9);
+    assert_eq!(prepare(authorize, 10), None);
+    ad.revision = Some(2);
+    assert!(store.advertise("o1", &ad).unwrap());
+    assert_eq!(
+        prepare(
+            Preparation {
+                revision: 2,
+                ..authorize
+            },
+            11
+        ),
+        None
+    );
+    let retry = Preparation {
+        revision: 2,
+        attempt: "be",
+        ..begin
+    };
+    assert_eq!(prepare(retry, 12), None);
+    assert!(
+        prepare(
+            Preparation {
+                action: Action::Abandon,
+                ..begin
+            },
+            13
+        )
+        .is_some()
+    );
+    assert!(prepare(retry, 14).is_some());
+    store.supersede(&key("i1"), worker("w2"), 15).unwrap();
+    assert_eq!(
+        prepare(
+            Preparation {
+                action: Action::Authorize,
+                ..retry
+            },
+            16
+        ),
+        None
+    );
+}
+
+fn only_confirmed_launch_ends_the_preparation_wait(store: &(impl Store + Fleet)) {
+    use jidoka_domain::provisioning::Action;
+    use jidoka_factory_store::{Advertisement, Preparation};
+
+    let ad = Advertisement {
+        revision: Some(0),
+        explicit_program: true,
+        hosts: Some(vec![("a".to_owned(), 1, None)]),
+        ..Advertisement::default()
+    };
+    assert!(store.advertise("o1", &ad).unwrap());
+    let worker_id = worker("w1");
+    let command = store.place(&key("i1"), worker_id.clone(), 1).unwrap();
+    store.bind(&worker_id, "o1", "a").unwrap();
+    assert!(
+        store
+            .claim_for("o1", command, None, None, true, 2)
+            .unwrap()
+            .unwrap()
+            .claim
+            .granted
+    );
+    let step = |attempt, action, at| {
+        store
+            .prepare_worker(
+                "o1",
+                &Preparation {
+                    worker: &worker_id,
+                    command,
+                    attempt,
+                    agent: "",
+                    revision: 0,
+                    action,
+                },
+                &|| at,
+            )
+            .unwrap()
+    };
+    let current = || store.current_workers().unwrap().pop().unwrap();
+    assert!(current().preparation.is_some());
+    let deadline = step("aa", Action::Begin, 3).unwrap().deadline;
+    assert_eq!(step("aa", Action::Started, 4), None);
+    assert_eq!(step("aa", Action::Authorize, deadline), None);
+    store.expire_preparations(deadline + 1).unwrap();
+    assert!(current().preparation.unwrap().timed_out);
+    assert_eq!(
+        step("aa", Action::Authorize, deadline - 1),
+        None,
+        "clock rollback cannot reopen an expired attempt"
+    );
+    assert_eq!(step("bb", Action::Begin, deadline + 2), None);
+    assert!(step("aa", Action::Abandon, deadline + 3).is_some());
+    assert!(step("aa", Action::Abandon, deadline + 4).is_some());
+    assert!(current().preparation.is_some());
+    let retry = step("bb", Action::Begin, deadline + 5).unwrap();
+    assert!(!current().preparation.unwrap().timed_out);
+    assert_eq!(step("bb", Action::Authorize, deadline + 6), Some(retry));
+    let late = step("bb", Action::Authorize, deadline + 7)
+        .unwrap()
+        .deadline;
+    let withdrawn = Advertisement {
+        revision: Some(0),
+        ..Advertisement::default()
+    };
+    assert!(store.advertise("o1", &withdrawn).unwrap());
+    assert_eq!(step("bb", Action::Authorize, deadline + 8), None);
+    store.expire_preparations(late).unwrap();
+    assert_eq!(step("bb", Action::Authorize, late + 1), None);
+    assert_eq!(step("aa", Action::Started, late + 2), None);
+    assert!(step("bb", Action::Started, late + 3).is_some());
+    assert!(step("bb", Action::Started, late + 4).is_some());
+    assert_eq!(current().preparation, None);
+    assert_eq!(current().heard, Some(late + 3));
+    assert!(store.advertise("o1", &ad).unwrap());
+    assert_eq!(step("bb", Action::Begin, late + 5), None);
+    assert_eq!(step("aa", Action::Begin, late + 6), None);
+    assert!(step("cc", Action::Begin, late + 7).is_some());
+    assert_eq!(step("bb", Action::Started, late + 8), None);
+    assert!(current().preparation.is_some());
+    assert_eq!(
+        kinds(store)
+            .iter()
+            .filter(|kind| *kind == "preparation_timed_out")
+            .count(),
+        2
+    );
 }
 
 fn what_was_heard_of_the_current_workers_only_moves_forward(store: &impl Store) {
@@ -3144,14 +4175,17 @@ pub fn competing_merge_decisions(first: &(impl Merges + Intents), second: &impl 
 pub fn merge_claims_are_exclusive(first: &impl Merges, second: &impl Merges) {
     let claim = first.try_lock_merge("widgets#1").unwrap().unwrap();
     claim.check().unwrap();
-    assert!(second.try_lock_merge("widgets#1").unwrap().is_none());
+    let mut contender = second.try_lock_merge("widgets#1").unwrap();
+    assert!(contender.is_none());
     assert!(second.try_lock_merge("widgets#2").unwrap().is_some());
     drop(claim);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
-    while second.try_lock_merge("widgets#1").unwrap().is_none() {
+    while contender.is_none() {
         assert!(std::time::Instant::now() < deadline, "claim survived drop");
         std::thread::sleep(std::time::Duration::from_millis(10));
+        contender = second.try_lock_merge("widgets#1").unwrap();
     }
+    contender.unwrap().check().unwrap();
 }
 
 fn merge_intents_change_only_with_the_current_revision(store: &(impl Merges + Intents + Store)) {
@@ -3623,6 +4657,11 @@ fn merge_progress_keeps_the_decision_and_check_deadline_across_waits(
     );
     let read = store.merge_progress(issue).unwrap();
     assert_eq!(read.wait_since, Some(15));
+    assert_eq!(
+        store.merge_waits("widgets").unwrap(),
+        [(issue.to_owned(), "Forge unavailable".to_owned())]
+    );
+    assert_eq!(store.merge_waits("other").unwrap(), []);
     assert_eq!(read.check_wait, next.check_wait);
     assert_eq!(read.returns, next.returns);
     assert_eq!(read.decision, Some(decision));
@@ -3709,20 +4748,18 @@ fn replacing_a_merge_decision_supersedes_its_open_messages(store: &(impl Merges 
 }
 
 fn merge_handoffs_deduplicate_by_subject(store: &(impl Merges + Messages + Store)) {
-    for (number, head, check, body) in [
-        (42, "a", "lint", "Approve lint"),
-        (42, "a", "lint", "A different description"),
-        (42, "a", "tests", "Approve tests"),
-        (42, "b", "lint", "Approve lint"),
-        (43, "a", "lint", "Approve lint"),
+    for (project, number, head, check, body) in [
+        ("widgets", 42, "a", "lint", "Approve lint"),
+        ("widgets", 42, "a", "lint", "A different description"),
+        ("widgets", 42, "a", "tests", "Approve tests"),
+        ("widgets", 42, "b", "lint", "Approve lint"),
+        ("widgets", 43, "a", "lint", "Approve lint"),
+        ("other", 42, "a", "lint", "Approve lint"),
     ] {
         store
-            .ensure_check_handoff("widgets", number, head, check, body, 10)
+            .ensure_check_handoff(project, number, head, check, body, 10)
             .unwrap();
     }
-    store
-        .ensure_check_handoff("other", 42, "a", "lint", "Approve lint", 10)
-        .unwrap();
     for (issue, subject, body) in [
         ("widgets#1", "settings", "Select merge settings"),
         ("widgets#1", "settings", "A different description"),
@@ -3790,6 +4827,8 @@ fn merge_handoffs_deduplicate_by_subject(store: &(impl Merges + Messages + Store
         store.message(original).unwrap().unwrap().state,
         State::Closed(None)
     );
+    assert!(!store.has_merge_handoff("widgets#1", "branch").unwrap());
+    assert!(store.has_merge_handoff("widgets#1", "settings").unwrap());
     for (id, message) in &messages {
         if *id != original {
             assert_eq!(store.message(*id).unwrap().as_ref(), Some(message));
@@ -3996,6 +5035,7 @@ fn merge_return_and_worker_binding_commit_together(
         worker: worker("w1"),
         outpost: "o1".to_owned(),
         host: (!hostless).then(|| "h1".to_owned()),
+        kind: AgentKind::ClaudeCode,
         fast_after: 0,
     };
     let (at_merge, advance) = merge_return_advance(store, issue, binding.worker.clone());
@@ -4093,6 +5133,7 @@ fn a_host_must_still_have_room_for_the_returning_worker(
         worker: worker("returning"),
         outpost: "o1".to_owned(),
         host: Some("h1".to_owned()),
+        kind: AgentKind::ClaudeCode,
         fast_after: 5,
     };
     let next = MergeProgress::default();
@@ -4178,10 +5219,18 @@ fn a_review_refresh_requires_current_access_and_an_eligible_slot(
     store.set_kinds("o1", &advertised).unwrap();
     let placement = OutpostPlacement {
         outpost: "o1",
+        host: None,
         kind,
         fast_after: 0,
     };
     let refresh = |at| store.refresh_worker(&key, &current, &replacement, &review, placement, at);
+    let mut stale = CourseRow::of("dev", &pipeline, &Course::begin(&pipeline));
+    let refresh_stale = |course: &CourseRow| {
+        store.refresh_worker(&key, &current, &replacement, course, placement, 11)
+    };
+    assert!(!refresh_stale(&stale).unwrap());
+    stale.state = CourseState::Completed;
+    assert!(!refresh_stale(&stale).unwrap());
     let access = |grant| {
         store
             .change_directory(&[], 11, "change writer Access", &mut |directory| {
@@ -4192,6 +5241,8 @@ fn a_review_refresh_requires_current_access_and_an_eligible_slot(
     access(Access::Read);
     assert!(matches!(refresh(12), Err(Error::NoHost)));
     access(Access::Write);
+    // Losing Access released the unclaimed Worker's binding.
+    store.bind(&current, "o1", "h1").unwrap();
     store.set_fault("o1", "h1", Some(13)).unwrap();
     assert!(matches!(refresh(14), Err(Error::NoHost)));
     store.set_fault("o1", "h1", None).unwrap();
@@ -4199,24 +5250,39 @@ fn a_review_refresh_requires_current_access_and_an_eligible_slot(
         store.set_kinds("o1", kinds).unwrap();
         assert!(matches!(refresh(15), Err(Error::NoHost)));
     }
-    assert!(
-        store
-            .claim("o1", original.id, 16)
-            .unwrap()
-            .unwrap()
-            .claim
-            .granted
-    );
+    let claimed = store.claim("o1", original.id, 16).unwrap().unwrap();
+    assert!(claimed.claim.granted);
     assert_eq!(store.commands_for("o1", original.id.0, 10).unwrap(), []);
     assert_eq!(store.worker_standing(&replacement).unwrap(), None);
     assert_eq!(store.course(issue).unwrap().as_ref(), Some(&review));
 
     store.set_kinds("o1", &advertised).unwrap();
+    store
+        .set_hosts("o1", &[("h0".to_owned(), 1), ("h1".to_owned(), 1)])
+        .unwrap();
     assert!(refresh(17).unwrap());
+    assert!(store.bound().unwrap().contains(&Bound {
+        worker: replacement.clone(),
+        outpost: "o1".to_owned(),
+        host: Some("h1".to_owned()),
+    }));
     assert!(!refresh(18).unwrap());
     let fresh = store.commands_for("o1", original.id.0, 10).unwrap();
     assert_eq!(fresh[0].worker, replacement);
     assert_eq!(store.routed_to(fresh[0].id).unwrap().as_deref(), Some("o1"));
+
+    store.set_hosts("o1", &[]).unwrap();
+    let unassigned = worker("review without a named Host");
+    assert!(
+        store
+            .refresh_worker(&key, &replacement, &unassigned, &review, placement, 19)
+            .unwrap()
+    );
+    assert!(store.bound().unwrap().contains(&Bound {
+        worker: unassigned,
+        outpost: "o1".to_owned(),
+        host: None,
+    }));
     assert_eq!(store.course(issue).unwrap(), Some(review));
 }
 

@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 use jidoka_domain::evidence::ExpectedContext;
 use jidoka_domain::intent::{IntentKind, VisibleId, format_with_visible_id};
 use jidoka_domain::merge::{
-    CiMode, MergeConfig, MergeDecision, MergeMethod, MergeObservation, MergePolicy,
+    CheckedMerge, CiMode, MergeConfig, MergeDecision, MergeMethod, MergeObservation, MergePolicy,
     MergeReconciliation, RepairMode, RepoRules, STALE_BRANCH_REASON, forge_check_hold, newest_runs,
     reconcile_merge,
 };
@@ -120,6 +120,7 @@ where
         + super::Messages
         + super::Merges
         + super::People
+        + super::Quotas
         + Registry,
 {
     pub(super) fn follow_absent_courses(
@@ -211,10 +212,7 @@ where
         let Some(row) = self.store.course(id)? else {
             return Ok(());
         };
-        let merge_related = row.definition.has_factory_merge()
-            || row.state == State::Completed
-            || matches!(&row.state, State::At(step) if legacy_merge(&row, step));
-        if !merge_related {
+        if !needs_merge_poll(&row) {
             return Ok(());
         }
         let confidential = matches!(issue, Err(ForgeError::ConfidentialIssue));
@@ -241,14 +239,7 @@ where
             progress: self.store.merge_progress(id)?,
             claim: &*claim,
         };
-        let result = if course.progress.finalized {
-            issue.map_or(Ok(()), |issue| Self::finish_issue(&course, issue))
-        } else {
-            match issue {
-                Ok(issue) => self.follow_observed(&mut course, issue),
-                Err(error) => self.follow_unavailable(&mut course, error),
-            }
-        };
+        let result = self.follow_claimed_course(&mut course, issue);
         if let Err(error) = &result {
             if !confidential && matches!(error, Error::Forge(ForgeError::ConfidentialIssue)) {
                 self.store
@@ -257,6 +248,20 @@ where
             self.wait_at(&course, &error.to_string())?;
         }
         result
+    }
+
+    fn follow_claimed_course(
+        &self,
+        course: &mut CourseOnForge<'_>,
+        issue: Result<&Issue, &ForgeError>,
+    ) -> Result<(), Error> {
+        if course.progress.finalized {
+            return issue.map_or(Ok(()), |issue| Self::finish_issue(course, issue));
+        }
+        match issue {
+            Ok(issue) => self.follow_observed(course, issue),
+            Err(error) => self.follow_unavailable(course, error),
+        }
     }
 
     fn follow_observed(&self, course: &mut CourseOnForge<'_>, issue: &Issue) -> Result<(), Error> {
@@ -320,25 +325,15 @@ where
             .as_ref()
             .filter(|step| course.row.definition.is_factory_merge(step));
         let found = self.merge_request(course, issue, &branch);
-        let matching = found.as_ref().ok().and_then(Option::as_ref).filter(|mr| {
-            mr.head_branch == branch && (mr.state != MergeRequestState::Merged || merge.is_none())
-        });
-        let observe_outside_gate = !issue.open
-            || merge.is_none()
-            || matching.is_none_or(|mr| mr.state != MergeRequestState::Open);
-        let observed_inputs = if observe_outside_gate {
-            let role = active
-                .as_ref()
-                .and_then(|step| course.row.definition.worker_role_of(step));
-            let number = if found.is_err() {
-                course.progress.number
-            } else {
-                matching.map(|mr| mr.number)
-            };
-            self.observe_inputs(course, number, role).map(drop)
-        } else {
-            Ok(())
-        };
+        // Observe even when request lookup failed, but report the lookup error first.
+        let observed_inputs = self.observe_outside_gate(
+            course,
+            issue,
+            &branch,
+            active.as_ref(),
+            merge.is_some(),
+            &found,
+        );
         let Some(mr) = found? else {
             observed_inputs?;
             return if merge.is_some() {
@@ -354,42 +349,99 @@ where
                 "The recorded merge request does not match the issue branch.",
             );
         }
-        if mr.state == MergeRequestState::Open {
-            if !self.clear_stale_requests(course, &mr.head_sha)? {
-                return Ok(());
-            }
-            self.retire_candidate_handoffs(course, mr.number, Some(&mr.head_sha))?;
-            for subject in ["closed-merge-request", "missing-merge-intent"] {
-                self.retire_resolved_handoff(course, subject)?;
-            }
-            if issue.open {
-                self.retire_resolved_handoff(course, "closed-issue")?;
-            }
+        if mr.state == MergeRequestState::Open && !self.refresh_open_request(course, issue, &mr)? {
+            return Ok(());
         }
         if let Some(step) = merge {
-            let reconciled = self.reconcile(course, &mr);
-            if mr.state != MergeRequestState::Open {
-                let inputs = if mr.state == MergeRequestState::Closed
-                    || matches!(&observed_inputs, Err(Error::ConfidentialInputsWithdrawn))
-                {
-                    observed_inputs
-                } else if course.row.state != State::Completed {
-                    self.observe_inputs(course, Some(mr.number), None).map(drop)
-                } else {
-                    Ok(())
-                };
-                return reconciled.and(inputs);
-            }
-            if reconciled? {
-                return Ok(());
-            }
-            if !issue.open {
-                self.hold_closed_issue(course)?;
-                return observed_inputs;
-            }
-            let inputs = self.observe_inputs(course, Some(mr.number), None);
-            return self.gate(course, step, &mr, inputs);
+            self.follow_at_merge(course, issue, step, &mr, observed_inputs)
+        } else {
+            self.follow_before_merge(course, issue, &mr, observed_inputs)
         }
+    }
+
+    fn observe_outside_gate(
+        &self,
+        course: &CourseOnForge<'_>,
+        issue: &Issue,
+        branch: &str,
+        active: Option<&StepName>,
+        at_merge: bool,
+        found: &Result<Option<MergeRequest>, Error>,
+    ) -> Result<(), Error> {
+        let matching = found.as_ref().ok().and_then(Option::as_ref).filter(|mr| {
+            mr.head_branch == branch && (mr.state != MergeRequestState::Merged || !at_merge)
+        });
+        if issue.open && at_merge && matching.is_some_and(|mr| mr.state == MergeRequestState::Open)
+        {
+            return Ok(());
+        }
+        let role = active.and_then(|step| course.row.definition.worker_role_of(step));
+        let number = if found.is_err() {
+            course.progress.number
+        } else {
+            matching.map(|mr| mr.number)
+        };
+        self.observe_inputs(course, number, role).map(drop)
+    }
+
+    fn refresh_open_request(
+        &self,
+        course: &mut CourseOnForge<'_>,
+        issue: &Issue,
+        mr: &MergeRequest,
+    ) -> Result<bool, Error> {
+        if !self.clear_stale_requests(course, &mr.head_sha)? {
+            return Ok(false);
+        }
+        self.retire_candidate_handoffs(course, mr.number, Some(&mr.head_sha))?;
+        for subject in ["closed-merge-request", "missing-merge-intent"] {
+            self.retire_resolved_handoff(course, subject)?;
+        }
+        if issue.open {
+            self.retire_resolved_handoff(course, "closed-issue")?;
+        }
+        Ok(true)
+    }
+
+    fn follow_at_merge(
+        &self,
+        course: &mut CourseOnForge<'_>,
+        issue: &Issue,
+        step: &StepName,
+        mr: &MergeRequest,
+        observed_inputs: Result<(), Error>,
+    ) -> Result<(), Error> {
+        let reconciled = self.reconcile(course, mr);
+        if mr.state != MergeRequestState::Open {
+            let inputs = if mr.state == MergeRequestState::Closed
+                || matches!(&observed_inputs, Err(Error::ConfidentialInputsWithdrawn))
+            {
+                observed_inputs
+            } else if course.row.state != State::Completed {
+                self.observe_inputs(course, Some(mr.number), None).map(drop)
+            } else {
+                Ok(())
+            };
+            return reconciled.and(inputs);
+        }
+        if reconciled? {
+            return Ok(());
+        }
+        if !issue.open {
+            self.hold_closed_issue(course)?;
+            return observed_inputs;
+        }
+        let inputs = self.observe_inputs(course, Some(mr.number), None);
+        self.gate(course, step, mr, inputs)
+    }
+
+    fn follow_before_merge(
+        &self,
+        course: &mut CourseOnForge<'_>,
+        issue: &Issue,
+        mr: &MergeRequest,
+        observed_inputs: Result<(), Error>,
+    ) -> Result<(), Error> {
         if mr.state != MergeRequestState::Open {
             self.retire_closed_request(course, mr.number)?;
             return self.handoff(course, "closed-merge-request", "The recorded merge request is closed. Reconcile it on the Forge; the Factory will not open a second one.");
@@ -483,25 +535,9 @@ where
             self.keep_request(course, mr.number, existing.as_ref(), confirmed, recovered)?;
             return Ok(Some(mr));
         }
-        if !issue.open || forge.branch_revision(repo, branch)?.is_none() {
-            if matches!(&course.row.state, State::At(step) if course.row.definition.is_factory_merge(step))
-            {
-                self.wait_at(
-                    course,
-                    "waiting for the published issue branch and its merge request",
-                )?;
-            }
+        let Some(issue) = self.issue_for_draft(course, issue, branch, recovery)? else {
             return Ok(None);
-        }
-        if recovery {
-            let why = "The pending draft targets the former default branch. The Factory could not find a matching open request into the current default branch. Retarget the request or open one into the current default branch on the Forge.";
-            self.handoff(course, DRAFT_DESTINATION_CHANGED, why)?;
-            return Err(Error::Wait(why.to_owned()));
-        }
-        let issue = forge.issue(repo, course.number)?;
-        if !issue.open {
-            return Ok(None);
-        }
+        };
         let fresh;
         let (request, intent) = if let Some((intent, draft)) = existing.as_ref().zip(pending) {
             (draft, intent)
@@ -524,6 +560,38 @@ where
             (draft, &fresh)
         };
         self.dispatch_draft(course, &request, intent).map(Some)
+    }
+
+    fn issue_for_draft(
+        &self,
+        course: &CourseOnForge<'_>,
+        issue: &Issue,
+        branch: &str,
+        recovery: bool,
+    ) -> Result<Option<Issue>, Error> {
+        let project = course.project;
+        if !issue.open
+            || project
+                .forge
+                .branch_revision(&project.repo, branch)?
+                .is_none()
+        {
+            if matches!(&course.row.state, State::At(step) if course.row.definition.is_factory_merge(step))
+            {
+                self.wait_at(
+                    course,
+                    "waiting for the published issue branch and its merge request",
+                )?;
+            }
+            return Ok(None);
+        }
+        if recovery {
+            let why = "The pending draft targets the former default branch. The Factory could not find a matching open request into the current default branch. Retarget the request or open one into the current default branch on the Forge.";
+            self.handoff(course, DRAFT_DESTINATION_CHANGED, why)?;
+            return Err(Error::Wait(why.to_owned()));
+        }
+        let current = project.forge.issue(&project.repo, course.number)?;
+        Ok(current.open.then_some(current))
     }
 
     fn find_draft_request(
@@ -612,7 +680,6 @@ where
     }
 
     fn reconcile(&self, course: &mut CourseOnForge<'_>, mr: &MergeRequest) -> Result<bool, Error> {
-        let project = course.project;
         if course.progress.number != Some(mr.number) {
             return Err(Error::Wait(
                 "the Forge returned a different merge request than recorded".to_owned(),
@@ -628,9 +695,18 @@ where
             }
             return Ok(false);
         };
+        self.reconcile_intent(course, mr, &id)
+    }
+
+    fn reconcile_intent(
+        &self,
+        course: &mut CourseOnForge<'_>,
+        mr: &MergeRequest,
+        id: &str,
+    ) -> Result<bool, Error> {
         let intent = self
             .store
-            .intent_by_id(&id)?
+            .intent_by_id(id)?
             .ok_or_else(|| Error::Wait(format!("cannot find merge Intent {id}")))?;
         if intent.target.parse::<u64>().ok() != Some(mr.number) {
             return Err(Error::Wait(format!(
@@ -640,7 +716,7 @@ where
         let dispatch = Dispatch::read(&intent)?;
         if mr.base_branch != dispatch.base_branch {
             if mr.state == MergeRequestState::Open && !course.progress.receipt {
-                self.retire(course, &id)?;
+                self.retire(course, id)?;
                 return Ok(false);
             }
             self.handoff(course, "different-merge-destination", "The merge request targets a different branch than the merge Intent. Reconcile it before completing the Course.")?;
@@ -650,6 +726,17 @@ where
             self.wait_at(course, "The Forge accepted the merge; waiting for the request to show it merged into the intended branch.")?;
             return Ok(true);
         }
+        self.reconcile_source(course, mr, id, &dispatch)
+    }
+
+    fn reconcile_source(
+        &self,
+        course: &mut CourseOnForge<'_>,
+        mr: &MergeRequest,
+        id: &str,
+        dispatch: &Dispatch,
+    ) -> Result<bool, Error> {
+        let project = course.project;
         let historical_source;
         let observed = match mr.state {
             MergeRequestState::Open => MergeObservation::Open(&mr.head_sha),
@@ -664,7 +751,7 @@ where
         };
         match reconcile_merge(&dispatch.expected_head_sha, observed) {
             MergeReconciliation::Confirmed if dispatch.visit == course.row.visits.len() => {
-                self.merged(course, &id)?;
+                self.merged(course, id)?;
                 Ok(true)
             }
             MergeReconciliation::Confirmed | MergeReconciliation::Unconfirmed => {
@@ -677,7 +764,7 @@ where
             }
             MergeReconciliation::Retry if dispatch.visit == course.row.visits.len() => Ok(false),
             MergeReconciliation::Superseded | MergeReconciliation::Retry => {
-                self.retire(course, &id)?;
+                self.retire(course, id)?;
                 Ok(false)
             }
         }
@@ -742,31 +829,61 @@ where
         if mr.draft {
             return self.mark_ready(course, mr.number).map(drop);
         }
-        let Some(merge_policy) = self.gate_policy(course, step, mr, &policy, &rules)? else {
+        let Some(checked) = self.check_merge(course, step, mr, &policy, &rules)? else {
             return Ok(());
+        };
+        self.gate_checked_request(course, step, mr, &base, checked, inputs)
+    }
+
+    fn check_merge(
+        &self,
+        course: &mut CourseOnForge<'_>,
+        step: &StepName,
+        mr: &MergeRequest,
+        policy: &DefaultFiles<'_>,
+        rules: &RepoRules,
+    ) -> Result<Option<(CheckedMerge, bool)>, Error> {
+        let project = course.project;
+        let Some(merge_policy) = self.gate_policy(course, step, mr, policy, rules)? else {
+            return Ok(None);
         };
         self.retire_resolved_handoff(course, MERGE_SETTINGS)?;
         crate::faults::forge_rules_fit(&*self.store, project.forge_name(), &project.id, now_ms())?;
         let (checks, conflict) =
-            match self.gate_checks(course, mr, &base.sha, &rules.required_checks) {
+            match self.gate_checks(course, mr, policy.commit, &rules.required_checks) {
                 Ok(observed) => observed,
                 Err(error @ Error::Forge(_)) => {
-                    return self.gate_without_checks(
-                        course,
-                        step,
-                        mr,
-                        &policy,
-                        &merge_policy,
-                        error,
-                    );
+                    self.gate_without_checks(course, step, mr, policy, &merge_policy, error)?;
+                    return Ok(None);
                 }
                 Err(error) => return Err(error),
             };
-        let checked = match merge_policy.check(&checks) {
-            Ok(checked) => checked,
-            Err(decision) => return self.hold_failed_checks(course, step, mr, &policy, decision),
+        match merge_policy.check(&checks) {
+            Ok(checked) => Ok(Some((checked, conflict))),
+            Err(decision) => {
+                self.hold_failed_checks(course, step, mr, policy, decision)?;
+                Ok(None)
+            }
+        }
+    }
+
+    fn gate_checked_request(
+        &self,
+        course: &mut CourseOnForge<'_>,
+        step: &StepName,
+        mr: &MergeRequest,
+        base: &Revision,
+        (checked, conflict): (CheckedMerge, bool),
+        inputs: Result<usize, Error>,
+    ) -> Result<(), Error> {
+        let project = course.project;
+        let policy = DefaultFiles {
+            project,
+            commit: &base.sha,
         };
-        let files = forge.compare_for_merge(repo, &base.sha, &head.sha);
+        let files = project
+            .forge
+            .compare_for_merge(&project.repo, &base.sha, &mr.head_sha);
         let method = match checked.method(files.as_ref().ok().map(|files| files.up_to_date)) {
             Ok(method) => method,
             Err(decision) => {
@@ -774,7 +891,7 @@ where
                 return self.hold_checked_candidate(course, step, mr, &policy, decision, paths);
             }
         };
-        if !self.candidate_requests_allow(course, &head.sha, None)? {
+        if !self.candidate_requests_allow(course, &mr.head_sha, None)? {
             return Ok(());
         }
         let paths = files?
@@ -786,7 +903,7 @@ where
             return self.apply_gate_hold(
                 course,
                 step,
-                &head.sha,
+                &mr.head_sha,
                 &policy,
                 MergeDecision::WaitForInputs { count },
             );
@@ -794,10 +911,10 @@ where
         if conflict {
             return Ok(());
         }
-        if !self.candidate_may_dispatch(course, step, mr, &base, guarded)? {
+        if !self.candidate_may_dispatch(course, step, mr, base, guarded)? {
             return Ok(());
         }
-        self.dispatch(course, mr, &base, method)
+        self.dispatch(course, mr, base, method)
     }
 
     fn review_accepted_for_candidate(
@@ -1068,30 +1185,11 @@ where
                 })
                 .unwrap_or((Some(first), None))
         });
-        let request =
-            course.progress.decision.as_ref().filter(|request| {
-                matches!(request.purpose, MergeDecisionPurpose::FindingReturn(_))
-            });
-        let authorized = if let Some(request) = request {
-            if recovery.is_some()
-                && finding.is_some_and(|finding| {
-                    request.purpose == MergeDecisionPurpose::FindingReturn(finding.id)
-                })
-                && request.head == head
-            {
-                if !self.decision_allows(course, head)? {
-                    return Ok(false);
-                }
-                true
-            } else {
-                if !self.clear_decision(course)? {
-                    return Ok(false);
-                }
-                false
-            }
-        } else {
-            false
-        };
+        let recoverable = recovery.and(finding).map(|finding| finding.id);
+        let permission = self.finding_return_permission(course, head, recoverable)?;
+        if matches!(permission, FindingReturnPermission::Held) {
+            return Ok(false);
+        }
         let Some(finding) = finding else {
             self.retire_resolved_handoff(course, BLOCKING_FINDING_OWNER)?;
             return Ok(true);
@@ -1115,7 +1213,7 @@ where
             .returns
             .iter()
             .any(|done| done.finding == Some(finding.id));
-        if !authorized
+        if matches!(permission, FindingReturnPermission::Automatic)
             && (repeated || next.returns.len() >= return_limit(policy, &course.project.id, role)?)
         {
             self.send_merge_request(
@@ -1138,6 +1236,31 @@ where
         Ok(false)
     }
 
+    fn finding_return_permission(
+        &self,
+        course: &mut CourseOnForge<'_>,
+        head: &str,
+        recoverable: Option<u64>,
+    ) -> Result<FindingReturnPermission, Error> {
+        let Some(request) =
+            course.progress.decision.as_ref().filter(|request| {
+                matches!(request.purpose, MergeDecisionPurpose::FindingReturn(_))
+            })
+        else {
+            return Ok(FindingReturnPermission::Automatic);
+        };
+        if recoverable.is_some_and(|id| request.purpose == MergeDecisionPurpose::FindingReturn(id))
+            && request.head == head
+        {
+            if self.decision_allows(course, head)? {
+                return Ok(FindingReturnPermission::Authorized);
+            }
+        } else if self.clear_decision(course)? {
+            return Ok(FindingReturnPermission::Automatic);
+        }
+        Ok(FindingReturnPermission::Held)
+    }
+
     fn gate_policy<'a>(
         &self,
         course: &mut CourseOnForge<'_>,
@@ -1146,20 +1269,38 @@ where
         policy: &DefaultFiles<'_>,
         rules: &'a RepoRules,
     ) -> Result<Option<MergePolicy<'a>>, Error> {
-        let (table, ci_mode) = match read_merge_config(policy, &course.project.id) {
-            Ok(Some(settings)) => settings,
-            Ok(None) => {
-                self.wait_for_settings(
-                    course,
-                    "Select a CI mode and merge method in `.jidoka/merge.toml` on the default branch.",
-                )?;
-                self.observe_guarded_candidate(course, mr, policy)?;
-                return Ok(None);
+        let Some(config) = self.gate_config(course, step, mr, policy, rules)? else {
+            return Ok(None);
+        };
+        let reason = match MergePolicy::validate(&config, rules) {
+            Ok(validated) => return Ok(Some(validated)),
+            Err(MergeDecision::Handoff { message }) => {
+                self.ensure_settings_handoff(course)?;
+                message
             }
-            Err(error) => {
-                self.observe_guarded_candidate(course, mr, policy)?;
-                return Err(error);
+            Err(MergeDecision::RulesMismatch { reason }) => {
+                self.flag_rule_mismatch(course, &reason)?;
+                reason
             }
+            Err(_) => return Err(Error::Wait("unexpected merge policy decision".to_owned())),
+        };
+        // Configuration holds still permit observing independent checks and Guarded paths.
+        if !self.observe_held_candidate(course, step, mr, policy, rules)? {
+            self.wait_at(course, &reason)?;
+        }
+        Ok(None)
+    }
+
+    fn gate_config(
+        &self,
+        course: &mut CourseOnForge<'_>,
+        step: &StepName,
+        mr: &MergeRequest,
+        policy: &DefaultFiles<'_>,
+        rules: &RepoRules,
+    ) -> Result<Option<MergeConfig>, Error> {
+        let Some((table, ci_mode)) = self.gate_settings(course, mr, policy)? else {
+            return Ok(None);
         };
         let config = match merge_config(&table, ci_mode) {
             Ok(config) => config,
@@ -1185,25 +1326,28 @@ where
             self.observe_guarded_candidate(course, mr, policy)?;
             return Ok(None);
         }
-        match MergePolicy::validate(&config, rules) {
-            Ok(validated) => Ok(Some(validated)),
-            Err(MergeDecision::Handoff { message }) => {
-                self.ensure_settings_handoff(course)?;
-                if !self.observe_held_candidate(course, step, mr, policy, rules)? {
-                    self.wait_at(course, &message)?;
-                }
+        Ok(Some(config))
+    }
+
+    fn gate_settings(
+        &self,
+        course: &CourseOnForge<'_>,
+        mr: &MergeRequest,
+        policy: &DefaultFiles<'_>,
+    ) -> Result<Option<(toml::Table, CiMode)>, Error> {
+        match read_merge_config(policy, &course.project.id) {
+            Ok(Some(settings)) => Ok(Some(settings)),
+            Ok(None) => {
+                self.wait_for_settings(
+                    course,
+                    "Select a CI mode and merge method in `.jidoka/merge.toml` on the default branch.",
+                )?;
+                self.observe_guarded_candidate(course, mr, policy)?;
                 Ok(None)
             }
-            Err(MergeDecision::RulesMismatch { reason }) => {
-                self.flag_rule_mismatch(course, &reason)?;
-                if !self.observe_held_candidate(course, step, mr, policy, rules)? {
-                    self.wait_at(course, &reason)?;
-                }
-                Ok(None)
-            }
-            Err(decision) => {
-                self.retain_gate_decision(course, step, &mr.head_sha, policy, decision)?;
-                Ok(None)
+            Err(error) => {
+                self.observe_guarded_candidate(course, mr, policy)?;
+                Err(error)
             }
         }
     }
@@ -1424,23 +1568,7 @@ where
         if !self.candidate_requests_allow(course, head, Some(&decision))? {
             return Ok(());
         }
-        self.retain_gate_decision(course, step, head, policy, decision)
-    }
-
-    fn retain_gate_decision(
-        &self,
-        course: &mut CourseOnForge<'_>,
-        step: &StepName,
-        head: &str,
-        policy: &DefaultFiles<'_>,
-        decision: MergeDecision,
-    ) -> Result<(), Error> {
         match decision {
-            MergeDecision::Ready { .. } | MergeDecision::GuardedPathsApproval { .. } => {
-                Err(Error::Wait(
-                    "the merge decision requires a checked set of Guarded paths".to_owned(),
-                ))
-            }
             MergeDecision::ReturnToDevelopment { reasons } => self.return_course(
                 course,
                 MergeOutcome::ReturnToDevelopment,
@@ -1453,7 +1581,6 @@ where
             MergeDecision::WaitForInputs { count } => {
                 self.wait_at(course, &format!("waiting for {count} open Input threads"))
             }
-            MergeDecision::Handoff { message } => self.wait_for_settings(course, &message),
             MergeDecision::AwaitingApproval { checks } => self.wait_at(
                 course,
                 &format!(
@@ -1461,10 +1588,7 @@ where
                     checks.join(", ")
                 ),
             ),
-            MergeDecision::RulesMismatch { reason } => {
-                self.flag_rule_mismatch(course, &reason)?;
-                self.wait_at(course, &reason)
-            }
+            _ => Err(Error::Wait("unexpected merge candidate hold".to_owned())),
         }
     }
 
@@ -1518,6 +1642,17 @@ where
         if accepted.sha != head.sha {
             return review_needed();
         }
+        self.accepted_evidence(course, dev, head, evidence)
+    }
+
+    fn accepted_evidence(
+        &self,
+        course: &CourseOnForge<'_>,
+        dev: Option<&StepName>,
+        head: &Revision,
+        evidence: &crate::pipelines::MergeEvidence<'_>,
+    ) -> Result<Option<(MergeOutcome, String)>, Error> {
+        let row = &course.row;
         let mut seen = BTreeSet::new();
         for (index, (step, outcome)) in row.visits.iter().enumerate().rev() {
             if !seen.insert(step)
@@ -1818,8 +1953,6 @@ where
         method: MergeMethod,
     ) -> Result<(), Error> {
         let project = course.project;
-        let forge = &*project.forge;
-        let repo = &project.repo;
         let dispatch = Dispatch {
             expected_head_sha: mr.head_sha.clone(),
             base_branch: mr.base_branch.clone(),
@@ -1874,6 +2007,20 @@ where
             return Ok(());
         }
         course.progress = self.store.merge_progress(course.id)?;
+        self.recheck_dispatch(course, mr, base, method, decided_at)
+    }
+
+    fn recheck_dispatch(
+        &self,
+        course: &mut CourseOnForge<'_>,
+        mr: &MergeRequest,
+        base: &Revision,
+        method: MergeMethod,
+        decided_at: i64,
+    ) -> Result<(), Error> {
+        let project = course.project;
+        let forge = &*project.forge;
+        let repo = &project.repo;
         if forge.default_branch(repo)? != mr.base_branch
             || forge
                 .branch_revision(repo, &mr.base_branch)?
@@ -2111,15 +2258,29 @@ where
                 issue: course.id.to_owned(),
                 role: role.clone(),
             };
-            let Some(binding) = self.return_host(&key, worker)? else {
-                return self.wait_at(
-                    course,
-                    &format!(
-                        "no authorized Outpost can take the {role} Role for this merge return"
-                    ),
-                );
-            };
-            Some(binding)
+            match self.return_host(&key)? {
+                crate::hosts::Selection::Place(target) => Some(MergeWorkerBinding {
+                    worker: worker.clone(),
+                    outpost: target.outpost,
+                    host: target.host,
+                    kind: target.kind,
+                    fast_after: target.fast_after,
+                }),
+                crate::hosts::Selection::Wait(
+                    jidoka_domain::strategy::WaitReason::QuotaExhausted { earliest_reset_ms },
+                ) => {
+                    return self
+                        .wait_at(course, &crate::hosts::quota_wait(role, earliest_reset_ms));
+                }
+                crate::hosts::Selection::Wait(_) => {
+                    return self.wait_at(
+                        course,
+                        &format!(
+                            "no authorized Outpost can take the {role} Role for this merge return"
+                        ),
+                    );
+                }
+            }
         } else {
             None
         };
@@ -2149,53 +2310,30 @@ where
         Ok(())
     }
 
-    fn return_host(
-        &self,
-        key: &Key,
-        worker: &super::WorkerId,
-    ) -> Result<Option<MergeWorkerBinding>, Error> {
+    fn return_host(&self, key: &Key) -> Result<crate::hosts::Selection, Error> {
         let now = now_ms();
         let directory = self.store.directory(&[])?;
-        let mut fast_after = None;
-        for outpost in self.outposts.ids() {
-            if !crate::hosts::takes(
-                &*self.store,
-                &*self.projects,
-                &directory,
-                &outpost,
-                key,
-                now,
-            )? {
-                continue;
-            }
-            let Some(hosts) = crate::hosts::restore(&*self.store, &*self.projects, &outpost)?
-            else {
-                return Ok(Some(MergeWorkerBinding {
-                    worker: worker.clone(),
-                    outpost,
-                    host: None,
-                    fast_after: 0,
-                }));
-            };
-            let fast = if let Some(fast) = fast_after {
-                fast
-            } else {
-                let fast =
-                    crate::layers::resolve(&*self.store, &*self.projects, &key.issue, &key.role)?
-                        .fast_after;
-                fast_after = Some(fast);
-                fast
-            };
-            if let Some(host) = hosts.place(fast, now) {
-                return Ok(Some(MergeWorkerBinding {
-                    worker: worker.clone(),
-                    outpost,
-                    host: Some(host),
-                    fast_after: fast,
-                }));
-            }
+        let outposts = crate::hosts::routed(
+            &*self.store,
+            &directory,
+            &self.outposts.ids(),
+            &key.issue,
+            now,
+        )?;
+        if outposts.is_empty() {
+            return Ok(crate::hosts::Selection::Wait(
+                jidoka_domain::strategy::WaitReason::NoCapability,
+            ));
         }
-        Ok(None)
+        let role = crate::layers::resolve(&*self.store, &*self.projects, &key.issue, &key.role)?;
+        Ok(crate::hosts::select(
+            &*self.store,
+            &outposts,
+            key,
+            role,
+            None,
+            now,
+        )?)
     }
 
     fn finish(&self, course: &mut CourseOnForge<'_>, issue: &Issue) -> Result<(), Error> {
@@ -2248,30 +2386,7 @@ where
         let repo = &project.repo;
         let id = format!("merge-mr:{}:{}", project.id, course.number);
         if let Some(intent) = self.store.intent_by_id(&id)? {
-            let number = intent
-                .target
-                .parse()
-                .map_err(|why| Error::Wait(format!("invalid legacy merge request: {why}")))?;
-            let legacy: LegacyHead = serde_json::from_str(&intent.body)
-                .map_err(|why| Error::Wait(format!("invalid legacy merge Intent: {why}")))?;
-            let mr = forge.merge_request(repo, number)?;
-            if mr.state != MergeRequestState::Merged
-                || mr.base_branch != forge.default_branch(repo)?
-                || forge.merged_source_head(repo, number)?.as_deref()
-                    != Some(legacy.expected_head_sha.as_str())
-            {
-                self.handoff(course, "unconfirmed-legacy-intent", "This legacy merge Intent cannot be confirmed on the Forge. It will not be sent again.")?;
-                return Ok(LegacyIntents::Unconfirmed);
-            }
-            let subjects = ["unconfirmed-legacy-intent", "unconfirmed-legacy-course"];
-            if intent.completed_at.is_none() {
-                self.confirm_legacy_intent(course, &id, &subjects)?;
-            } else {
-                for subject in subjects {
-                    self.retire_resolved_handoff(course, subject)?;
-                }
-            }
-            return Ok(LegacyIntents::MergeConfirmed);
+            return self.reconcile_legacy_merge(course, &id, &intent);
         }
         let open = format!("open-mr:{}:{}", project.id, course.number);
         let Some(intent) = self.store.intent_by_id(&open)? else {
@@ -2286,6 +2401,41 @@ where
         }
         self.handoff_legacy_course(course)?;
         Ok(LegacyIntents::Unconfirmed)
+    }
+
+    fn reconcile_legacy_merge(
+        &self,
+        course: &mut CourseOnForge<'_>,
+        id: &str,
+        intent: &ForgeIntent,
+    ) -> Result<LegacyIntents, Error> {
+        let project = course.project;
+        let forge = &*project.forge;
+        let repo = &project.repo;
+        let number = intent
+            .target
+            .parse()
+            .map_err(|why| Error::Wait(format!("invalid legacy merge request: {why}")))?;
+        let legacy: LegacyHead = serde_json::from_str(&intent.body)
+            .map_err(|why| Error::Wait(format!("invalid legacy merge Intent: {why}")))?;
+        let mr = forge.merge_request(repo, number)?;
+        if mr.state != MergeRequestState::Merged
+            || mr.base_branch != forge.default_branch(repo)?
+            || forge.merged_source_head(repo, number)?.as_deref()
+                != Some(legacy.expected_head_sha.as_str())
+        {
+            self.handoff(course, "unconfirmed-legacy-intent", "This legacy merge Intent cannot be confirmed on the Forge. It will not be sent again.")?;
+            return Ok(LegacyIntents::Unconfirmed);
+        }
+        let subjects = ["unconfirmed-legacy-intent", "unconfirmed-legacy-course"];
+        if intent.completed_at.is_none() {
+            self.confirm_legacy_intent(course, id, &subjects)?;
+        } else {
+            for subject in subjects {
+                self.retire_resolved_handoff(course, subject)?;
+            }
+        }
+        Ok(LegacyIntents::MergeConfirmed)
     }
 
     fn confirm_legacy_intent(
@@ -2511,6 +2661,12 @@ fn development_reached_review(row: &CourseRow) -> bool {
     })
 }
 
+fn needs_merge_poll(row: &CourseRow) -> bool {
+    row.definition.has_factory_merge()
+        || row.state == State::Completed
+        || matches!(&row.state, State::At(step) if legacy_merge(row, step))
+}
+
 fn needs_issue_completion(project: &Project, issue: &Issue) -> bool {
     (project.close_on_completion && issue.open)
         || !issue.labels.iter().any(|label| label == COMPLETED)
@@ -2521,6 +2677,12 @@ fn is_open_into(mr: &MergeRequest, branch: &str, base: Option<&str>) -> bool {
         && mr.head_branch == branch
         && !mr.base_branch.is_empty()
         && Some(mr.base_branch.as_str()) == base
+}
+
+enum FindingReturnPermission {
+    Automatic,
+    Authorized,
+    Held,
 }
 
 enum LegacyIntents {
@@ -2603,4 +2765,175 @@ fn return_limit(files: &dyn Files, project: &str, role: &str) -> Result<usize, E
                     ))
                 })
         })
+}
+
+#[cfg(test)]
+mod policy_tests {
+    use super::*;
+    use jidoka_domain::pipeline::{Course, Outcome, dev};
+    use jidoka_factory_store::{Issue as StoredIssue, Merges, Messages, Store, WorkerId};
+    use jidoka_factory_store_sqlite::Sqlite;
+    use std::sync::Arc;
+
+    fn with_candidate(test: impl FnOnce(&Poller<Sqlite>, &mut CourseOnForge<'_>)) {
+        let store = Arc::new(Sqlite::memory().unwrap());
+        let project = Project::new(
+            "widgets",
+            "github",
+            jidoka_forge::Repo {
+                owner: "acme".to_owned(),
+                name: "widgets".to_owned(),
+            },
+            Box::new(jidoka_forge_github::Github::new(
+                "https://github.example",
+                "",
+            )),
+        );
+        store
+            .adopt_issue(
+                &StoredIssue {
+                    project: project.id.clone(),
+                    number: 1,
+                    title: "work".to_owned(),
+                },
+                "triage",
+                WorkerId("triage-1".to_owned()),
+                1,
+            )
+            .unwrap();
+        let id = "widgets#1";
+        let claim = store.try_lock_merge(id).unwrap().unwrap();
+        let definition = dev();
+        let mut course = Course::begin(&definition);
+        for outcome in ["planned", "done", "approved"] {
+            course
+                .done(&definition, &Outcome(outcome.to_owned()))
+                .unwrap();
+        }
+        let mut candidate = CourseOnForge {
+            project: &project,
+            number: 1,
+            id,
+            row: CourseRow::of("dev", &definition, &course),
+            progress: store.merge_progress(id).unwrap(),
+            claim: &*claim,
+        };
+        test(&Poller::new(Arc::clone(&store), Vec::new()), &mut candidate);
+    }
+
+    #[test]
+    fn incomplete_history_returns_to_the_first_unverified_step() {
+        with_candidate(|poller, course| {
+            let merge = StepName("merge".to_owned());
+            let head = Revision {
+                sha: "head".to_owned(),
+                tree: "tree".to_owned(),
+            };
+            let check = |candidate: &CourseOnForge<'_>| {
+                poller
+                    .accepted_for_merge(
+                        candidate,
+                        &merge,
+                        &head,
+                        &crate::pipelines::MergeEvidence::new(),
+                    )
+                    .unwrap()
+                    .unwrap()
+                    .0
+            };
+            assert_eq!(check(course), MergeOutcome::ReturnToReview);
+            let review = course.row.visits.pop().unwrap();
+            assert_eq!(check(course), MergeOutcome::ReturnToReview);
+            course.row.visits.insert(1, review);
+            assert_eq!(check(course), MergeOutcome::ReturnToReview);
+            course.row.visits.retain(|(step, _)| step.0 != "develop");
+            assert_eq!(check(course), MergeOutcome::ReturnToDevelopment);
+        });
+    }
+
+    #[test]
+    fn stale_reconciliation_cannot_retire_a_newer_wait_or_handoff() {
+        with_candidate(|poller, course| {
+            let store = &*poller.store;
+            let subject = "wrong-default-branch";
+            store
+                .ensure_merge_handoff(course.id, subject, "Retarget", 1)
+                .unwrap();
+            course.progress.check_wait = Some(MergeCheckWait {
+                head: "head".to_owned(),
+                since: 1,
+            });
+            poller.wait_at(course, "new wait").unwrap();
+            for result in [
+                poller.retire_resolved_handoff(course, subject),
+                poller.retire_closed_request(course, 7),
+                poller.confirm_legacy_intent(course, "old", &[subject]),
+            ] {
+                assert!(
+                    matches!(result, Err(Error::Wait(reason)) if reason.contains("another poll"))
+                );
+            }
+            let saved = store.merge_progress(course.id).unwrap();
+            assert_eq!(saved.wait.as_deref(), Some("new wait"));
+            assert_eq!(saved.check_wait, course.progress.check_wait);
+            assert!(store.has_merge_handoff(course.id, subject).unwrap());
+        });
+    }
+
+    #[test]
+    fn only_a_matching_head_and_finding_can_keep_a_return_request_open() {
+        with_candidate(|poller, course| {
+            let store = &*poller.store;
+            assert!(poller.decision_allows(course, "head").unwrap());
+            for replaced_head in [false, true] {
+                assert!(
+                    store
+                        .save_merge(
+                            course.id,
+                            &course.progress,
+                            MergeEffect {
+                                request: Some(&NewMergeRequest {
+                                    body: "Return for finding 1?",
+                                    head: "head",
+                                    purpose: &MergeDecisionPurpose::FindingReturn(1),
+                                }),
+                                ..MergeEffect::default()
+                            },
+                            2
+                        )
+                        .unwrap()
+                );
+                course.progress = store.merge_progress(course.id).unwrap();
+                let request = course.progress.decision.as_ref().unwrap().message;
+                if replaced_head {
+                    assert!(poller.decision_allows(course, "replacement").unwrap());
+                } else {
+                    assert!(matches!(
+                        poller
+                            .finding_return_permission(course, "head", Some(2))
+                            .unwrap(),
+                        FindingReturnPermission::Automatic
+                    ));
+                }
+                assert!(course.progress.decision.is_none());
+                assert_eq!(
+                    store.message(request).unwrap().unwrap().state,
+                    jidoka_factory_store::State::Closed(None)
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn negative_merge_return_limits_are_not_treated_as_unlimited() {
+        struct Roles;
+        impl Files for Roles {
+            fn read(&self, _: &str, _: &str) -> Result<Option<String>, String> {
+                Ok(Some("[merger]\nmerge_returns = -1".to_owned()))
+            }
+        }
+        assert!(
+            matches!(return_limit(&Roles, "widgets", "merger"), Err(Error::Wait(why)) if why.contains("merger.merge_returns must be a nonnegative integer"))
+        );
+    }
 }

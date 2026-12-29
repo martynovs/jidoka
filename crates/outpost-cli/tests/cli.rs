@@ -39,6 +39,84 @@ fn dir(name: &str) -> std::path::PathBuf {
 }
 
 #[tokio::test]
+async fn preparation_helpers_fence_delayed_launch_without_replacing_a_clone_or_session() {
+    let root = dir("preparation");
+    let staged = root.join("staged");
+    let tree = root.join("tree");
+    std::fs::create_dir(&staged).unwrap();
+    let publish = [
+        "agent-publish-clone",
+        staged.to_str().unwrap(),
+        tree.to_str().unwrap(),
+    ];
+    outpost(&publish).await.0.unwrap();
+    std::fs::create_dir(&staged).unwrap();
+    assert!(outpost(&publish).await.0.is_err());
+    let session = tree.join(".jidoka-session.jsonl");
+    std::fs::write(&session, b"{}\n").unwrap();
+    let (result, found) = outpost(&["agent-find-session", tree.to_str().unwrap()]).await;
+    result.unwrap();
+    assert_eq!(found, session.to_str().unwrap());
+    let (result, changed) = outpost(&["agent-strip-pi", &found, "3"]).await;
+    result.unwrap();
+    assert_eq!(changed.as_bytes(), [0]);
+    let (result, absent) = outpost(&[
+        "agent-read",
+        staged.join("missing").to_str().unwrap(),
+        "0",
+        "32",
+    ])
+    .await;
+    result.unwrap();
+    assert_eq!(absent.as_bytes(), [1]);
+    let lock = std::fs::File::open(&staged).unwrap();
+    lock.lock().unwrap();
+    let idle = ["agent-preparation-idle", staged.to_str().unwrap()];
+    let (result, busy) = outpost(&idle).await;
+    result.unwrap();
+    assert_eq!(busy.as_bytes(), [0]);
+    assert!(!staged.join("attempted").exists());
+    drop(lock);
+    let (result, free) = outpost(&idle).await;
+    result.unwrap();
+    assert_eq!(free.as_bytes(), [1]);
+    assert!(staged.join("attempted").exists());
+    assert_eq!(std::fs::read(session).unwrap(), b"{}\n");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn the_mise_supervisor_runs_in_an_isolated_root_and_forwards_only_the_result() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let root = dir("mise");
+    std::fs::create_dir_all(&root).unwrap();
+    let binary = root.join("mise");
+    std::fs::write(
+        &binary,
+        r#"#!/bin/sh
+set -eu
+test "$PWD" = "$HOME" && test "$MISE_LOCKED" = 1 || exit 1
+test -z "${SSH_AUTH_SOCK-}${CARGO_MANIFEST_DIR-}" || exit 2
+printf '%s' "$*"
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let path = root.to_str().unwrap();
+    let args = ["agent-mise", path, path, "--", "install", "--locked"];
+    let (result, printed) = outpost(&args).await;
+    result.unwrap();
+    assert_eq!(printed, "install --locked");
+    let output = Command::new(env!("CARGO_BIN_EXE_jidoka-outpost"))
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"install --locked");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
 async fn run_says_the_endpoint_id_a_user_registers_and_it_is_the_same_at_every_start() {
     let dir = dir("id-in-process");
     let (db, work) = (
@@ -126,7 +204,7 @@ fn what_the_flags_of_run_say_the_environment_can_say_too() {
     let dir = dir("env");
     let run = |with_env: bool| {
         let mut command = Command::new(env!("CARGO_BIN_EXE_jidoka-outpost"));
-        command.arg("run").arg("--once");
+        command.args(["run", "--once", "--manager-only"]);
         if with_env {
             command
                 .env("JIDOKA_OUTPOST_DB", dir.join("outpost.db"))
@@ -162,8 +240,7 @@ fn a_previous_seed_opens_the_key_and_it_is_sealed_under_the_current_one_at_start
     let run = |previous: Option<&str>| {
         let mut command = Command::new(env!("CARGO_BIN_EXE_jidoka-outpost"));
         command
-            .arg("run")
-            .arg("--once")
+            .args(["run", "--once", "--manager-only"])
             .env("JIDOKA_OUTPOST_DB", &db)
             .env("JIDOKA_OUTPOST_SECRET_SEED", SEED)
             .env("JIDOKA_OUTPOST_FACTORY", "not an endpoint id")

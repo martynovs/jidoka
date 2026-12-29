@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use jidoka_factory_store::{
     CommandId, Error as StoreError, Failures, Findings, Fleet, HostPlacement, Intents, Issue, Key,
-    Merges, Messages, People, ProjectRow, Registry, Store, WorkerId, project_token,
+    Merges, Messages, People, ProjectRow, Quotas, Registry, Store, WorkerId, project_token,
 };
 use jidoka_forge::{Forge, Repo};
 use jidoka_forge_forgejo::Forgejo;
@@ -17,6 +17,7 @@ use jidoka_secrets::Vault;
 
 use crate::clock;
 use crate::faults;
+use crate::hosts::{self, Selection};
 use crate::layers::{Files, resolve};
 use crate::outposts::Outposts;
 pub(crate) mod forge_keys;
@@ -261,6 +262,11 @@ impl<S: Registry> Tracked for Rows<S> {
     }
 }
 
+enum Registration {
+    Recorded(Option<CommandId>),
+    Wait(String),
+}
+
 /// What one poll registered.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Registered {
@@ -296,8 +302,9 @@ pub struct Poller<S> {
     wrq: Arc<dyn crate::wrq::WrqClient>,
 }
 
-impl<S: Store + Failures + Fleet + Intents + Findings + Messages + Merges + People + Registry>
-    Poller<S>
+impl<
+    S: Store + Failures + Fleet + Intents + Findings + Messages + Merges + People + Quotas + Registry,
+> Poller<S>
 {
     /// A poller of `projects`, registering what it finds in `store`.
     #[must_use]
@@ -366,91 +373,100 @@ impl<S: Store + Failures + Fleet + Intents + Findings + Messages + Merges + Peop
         Ok(true)
     }
 
-    /// Whether an Outpost says it can run the kind of Agent of the Triage Role of the Project of the issue `id`, and why not if none does.
-    fn triage_runs(&self, id: &str) -> Result<(), String> {
-        let kind = resolve(&*self.store, &*self.projects, id, TRIAGE)
-            .map_err(|e| e.to_string())?
-            .kind
-            .name();
-        let mut runnable = false;
-        for outpost in &self.outposts.ids() {
-            let said = self.store.kinds(outpost).map_err(|e| e.to_string())?;
-            runnable |= said.iter().any(|said| said == kind);
+    fn triage_outposts(&self, id: &str, now: i64) -> Result<Vec<String>, StoreError> {
+        let outposts = self.outposts.ids();
+        if self.require_host {
+            hosts::routed(
+                &*self.store,
+                &self.store.directory(&[])?,
+                &outposts,
+                id,
+                now,
+            )
+        } else {
+            Ok(outposts)
         }
-        if runnable {
+    }
+
+    fn triage_runs(&self, id: &str) -> Result<(), String> {
+        let role = resolve(&*self.store, &*self.projects, id, TRIAGE).map_err(|e| e.to_string())?;
+        let outposts = self
+            .triage_outposts(id, clock::now_ms())
+            .map_err(|e| e.to_string())?;
+        let Some((kind, failure)) =
+            hosts::missing(&*self.store, &outposts, &role).map_err(|e| e.to_string())?
+        else {
             return Ok(());
+        };
+        let kind = kind.name();
+        if let Some(id) = failure {
+            return Err(format!(
+                "waiting for {kind} for the {TRIAGE} Role: provisioning Failure {}",
+                id.0
+            ));
         }
         Err(format!(
             "no Outpost says it can run {kind}, the kind of Agent of the {TRIAGE} Role: the issue is registered when one does"
         ))
     }
 
-    /// Register the issue and place its Triage Worker on the first eligible Host, if the Outposts say Hosts.
     fn register(
         &self,
         issue: &Issue,
         worker: WorkerId,
         id: &str,
-    ) -> Result<Option<CommandId>, StoreError> {
-        let role = TRIAGE;
-        let mut hosted = Vec::new();
-        let authority = if self.require_host {
-            Some((
-                self.store.directory(&[])?,
-                Key {
-                    issue: id.to_owned(),
-                    role: role.to_owned(),
-                },
-            ))
-        } else {
-            None
-        };
+    ) -> Result<Registration, StoreError> {
         let now = clock::now_ms();
-        for outpost in self.outposts.ids() {
-            if let Some((directory, key)) = &authority
-                && !crate::hosts::takes(
-                    &*self.store,
-                    &*self.projects,
-                    directory,
-                    &outpost,
-                    key,
-                    now,
-                )?
-            {
-                continue;
-            }
-            if let Some(hosts) = crate::hosts::restore(&*self.store, &*self.projects, &outpost)? {
-                hosted.push((outpost, hosts));
-            }
-        }
-        if hosted.is_empty() {
+        let outposts = self.triage_outposts(id, now)?;
+        if outposts.is_empty() {
             return if self.require_host {
                 Err(StoreError::NoHost)
             } else {
-                self.store.adopt_issue(issue, role, worker, clock::now_ms())
+                self.store
+                    .adopt_issue(issue, TRIAGE, worker, now)
+                    .map(Registration::Recorded)
             };
         }
-        let fast_after = resolve(&*self.store, &*self.projects, id, role)
-            .map_err(|error| StoreError::Storage(error.to_string()))?
-            .fast_after;
-        for (outpost, hosts) in &hosted {
-            let now = clock::now_ms();
-            if let Some(host) = hosts.place(fast_after, now) {
-                let placement = HostPlacement {
-                    outpost,
-                    host: &host,
-                    fast_after,
-                };
-                match self
-                    .store
-                    .adopt_placed_issue(issue, role, &worker, placement, now)
-                {
-                    Err(StoreError::NoHost) => {}
-                    result => return result,
-                }
+        let key = Key {
+            issue: id.to_owned(),
+            role: TRIAGE.to_owned(),
+        };
+        let role = resolve(&*self.store, &*self.projects, id, TRIAGE)?;
+        let target = match hosts::select(&*self.store, &outposts, &key, role, None, now)? {
+            Selection::Place(target) => target,
+            Selection::Wait(jidoka_domain::strategy::WaitReason::QuotaExhausted {
+                earliest_reset_ms,
+            }) => {
+                return Ok(Registration::Wait(hosts::quota_wait(
+                    TRIAGE,
+                    earliest_reset_ms,
+                )));
             }
-        }
-        Err(StoreError::NoHost)
+            Selection::Wait(_) => return Err(StoreError::NoHost),
+        };
+        let Some(host) = target.host.as_deref() else {
+            return if self.require_host {
+                Err(StoreError::NoHost)
+            } else {
+                self.store
+                    .adopt_issue(issue, TRIAGE, worker, now)
+                    .map(Registration::Recorded)
+            };
+        };
+        self.store
+            .adopt_placed_issue(
+                issue,
+                TRIAGE,
+                &worker,
+                HostPlacement {
+                    outpost: &target.outpost,
+                    host,
+                    kind: target.kind,
+                    fast_after: target.fast_after,
+                },
+                now,
+            )
+            .map(Registration::Recorded)
     }
 
     fn no_triage_host(&self) -> Result<String, StoreError> {
@@ -529,12 +545,15 @@ impl<S: Store + Failures + Fleet + Intents + Findings + Messages + Merges + Peop
                 };
                 let worker = WorkerId(format!("{TRIAGE}-{}-{}", project.id, issue.number));
                 match self.register(&first, worker, &id) {
-                    Ok(Some(command)) => registered.push(Registered {
+                    Ok(Registration::Recorded(Some(command))) => registered.push(Registered {
                         project: project.id.clone(),
                         number: issue.number,
                         command: command.0,
                     }),
-                    Ok(None) => {}
+                    Ok(Registration::Recorded(None)) => {}
+                    Ok(Registration::Wait(why)) => {
+                        waiting.entry(why).or_default().push(issue.number);
+                    }
                     Err(StoreError::NoHost) => match self.no_triage_host() {
                         Ok(why) => waiting.entry(why).or_default().push(issue.number),
                         Err(error) => troubles.push(Trouble {

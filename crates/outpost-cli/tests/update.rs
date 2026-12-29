@@ -84,7 +84,7 @@ async fn outpost_self_update_preserves_running_terminals_and_completes_after_res
     factory
         .place(
             &Key {
-                issue: "p#1".to_owned(),
+                issue: "i1".to_owned(),
                 role: "developer".to_owned(),
             },
             WorkerId("w1".to_owned()),

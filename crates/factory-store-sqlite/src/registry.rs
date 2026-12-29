@@ -144,6 +144,16 @@ fn forge_id(value: Option<String>) -> Result<Option<u64>, Error> {
         .transpose()
 }
 
+pub(crate) fn save_settings(tx: &rusqlite::Connection, settings: &Settings) -> Result<(), Error> {
+    tx.execute(
+        "INSERT INTO settings (only_row, poll_secs) VALUES (1, ?1)
+             ON CONFLICT (only_row) DO UPDATE SET poll_secs = excluded.poll_secs",
+        params![settings.poll_secs],
+    )
+    .map_err(storage)?;
+    Ok(())
+}
+
 impl Registry for Sqlite {
     fn projects(&self) -> Result<Vec<ProjectRow>, Error> {
         let connection = self.lock()?;
@@ -488,14 +498,7 @@ impl Registry for Sqlite {
     }
 
     fn set_settings(&self, settings: &Settings) -> Result<(), Error> {
-        self.lock()?
-            .execute(
-                "INSERT INTO settings (only_row, poll_secs) VALUES (1, ?1)
-                 ON CONFLICT (only_row) DO UPDATE SET poll_secs = excluded.poll_secs",
-                params![settings.poll_secs],
-            )
-            .map_err(storage)?;
-        Ok(())
+        save_settings(&*self.lock()?, settings)
     }
 
     fn secret(&self, name: &str) -> Result<Option<Sealed>, Error> {

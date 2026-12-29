@@ -147,6 +147,90 @@ async fn a_request_the_contract_does_not_allow_is_refused() {
     assert!(request_message(bad_after).starts_with("after:"));
 }
 
+#[tokio::test]
+async fn only_the_claiming_outpost_can_prepare_the_agent_in_the_brief() {
+    use jidoka_domain::agent::AgentKind;
+    use jidoka_factory_store::{Advertisement, AgentPin};
+    use jidoka_protocol::client::jidoka_link::prepare_worker;
+
+    let (store, service) = service();
+    let pins = [AgentKind::ClaudeCode, AgentKind::Codex].map(|kind| AgentPin {
+        agent: kind.name().to_owned(),
+        tool: kind.mise_tool().to_owned(),
+        version: "1.2.3".to_owned(),
+    });
+    store.set_agent_pins(&pins, 1).unwrap();
+    assert!(
+        store
+            .advertise(
+                "o1",
+                &Advertisement {
+                    revision: Some(1),
+                    kinds: pins.iter().map(|pin| pin.agent.clone()).collect(),
+                    hosts: Some(vec![("main".to_owned(), 1, None)]),
+                    ..Advertisement::default()
+                }
+            )
+            .unwrap()
+    );
+    let id = store.place(&key("i1"), worker("w1"), 2).unwrap();
+    store.bind(&worker("w1"), "o1", "main").unwrap();
+    service
+        .claim(claim::Request {
+            id: id.0.to_string(),
+        })
+        .await
+        .unwrap();
+    let request = |agent: &str, action: &str| prepare_worker::Request {
+        body: wire::Preparation {
+            worker: "w1".to_owned(),
+            command: id.0.to_string(),
+            attempt: "fa".to_owned(),
+            revision: 1,
+            agent: agent.to_owned(),
+            action: action.to_owned(),
+        },
+    };
+    let other = Service::new(Arc::clone(&store), "o2".to_owned());
+    let begin = || request("claude-code", "begin");
+    assert!(!other.prepare_worker(begin()).await.unwrap().allowed);
+    assert!(
+        !service
+            .prepare_worker(request("codex", "begin"))
+            .await
+            .unwrap()
+            .allowed
+    );
+    assert!(
+        !service
+            .prepare_worker(request("", "begin"))
+            .await
+            .unwrap()
+            .allowed
+    );
+    let admitted = service.prepare_worker(begin()).await.unwrap();
+    assert!(admitted.allowed);
+    assert_eq!(admitted.host, "main");
+    for action in ["authorize", "started"] {
+        let reply = service
+            .prepare_worker(request("claude-code", action))
+            .await
+            .unwrap();
+        assert!(reply.allowed);
+        assert_eq!(reply.deadline, admitted.deadline);
+    }
+    let mut bad = begin();
+    bad.body.attempt.clear();
+    assert!(matches!(
+        service.prepare_worker(bad).await,
+        Err(Error::Request(_))
+    ));
+    assert!(matches!(
+        service.prepare_worker(request("claude-code", "skip")).await,
+        Err(Error::Request(_))
+    ));
+}
+
 fn refusal(error: Error<claim::Refusal>) -> wire::RefusalReason {
     match error {
         Error::Refused(claim::Refusal::Status409(body)) => body.reason,
@@ -227,6 +311,56 @@ fn wrq_events() -> [wire::Event; 2] {
             }),
         },
     ]
+}
+
+#[tokio::test]
+async fn host_and_forge_faults_keep_distinct_reports_and_recoveries() {
+    let (store, service) = service();
+    let reports = [
+        wire::EventBody::HostFault(wire::HostFault {
+            kind: "host_fault".to_owned(),
+            host: "builder".to_owned(),
+            reason: "disk full".to_owned(),
+        }),
+        wire::EventBody::ForgeHostKeyMismatch(wire::ForgeHostKeyMismatch {
+            kind: "forge_host_key_mismatch".to_owned(),
+            worker: wire::WorkerId("w1".to_owned()),
+            reason: "unexpected key".to_owned(),
+        }),
+        wire::EventBody::HostClear(wire::HostClear {
+            kind: "host_clear".to_owned(),
+            host: "builder".to_owned(),
+        }),
+        wire::EventBody::ForgeHostKeyVerified(wire::ForgeHostKeyVerified {
+            kind: "forge_host_key_verified".to_owned(),
+            worker: wire::WorkerId("w1".to_owned()),
+        }),
+    ];
+    let events = (1..)
+        .zip(reports)
+        .map(|(seq, body)| wire::Event {
+            seq: wire::Cursor(seq),
+            at: "2026-11-22T00:00:00Z".to_owned(),
+            body,
+        })
+        .collect();
+    service
+        .report_events(report_events::Request {
+            body: wire::EventBatch { events },
+        })
+        .await
+        .unwrap();
+    let stored = store.outpost_events("o1", 0, 10).unwrap();
+    let kinds: Vec<_> = stored.iter().map(|event| event.kind.as_str()).collect();
+    assert_eq!(
+        kinds,
+        [
+            "host_fault",
+            "forge_host_key_mismatch",
+            "host_clear",
+            "forge_host_key_verified"
+        ]
+    );
 }
 
 #[tokio::test]
@@ -329,6 +463,217 @@ async fn events_are_kept_by_cursor_whatever_their_kind() {
     assert_eq!(gap.held, wire::Cursor(7), "a batch after a gap is not kept");
 }
 
+fn project_installation(seq: i64, tool: &str, outcome: &str) -> wire::Provisioned {
+    wire::Provisioned {
+        kind: "provisioned".to_owned(),
+        host: "h".to_owned(),
+        worker: Some("w1".to_owned()),
+        attempt: Some(format!("{seq:032x}")),
+        worktree: Some("b".repeat(64)),
+        agent: String::new(),
+        revision: 0,
+        tool: tool.to_owned(),
+        version: "1.2.3".to_owned(),
+        file: Some(".mise/conf.d/go.toml".to_owned()),
+        flag: None,
+        outcome: outcome.to_owned(),
+        duration_ms: 12_345,
+    }
+}
+
+fn provisioning_batch(seq: i64, report: wire::Provisioned) -> report_events::Request {
+    report_events::Request {
+        body: wire::EventBatch {
+            events: vec![wire::Event {
+                seq: wire::Cursor(seq),
+                at: "2026-11-22T00:00:00Z".to_owned(),
+                body: wire::EventBody::Provisioned(report),
+            }],
+        },
+    }
+}
+
+#[tokio::test]
+async fn provisioning_keeps_timing_but_rejects_output_and_environment_before_storage() {
+    use jidoka_factory_store::{FailureId, Failures};
+    let (store, service) = service();
+    store.place(&key("widgets#1"), worker("w1"), 1).unwrap();
+    store.set_hosts("o1", &[("h".to_owned(), 1)]).unwrap();
+    store.bind(&worker("w1"), "o1", "h").unwrap();
+    let batch = |tool: &str, seq, outcome: &str| {
+        provisioning_batch(seq, project_installation(seq, tool, outcome))
+    };
+    for bad in [
+        "KEY=private",
+        "tool\nprivate",
+        "https://private@server",
+        &"x".repeat(129),
+    ] {
+        let refusal = service
+            .report_events(batch(bad, 1, "install_failed"))
+            .await
+            .unwrap_err();
+        assert_eq!(request_message(refusal), "invalid provisioning report");
+    }
+    for bad in [
+        "",
+        "/etc/mise.toml",
+        "a//b",
+        "a/",
+        "./mise.toml",
+        "a/../b",
+        "a/.",
+        "..",
+        "a\\b",
+        "secret=value",
+        "bad\nfile",
+        "é",
+        &"x".repeat(129),
+    ] {
+        let mut report = project_installation(1, "go", "install_failed");
+        report.file = Some(bad.to_owned());
+        let refusal = service
+            .report_events(provisioning_batch(1, report))
+            .await
+            .unwrap_err();
+        assert_eq!(request_message(refusal), "invalid provisioning report");
+    }
+    assert_eq!(store.held("o1").unwrap(), 0);
+    for _ in 0..2 {
+        service
+            .report_events(batch("go", 1, "install_failed"))
+            .await
+            .unwrap();
+    }
+    let failures = store.failures(None, true, FailureId(0), 10).unwrap();
+    assert_eq!(failures.len(), 1);
+    assert_eq!(failures.first().unwrap().1.events, 1);
+    service
+        .report_events(batch("go", 2, "installed"))
+        .await
+        .unwrap();
+    assert_eq!(
+        store.failures(None, true, FailureId(0), 10).unwrap().len(),
+        0
+    );
+    let events = store.outpost_events("o1", 0, 10).unwrap();
+    assert_eq!(events.len(), 2);
+    for event in events {
+        let body: serde_json::Value = serde_json::from_str(&event.body).unwrap();
+        assert_eq!(body["version"], "1.2.3");
+        assert_eq!(body["duration_ms"], 12_345);
+        assert_eq!(body["tool"], "go");
+        assert_eq!(body["file"], ".mise/conf.d/go.toml");
+        assert_eq!(body["attempt"], format!("{:032x}", event.seq));
+        assert_eq!(body["worktree"], "b".repeat(64));
+        assert!(!event.body.contains("private"));
+    }
+}
+
+#[tokio::test]
+async fn only_project_reports_identify_a_preparation_and_worktree() {
+    let (store, service) = service();
+    let attempt = "a".repeat(32);
+    let worktree = "b".repeat(64);
+    for (worker, attempt, worktree) in [
+        (Some("w1"), None, Some(worktree.as_str())),
+        (Some("w1"), Some(attempt.as_str()), None),
+        (Some("w1"), Some("a"), Some(worktree.as_str())),
+        (Some("w1"), Some(attempt.as_str()), Some("b")),
+        (
+            Some("w1"),
+            Some("z".repeat(32).as_str()),
+            Some(worktree.as_str()),
+        ),
+        (
+            Some("w1"),
+            Some(attempt.as_str()),
+            Some("!".repeat(64).as_str()),
+        ),
+        (None, Some(attempt.as_str()), Some(worktree.as_str())),
+    ] {
+        let event = wire::Provisioned {
+            worker: worker.map(str::to_owned),
+            attempt: attempt.map(str::to_owned),
+            worktree: worktree.map(str::to_owned),
+            agent: if worker.is_some() {
+                String::new()
+            } else {
+                "codex".to_owned()
+            },
+            file: None,
+            ..project_installation(1, "codex", "installed")
+        };
+        let refusal = service
+            .report_events(provisioning_batch(1, event))
+            .await
+            .unwrap_err();
+        assert_eq!(request_message(refusal), "invalid provisioning report");
+    }
+    assert_eq!(store.held("o1").unwrap(), 0);
+}
+
+#[tokio::test]
+async fn a_cli_repair_only_releases_its_own_agent_even_when_two_share_the_failure() {
+    use jidoka_factory_store::{AgentPin, Dynamic, Failures};
+    let store = Arc::new(Dynamic::new(Sqlite::memory().unwrap()));
+    let service = Service::new(Arc::clone(&store), "o1".to_owned());
+    let pins = ["codex", "pi"].map(|name| AgentPin {
+        agent: name.to_owned(),
+        tool: name.to_owned(),
+        version: "1.0.0".to_owned(),
+    });
+    store.set_agent_pins(&pins, 1).unwrap();
+    let revision = store.agent_pins().unwrap().revision;
+    let batch = |agent: &str, seq, outcome: &str| {
+        provisioning_batch(
+            seq,
+            wire::Provisioned {
+                kind: "provisioned".to_owned(),
+                host: "h".to_owned(),
+                worker: None,
+                attempt: None,
+                worktree: None,
+                agent: agent.to_owned(),
+                revision,
+                tool: agent.to_owned(),
+                version: "1.0.0".to_owned(),
+                file: None,
+                flag: (outcome == "cli_failed").then(|| "--help".to_owned()),
+                outcome: outcome.to_owned(),
+                duration_ms: 58,
+            },
+        )
+    };
+    let unknown = service
+        .report_events(batch("pi", 1, "other"))
+        .await
+        .unwrap_err();
+    assert_eq!(request_message(unknown), "invalid provisioning report");
+    service
+        .report_events(batch("pi", 1, "cli_failed"))
+        .await
+        .unwrap();
+    service
+        .report_events(batch("codex", 2, "cli_failed"))
+        .await
+        .unwrap();
+    let waiting = |agent| store.provisioning_failure("o1", agent).unwrap();
+    let id = waiting("pi").unwrap();
+    assert_eq!(waiting("codex"), Some(id));
+    service
+        .report_events(batch("codex", 3, "installed"))
+        .await
+        .unwrap();
+    assert_eq!(waiting("codex"), None);
+    assert_eq!(waiting("pi"), Some(id));
+    service
+        .report_events(batch("pi", 4, "installed"))
+        .await
+        .unwrap();
+    assert_eq!(waiting("pi"), None);
+}
+
 #[tokio::test]
 async fn an_event_the_store_cannot_keep_is_refused() {
     let (_, service) = service();
@@ -398,6 +743,32 @@ failing_merges!(Broken, storage);
 failing_merges!(Huge, storage);
 
 impl Store for Broken {
+    fn agent_pins(&self) -> Result<jidoka_factory_store::AgentPins, jidoka_factory_store::Error> {
+        Err(storage())
+    }
+    fn set_agent_pins(
+        &self,
+        _: &[jidoka_factory_store::AgentPin],
+        _: i64,
+    ) -> Result<(), jidoka_factory_store::Error> {
+        Err(storage())
+    }
+    fn change_settings(
+        &self,
+        _: &jidoka_factory_store::Settings,
+        _: Option<&[jidoka_factory_store::AgentPin]>,
+        _: &str,
+        _: i64,
+    ) -> Result<jidoka_factory_store::AgentPins, jidoka_factory_store::Error> {
+        Err(storage())
+    }
+    fn advertise(
+        &self,
+        _: &str,
+        _: &jidoka_factory_store::Advertisement,
+    ) -> Result<bool, jidoka_factory_store::Error> {
+        Err(storage())
+    }
     fn place(
         &self,
         _: &Key,
@@ -414,10 +785,28 @@ impl Store for Broken {
     ) -> Result<CommandId, jidoka_factory_store::Error> {
         Err(storage())
     }
-    fn claim(
+    fn claimed_target(
+        &self,
+        _: &WorkerId,
+    ) -> Result<Option<jidoka_factory_store::ClaimTarget>, jidoka_factory_store::Error> {
+        Err(storage())
+    }
+    fn current_offered(&self, _: &str, _: CommandId) -> Result<bool, jidoka_factory_store::Error> {
+        Err(storage())
+    }
+    fn defer_worker_event(&self, _: &str, _: u64) -> Result<bool, jidoka_factory_store::Error> {
+        Err(storage())
+    }
+    fn deferred_worker_events(&self, _: &str) -> Result<Vec<Event>, jidoka_factory_store::Error> {
+        Err(storage())
+    }
+    fn claim_for(
         &self,
         _: &str,
         _: CommandId,
+        _: Option<&jidoka_factory_store::ClaimTarget>,
+        _: Option<&str>,
+        _: bool,
         _: i64,
     ) -> Result<Option<Answer>, jidoka_factory_store::Error> {
         Err(storage())
@@ -510,6 +899,18 @@ impl Store for Broken {
     fn unwait(&self, _: &WorkerId, _: i64) -> Result<(), jidoka_factory_store::Error> {
         Err(storage())
     }
+    fn prepare_worker(
+        &self,
+        _: &str,
+        _: &jidoka_factory_store::Preparation<'_>,
+        _: &dyn Fn() -> i64,
+    ) -> Result<Option<jidoka_factory_store::PreparationDecision>, jidoka_factory_store::Error>
+    {
+        Err(storage())
+    }
+    fn expire_preparations(&self, _: i64) -> Result<(), jidoka_factory_store::Error> {
+        Err(storage())
+    }
     fn current_workers(
         &self,
     ) -> Result<Vec<jidoka_factory_store::Current>, jidoka_factory_store::Error> {
@@ -525,6 +926,13 @@ impl Store for Broken {
         Err(storage())
     }
 
+    fn available_hosts(
+        &self,
+        _: &str,
+        _: &str,
+    ) -> Result<Vec<String>, jidoka_factory_store::Error> {
+        Err(storage())
+    }
     fn set_kinds(&self, _: &str, _: &[String]) -> Result<(), jidoka_factory_store::Error> {
         Err(storage())
     }
@@ -586,6 +994,8 @@ async fn a_store_that_fails_is_a_server_error_on_every_operation() {
         &service
             .advertise(advertise::Request {
                 body: wire::Advertised {
+                    pin_revision: Some(1),
+                    explicit_program: None,
                     kinds: vec![wire::AgentKind("codex".to_owned())],
                     hosts: None,
                     capabilities: None,
@@ -649,6 +1059,32 @@ async fn a_store_that_fails_is_a_server_error_on_every_operation() {
 struct Huge;
 
 impl Store for Huge {
+    fn agent_pins(&self) -> Result<jidoka_factory_store::AgentPins, jidoka_factory_store::Error> {
+        Err(storage())
+    }
+    fn set_agent_pins(
+        &self,
+        _: &[jidoka_factory_store::AgentPin],
+        _: i64,
+    ) -> Result<(), jidoka_factory_store::Error> {
+        Err(storage())
+    }
+    fn change_settings(
+        &self,
+        _: &jidoka_factory_store::Settings,
+        _: Option<&[jidoka_factory_store::AgentPin]>,
+        _: &str,
+        _: i64,
+    ) -> Result<jidoka_factory_store::AgentPins, jidoka_factory_store::Error> {
+        Err(storage())
+    }
+    fn advertise(
+        &self,
+        _: &str,
+        _: &jidoka_factory_store::Advertisement,
+    ) -> Result<bool, jidoka_factory_store::Error> {
+        Err(storage())
+    }
     fn place(
         &self,
         _: &Key,
@@ -665,10 +1101,28 @@ impl Store for Huge {
     ) -> Result<CommandId, jidoka_factory_store::Error> {
         Err(storage())
     }
-    fn claim(
+    fn claimed_target(
+        &self,
+        _: &WorkerId,
+    ) -> Result<Option<jidoka_factory_store::ClaimTarget>, jidoka_factory_store::Error> {
+        Err(storage())
+    }
+    fn current_offered(&self, _: &str, _: CommandId) -> Result<bool, jidoka_factory_store::Error> {
+        Err(storage())
+    }
+    fn defer_worker_event(&self, _: &str, _: u64) -> Result<bool, jidoka_factory_store::Error> {
+        Err(storage())
+    }
+    fn deferred_worker_events(&self, _: &str) -> Result<Vec<Event>, jidoka_factory_store::Error> {
+        Err(storage())
+    }
+    fn claim_for(
         &self,
         _: &str,
         _: CommandId,
+        _: Option<&jidoka_factory_store::ClaimTarget>,
+        _: Option<&str>,
+        _: bool,
         _: i64,
     ) -> Result<Option<Answer>, jidoka_factory_store::Error> {
         Err(storage())
@@ -764,6 +1218,18 @@ impl Store for Huge {
     fn unwait(&self, _: &WorkerId, _: i64) -> Result<(), jidoka_factory_store::Error> {
         Ok(())
     }
+    fn prepare_worker(
+        &self,
+        _: &str,
+        _: &jidoka_factory_store::Preparation<'_>,
+        _: &dyn Fn() -> i64,
+    ) -> Result<Option<jidoka_factory_store::PreparationDecision>, jidoka_factory_store::Error>
+    {
+        Err(storage())
+    }
+    fn expire_preparations(&self, _: i64) -> Result<(), jidoka_factory_store::Error> {
+        Err(storage())
+    }
     fn current_workers(
         &self,
     ) -> Result<Vec<jidoka_factory_store::Current>, jidoka_factory_store::Error> {
@@ -779,6 +1245,13 @@ impl Store for Huge {
         Ok(None)
     }
 
+    fn available_hosts(
+        &self,
+        _: &str,
+        _: &str,
+    ) -> Result<Vec<String>, jidoka_factory_store::Error> {
+        Err(storage())
+    }
     fn set_kinds(&self, _: &str, _: &[String]) -> Result<(), jidoka_factory_store::Error> {
         Ok(())
     }
@@ -1110,6 +1583,147 @@ async fn assert_bound_coordinator_route_survives_revocation(
 }
 
 #[tokio::test]
+async fn a_delivered_offer_that_temporarily_routes_elsewhere_is_retryable() {
+    use jidoka_auth::{Access, ProjectId, UserId};
+    use jidoka_factory_store::People as _;
+
+    let (store, _, other) = manager_world();
+    store
+        .change_directory(&[], 3, "allow the second Outpost", &mut |directory| {
+            directory.register_outpost(UserId(3), "o2")?;
+            directory.grant(
+                UserId(2),
+                &ProjectId("widgets".to_owned()),
+                UserId(3),
+                Access::Write,
+            )
+        })
+        .unwrap();
+    for outpost in ["o1", "o2"] {
+        store.set_hosts(outpost, &[("host".to_owned(), 1)]).unwrap();
+    }
+    let worker = worker("retry");
+    let id = store.place(&key("widgets#1"), worker.clone(), 4).unwrap();
+    let page = other.read_commands(commands("0", None)).await.unwrap();
+    assert!(
+        page.commands
+            .iter()
+            .any(|command| command.id.0 == id.0.to_string())
+    );
+    store.bind(&worker, "o1", "host").unwrap();
+    let claim = || claim::Request {
+        id: id.0.to_string(),
+    };
+    assert_eq!(
+        refusal(other.claim(claim()).await.unwrap_err()),
+        wire::RefusalReason::NoHost
+    );
+    store.bind(&worker, "o2", "host").unwrap();
+    assert_eq!(
+        other.claim(claim()).await.unwrap().command.id.0,
+        id.0.to_string()
+    );
+}
+
+#[tokio::test]
+async fn an_unreachable_forge_defers_only_its_projects_offers_and_claims() {
+    use jidoka_auth::{ProjectId, UserId};
+    use jidoka_factory_cli::layers::Files;
+    use jidoka_factory_store::People as _;
+
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Mutex, mpsc};
+    use std::time::Duration;
+
+    struct Unreachable {
+        blocked: Mutex<mpsc::Receiver<()>>,
+        calls: AtomicUsize,
+    }
+
+    impl Files for Unreachable {
+        fn read(&self, project: &str, _: &str) -> Result<Option<String>, String> {
+            if project == "widgets" {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                self.blocked
+                    .lock()
+                    .map_err(|why| why.to_string())?
+                    .recv_timeout(Duration::from_secs(3))
+                    .map_err(|why| why.to_string())?;
+            }
+            Ok(None)
+        }
+    }
+
+    let (store, online, _) = manager_world();
+    store
+        .change_directory(&[], 3, "adopt gears", &mut |directory| {
+            directory.adopt(UserId(2), &ProjectId("gears".to_owned()))
+        })
+        .unwrap();
+    let widgets = store.place(&key("widgets#1"), worker("w1"), 4).unwrap();
+    let offered = online.read_commands(commands("0", None)).await.unwrap();
+    let claim = || claim::Request {
+        id: offered.commands[0].id.0.clone(),
+    };
+    let outage = Service::new(Arc::clone(&store), "o1".to_owned());
+    let (release, blocked) = mpsc::channel();
+    let files = Arc::new(Unreachable {
+        blocked: Mutex::new(blocked),
+        calls: AtomicUsize::new(0),
+    });
+    let outage = outage.with_files(files.clone());
+    assert_eq!(
+        refusal(outage.claim(claim()).await.unwrap_err()),
+        wire::RefusalReason::NoHost
+    );
+
+    for n in 2..=11 {
+        store
+            .place(
+                &key(&format!("widgets#{n}")),
+                worker(&format!("widget-{n}")),
+                4,
+            )
+            .unwrap();
+    }
+    let gears = store.place(&key("gears#1"), worker("w2"), 5).unwrap();
+    let read = |after: &str| outage.read_commands(commands(after, Some("1")));
+    let (page, after) = tokio::time::timeout(Duration::from_secs(2), async {
+        let mut after = "0".to_owned();
+        loop {
+            let page = read(&after).await.unwrap();
+            after = page.next.0.to_string();
+            if !page.commands.is_empty() && files.calls.load(Ordering::SeqCst) != 0 {
+                break (page, after);
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(page.commands[0].id.0, gears.0.to_string());
+    assert_eq!(after, gears.0.to_string());
+    let replay = read(&after).await.unwrap();
+    assert_eq!(replay.commands, page.commands);
+    assert_eq!(files.calls.load(Ordering::SeqCst), 1);
+    release.send(()).unwrap();
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let recovered = read(&after).await.unwrap();
+            if recovered.commands[0].id.0 == widgets.0.to_string() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let granted = outage.claim(claim()).await.unwrap();
+    assert_eq!(granted.command.id, offered.commands[0].id);
+}
+
+#[tokio::test]
 async fn pending_project_commands_are_reoffered_when_the_outpost_gains_write_access() {
     use jidoka_auth::{Access, ProjectId, UserId};
     use jidoka_factory_cli::{coordinator, outposts::Outposts};
@@ -1238,6 +1852,27 @@ fn manager_world_with(store: Sqlite) -> (Arc<Sqlite>, Service<Sqlite>, Service<S
         })
         .unwrap();
     (store, service, other)
+}
+
+#[tokio::test]
+async fn forge_key_validation_is_only_available_to_admitted_outposts() {
+    use jidoka_factory_cli::outposts::Outposts;
+    use jidoka_protocol::client::jidoka_link::offer_forge_key;
+
+    let (_, service) = service();
+    let offer = || offer_forge_key::Request {
+        project: "widgets".to_owned(),
+        body: wire::ForgeKeyOffer {
+            public_key: "ssh-ed25519 truncated".to_owned(),
+        },
+    };
+    let error = service.offer_forge_key(offer()).await.unwrap_err();
+    assert!(request_message(error).contains("OpenSSH Ed25519"));
+    let unregistered = service.with_enrolment(Outposts::fixed(["o2".to_owned()]), Arc::default());
+    assert!(matches!(
+        unregistered.offer_forge_key(offer()).await,
+        Err(Error::Refused(offer_forge_key::Refusal::Status404))
+    ));
 }
 
 async fn assert_mirror_denied(
@@ -1581,6 +2216,34 @@ async fn the_manager_replies_to_a_message_of_a_project_it_names_with_the_access_
 }
 
 #[tokio::test]
+async fn a_manager_cannot_resolve_a_handoff_as_an_input_or_use_its_token_elsewhere() {
+    use jidoka_factory_store::Messages as _;
+    use jidoka_protocol::client::jidoka_link::write_input_resolution;
+
+    let (store, service, other) = manager_world();
+    let (_, token) = approved(&store, &service, 2).await;
+    let handoff = store.send_handoff("widgets", "Review the UI", 10).unwrap();
+    let request = || write_input_resolution::Request {
+        message: handoff.0.to_string(),
+        body: wire::ManagerInputResolution {
+            token: token.clone(),
+        },
+    };
+    assert!(matches!(
+        other.write_input_resolution(request()).await,
+        Err(Error::Refused(write_input_resolution::Refusal::Status403))
+    ));
+    assert!(matches!(
+        service.write_input_resolution(request()).await,
+        Err(Error::Refused(write_input_resolution::Refusal::Status409))
+    ));
+    assert!(matches!(
+        store.message(handoff).unwrap().unwrap().state,
+        jidoka_factory_store::State::Open
+    ));
+}
+
+#[tokio::test]
 async fn manager_inbox_fences_forge_input_without_changing_its_resolution() {
     use jidoka_factory_store::{ForgeInputComment, Inbox, Merges as _, Messages as _};
     use jidoka_protocol::client::jidoka_link::{manager_inbox, write_input_resolution};
@@ -1660,6 +2323,10 @@ async fn manager_inbox_fences_forge_input_without_changing_its_resolution() {
         .write_input_resolution(resolve(&token))
         .await
         .unwrap();
+    assert!(matches!(
+        service.write_input_resolution(resolve(&token)).await,
+        Err(Error::Refused(write_input_resolution::Refusal::Status409))
+    ));
     let after_handoff = Some(wire::Cursor(ordinary.id.0));
     assert_eq!(
         service
@@ -1837,11 +2504,29 @@ fn clock_now() -> i64 {
     jidoka_factory_cli::clock::now_ms()
 }
 
+fn pinned_service() -> (Arc<Sqlite>, Service<Sqlite>) {
+    let (store, service) = service();
+    let pins = ["claude-code", "codex", "pi"].map(|agent| jidoka_factory_store::AgentPin {
+        agent: agent.to_owned(),
+        tool: if agent == "claude-code" {
+            "claude"
+        } else {
+            agent
+        }
+        .to_owned(),
+        version: "1.2.3".to_owned(),
+    });
+    store.set_agent_pins(&pins, 1).unwrap();
+    (store, service)
+}
+
 #[tokio::test]
 async fn an_outpost_says_its_hosts_and_what_it_does_not_say_stays() {
-    let (store, service) = service();
+    let (store, service) = pinned_service();
     let said = |hosts: Option<&[(&str, u32)]>| advertise::Request {
         body: wire::Advertised {
+            pin_revision: Some(1),
+            explicit_program: None,
             kinds: vec![],
             hosts: hosts.map(|hosts| {
                 hosts
@@ -1886,14 +2571,20 @@ async fn an_outpost_says_its_hosts_and_what_it_does_not_say_stays() {
 
 #[tokio::test]
 async fn an_outpost_says_which_kinds_of_agent_it_runs_and_only_kinds_are_taken() {
-    let (store, service) = service();
+    let (store, service) = pinned_service();
     let said = |kinds: &[&str]| advertise::Request {
         body: wire::Advertised {
+            pin_revision: Some(1),
+            explicit_program: None,
             kinds: kinds
                 .iter()
                 .map(|kind| wire::AgentKind((*kind).to_owned()))
                 .collect(),
-            hosts: None,
+            hosts: Some(vec![wire::HostSlots {
+                name: "host".to_owned(),
+                slots: 1,
+                vitals: None,
+            }]),
             capabilities: None,
             quotas: None,
             version: None,
@@ -2389,9 +3080,12 @@ impl jidoka_factory_store::Fleet for Broken {
     ) -> Result<Vec<jidoka_factory_store::Stored>, jidoka_factory_store::Error> {
         Err(storage())
     }
-    fn pending_project_commands_through(
+    fn pending_project_commands(
         &self,
+        _: Option<&str>,
         _: u64,
+        _: u64,
+        _: u32,
     ) -> Result<Vec<Stored>, jidoka_factory_store::Error> {
         Err(storage())
     }
@@ -2474,9 +3168,12 @@ impl jidoka_factory_store::Fleet for Huge {
             worker: worker("w1"),
         }])
     }
-    fn pending_project_commands_through(
+    fn pending_project_commands(
         &self,
+        _: Option<&str>,
         _: u64,
+        _: u64,
+        _: u32,
     ) -> Result<Vec<Stored>, jidoka_factory_store::Error> {
         Ok(Vec::new())
     }
@@ -3064,7 +3761,7 @@ macro_rules! broken_quotas {
                 _: u64,
                 _: Option<&jidoka_factory_store::Advance>,
                 _: Option<&jidoka_factory_store::FindingsCommit>,
-                _: Option<i64>,
+                _: Option<jidoka_factory_store::OutpostPlacement<'_>>,
                 _: i64,
             ) -> Result<bool, jidoka_factory_store::Error> {
                 Err(storage())
@@ -3079,6 +3776,8 @@ broken_quotas!(Huge);
 fn strategy_advertise_request() -> advertise::Request {
     advertise::Request {
         body: wire::Advertised {
+            pin_revision: Some(1),
+            explicit_program: None,
             kinds: vec![
                 wire::AgentKind("codex".to_owned()),
                 wire::AgentKind("pi".to_owned()),
@@ -3134,10 +3833,571 @@ fn strategy_advertise_request() -> advertise::Request {
 }
 
 #[tokio::test]
+async fn only_a_registered_outpost_reads_the_factory_pins() {
+    use jidoka_factory_cli::outposts::Outposts;
+    use jidoka_protocol::client::jidoka_link::read_agent_pins::Request;
+
+    let (store, service) = pinned_service();
+    let registered = Outposts::fixed(["o1".to_owned()]);
+    let other =
+        Service::new(store, "o2".to_owned()).with_enrolment(registered.clone(), Arc::default());
+    other.read_agent_pins(Request {}).await.unwrap_err();
+    let pins = service
+        .with_enrolment(registered, Arc::default())
+        .read_agent_pins(Request {})
+        .await
+        .unwrap();
+    assert_eq!(pins.revision, 1);
+    assert!(
+        pins.pins.iter().any(|pin| pin.agent == "claude-code"
+            && pin.tool == "claude"
+            && pin.version == "1.2.3")
+    );
+}
+
+#[tokio::test]
+async fn a_changed_pin_fences_claims_and_late_advertisements_even_for_explicit_capabilities() {
+    use jidoka_factory_store::{Quotas as _, RoleSetting};
+    let (store, service) = pinned_service();
+    store
+        .set_role_setting(
+            "global",
+            "developer",
+            &RoleSetting {
+                kind: Some("codex".to_owned()),
+                ..RoleSetting::default()
+            },
+        )
+        .unwrap();
+    service
+        .advertise(strategy_advertise_request())
+        .await
+        .unwrap();
+    let first = store.place(&key("one"), worker("first"), 1).unwrap();
+    let second = store.place(&key("two"), worker("second"), 2).unwrap();
+    let claim = |id: CommandId| claim::Request {
+        id: id.0.to_string(),
+    };
+    service.claim(claim(first)).await.unwrap();
+    assert_eq!(store.bound().unwrap()[0].host.as_deref(), Some("mac-a"));
+
+    let mut pins = store.agent_pins().unwrap().pins;
+    pins.iter_mut()
+        .find(|pin| pin.agent == "codex")
+        .unwrap()
+        .version = "1.2.4".to_owned();
+    store.set_agent_pins(&pins, 3).unwrap();
+    assert_eq!(store.kinds("o1").unwrap().len(), 0);
+    assert_eq!(store.capabilities().unwrap().len(), 0);
+    for id in [first, second] {
+        assert_eq!(
+            refusal(service.claim(claim(id)).await.unwrap_err()),
+            wire::RefusalReason::NoHost
+        );
+    }
+    let mut current = strategy_advertise_request();
+    current.body.pin_revision = Some(2);
+    service.advertise(current).await.unwrap();
+    for revision in [None, Some(1)] {
+        let mut stale = strategy_advertise_request();
+        stale.body.pin_revision = revision;
+        stale
+            .body
+            .hosts
+            .as_mut()
+            .unwrap()
+            .first_mut()
+            .unwrap()
+            .slots = 7;
+        assert!(matches!(
+            service.advertise(stale).await,
+            Err(Error::Request(_))
+        ));
+    }
+    assert_eq!(store.hosts().unwrap()[0].slots, 2);
+    service.claim(claim(second)).await.unwrap();
+    store.set_agent_pins(&[], 4).unwrap();
+    let mut withdrawn = strategy_advertise_request();
+    withdrawn.body.pin_revision = Some(3);
+    service.advertise(withdrawn).await.unwrap_err();
+    assert_eq!(store.bound().unwrap().len(), 2);
+    assert!(
+        store
+            .current_workers()
+            .unwrap()
+            .iter()
+            .any(|one| one.worker == worker("first"))
+    );
+}
+
+#[tokio::test]
+async fn a_clean_host_cannot_advertise_a_program_in_place_of_verification() {
+    let (store, service) = service();
+    let mut unpinned = strategy_advertise_request();
+    unpinned.body.pin_revision = Some(0);
+    assert!(matches!(
+        service.advertise(unpinned).await,
+        Err(Error::Request(_))
+    ));
+    let mut missing = strategy_advertise_request();
+    missing.body.pin_revision = None;
+    missing.body.capabilities = None;
+    missing.body.kinds.clear();
+    assert!(matches!(
+        service.advertise(missing).await,
+        Err(Error::Request(_))
+    ));
+    assert_eq!(store.hosts().unwrap().len(), 0);
+
+    let mut empty = strategy_advertise_request();
+    empty.body.pin_revision = Some(0);
+    empty.body.kinds.clear();
+    empty.body.capabilities = None;
+    service.advertise(empty).await.unwrap();
+    let id = store.place(&key("one"), worker("first"), 1).unwrap();
+    let claim = || claim::Request {
+        id: id.0.to_string(),
+    };
+    assert_eq!(
+        refusal(service.claim(claim()).await.unwrap_err()),
+        wire::RefusalReason::NoHost
+    );
+    let mut custom = strategy_advertise_request();
+    custom.body.pin_revision = Some(0);
+    custom.body.explicit_program = Some(true);
+    custom.body.kinds.clear();
+    custom.body.capabilities = None;
+    service.advertise(custom).await.unwrap();
+    assert_eq!(store.kinds("o1").unwrap().len(), 0);
+    assert_eq!(
+        service.claim(claim()).await.unwrap().command.id.0,
+        id.0.to_string()
+    );
+}
+
+#[tokio::test]
+async fn a_manager_needs_no_revision_but_cannot_claim_a_worker() {
+    let (store, service) = pinned_service();
+    let mut manager = strategy_advertise_request();
+    manager.body.pin_revision = None;
+    manager.body.hosts = Some(vec![]);
+    manager.body.kinds.clear();
+    manager.body.capabilities = None;
+    manager.body.quotas = None;
+    service.advertise(manager).await.unwrap();
+    let id = store.place(&key("one"), worker("first"), 1).unwrap();
+    assert_eq!(
+        refusal(
+            service
+                .claim(claim::Request {
+                    id: id.0.to_string()
+                })
+                .await
+                .unwrap_err()
+        ),
+        wire::RefusalReason::NoHost
+    );
+    assert_eq!(store.kinds("o1").unwrap().len(), 0);
+}
+
+fn ranked_project() -> (Arc<Sqlite>, Service<Sqlite>, Service<Sqlite>) {
+    use jidoka_auth::UserId;
+    use jidoka_domain::agent::AgentKind;
+    use jidoka_factory_store::{AgentPin, People as _, RoleCandidate, RoleSetting};
+
+    let (store, first, second) = manager_world();
+    store
+        .change_directory(&[], 3, "register another Outpost", &mut |directory| {
+            directory.register_outpost(UserId(2), "o2")
+        })
+        .unwrap();
+    let pins = [AgentKind::Codex, AgentKind::Pi].map(|kind| AgentPin {
+        agent: kind.name().to_owned(),
+        tool: kind.mise_tool().to_owned(),
+        version: "1.2.3".to_owned(),
+    });
+    store.set_agent_pins(&pins, 1).unwrap();
+    store
+        .set_role_setting(
+            "global",
+            "developer",
+            &RoleSetting {
+                candidates: Some(
+                    [("codex", "gpt-5"), ("pi", "gemini-neon")]
+                        .map(|(kind, model)| RoleCandidate {
+                            kind: kind.to_owned(),
+                            model: model.to_owned(),
+                            effort: None,
+                            subscription: None,
+                            max_utilization_pct: None,
+                        })
+                        .into(),
+                ),
+                ..RoleSetting::default()
+            },
+        )
+        .unwrap();
+    (store, first, second)
+}
+
+#[tokio::test]
+async fn a_cooldown_reopens_a_reserved_offer_even_behind_an_unavailable_replay_page() {
+    use jidoka_domain::agent::AgentKind;
+    use jidoka_factory_store::{HostPlacement, Issue};
+
+    let (store, first, second) = ranked_project();
+    let advertise = |kind: &str| {
+        let mut ad = strategy_advertise_request();
+        ad.body.kinds.retain(|agent| agent.0 == kind);
+        ad.body
+            .capabilities
+            .as_mut()
+            .unwrap()
+            .retain(|cap| cap.kind.0 == kind);
+        ad.body.quotas = None;
+        ad
+    };
+    first.advertise(advertise("codex")).await.unwrap();
+    second.advertise(advertise("pi")).await.unwrap();
+    store
+        .place(
+            &Key {
+                issue: "widgets#1".to_owned(),
+                role: "planner".to_owned(),
+            },
+            worker("blocked"),
+            4,
+        )
+        .unwrap();
+    let id = store
+        .adopt_placed_issue(
+            &Issue {
+                project: "widgets".to_owned(),
+                number: 2,
+                title: "work".to_owned(),
+            },
+            "developer",
+            &worker("dev"),
+            HostPlacement {
+                outpost: "o1",
+                host: "mac-a",
+                kind: AgentKind::Codex,
+                fast_after: 0,
+            },
+            5,
+        )
+        .unwrap()
+        .unwrap();
+    let claim = || claim::Request {
+        id: id.0.to_string(),
+    };
+    first.read_commands(commands("0", None)).await.unwrap();
+    let page = second
+        .read_commands(commands("0", Some("1")))
+        .await
+        .unwrap();
+    assert_eq!(page.commands.len(), 0);
+    assert_eq!(page.next.0.to_string(), id.0.to_string());
+    assert_eq!(
+        refusal(second.claim(claim()).await.unwrap_err()),
+        wire::RefusalReason::NoHost
+    );
+
+    let mut cooling = advertise("codex");
+    let mut quotas = strategy_advertise_request().body.quotas.unwrap();
+    quotas.truncate(1);
+    quotas[0].utilization_pct = 0;
+    quotas[0].cooldown_until_ms = Some(i64::MAX);
+    cooling.body.quotas = Some(quotas);
+    first.advertise(cooling).await.unwrap();
+    assert_eq!(
+        refusal(first.claim(claim()).await.unwrap_err()),
+        wire::RefusalReason::NoHost
+    );
+    let replay = second
+        .read_commands(commands(&page.next.0.to_string(), Some("1")))
+        .await
+        .unwrap();
+    assert_eq!(replay.commands[0].id.0, id.0.to_string());
+    second.claim(claim()).await.unwrap();
+    let target = store.claimed_target(&worker("dev")).unwrap().unwrap();
+    assert_eq!(target.kind, AgentKind::Pi);
+}
+
+#[tokio::test]
+async fn an_open_project_offer_waits_when_the_only_healthy_host_is_full() {
+    use jidoka_factory_store::AgentPin;
+
+    let (store, service, _) = manager_world();
+    store
+        .set_agent_pins(
+            &[AgentPin {
+                agent: "claude-code".to_owned(),
+                tool: "claude".to_owned(),
+                version: "1.2.3".to_owned(),
+            }],
+            1,
+        )
+        .unwrap();
+    let mut ad = strategy_advertise_request();
+    ad.body.kinds = vec![wire::AgentKind("claude-code".to_owned())];
+    ad.body.capabilities = None;
+    ad.body.quotas = None;
+    service.advertise(ad).await.unwrap();
+    store.set_fault("o1", "mac-a", Some(clock_now())).unwrap();
+    let claim = |id: CommandId| claim::Request {
+        id: id.0.to_string(),
+    };
+    let first = store.place(&key("widgets#1"), worker("first"), 2).unwrap();
+    service.claim(claim(first)).await.unwrap();
+    assert_eq!(
+        store.bound().unwrap()[0].host.as_deref(),
+        Some("other-host")
+    );
+
+    let second = store.place(&key("widgets#2"), worker("second"), 3).unwrap();
+    let page = service
+        .read_commands(commands(&first.0.to_string(), None))
+        .await
+        .unwrap();
+    assert_eq!(page.commands.len(), 0);
+    assert_eq!(
+        refusal(service.claim(claim(second)).await.unwrap_err()),
+        wire::RefusalReason::NoHost
+    );
+    store.set_fault("o1", "mac-a", None).unwrap();
+    let replay = service
+        .read_commands(commands(&page.next.0.to_string(), None))
+        .await
+        .unwrap();
+    assert_eq!(replay.commands[0].id.0, second.0.to_string());
+    service.claim(claim(second)).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_claim_uses_only_the_claiming_outposts_eligible_hosts_and_their_models() {
+    use jidoka_factory_store::{RoleCandidate, RoleSetting};
+    use jidoka_protocol::client::jidoka_link::prepare_worker;
+
+    let (store, service) = pinned_service();
+    let other = Service::new(Arc::clone(&store), "o2".to_owned());
+    let mut preferred = strategy_advertise_request();
+    preferred.body.quotas = None;
+    other.advertise(preferred).await.unwrap();
+    let mut local = strategy_advertise_request();
+    local.body.quotas = None;
+    local.body.kinds = vec![wire::AgentKind("pi".to_owned())];
+    local.body.capabilities = Some(
+        ["mac-a", "other-host"]
+            .map(|host| wire::AdvertisedCapability {
+                host: host.to_owned(),
+                kind: wire::AgentKind("pi".to_owned()),
+                model: host.to_owned(),
+                subscription: "sub".to_owned(),
+            })
+            .into(),
+    );
+    service.advertise(local).await.unwrap();
+    store
+        .set_role_setting(
+            "global",
+            "developer",
+            &RoleSetting {
+                candidates: Some(
+                    [("codex", "gpt-5"), ("pi", "other-host"), ("pi", "mac-a")]
+                        .map(|(kind, model)| RoleCandidate {
+                            kind: kind.to_owned(),
+                            model: model.to_owned(),
+                            effort: None,
+                            subscription: None,
+                            max_utilization_pct: None,
+                        })
+                        .into(),
+                ),
+                ..RoleSetting::default()
+            },
+        )
+        .unwrap();
+    for (name, host) in [("first", "other-host"), ("second", "mac-a")] {
+        let id = store.place(&key(name), worker(name), 2).unwrap();
+        let claim = || claim::Request {
+            id: id.0.to_string(),
+        };
+        service.claim(claim()).await.unwrap();
+        service.claim(claim()).await.unwrap();
+        let brief = service
+            .read_brief(read_brief::Request {
+                id: name.to_owned(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(brief.host.as_deref(), Some(host));
+        assert_eq!(brief.kind.0, "pi");
+        assert_eq!(brief.model.as_deref(), Some(host));
+        let decision = service
+            .prepare_worker(prepare_worker::Request {
+                body: wire::Preparation {
+                    worker: name.to_owned(),
+                    command: id.0.to_string(),
+                    attempt: format!("{:032x}", id.0),
+                    revision: 1,
+                    agent: "pi".to_owned(),
+                    action: "begin".to_owned(),
+                },
+            })
+            .await
+            .unwrap();
+        assert!(decision.allowed);
+        assert_eq!(decision.host, host);
+    }
+}
+
+#[tokio::test]
+async fn a_claim_skips_a_recently_faulted_alternate_host_before_ranking_candidates() {
+    use jidoka_factory_store::{RoleCandidate, RoleSetting};
+
+    let (store, service) = pinned_service();
+    let mut ad = strategy_advertise_request();
+    ad.body.quotas = None;
+    ad.body.capabilities.as_mut().unwrap()[0].host = "other-host".to_owned();
+    service.advertise(ad).await.unwrap();
+    store
+        .set_role_setting(
+            "global",
+            "developer",
+            &RoleSetting {
+                candidates: Some(
+                    [("codex", "gpt-5"), ("pi", "gemini-neon")]
+                        .map(|(kind, model)| RoleCandidate {
+                            kind: kind.to_owned(),
+                            model: model.to_owned(),
+                            effort: None,
+                            subscription: None,
+                            max_utilization_pct: None,
+                        })
+                        .into(),
+                ),
+                ..RoleSetting::default()
+            },
+        )
+        .unwrap();
+    let id = store.place(&key("one"), worker("first"), 1).unwrap();
+    store.bind(&worker("first"), "o1", "mac-a").unwrap();
+    store
+        .set_fault(
+            "o1",
+            "other-host",
+            Some(jidoka_factory_cli::clock::now_ms()),
+        )
+        .unwrap();
+    service
+        .claim(claim::Request {
+            id: id.0.to_string(),
+        })
+        .await
+        .unwrap();
+    let brief = service
+        .read_brief(read_brief::Request {
+            id: "first".to_owned(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(brief.host.as_deref(), Some("mac-a"));
+    assert_eq!(brief.kind.0, "pi");
+}
+
+#[tokio::test]
+async fn quota_updates_switch_new_jobs_but_not_the_claimed_target_or_its_authorization() {
+    use jidoka_factory_store::{RoleCandidate, RoleSetting};
+    use jidoka_protocol::client::jidoka_link::prepare_worker;
+
+    let (store, service) = pinned_service();
+    service
+        .advertise(strategy_advertise_request())
+        .await
+        .unwrap();
+    store
+        .set_role_setting(
+            "global",
+            "developer",
+            &RoleSetting {
+                candidates: Some(
+                    [("codex", "gpt-5"), ("pi", "gemini-neon")]
+                        .map(|(kind, model)| RoleCandidate {
+                            kind: kind.to_owned(),
+                            model: model.to_owned(),
+                            effort: Some("medium".to_owned()),
+                            subscription: None,
+                            max_utilization_pct: Some(85),
+                        })
+                        .into(),
+                ),
+                ..RoleSetting::default()
+            },
+        )
+        .unwrap();
+    let id = store.place(&key("one"), worker("first"), 1).unwrap();
+    let claim = |id: CommandId| claim::Request {
+        id: id.0.to_string(),
+    };
+    service.claim(claim(id)).await.unwrap();
+    let request = |action: &str| prepare_worker::Request {
+        body: wire::Preparation {
+            worker: "first".to_owned(),
+            command: id.0.to_string(),
+            attempt: "a".repeat(32),
+            revision: 1,
+            agent: "pi".to_owned(),
+            action: action.to_owned(),
+        },
+    };
+    assert!(
+        service
+            .prepare_worker(request("begin"))
+            .await
+            .unwrap()
+            .allowed
+    );
+    let mut update = strategy_advertise_request();
+    let reports = update.body.quotas.as_mut().unwrap();
+    reports[0].utilization_pct = 1;
+    reports[0].reported_at_ms += 1;
+    service.advertise(update).await.unwrap();
+    service.claim(claim(id)).await.unwrap();
+    let brief = service
+        .read_brief(read_brief::Request {
+            id: "first".to_owned(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(brief.kind.0, "pi");
+    assert_eq!(brief.model.as_deref(), Some("gemini-neon"));
+    assert_eq!(brief.effort.as_deref(), Some("medium"));
+    assert_eq!(brief.subscription.as_deref(), Some("sub-agy"));
+    assert!(
+        service
+            .prepare_worker(request("authorize"))
+            .await
+            .unwrap()
+            .allowed
+    );
+    let second = store.place(&key("two"), worker("second"), 2).unwrap();
+    service.claim(claim(second)).await.unwrap();
+    let next = service
+        .read_brief(read_brief::Request {
+            id: "second".to_owned(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(next.kind.0, "codex");
+    assert_eq!(next.subscription.as_deref(), Some("sub-codex"));
+}
+
+#[tokio::test]
 async fn advertise_persists_capabilities_and_quotas_and_brief_switches_by_strategy() {
     use jidoka_factory_store::{Quotas as _, RoleCandidate, RoleSetting};
 
-    let (store, service) = service();
+    let (store, service) = pinned_service();
     service
         .advertise(strategy_advertise_request())
         .await
@@ -3192,7 +4452,7 @@ async fn advertise_persists_capabilities_and_quotas_and_brief_switches_by_strate
     assert_eq!(brief.effort.as_deref(), Some("medium"));
     assert_eq!(brief.subscription.as_deref(), Some("sub-agy"));
 
-    // Bound worker scopes capabilities to its bound (outpost, host) and falls back if none match.
+    // Strategy candidates must not borrow a capability from a different Host.
     store
         .bind(&WorkerId("w-strat".to_owned()), "o1", "mac-a")
         .unwrap();
@@ -3212,7 +4472,8 @@ async fn advertise_persists_capabilities_and_quotas_and_brief_switches_by_strate
         })
         .await
         .unwrap();
-    assert_eq!(fallback.kind.0, "pi");
+    assert_eq!(fallback.kind.0, "codex");
+    assert!(fallback.subscription.is_none());
 }
 
 #[tokio::test]
@@ -3222,6 +4483,8 @@ async fn advertise_rejects_invalid_capabilities_and_quotas() {
     let bad_kind = service
         .advertise(advertise::Request {
             body: wire::Advertised {
+                pin_revision: Some(1),
+                explicit_program: None,
                 kinds: vec![],
                 hosts: None,
                 capabilities: Some(vec![wire::AdvertisedCapability {
@@ -3242,6 +4505,8 @@ async fn advertise_rejects_invalid_capabilities_and_quotas() {
     let bad_cap = service
         .advertise(advertise::Request {
             body: wire::Advertised {
+                pin_revision: Some(1),
+                explicit_program: None,
                 kinds: vec![],
                 hosts: None,
                 capabilities: Some(vec![wire::AdvertisedCapability {
@@ -3262,6 +4527,8 @@ async fn advertise_rejects_invalid_capabilities_and_quotas() {
     let bad_quota = service
         .advertise(advertise::Request {
             body: wire::Advertised {
+                pin_revision: Some(1),
+                explicit_program: None,
                 kinds: vec![],
                 hosts: None,
                 capabilities: None,
