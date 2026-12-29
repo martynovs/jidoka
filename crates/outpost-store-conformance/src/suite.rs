@@ -46,6 +46,7 @@ pub fn conformance<S: OutpostStore + Secrets + Sessions>(make: impl Fn() -> S) {
     a_refusal_starts_nothing(&make());
     reconciling_stops_the_agent_and_blocks_a_late_grant(&make());
     events_are_numbered_without_a_gap(&make());
+    project_installs_are_recorded_once_per_attempt(&make());
     an_ending_is_recorded_once(&make());
     what_runs_and_what_ended_is_remembered(&make());
     a_secret_is_kept_once_and_the_first_stays(&make());
@@ -152,6 +153,57 @@ fn events_are_numbered_without_a_gap(store: &impl OutpostStore) {
     assert_eq!(page.len(), 1);
     assert_eq!(page[0].seq, 2);
     assert_eq!(store.events_after(3, 10).unwrap(), vec![]);
+}
+
+fn project_installs_are_recorded_once_per_attempt(store: &impl OutpostStore) {
+    let install = r#"{"kind":"provisioned","worker":"w1","host":"h1","agent":"","revision":1,
+        "attempt":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "worktree":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "tool":"python","version":"3.13","file":"mise.toml","outcome":"installed","duration_ms":42}"#;
+    let record = |body: &str, at| store.record_event("provisioned", body, at).unwrap();
+    assert_eq!(record(install, 10), 1);
+    assert_eq!(record(&install.replace("python", "ruby"), 11), 2);
+    assert_eq!(record(&install.replace("3.13", "3.12"), 12), 3);
+    assert_eq!(record(&install.replace("mise.toml", ".mise.toml"), 13), 4);
+
+    let held = store.events_after(0, 10).unwrap();
+    assert_eq!(record(&install.replace(":42", ":56"), 14), 1);
+    assert_eq!(store.events_after(0, 10).unwrap(), held);
+    assert_eq!(store.events_after(4, 10).unwrap().len(), 0);
+    assert_eq!(record(&install.replace("aaaa", "bbbb"), 15), 5);
+
+    let agent = r#"{"kind":"provisioned","host":"h1","agent":"codex","revision":1,
+        "tool":"codex","version":"1.0.0","outcome":"installed","duration_ms":42}"#;
+    assert_eq!(record(agent, 16), 6);
+    assert_eq!(record(agent, 17), 7);
+    assert_eq!(store.record_event("other", install, 18).unwrap(), 8);
+}
+
+/// Reopen the same initially empty store after the Factory has taken the failed install.
+///
+/// # Panics
+/// When replaying the attempt after a restart records another Event.
+pub fn project_install_after_restart<S: OutpostStore>(open: impl Fn() -> S) {
+    let failure = r#"{"kind":"provisioned","worker":"w1","host":"h1","agent":"","revision":1,
+        "attempt":"cccccccccccccccccccccccccccccccc",
+        "worktree":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "tool":"mise","version":"","outcome":"install_failed","duration_ms":42}"#;
+    let store = open();
+    store.record_event("provisioned", failure, 10).unwrap();
+    let held = store.events_after(0, 1).unwrap()[0].seq;
+    drop(store);
+
+    let reopened = open();
+    let replay = failure.replace("\"tool\"", "\"file\":null,\"tool\"");
+    assert_eq!(
+        reopened.record_event("provisioned", &replay, 11).unwrap(),
+        held
+    );
+    assert_eq!(reopened.events_after(held, 10).unwrap().len(), 0);
+    assert_eq!(
+        reopened.record_event("working", "{}", 12).unwrap(),
+        held + 1
+    );
 }
 
 fn an_ending_is_recorded_once(store: &impl OutpostStore) {

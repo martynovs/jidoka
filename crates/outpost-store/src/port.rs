@@ -120,6 +120,8 @@ pub trait OutpostStore: Send + Sync {
     fn agents(&self) -> Result<BTreeSet<WorkerId>, Error>;
 
     /// Record an Event the Outpost observed, and return its place in its stream.
+    /// Replaying a `provisioned` Event for the same preparation attempt, tool, version and file
+    /// returns its original place. Agent installations have no attempt and are recorded separately.
     ///
     /// # Errors
     /// [`Error::Storage`] when the database fails.

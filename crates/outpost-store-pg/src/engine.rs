@@ -21,6 +21,10 @@ CREATE TABLE IF NOT EXISTS events (
     seq BIGINT PRIMARY KEY, at BIGINT NOT NULL, kind TEXT NOT NULL, body TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS agent_done_events ON events (seq) WHERE kind = 'agent_done';
+CREATE UNIQUE INDEX IF NOT EXISTS project_install_events ON events (
+    (body::jsonb ->> 'attempt'), (body::jsonb ->> 'tool'), (body::jsonb ->> 'version'),
+    (COALESCE(body::jsonb ->> 'file', ''))
+) WHERE kind = 'provisioned' AND body::jsonb ->> 'attempt' IS NOT NULL;
 CREATE TABLE IF NOT EXISTS sessions (
     worker TEXT PRIMARY KEY, issue TEXT NOT NULL, role TEXT NOT NULL, source_path TEXT NOT NULL, byte_offset BIGINT NOT NULL, updated_at BIGINT NOT NULL
 );
@@ -346,7 +350,24 @@ impl OutpostStore for Postgres {
     }
 
     fn record_event(&self, kind: &str, body: &str, at: i64) -> Result<u64, Error> {
-        self.transact(|transaction| event(transaction, at, kind, body))
+        self.transact(|transaction| {
+            if kind == "provisioned"
+                && let Some(row) = transaction
+                    .query_opt(
+                        "SELECT seq FROM events, (SELECT $1::text::jsonb AS incoming) AS report
+                         WHERE kind = 'provisioned' AND body::jsonb ->> 'attempt' IS NOT NULL
+                         AND body::jsonb ->> 'attempt' = incoming ->> 'attempt'
+                         AND body::jsonb ->> 'tool' = incoming ->> 'tool'
+                         AND body::jsonb ->> 'version' = incoming ->> 'version'
+                         AND COALESCE(body::jsonb ->> 'file', '') = COALESCE(incoming ->> 'file', '')",
+                        &[&body],
+                    )
+                    .map_err(storage)?
+            {
+                return unsigned(row.get(0));
+            }
+            event(transaction, at, kind, body)
+        })
     }
 
     fn events_after(&self, after: u64, limit: u32) -> Result<Vec<Event>, Error> {

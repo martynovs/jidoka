@@ -5,7 +5,7 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use jidoka_outpost_store::OutpostStore;
-use jidoka_outpost_store_conformance::conformance;
+use jidoka_outpost_store_conformance::{conformance, project_install_after_restart};
 use jidoka_outpost_store_pg::Postgres;
 
 static NEXT: AtomicU32 = AtomicU32::new(0);
@@ -26,6 +26,8 @@ fn schema() -> String {
 #[ignore = "needs a Postgres: just itest"]
 fn postgres_conforms() {
     conformance(|| Postgres::connect(&url(), &schema()).unwrap());
+    let name = schema();
+    project_install_after_restart(|| Postgres::connect(&url(), &name).unwrap());
 }
 
 #[test]

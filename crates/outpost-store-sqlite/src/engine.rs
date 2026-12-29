@@ -4,7 +4,7 @@ use std::sync::{Mutex, MutexGuard};
 
 use jidoka_domain::command::{Claim, CommandId, Outcome, Outpost, WorkerId};
 use jidoka_outpost_store::{Error, Event, Known, OutpostStore};
-use rusqlite::{Connection, Transaction, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS known (
@@ -22,6 +22,9 @@ CREATE TABLE IF NOT EXISTS events (
     seq INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, kind TEXT NOT NULL, body TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS agent_done_events ON events (seq) WHERE kind = 'agent_done';
+CREATE UNIQUE INDEX IF NOT EXISTS project_install_events ON events (
+    body ->> 'attempt', body ->> 'tool', body ->> 'version', COALESCE(body ->> 'file', '')
+) WHERE kind = 'provisioned' AND body ->> 'attempt' IS NOT NULL;
 CREATE TABLE IF NOT EXISTS sessions (
     worker TEXT PRIMARY KEY, issue TEXT NOT NULL, role TEXT NOT NULL, source_path TEXT NOT NULL, byte_offset INTEGER NOT NULL, updated_at INTEGER NOT NULL
 );
@@ -363,7 +366,27 @@ impl OutpostStore for Sqlite {
     }
 
     fn record_event(&self, kind: &str, body: &str, at: i64) -> Result<u64, Error> {
-        self.transact(|transaction| event(transaction, at, kind, body))
+        self.transact(|transaction| {
+            // Even an ignored insert can advance SQLite's AUTOINCREMENT and leave a gap.
+            if kind == "provisioned"
+                && let Some(seq) = transaction
+                    .query_row(
+                        "SELECT seq FROM events WHERE kind = 'provisioned'
+                         AND body ->> 'attempt' IS NOT NULL
+                         AND body ->> 'attempt' = ?1 ->> 'attempt'
+                         AND body ->> 'tool' = ?1 ->> 'tool'
+                         AND body ->> 'version' = ?1 ->> 'version'
+                         AND COALESCE(body ->> 'file', '') = COALESCE(?1 ->> 'file', '')",
+                        [body],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .map_err(storage)?
+            {
+                return unsigned(seq);
+            }
+            event(transaction, at, kind, body)
+        })
     }
 
     fn events_after(&self, after: u64, limit: u32) -> Result<Vec<Event>, Error> {

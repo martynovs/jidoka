@@ -1,7 +1,7 @@
 //! The Outpost store's conformance suite, on SQLite.
 
 use jidoka_outpost_store::OutpostStore;
-use jidoka_outpost_store_conformance::conformance;
+use jidoka_outpost_store_conformance::{conformance, project_install_after_restart};
 use jidoka_outpost_store_sqlite::Sqlite;
 
 #[test]
@@ -26,6 +26,7 @@ fn sqlite_in_a_file_conforms_and_remembers_across_a_restart() {
     let reopened = Sqlite::open(&path).unwrap();
     assert_eq!(reopened.events_after(0, 10).unwrap().len(), 1);
     assert_eq!(reopened.record_event("exited", "{}", 2).unwrap(), 2);
+    project_install_after_restart(|| Sqlite::open(&dir.join("install.db")).unwrap());
     drop(std::fs::remove_dir_all(&dir));
 }
 
