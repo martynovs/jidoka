@@ -82,17 +82,18 @@ fn key_text(text: &str, forge_key: bool) -> Option<String> {
         return None;
     }
     let data = STANDARD_NO_PAD.decode(encoded.trim_end_matches('=')).ok()?;
-    let size = usize::try_from(u32::from_be_bytes(data.get(..4)?.try_into().ok()?)).ok()?;
-    let tail = data.get(4..)?;
-    if tail.get(..size)? != algorithm.as_bytes() || tail.get(size..)?.len() < 4 {
-        return None;
-    }
-    if algorithm == "ssh-ed25519"
-        && (tail.get(size..size + 4)? != [0, 0, 0, 32] || tail.len() != size + 36)
-    {
+    let payload = key_payload(&data, algorithm)?;
+    if algorithm == "ssh-ed25519" && (payload.len() != 36 || !payload.starts_with(&[0, 0, 0, 32])) {
         return None;
     }
     Some(format!("{algorithm} {}", STANDARD.encode(data)))
+}
+
+fn key_payload<'a>(data: &'a [u8], algorithm: &str) -> Option<&'a [u8]> {
+    let (length, tail) = data.split_first_chunk::<4>()?;
+    let size = usize::try_from(u32::from_be_bytes(*length)).ok()?;
+    let (name, payload) = tail.split_at_checked(size)?;
+    (name == algorithm.as_bytes() && payload.len() >= 4).then_some(payload)
 }
 
 pub(crate) fn offered_key(text: &str) -> Option<String> {
@@ -198,6 +199,21 @@ fn clear(store: &impl Failures, project: &str) -> Result<(), Error> {
         }
     }
     Ok(())
+}
+
+#[test]
+fn clearing_a_forge_key_failure_leaves_other_projects_on_the_same_forge_open() {
+    let store = jidoka_factory_store_sqlite::Sqlite::memory().unwrap();
+    for project in ["widgets", "tools"] {
+        report(&store, "forge", &project.to_owned(), "registration refused").unwrap();
+    }
+    clear(&store, "widgets").unwrap();
+    let open = faults::open_of(&store, FAILURE).unwrap();
+    let projects: Vec<_> = open
+        .iter()
+        .map(|(_, failure)| failure.subject.seen_by.as_deref())
+        .collect();
+    assert_eq!(projects, [Some("tools")]);
 }
 
 pub(super) fn unavailable(

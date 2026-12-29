@@ -592,6 +592,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn key_identity_ignores_comments_but_rejects_missing_or_malformed_material() {
+        assert_eq!(
+            ssh_key_identity("ssh-ed25519  AA+/AA== outpost").unwrap(),
+            ("ssh-ed25519", "AA+/AA==")
+        );
+        for key in ["ssh-ed25519", "ssh-ed25519 ===", "ssh-ed25519 AA=AAA"] {
+            assert!(matches!(ssh_key_identity(key), Err(Error::Bad(_))));
+        }
+    }
+
+    #[test]
     fn an_expired_observation_never_opens_a_connection() {
         let client = Client::new("http://127.0.0.1:1", ("Authorization", String::new()));
         assert!(matches!(

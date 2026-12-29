@@ -43,6 +43,12 @@ pub fn forge_identity_endpoint(kind: &str, url: &str, api: Option<&str>) -> Opti
     })
 }
 
+#[test]
+fn an_unknown_forge_kind_cannot_claim_a_known_identity_endpoint() {
+    let api = "https://api.github.com";
+    assert_eq!(forge_identity_endpoint("unknown", api, Some(api)), None);
+}
+
 /// What one attempt to sign in keeps between the redirect to the Forge and the redirect back: random, one browser's, used once.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Attempt {

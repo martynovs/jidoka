@@ -269,12 +269,12 @@ async fn a_token_is_sealed_when_it_is_given_and_never_shown_but_its_last_four_ch
     assert!(events.iter().all(|event| !event.body.contains("glpat")));
 }
 
+const SSH_URL: &str = "ssh://git@forge.example:2222/acme/widgets.git";
+const HOST_KEY: &str =
+    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB";
+
 #[tokio::test]
 async fn forge_ssh_confirmation_requires_pinned_host_keys_and_the_projects_repository() {
-    const URL: &str = "ssh://git@forge.example:2222/acme/widgets.git";
-    const KEY: &str =
-        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB";
-
     let served = serve(true).await;
     let path = "/api/projects/widgets";
     let put = |body| call(&served.base, "PUT", path, Some(ROOT), Some(body));
@@ -284,17 +284,19 @@ async fn forge_ssh_confirmation_requires_pinned_host_keys_and_the_projects_repos
     assert_eq!(status, 200);
     assert!(unconfirmed.get("forgeSsh").is_none());
 
-    let confirmed = json!({"url": URL, "hostKeys": [KEY]});
+    let confirmed = json!({"url": SSH_URL, "hostKeys": [HOST_KEY]});
     let mut conflicting = setting(None);
     conflicting["forgeSsh"] = confirmed.clone();
     conflicting["clearForgeSsh"] = json!(true);
     for wrong in [
-        json!({"url": URL, "hostKeys": []}),
-        json!({"url": URL, "hostKeys": ["ssh-ed25519 AAAA"]}),
-        json!({"url": URL, "hostKeys": [format!("forge.example {KEY}")]}),
-        json!({"url": "https://forge.example/acme/widgets.git", "hostKeys": [KEY]}),
-        json!({"url": "ssh://git:secret@forge.example/acme/widgets.git", "hostKeys": [KEY]}),
-        json!({"url": "ssh://git@forge.example/acme/gadgets.git", "hostKeys": [KEY]}),
+        json!({"url": SSH_URL, "hostKeys": []}),
+        json!({"url": SSH_URL, "hostKeys": ["ssh-ed25519 AAAA"]}),
+        json!({"url": SSH_URL, "hostKeys": [HOST_KEY.replace("ssh-ed25519", "ssh-rsa")]}),
+        json!({"url": SSH_URL, "hostKeys": [format!("{HOST_KEY}AAAA")]}),
+        json!({"url": SSH_URL, "hostKeys": [format!("forge.example {HOST_KEY}")]}),
+        json!({"url": "https://forge.example/acme/widgets.git", "hostKeys": [HOST_KEY]}),
+        json!({"url": "ssh://git:secret@forge.example/acme/widgets.git", "hostKeys": [HOST_KEY]}),
+        json!({"url": "ssh://git@forge.example/acme/gadgets.git", "hostKeys": [HOST_KEY]}),
     ] {
         let mut body = setting(None);
         body["forgeSsh"] = wrong;
@@ -321,6 +323,44 @@ async fn forge_ssh_confirmation_requires_pinned_host_keys_and_the_projects_repos
     clear["clearForgeSsh"] = json!(true);
     assert_eq!(put(clear).await, (200, unconfirmed.clone()));
     assert_eq!(read().await, (200, unconfirmed));
+}
+
+#[tokio::test]
+async fn a_pending_forge_key_prevents_removing_the_project_and_its_token() {
+    let served = serve(true).await;
+    let path = "/api/projects/widgets";
+    let mut body = setting(Some(TOKEN));
+    body["forgeSsh"] = json!({"url": SSH_URL, "hostKeys": [HOST_KEY]});
+    let original = call(&served.base, "PUT", path, Some(ROOT), Some(body)).await;
+    assert_eq!(original.0, 200);
+    served
+        .store
+        .change_directory(&admins(), 3, "register", &mut |directory| {
+            directory.adopt(UserId(BOB), &ProjectId("widgets".to_owned()))?;
+            directory.register_outpost(UserId(BOB), "o1")
+        })
+        .unwrap();
+    let key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIC";
+    served
+        .store
+        .offer_forge_key("widgets", "o1", key, &admins())
+        .unwrap()
+        .unwrap();
+
+    let (status, error) = call(&served.base, "DELETE", path, Some(ROOT), None).await;
+    assert_eq!(status, 422);
+    assert!(error["message"].as_str().unwrap().contains("revoked"));
+    assert_eq!(
+        call(&served.base, "GET", path, Some(ROOT), None).await,
+        original
+    );
+    assert!(
+        served
+            .store
+            .secret("project/widgets/token")
+            .unwrap()
+            .is_some()
+    );
 }
 
 #[tokio::test]

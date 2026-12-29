@@ -495,14 +495,27 @@ impl jidoka_forge::Forge for TreeForge {
         &self,
         _: &jidoka_forge::Repo,
     ) -> Result<jidoka_forge::RepoRules, jidoka_forge::Error> {
-        Err(jidoka_forge::Error::Bad("unused".into()))
+        Ok(jidoka_forge::RepoRules {
+            default_branch: "trunk".into(),
+            allowed_merge_methods: vec![],
+            required_checks: vec!["gate".into()],
+            require_up_to_date: true,
+            require_signed_commits: false,
+        })
     }
     fn check_runs(
         &self,
         _: &jidoka_forge::Repo,
-        _: &str,
+        head: &str,
     ) -> Result<Vec<jidoka_forge::CheckRun>, jidoka_forge::Error> {
-        Ok(vec![])
+        if head != "candidate" {
+            return Err(jidoka_forge::Error::NotFound(head.to_owned()));
+        }
+        Ok(vec![jidoka_forge::CheckRun {
+            name: "gate".into(),
+            conclusion: jidoka_forge::CheckConclusion::Fail,
+            completed_at_ms: 10,
+        }])
     }
     fn merge_request_files(
         &self,
@@ -518,6 +531,156 @@ impl jidoka_forge::Forge for TreeForge {
     ) -> Result<Option<String>, jidoka_forge::Error> {
         Ok(Some("tree-ok".to_owned()))
     }
+}
+
+fn forge_repo() -> jidoka_forge::Repo {
+    jidoka_forge::Repo {
+        owner: "o".to_owned(),
+        name: "r".to_owned(),
+    }
+}
+
+#[test]
+fn tree_access_does_not_attest_immutable_inputs_or_merge_request_history() {
+    use jidoka_forge::{Error, Forge};
+
+    let repo = forge_repo();
+    assert!(matches!(TreeForge.issue(&repo, 7), Err(Error::Bad(_))));
+    assert!(matches!(
+        TreeForge.input_threads(&repo, 7, Some(9)),
+        Err(Error::Bad(_))
+    ));
+    assert!(matches!(
+        TreeForge.read_file_at(&repo, "candidate", "Cargo.toml"),
+        Err(Error::Bad(_))
+    ));
+    assert!(matches!(
+        TreeForge.branch_revision(&repo, "topic"),
+        Err(Error::Bad(_))
+    ));
+    assert!(matches!(
+        TreeForge.compare_for_merge(&repo, "base", "candidate"),
+        Err(Error::Bad(_))
+    ));
+    assert!(matches!(
+        TreeForge.merged_source_head(&repo, 9),
+        Err(Error::Bad(_))
+    ));
+    assert!(matches!(
+        TreeForge.find_merge_request_with_intent(&repo, "topic", "ji:D34F2C"),
+        Err(Error::Bad(_))
+    ));
+    assert!(matches!(
+        TreeForge.find_branch_merge_request(&repo, "topic", Some("trunk")),
+        Err(Error::Bad(_))
+    ));
+    assert_eq!(
+        TreeForge
+            .find_branch_merge_request(&repo, "topic", None)
+            .unwrap(),
+        None
+    );
+}
+
+#[test]
+fn forge_without_deploy_keys_cannot_confirm_absence_or_changes() {
+    use jidoka_forge::{Error, Forge};
+
+    let repo = forge_repo();
+    let key = "ssh-ed25519 AAAA";
+    assert!(matches!(
+        TreeForge.find_deploy_key(&repo, "outpost", key),
+        Err(Error::Bad(_))
+    ));
+    assert!(matches!(
+        TreeForge.find_deploy_key_for_revocation(&repo, "outpost", key),
+        Err(Error::Bad(_))
+    ));
+    assert!(matches!(
+        TreeForge.register_deploy_key(&repo, "outpost", key),
+        Err(Error::Bad(_))
+    ));
+    assert!(matches!(
+        TreeForge.revoke_deploy_key(&repo, 17),
+        Err(Error::Bad(_))
+    ));
+}
+
+#[test]
+fn forge_fallback_uses_repository_rules_and_checks_the_candidate_not_the_base() {
+    use jidoka_forge::{CheckConclusion, Error, Forge};
+
+    let repo = forge_repo();
+    assert_eq!(TreeForge.default_branch(&repo).unwrap(), "trunk");
+    let checks = TreeForge.observe_merge_request_checks(&repo, 9, "candidate", "base");
+    assert_eq!(checks.conflict, None);
+    let runs = checks.runs.unwrap();
+    assert!(
+        matches!(runs.as_slice(), [gate] if gate.name == "gate" && gate.conclusion == CheckConclusion::Fail)
+    );
+    let missing = TreeForge.observe_merge_request_checks(&repo, 9, "unknown", "candidate");
+    assert!(matches!(missing.runs, Err(Error::NotFound(head)) if head == "unknown"));
+}
+
+#[test]
+fn a_second_page_can_invalidate_an_apparent_deploy_key_match() {
+    use jidoka_forge::Error;
+    use jidoka_forge::http::{Client, DeployKeyApi, DeployKeys};
+    use jidoka_forge_conformance::{Reply, Stub};
+    use serde_json::json;
+
+    let stub = Stub::start(|model, request| {
+        let id = if request.path.ends_with("&page=1") {
+            1
+        } else {
+            model.next
+        };
+        Reply {
+            status: 200,
+            body: json!([{"id": id, "title": "outpost", "key": "ssh-ed25519 AAAA", "read_only": false}]),
+        }
+    });
+    let client = Client::new(stub.url(), ("Authorization", "token".into()));
+    let keys = DeployKeys::new(&client, &forge_repo(), DeployKeyApi::Github).unwrap();
+    stub.model().next = 1;
+    assert!(
+        matches!(keys.find("outpost", "ssh-ed25519 AAAA"), Err(Error::Bad(reason)) if reason.contains("duplicate"))
+    );
+    stub.model().next = 2;
+    assert!(matches!(
+        keys.find_for_revocation("outpost", "ssh-ed25519 AAAA"),
+        Err(Error::Conflict(_))
+    ));
+}
+
+#[test]
+fn deploy_key_creation_requires_the_requested_identity_and_confirmation_status() {
+    use jidoka_forge::Error;
+    use jidoka_forge::http::{Client, DeployKeyApi, DeployKeys};
+    use jidoka_forge_conformance::{Reply, Stub};
+    use serde_json::json;
+
+    let stub = Stub::start(|_, request| {
+        if request.method == "POST" {
+            Reply {
+                status: 201,
+                body: json!({"id": 17, "title": "other", "key": "ssh-ed25519 BBBB", "read_only": false}),
+            }
+        } else {
+            Reply {
+                status: 202,
+                body: json!({}),
+            }
+        }
+    });
+    let client = Client::new(stub.url(), ("Authorization", "token".into()));
+    let keys = DeployKeys::new(&client, &forge_repo(), DeployKeyApi::Github).unwrap();
+    assert!(
+        matches!(keys.register("outpost", "ssh-ed25519 AAAA"), Err(Error::Bad(reason)) if reason.contains("different deploy key"))
+    );
+    assert!(
+        matches!(keys.revoke(17), Err(Error::Bad(reason)) if reason.contains("expected HTTP 204, got 202"))
+    );
 }
 
 #[tokio::test]
@@ -559,10 +722,7 @@ async fn build_wrq_client_seals_and_unseals_token_and_projects_branch_trees() {
         vec![Project::new(
             "p",
             "forgejo",
-            jidoka_forge::Repo {
-                owner: "o".to_owned(),
-                name: "r".to_owned(),
-            },
+            forge_repo(),
             Box::new(TreeForge),
         )],
     );
