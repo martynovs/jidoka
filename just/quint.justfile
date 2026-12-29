@@ -48,6 +48,9 @@ quint-run:
         for witness in $witnesses; do
             phase "witness $witness" violated "$spec" "$samples" "$witness" || { echo "model $name: witness $witness is never reached" >&2; exit 1; }
         done
+        if scenarios="$(jq -er '.scenarios // empty' "$cfg")"; then
+            phase scenarios quint test "$dir/$scenarios" || { echo "model $name: a scenario failed" >&2; exit 1; }
+        fi
         for i in $(seq 0 $((count - 1))); do
             knob="$(jq -er ".mutants[$i].knob" "$cfg")"; to="$(jq -er ".mutants[$i].to" "$cfg")"; violates="$(jq -er ".mutants[$i].violates" "$cfg")"
             mutant="tmp/quint/$name-$knob.qnt"

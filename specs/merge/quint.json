@@ -1,0 +1,32 @@
+{
+  "spec": "merge.qnt",
+  "scenarios": "merge_scenarios.qnt",
+  "max_steps": 40,
+  "samples": 20000,
+  "invariants": [
+    "DecisionRequiresGates",
+    "DecisionFollowsReconciliation",
+    "IntentKeepsItsHead",
+    "SendRequiresClearInputs",
+    "SendRequiresClaim",
+    "NoSecondNativeMerge",
+    "ForgeMergesExpectedHead",
+    "ReceiptSuppressesRetry",
+    "CompletionRequiresProof"
+  ],
+  "witnesses": [
+    "NeverHeldOnUnknownSource"
+  ],
+  "mutants": [
+    { "knob": "GATES_CHECKED", "to": "false", "violates": "DecisionRequiresGates" },
+    { "knob": "RECONCILE_FIRST", "to": "false", "violates": "DecisionFollowsReconciliation" },
+    { "knob": "INTENT_IMMUTABLE", "to": "false", "violates": "IntentKeepsItsHead" },
+    { "knob": "INPUTS_RECHECKED", "to": "false", "violates": "SendRequiresClearInputs" },
+    { "knob": "CLAIM_CHECKED", "to": "false", "violates": "SendRequiresClaim" },
+    { "knob": "EXPECTED_HEAD_CHECKED", "to": "false", "violates": "ForgeMergesExpectedHead" },
+    { "knob": "CONFIRMATION_CHECKED", "to": "false", "violates": "CompletionRequiresProof" },
+    { "knob": "RECEIPT_HELD", "to": "false", "violates": "ReceiptSuppressesRetry" }
+  ],
+  "crate": "jidoka-domain",
+  "replay": "merge_replay"
+}

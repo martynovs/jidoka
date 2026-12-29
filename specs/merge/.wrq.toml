@@ -1,0 +1,8 @@
+[jobs.merge]
+kind = "quint"
+model = "merge.qnt"
+module = "merge"
+init = "init"
+step = "step"
+invariants = ["DecisionRequiresGates", "DecisionFollowsReconciliation", "IntentKeepsItsHead", "SendRequiresClearInputs", "SendRequiresClaim", "NoSecondNativeMerge", "ForgeMergesExpectedHead", "ReceiptSuppressesRetry", "CompletionRequiresProof"]
+size = "small"
