@@ -101,6 +101,39 @@ does not free its name for a different instance: existing User accounts still re
 
 ## 4. Install and enrol an Outpost (Orca + `mise`)
 
+A Factory admin reads and updates the complete pin set through authenticated
+`GET /api/settings` and `PUT /api/settings`. Keep the current `pollSecs` value. For example:
+
+```json
+{"pollSecs":60,"agentPins":[{"agent":"codex","tool":"codex","version":"0.180.0"}]}
+```
+
+Omitting `agentPins` preserves it. An empty array withdraws all kinds. Use one entry per
+kind with the listed tool and an exact version, not a range or alias. Project settings
+cannot change these pins. A change invalidates prior advertisements for new starts;
+already running Agents keep their executable. An explicit program after `--` does not
+advertise Agent kinds and still goes through Worktree preparation.
+
+**Example Agent pins.** These versions installed as a non-root user on macOS ARM64 with
+mise 2026.12.19, an empty home and isolated mise directories. For each configuration,
+`mise lock --platform macos-arm64` followed by `mise install --locked` succeeded. The
+absolute paths from `mise which` ran `--version` and `--help` without signing in.
+
+| Agent kind | mise tool | Exact version | Executable | Launch options checked in help |
+| --- | --- | --- | --- | --- |
+| Claude Code | `claude` | `2.1.358` | `claude` | `--continue`, `--permission-mode`, `--allowedTools`, `--disallowedTools` |
+| Codex | `codex` | `0.180.0` | `codex` | `resume --last` (`resume --help`), `--sandbox`, `--ask-for-approval` |
+| Pi | `pi` | `1.12.0` | `pi` | `--session-id`, `--tools` |
+| Antigravity | `antigravity-cli` | `1.6.4` | `agy` | `--continue`, `--sandbox`, `usage --json` (`usage --help`) |
+| OpenCode | `opencode` | `2.6.7` | `opencode` | `--continue`, `--standalone`, `--prompt`, `--auto` |
+| Freehand | `pipx:freehand-ai` | `0.2.1` | `freehand` | `-c`, `-p`, `--model`, `--effort`; no `read_only` Roles |
+
+Claude Code lists `--append-system-prompt`, not a separate `--append-system-prompt-file`
+option. Antigravity prints help on stderr. For [Microsoft Freehand](https://github.com/microsoft/FreeHand),
+mise first installed `uv` `0.14.0` under a separate lock, then locked and installed
+`python` `3.14.11` alongside `pipx:freehand-ai`. Keep the `.mise/locks` files with
+`mise.lock`. These checks did not start a Session or test provider access.
+
 1. Install the binary atomically on the Agent Host:
 
 ```sh
@@ -108,11 +141,14 @@ sudo ./deploy/install-outpost.sh ./tmp/jidoka-outpost
 ```
 
 2. Create a separate non-root account for Agents. Install the terminal driver (`orca-ide` on
-   Linux, `orca` on macOS, or `hc`) and the Agent CLIs in that account's `~/.local/bin` or a
-   system location. Start the driver runtime in that account before the Outpost starts.
+   Linux, `orca` on macOS, or `hc`) and mise in that account's `~/.local/bin` or a
+   system location. Project activation and Orca terminal startup need `/bin/bash`. Start the driver
+   runtime in that account before the Outpost starts.
    For a headless Linux machine, install the [Orca server](https://orca.dev/docs/remote-servers#install-only-the-server-on-linux)
    and run `ORCA_SERVE_RUNTIME=orcad orca-ide serve --bind 127.0.0.1 --no-pairing` as the Agents'
-   user with its own `XDG_RUNTIME_DIR`. Sign the Agent CLIs into their providers as that user.
+   user with its own `XDG_RUNTIME_DIR`. Provide Subscription access as that user. The Outpost
+   installs and verifies pinned CLIs before advertising them. It never substitutes another
+   CLI from `PATH`. A Manager-only Outpost needs neither mise nor an Agent CLI.
    Do not copy Forge credentials or an SSH agent socket into the account.
 3. Give only the Outpost account passwordless `sudo` **to the Agents' account**, not the
    reverse. For example, edit a dedicated sudoers file with `visudo`:
@@ -165,7 +201,15 @@ directory writable for automatic updates.
 
 ### Upgrade existing Hosts
 
-Upgrade the Factory and the Outpost together: this release uses a new Link protocol version.
+Upgrade Factory and Outpost together: Link version 2 is incompatible with version 1.
+Pause new starts, back up both stores and private state, install mise and configure pins,
+then check the advertised kinds before resuming. Keep the private locks and versioned
+installations. Restarting the Outpost adopts running terminals without reinstalling
+Project tools. New Runs, including resumed Sessions, prepare the Worktree afresh. Project
+configuration and hooks execute as the Agents' user before the Run receives MCP and wrq
+access. They may execute again after an interrupted attempt. A setup timeout is a Wait:
+inspect the original terminal before intervening. Do not remove pending-open files to
+force a second launch. Repair the failing tool or configuration, not the Worktree history.
 Use one shared `jidoka-outpost` binary readable and executable by the Agents' user. The
 Agents use that executable for MCP authorization; they do not get access to Outpost state.
 
@@ -186,7 +230,8 @@ Run `git repack -a -d` in the stopped Clone to copy the borrowed objects. Move t
 file out of `.git/objects/info/`, then run `git fsck --full` and verify the local branch tips and
 linked Worktrees before retrying. Restore the alternates file if verification fails.
 
-To roll back the rollout, stop Worker starts and preserve the Host and Outpost state. Use
+To roll back, stop starts and drain preparations. Preserve Worktrees, Sessions and locks,
+restore the matching Factory and Outpost backups and the previous Agent programs. Use
 `--manager-only` if the Outpost still needs Manager access, or restore a pre-rollout
 backup for inspection. Do not add a remote or give the Agents Forge credentials to keep
 an older Outpost starting Workers.
