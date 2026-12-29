@@ -674,9 +674,36 @@ async fn manager_mcp_tools_read_reply_and_decide_with_audit_events() {
     assert_eq!(call_mcp(json!({"jsonrpc": "2.0", "id": 11, "method": "tools/call", "params": {"name": "manager_reply", "arguments": {"message": ask_msg.0, "body": "closed"}}}), bearer.clone()).await.1["result"]["isError"], true);
     assert_eq!(call_mcp(json!({"jsonrpc": "2.0", "id": 20, "method": "tools/call", "params": {"name": "manager_decide", "arguments": {"message": 999_999, "run": true}}}), bearer.clone()).await.1["result"]["isError"], true);
 
+    for (name, args, expected) in [
+        (
+            "manager_resolve_input",
+            json!({"message": ask_msg.0}),
+            "out of scope or already answered",
+        ),
+        (
+            "manager_decide_guarded_handoff",
+            json!({"message": head_msg.0, "headSha": "cafe1234", "approve": true}),
+            "Decision not recorded",
+        ),
+    ] {
+        let (status, response, _) = call_mcp(
+            json!({"jsonrpc": "2.0", "id": 23, "method": "tools/call", "params": {"name": name, "arguments": args}}),
+            bearer.clone(),
+        ).await;
+        assert_eq!(status, 200);
+        assert_eq!(response["result"]["isError"], true, "{response}");
+        assert!(
+            response["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains(expected),
+            "{response}"
+        );
+    }
     // Invalid/expired bearer token must return HTTP 401 with WWW-Authenticate: Bearer error="invalid_token".
     for (id, name, args) in [
         (9, "manager_inbox", json!({"project": "jidoka"})),
+        (24, "manager_resolve_input", json!({"message": ask_msg.0})),
         (
             10,
             "manager_reply",
@@ -712,6 +739,17 @@ async fn manager_mcp_tools_read_reply_and_decide_with_audit_events() {
         (16, "manager_decide", json!({})),
         (17, "manager_decide", json!({"message": 1})),
         (18, "nope", json!({})),
+        (25, "manager_resolve_input", json!({"message": u64::MAX})),
+        (
+            26,
+            "manager_decide_guarded_handoff",
+            json!({"message": 0, "headSha": "cafe1234", "approve": true}),
+        ),
+        (
+            27,
+            "manager_decide_guarded_handoff",
+            json!({"message": head_msg.0, "headSha": "  ", "approve": true}),
+        ),
         (
             22,
             "manager_decide_guarded_handoff",
@@ -924,13 +962,62 @@ async fn manager_decide_via_escalated_inbox_message_and_oauth_pkce_checks() {
 
 #[tokio::test]
 async fn manager_mcp_surfaces_link_errors_cleanly() {
+    use jidoka_protocol::client::{ByteStream, Transport, TransportError, jidoka_link::Client};
+
+    struct Offline;
+    impl Transport for Offline {
+        fn send(
+            &self,
+            _: axum::http::Request<axum::body::Bytes>,
+        ) -> impl Future<Output = Result<axum::http::Response<ByteStream>, TransportError>>
+        {
+            std::future::ready(Err(TransportError::new("private transport details")))
+        }
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let link = OverLink(Client::new(Offline, "https://fac.example"));
+    let app = oauth::router(&base, "https://fac.example", Arc::new(link));
+    let task = tokio::spawn(async move {
+        drop(axum::serve(listener, app).await);
+    });
+
+    for (name, args) in [
+        ("manager_inbox", json!({"project": "jidoka"})),
+        ("manager_resolve_input", json!({"message": 42})),
+        (
+            "manager_decide_guarded_handoff",
+            json!({"message": 42, "headSha": "cafe1234", "approve": true}),
+        ),
+    ] {
+        let resp = http_req(
+            "POST",
+            format!("{base}/manager/mcp"),
+            Some("Bearer tok".to_owned()),
+            Some("application/json"),
+            Some(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": args}}).to_string()),
+        ).await;
+        assert_eq!(resp.status, 200);
+        let body: Value = serde_json::from_str(&resp.body).unwrap();
+        assert_eq!(body["result"]["isError"], true);
+        assert_eq!(
+            body["result"]["content"][0]["text"],
+            "Factory unreachable; try again later"
+        );
+    }
+    task.abort();
+}
+
+#[tokio::test]
+async fn manager_mcp_reports_the_guarded_decision_accepted_for_the_requested_head() {
     use jidoka_outpost_cli::oauth::{ManagerErr, ManagerLink, TokenWait};
     use jidoka_protocol::types as wire;
     use std::future::Future;
     use std::pin::Pin;
 
-    struct DownLink;
-    impl ManagerLink for DownLink {
+    struct Decisions;
+    impl ManagerLink for Decisions {
         fn ask(
             &self,
             _: Vec<String>,
@@ -976,13 +1063,21 @@ async fn manager_mcp_surfaces_link_errors_cleanly() {
         }
         fn decide_guarded_handoff(
             &self,
-            _: &str,
-            _: u64,
-            _: &str,
-            _: bool,
+            token: &str,
+            message: u64,
+            head_sha: &str,
+            approve: bool,
         ) -> Pin<Box<dyn Future<Output = Result<wire::RequestAnswered, ManagerErr>> + Send + '_>>
         {
-            Box::pin(async { Err(ManagerErr::Link("offline".to_owned())) })
+            assert_eq!(token, "tok");
+            assert_eq!(head_sha, "cafe1234");
+            assert_eq!(message, if approve { 41 } else { 42 });
+            Box::pin(async {
+                Ok(wire::RequestAnswered {
+                    closed: vec![],
+                    delivered: None,
+                })
+            })
         }
         fn decide(
             &self,
@@ -997,26 +1092,26 @@ async fn manager_mcp_surfaces_link_errors_cleanly() {
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
-    let app = oauth::router(&base, "https://fac.example", Arc::new(DownLink));
+    let app = oauth::router(&base, "https://fac.example", Arc::new(Decisions));
     let task = tokio::spawn(async move {
         drop(axum::serve(listener, app).await);
     });
 
-    let resp = http_req(
-        "POST",
-        format!("{base}/manager/mcp"),
-        Some("Bearer tok".to_owned()),
-        Some("application/json"),
-        Some(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "manager_inbox", "arguments": {"project": "jidoka"}}}).to_string()),
-    )
-    .await;
-    let body: Value = serde_json::from_str(&resp.body).unwrap();
-    assert_eq!(body["result"]["isError"], true);
-    assert!(
-        body["result"]["content"][0]["text"]
-            .as_str()
-            .unwrap()
-            .contains("unreachable")
-    );
+    for (message, approve, expected) in [
+        (41, true, "Guarded-path changes approved"),
+        (42, false, "Guarded-path changes declined"),
+    ] {
+        let resp = http_req(
+            "POST",
+            format!("{base}/manager/mcp"),
+            Some("Bearer tok".to_owned()),
+            Some("application/json"),
+            Some(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "manager_decide_guarded_handoff", "arguments": {"message": message, "headSha": "cafe1234", "approve": approve}}}).to_string()),
+        ).await;
+        assert_eq!(resp.status, 200);
+        let body: Value = serde_json::from_str(&resp.body).unwrap();
+        assert_eq!(body["result"]["isError"], false);
+        assert_eq!(body["result"]["content"][0]["text"], expected);
+    }
     task.abort();
 }

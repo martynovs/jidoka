@@ -1661,3 +1661,98 @@ fn trouble<R: std::fmt::Debug>(error: jidoka_protocol::client::Error<R>) -> Trou
         other => Trouble::Down(other.to_string()),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{Checkout, MirrorRoute, Mirrors, WorkerGit, Worktrees, registered_route};
+    use jidoka_auth::{Account, ProjectId};
+    use jidoka_factory_cli::service::Service;
+    use jidoka_factory_store::{ForgeSsh, People as _, ProjectRow, Registry as _};
+    use jidoka_factory_store_sqlite::Sqlite;
+    use jidoka_protocol::irpc::jidoka_link::{Remote, spawn};
+    use std::sync::Arc;
+
+    #[test]
+    fn a_review_checkout_supplies_no_managed_git_directory() {
+        let review = Checkout::Review(Worktrees::new("git"), "review".into());
+        assert_eq!(review.git_dir().expect("review checkout"), None);
+    }
+
+    #[tokio::test]
+    async fn a_factory_refusal_blocks_the_previously_confirmed_route() {
+        let root = crate::agent_files::tests::Scratch::new().unwrap();
+        let store = Arc::new(Sqlite::memory().expect("Factory store"));
+        let link = Remote(spawn(Arc::new(Service::new(store, "o1".to_owned()))));
+        let git =
+            Arc::new(WorkerGit::new(Arc::new(Mirrors::new("git", &root.0))).with_factory(link));
+        let route = MirrorRoute {
+            ssh_url: "ssh://git@forge.example/o/p.git".to_owned(),
+            known_hosts: "forge.example ssh-ed25519 fixture\n".to_owned(),
+        };
+        git.confirm_route("p", &route).expect("install pins");
+        assert!(git.route_is_current("p", &route));
+        let error = git.authorize_route("p").await.expect_err("no write Access");
+        assert!(
+            error
+                .to_string()
+                .contains("Project p has no confirmed Forge SSH route"),
+            "{error}"
+        );
+        assert!(!git.route_is_current("p", &route));
+    }
+
+    #[tokio::test]
+    async fn offering_a_key_cannot_authorize_a_changed_or_withdrawn_route() {
+        const KEY: &str =
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIC";
+        const HOST_KEY: &str =
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB";
+        let store = Arc::new(Sqlite::memory().expect("Factory store"));
+        let project = ProjectRow {
+            id: "p".to_owned(),
+            forge: "forgejo".to_owned(),
+            url: "https://forge.example".to_owned(),
+            repo: "o/p".to_owned(),
+            close_on_completion: true,
+            token_last_four: String::new(),
+        };
+        let route = ForgeSsh {
+            url: "ssh://git@forge.example/o/p.git".to_owned(),
+            host_keys: vec![HOST_KEY.to_owned()],
+        };
+        store
+            .set_project_with_ssh(&project, None, Some(&route))
+            .expect("set new route");
+        let admins = vec![("github.com".to_owned(), "alice".to_owned())];
+        store
+            .change_directory(&admins, 1, "register", &mut |directory| {
+                let user = directory.forge_sign_in(
+                    &Account {
+                        forge: "github.com".to_owned(),
+                        id: "1".to_owned(),
+                        username: "alice".to_owned(),
+                    },
+                    1,
+                )?;
+                directory.adopt(user, &ProjectId("p".to_owned()))?;
+                directory.register_outpost(user, "o1")
+            })
+            .expect("register Outpost");
+        let service = Service::new(store, "o1".to_owned()).with_admins(Arc::new(admins));
+        let link = Remote(spawn(Arc::new(service)));
+        let old = MirrorRoute {
+            ssh_url: "ssh://git@old.example/o/p.git".to_owned(),
+            known_hosts: "old.example ssh-ed25519 fixture\n".to_owned(),
+        };
+        for (project, key, reason) in [
+            ("p", KEY, "changed during key preparation"),
+            ("withdrawn", KEY, "was withdrawn"),
+            ("p", "invalid", "OpenSSH Ed25519 public key"),
+        ] {
+            let error = registered_route(&link, project, old.clone(), key.to_owned())
+                .await
+                .expect_err("must not install old route");
+            assert!(error.to_string().contains(reason), "{error}");
+        }
+    }
+}
