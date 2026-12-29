@@ -94,6 +94,18 @@ fn parse_tool_completions_startup_dialog_pi_thinking_and_worktree_mtime() {
 }
 
 #[test]
+fn pi_repair_preserves_crlf_and_an_unterminated_final_turn() {
+    let failed = r#"{"role":"assistant","stopReason":"aborted","content":[{"type":"thinking"}]}"#;
+    let repaired = strip_pi_failed_thinking(&format!("{failed}\r\n{failed}"));
+    let (first, last) = repaired.split_once("\r\n").unwrap();
+    assert_eq!(first, last);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(last).unwrap(),
+        json!({"role":"assistant","stopReason":"aborted","content":[]})
+    );
+}
+
+#[test]
 fn worktree_mtime_and_jsonl_delta_helpers() {
     // Bounded worktree mtime check skips .git and detects recent modifications.
     let dir = std::env::temp_dir().join(format!("jidoka-mtime-{}", std::process::id()));

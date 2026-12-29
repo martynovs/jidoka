@@ -181,9 +181,14 @@ fn os_parent_of(pid: u32) -> Option<u32> {
 }
 
 #[cfg(target_os = "linux")]
-fn os_birth_of(pid: u32) -> Option<String> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    parse_proc_stat(&stat).map(|(_, birth)| birth)
+fn os_birth_as(pid: u32, agent_user: Option<&str>) -> Option<String> {
+    let path = format!("/proc/{pid}/stat");
+    let stat = if agent_user.is_some() {
+        agent_files::read(agent_user, Path::new(&path), METADATA_LIMIT).ok()?
+    } else {
+        std::fs::read(path).ok()?
+    };
+    parse_proc_stat(std::str::from_utf8(&stat).ok()?).map(|(_, birth)| birth)
 }
 
 #[cfg(target_os = "linux")]
@@ -209,7 +214,7 @@ fn os_holders(worktree: &Path, agent_user: Option<&str>) -> Result<Vec<ProcessIn
                     .any(|fd| std::fs::read_link(fd.path()).is_ok_and(|p| p.starts_with(&root)))
             });
         if (holds_cwd || holds_fd)
-            && let Some(birth_id) = os_birth_of(pid)
+            && let Some(birth_id) = os_birth_as(pid, None)
         {
             found.push(ProcessInfo { pid, birth_id });
         }
@@ -281,6 +286,11 @@ fn agent_holders(root: &Path, user: &str) -> Result<Vec<ProcessInfo>, String> {
         .arg(root)
         .output()
         .map_err(|why| why.to_string())?;
+    parse_agent_holders(&out)
+}
+
+#[cfg(target_os = "linux")]
+fn parse_agent_holders(out: &std::process::Output) -> Result<Vec<ProcessInfo>, String> {
     if !out.status.success() {
         return Err(format!(
             "Agent process inspection exited {}: {}",
@@ -312,7 +322,7 @@ fn os_parent_of(pid: u32) -> Option<u32> {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn os_birth_of(pid: u32) -> Option<String> {
+fn os_birth_as(pid: u32, _agent_user: Option<&str>) -> Option<String> {
     let out = Command::new("ps")
         .args(["-o", "lstart=", "-p", &pid.to_string()])
         .output()
@@ -335,24 +345,12 @@ fn os_holders(worktree: &Path, agent_user: Option<&str>) -> Result<Vec<ProcessIn
     let mut found = Vec::new();
     for line in String::from_utf8_lossy(&out.stdout).lines() {
         if let Ok(pid) = line.trim().parse::<u32>()
-            && let Some(birth_id) = os_birth_of(pid)
+            && let Some(birth_id) = os_birth_as(pid, None)
         {
             found.push(ProcessInfo { pid, birth_id });
         }
     }
     Ok(found)
-}
-
-fn os_birth_as(pid: u32, agent_user: Option<&str>) -> Option<String> {
-    #[cfg(target_os = "linux")]
-    if let Some(user) = agent_user {
-        let path = PathBuf::from(format!("/proc/{pid}/stat"));
-        let stat = agent_files::read(Some(user), &path, METADATA_LIMIT).ok()?;
-        return parse_proc_stat(std::str::from_utf8(&stat).ok()?).map(|(_, birth)| birth);
-    }
-    #[cfg(not(target_os = "linux"))]
-    let _ = agent_user;
-    os_birth_of(pid)
 }
 
 fn os_signal(pid: u32, sig: i32, agent_user: Option<&str>) -> bool {
@@ -590,8 +588,7 @@ fn metadata_path(bytes: &[u8]) -> Option<&Path> {
     (!value.is_empty() && !value.contains(['\0', '\n', '\r'])).then(|| Path::new(value))
 }
 
-/// Resolve only a linked Worktree whose Git metadata points back to its own checkout.
-pub(crate) fn parent_git_repo(worktree: &Path, agent_user: Option<&str>) -> Option<PathBuf> {
+fn linked_git_dir(worktree: &Path, agent_user: Option<&str>) -> Option<PathBuf> {
     if !std::fs::symlink_metadata(worktree).ok()?.is_dir() {
         return None;
     }
@@ -601,20 +598,35 @@ pub(crate) fn parent_git_repo(worktree: &Path, agent_user: Option<&str>) -> Opti
     }
     let text = agent_files::read(agent_user, &dot_git, METADATA_LIMIT).ok()?;
     let metadata = worktree.join(metadata_path(text.strip_prefix(b"gitdir: ")?)?);
-    let metadata = std::fs::canonicalize(metadata).ok()?;
-    let worktrees_dir = metadata.parent()?;
-    let repo_git = worktrees_dir.parent()?;
-    if !worktrees_dir.ends_with("worktrees") || !repo_git.ends_with(".git") {
-        return None;
-    }
+    std::fs::canonicalize(metadata).ok()
+}
+
+fn registered_common_dir(
+    metadata: &Path,
+    worktree: &Path,
+    agent_user: Option<&str>,
+) -> Option<PathBuf> {
     let backlink = agent_files::read(agent_user, &metadata.join("gitdir"), METADATA_LIMIT).ok()?;
     let backlink = metadata.join(metadata_path(&backlink)?);
     let common = agent_files::read(agent_user, &metadata.join("commondir"), METADATA_LIMIT).ok()?;
     if !backlink.ends_with(".git")
         || std::fs::canonicalize(backlink.parent()?).ok()?
             != std::fs::canonicalize(worktree).ok()?
-        || std::fs::canonicalize(metadata.join(metadata_path(&common)?)).ok()? != repo_git
     {
+        return None;
+    }
+    std::fs::canonicalize(metadata.join(metadata_path(&common)?)).ok()
+}
+
+/// Resolve only a linked Worktree whose Git metadata points back to its own checkout.
+pub(crate) fn parent_git_repo(worktree: &Path, agent_user: Option<&str>) -> Option<PathBuf> {
+    let metadata = linked_git_dir(worktree, agent_user)?;
+    let worktrees_dir = metadata.parent()?;
+    let repo_git = worktrees_dir.parent()?;
+    if !worktrees_dir.ends_with("worktrees") || !repo_git.ends_with(".git") {
+        return None;
+    }
+    if registered_common_dir(&metadata, worktree, agent_user)? != repo_git {
         return None;
     }
     Some(repo_git.parent()?.to_path_buf())
@@ -960,6 +972,49 @@ mod tests {
         path
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn holder_inspection_never_treats_partial_results_as_a_complete_sweep() {
+        let inspect = |script: &str| {
+            let out = super::agent_files::shell(None, script).output().unwrap();
+            super::parse_agent_holders(&out)
+        };
+        assert_eq!(
+            inspect("printf '123 456\\n'").unwrap(),
+            vec![super::ProcessInfo {
+                pid: 123,
+                birth_id: "456".to_owned()
+            }]
+        );
+        assert_eq!(
+            inspect("printf '123 456\\n789\\n'").unwrap_err(),
+            "invalid Agent process identity"
+        );
+        let failure =
+            inspect("printf '123 456\\n'; echo 'identity changed' >&2; exit 2").unwrap_err();
+        assert!(failure.contains("identity changed"), "{failure}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unavailable_agent_inspection_never_uses_the_outpost_process_view() {
+        use std::process::{Command, Stdio};
+
+        let dir = crate::agent_files::tests::Scratch::new().unwrap();
+        let user = Some("invalid\0user");
+        super::worktree_has_holders(&dir.0, user).unwrap_err();
+
+        let mut child = Command::new("/bin/cat")
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let birth = super::os_birth_as(child.id(), None);
+        let inaccessible = super::os_birth_as(child.id(), user);
+        assert!(child.wait().unwrap().success());
+        assert!(birth.is_some());
+        assert_eq!(inaccessible, None);
+    }
+
     #[test]
     fn candidates_require_host_clone_and_reciprocal_metadata_and_skip_active_cwds() {
         let base = temp_dir();
@@ -987,6 +1042,13 @@ mod tests {
         let idle = link("idle", &repo);
         let active = link("active", &repo);
         let forged = link("forged", &repo);
+        let redirected = link("redirected", &repo);
+        fs::write(
+            repo.join(".git/worktrees/redirected/commondir"),
+            "../../..\n",
+        )
+        .unwrap();
+        assert_eq!(super::parent_git_repo(&redirected, None), None);
         let oversized = link("oversized", &repo);
         let misplaced = link("misplaced", &outside);
         let nested = active.join("nested");

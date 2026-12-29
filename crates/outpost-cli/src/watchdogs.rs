@@ -6,6 +6,7 @@ use std::ffi::OsString;
 use std::io::{self, BufRead, BufReader, BufWriter, ErrorKind, Read as _, Seek as _, Write};
 use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::time::{Duration, SystemTime};
 
 use jidoka_domain::run_watchdogs::{ProviderFault, classify_provider_error};
@@ -260,12 +261,15 @@ pub fn find_session_file(worktree: &Path) -> Option<PathBuf> {
 }
 
 pub(crate) fn find_session_file_as(user: Option<&str>, worktree: &Path) -> Option<PathBuf> {
-    const MAX_PATH_BYTES: u64 = 4096;
-
     let Some(user) = user else {
         return find_session_file(worktree);
     };
-    let mut command = crate::agent_files::helper_command(user, "agent-find-session").ok()?;
+    let command = crate::agent_files::helper_command(user, "agent-find-session");
+    find_session_with_helper(command.ok()?, worktree)
+}
+
+fn find_session_with_helper(mut command: Command, worktree: &Path) -> Option<PathBuf> {
+    const MAX_PATH_BYTES: u64 = 4096;
     command.arg(std::path::absolute(worktree).ok()?);
     let mut bytes = Vec::new();
     let len = crate::agent_files::helper_output(command, |stdout| {
@@ -530,7 +534,15 @@ pub(crate) fn strip_pi_failed_thinking_as(
     let Some(user) = user else {
         return rewrite_pi_session(path, offset);
     };
-    let mut command = crate::agent_files::helper_command(user, "agent-strip-pi")?;
+    let command = crate::agent_files::helper_command(user, "agent-strip-pi");
+    repair_pi_with_helper(command?, path, offset)
+}
+
+fn repair_pi_with_helper(
+    mut command: Command,
+    path: &Path,
+    offset: u64,
+) -> io::Result<Option<u64>> {
     command
         .arg(std::path::absolute(path)?)
         .arg(offset.to_string());
@@ -610,4 +622,124 @@ pub fn worktree_recently_modified(
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        copy_record_end, find_session_file_as, find_session_with_helper, read_complete_jsonl_delta,
+        repair_pi_with_helper, strip_pi_failed_thinking_as, write_pi_repair_result,
+        write_session_path,
+    };
+    use crate::agent_files::{shell, tests::Scratch};
+    use serde_json::Value;
+    use std::ffi::OsString;
+    use std::fs;
+    use std::io::{self, BufReader, ErrorKind, Seek as _, Write as _};
+    use std::os::unix::ffi::OsStringExt as _;
+
+    #[test]
+    fn session_helper_preserves_path_bytes_and_rejects_an_oversized_reply() {
+        let dir = Scratch::new().unwrap();
+        let reply = dir.0.join("reply");
+        let discover = || find_session_with_helper(shell(None, r#"/bin/cat "$1/reply""#), &dir.0);
+        let mut bytes = Vec::new();
+        write_session_path(&dir.0, &mut bytes).unwrap();
+        assert_eq!(bytes, b"");
+        fs::write(&reply, &bytes).unwrap();
+        assert_eq!(discover(), None);
+
+        let sessions = dir.0.join(".pi/sessions");
+        fs::create_dir_all(&sessions).unwrap();
+        let path = sessions.join(OsString::from_vec(b"run \xff.jsonl".to_vec()));
+        fs::write(&path, b"{}\n").unwrap();
+        write_session_path(&dir.0, &mut bytes).unwrap();
+        fs::write(&reply, &bytes).unwrap();
+        assert_eq!(discover(), Some(path));
+        fs::write(&reply, vec![b'x'; 4097]).unwrap();
+        assert_eq!(discover(), None);
+    }
+
+    #[test]
+    fn an_unavailable_agent_helper_never_falls_back_to_the_outpost_user() {
+        let dir = Scratch::new().unwrap();
+        let path = dir.0.join(".jidoka-session.jsonl");
+        let failed =
+            b"{\"role\":\"assistant\",\"error\":true,\"content\":[{\"type\":\"thinking\"}]}\n";
+        fs::write(&path, failed).unwrap();
+        let user = Some("invalid\0user");
+        assert_eq!(find_session_file_as(user, &dir.0), None);
+        strip_pi_failed_thinking_as(user, &path, failed.len() as u64).unwrap_err();
+        assert_eq!(fs::read(path).unwrap(), failed);
+    }
+
+    #[test]
+    fn pi_helper_returns_the_repaired_offset_and_distinguishes_retry_from_corruption() {
+        let dir = Scratch::new().unwrap();
+        let path = dir.0.join("session");
+        let failed =
+            b"{\"role\":\"assistant\",\"error\":true,\"content\":[{\"type\":\"thinking\"}]}\r\n";
+        let offset = failed.len() as u64;
+        let receive = |bytes: &[u8]| {
+            fs::write(dir.0.join(format!("session.{offset}")), bytes).unwrap();
+            repair_pi_with_helper(shell(None, r#"/bin/cat "$1.$2""#), &path, offset)
+        };
+        let mut reply = Vec::new();
+        let missing = write_pi_repair_result(&path, offset, &mut reply).unwrap_err();
+        assert_eq!(missing.kind(), ErrorKind::NotFound);
+        assert_eq!(reply, b"");
+
+        fs::write(&path, failed).unwrap();
+        write_pi_repair_result(&path, offset, &mut reply).unwrap();
+        let repaired = fs::read(&path).unwrap();
+        assert!(repaired.ends_with(b"\r\n"));
+        assert_eq!(
+            serde_json::from_slice::<Value>(&repaired).unwrap(),
+            serde_json::json!({"role":"assistant", "error":true, "content":[]})
+        );
+        let corrected = repaired.len() as u64;
+        assert_eq!(receive(&reply).unwrap(), Some(corrected));
+
+        reply.clear();
+        write_pi_repair_result(&path, corrected, &mut reply).unwrap();
+        assert_eq!(receive(&reply).unwrap(), None);
+        assert_eq!(receive(&[2]).unwrap_err().kind(), ErrorKind::WouldBlock);
+        assert_eq!(receive(&[3]).unwrap_err().kind(), ErrorKind::InvalidData);
+        assert_eq!(
+            receive(&[1, 0]).unwrap_err().kind(),
+            ErrorKind::UnexpectedEof
+        );
+    }
+
+    #[test]
+    fn oversized_record_copy_stops_at_the_first_newline_or_reports_a_partial_record() {
+        let mut source = BufReader::with_capacity(2, b"tail\nnext".as_slice());
+        let mut target = Vec::new();
+        assert!(copy_record_end(&mut source, &mut target).unwrap());
+        assert_eq!(target, b"tail\n");
+        target.clear();
+        assert!(!copy_record_end(&mut source, &mut target).unwrap());
+        assert_eq!(target, b"next");
+    }
+
+    #[test]
+    fn delta_skips_an_oversized_record_without_consuming_the_next_one() {
+        let dir = Scratch::new().unwrap();
+        let path = dir.0.join("session.jsonl");
+        let mut file = fs::File::create(&path).unwrap();
+        let end = 32 * 1024 * 1024;
+        file.seek(io::SeekFrom::Start(end)).unwrap();
+        file.write_all(b"\n{}\n").unwrap();
+        let mut offset = 0;
+        assert_eq!(
+            read_complete_jsonl_delta(&path, &mut offset).as_deref(),
+            Some("")
+        );
+        assert_eq!(offset, end + 1);
+        assert_eq!(
+            read_complete_jsonl_delta(&path, &mut offset).as_deref(),
+            Some("{}\n")
+        );
+        assert_eq!(offset, end + 4);
+    }
 }

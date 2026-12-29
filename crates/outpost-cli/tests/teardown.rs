@@ -438,6 +438,40 @@ fn ai_trailer_hook_strips_vendor_trailers_and_chains_repo_hooks() {
     drop(std::fs::remove_dir_all(&root));
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn a_missing_worktree_leaves_the_process_sweep_unresolved() {
+    let root = temp_dir("missing");
+    let missing = root.join("removed");
+    let report = jidoka_outpost_cli::teardown::sweep_worktree(&missing);
+    std::fs::remove_dir(root).unwrap();
+    assert!(matches!(report, SweepReport::Unresolved(why) if why.contains("removed")));
+}
+
+#[test]
+fn a_locked_worktree_keeps_its_session_when_git_refuses_removal() {
+    let root = temp_dir("locked");
+    let repo = root.join("repo");
+    let tree = root.join("worker");
+    let session = root.join("worker.session");
+    std::fs::create_dir(&repo).unwrap();
+    git(&repo, &["init", "-b", "main"]);
+    git(&repo, &["commit", "--allow-empty", "-m", "init"]);
+    let oid = git(&repo, &["rev-parse", "main"]);
+    git(
+        &repo,
+        &["worktree", "add", "--detach", tree.to_str().unwrap()],
+    );
+    git(&repo, &["worktree", "lock", tree.to_str().unwrap()]);
+    std::fs::write(&session, "resume").unwrap();
+
+    let error = remove_clean_worktree(Path::new("git"), &tree, oid.trim(), None).unwrap_err();
+    assert!(error.contains("git worktree remove exited"), "{error}");
+    assert!(tree.join(".git").is_file());
+    assert_eq!(std::fs::read_to_string(session).unwrap(), "resume");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 #[test]
 fn remove_clean_worktree_preserves_unbound_branches_and_removes_only_its_notes() {
     let root = temp_dir("remove-clean");
@@ -480,6 +514,9 @@ fn remove_clean_worktree_preserves_unbound_branches_and_removes_only_its_notes()
     let session_file = root.join("worktrees").join("w-jidoka-1-dev.session");
     let fresh_session = root.join("worktrees").join("w-jidoka-1-dev.w2.session");
     let current_file = root.join("worktrees").join("w-jidoka-1-dev.current");
+    let read_only = root
+        .join("worktrees")
+        .join("w-jidoka-1-dev.read-only-current");
     let review_note = root.join("worktrees").join("w-jidoka-1-dev.review-worker");
     std::fs::write(&session_file, "").unwrap();
     std::fs::write(&fresh_session, "").unwrap();
@@ -487,6 +524,7 @@ fn remove_clean_worktree_preserves_unbound_branches_and_removes_only_its_notes()
     std::fs::write(&review_note, "review-worker").unwrap();
     let default_oid = git(&repo, &["rev-parse", "main"]);
     let default_oid = default_oid.trim();
+    std::fs::write(&read_only, format!("review-worker {default_oid}\nw2")).unwrap();
 
     // Fail closed on symbolic or missing baselines.
     assert!(!remove_clean_worktree(Path::new("git"), &wt, "HEAD", None).unwrap());
@@ -494,6 +532,7 @@ fn remove_clean_worktree_preserves_unbound_branches_and_removes_only_its_notes()
     assert!(wt.exists());
 
     // Ordinary directories and submodule or bare-repo markers are not linked Worktrees.
+    std::fs::create_dir_all(repo.join(".git/modules/sub")).unwrap();
     std::fs::write(sub_wt.join(".git"), "gitdir: ../repo/.git/modules/sub\n").unwrap();
     std::fs::write(
         bare_wt.join(".git"),
@@ -560,11 +599,12 @@ fn remove_clean_worktree_preserves_unbound_branches_and_removes_only_its_notes()
         "must preserve .current for active fresh worktree w2"
     );
 
-    // Retiring fresh worktree w2 removes both its .session and the matching .current pointer.
+    assert!(read_only.exists());
     assert!(remove_clean_worktree(Path::new("git"), &wt_fresh, default_oid, None).unwrap());
     assert!(!wt_fresh.exists());
     assert!(!fresh_session.exists());
     assert!(!current_file.exists());
+    assert!(!read_only.exists());
 
     let branches = git(&repo, &["branch", "--list"]);
     assert!(branches.contains("main"), "{branches}");
