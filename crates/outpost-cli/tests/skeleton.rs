@@ -13,10 +13,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
+use jidoka_factory_cli::drive::Driver as FactoryDriver;
 use jidoka_factory_cli::layers::NoFiles;
 use jidoka_factory_cli::outposts::Outposts;
 use jidoka_factory_cli::service::serve_with;
-use jidoka_factory_store::{Fleet as _, Key, Store};
+use jidoka_factory_store::{Fleet as _, Issue, Key, Store};
 use jidoka_factory_store_sqlite::Sqlite as FactoryDb;
 use jidoka_outpost_cli::hosts::{Host, Probe};
 use jidoka_outpost_cli::sync::{Error, Outpost, Report, Settings, Token, terminal_name};
@@ -131,6 +132,28 @@ impl World {
             .into_iter()
             .map(|event| event.kind)
             .collect()
+    }
+
+    fn factory_driver(&self) -> FactoryDriver<FactoryDb> {
+        FactoryDriver::new(
+            Arc::clone(&self.factory),
+            vec![self.outpost_endpoint.id().to_string()],
+        )
+    }
+
+    fn place_triage(&self, number: u64, name: &str) {
+        self.factory
+            .adopt_issue(
+                &Issue {
+                    project: "p".to_owned(),
+                    number,
+                    title: "Work".to_owned(),
+                },
+                "triage",
+                worker(name),
+                1,
+            )
+            .unwrap();
     }
 
     fn terminals(&self) -> Vec<String> {
@@ -1158,6 +1181,7 @@ async fn a_done_through_the_outpost_moves_the_course_and_starts_the_next_steps_a
     use jidoka_factory_cli::drive::Driver;
 
     let world = world(true).await;
+    route_project_to_outpost(&world, "p");
     let outpost = world.outpost();
     let triage = Key {
         issue: "p#1".to_owned(),
@@ -1288,39 +1312,68 @@ async fn an_outpost_asks_for_a_manager_takes_its_token_and_relays_its_reply_over
 }
 
 #[tokio::test]
-async fn the_agent_of_a_worker_that_said_its_step_is_done_is_closed_after_a_while_and_no_other() {
+async fn a_restart_recovers_an_accepted_done_among_refused_duplicates() {
     let world = world(true).await;
-    let outpost = world.outpost().closing_after(0);
-    world.factory.place(&key(), worker("w1"), 1).unwrap();
-    world.factory.place(&key_of("i2"), worker("w2"), 2).unwrap();
-    pass(&outpost).await.unwrap();
-    assert_eq!(world.terminals().len(), 2);
-
-    // Only the Worker that said it is done has its Agent closed.
-    world
-        .outpost_store
-        .record_event("agent_done", r#"{"worker":"w1","outcome":"done"}"#, 5)
-        .unwrap();
-    pass(&outpost).await.unwrap();
-    assert_eq!(
-        world.terminals(),
-        [terminal_name(&jidoka_domain::command::WorkerId(
-            "w2".into()
-        ))]
-    );
-
-    // Once only: the next pass has nothing more to close.
-    pass(&outpost).await.unwrap();
-    assert_eq!(world.terminals().len(), 1);
-
-    // Before its while has passed, the Agent is left to finish.
-    let patient = world.outpost();
-    world
-        .outpost_store
-        .record_event("agent_done", r#"{"worker":"w2","outcome":"done"}"#, 6)
-        .unwrap();
+    route_project_to_outpost(&world, "p");
+    let patient = world.outpost().closing_after(i64::MAX);
+    world.place_triage(1, "w1");
+    world.place_triage(2, "w2");
     pass(&patient).await.unwrap();
-    assert_eq!(world.terminals().len(), 1);
+
+    let now = jidoka_factory_cli::clock::now_ms();
+    let accepted = world
+        .outpost_store
+        .record_event("agent_done", r#"{"worker":"w1","outcome":"dev"}"#, now)
+        .unwrap();
+    let duplicates = [now - 100, now - 200].map(|at| {
+        world
+            .outpost_store
+            .record_event("agent_done", r#"{"worker":"w1","outcome":"dev"}"#, at)
+            .unwrap()
+    });
+    pass(&patient).await.unwrap();
+    let (skipped, failure) = world.factory_driver().pass();
+    assert!(failure.is_none(), "{failure:?}");
+    assert_eq!(
+        skipped.iter().map(|event| event.seq).collect::<Vec<_>>(),
+        duplicates
+    );
+    let outpost_id = world.outpost_endpoint.id().to_string();
+    assert_eq!(
+        world.factory.done_decision(&outpost_id, accepted).unwrap(),
+        Some(true)
+    );
+    for duplicate in duplicates {
+        assert_eq!(
+            world.factory.done_decision(&outpost_id, duplicate).unwrap(),
+            Some(false)
+        );
+    }
+
+    pass(&patient).await.unwrap();
+    assert!(
+        world.terminals().contains(&name("w1")),
+        "before the grace period"
+    );
+    let restarted = world.outpost().closing_after(0);
+    pass(&restarted).await.unwrap();
+    assert!(!world.terminals().contains(&name("w1")));
+    assert!(world.terminals().contains(&name("w2")));
+
+    pass(&world.outpost()).await.unwrap();
+    assert!(
+        !world.terminals().contains(&name("w1")),
+        "an accepted Agent does not reopen"
+    );
+    assert_eq!(
+        world
+            .outpost_kinds()
+            .iter()
+            .filter(|kind| *kind == "worker_exited")
+            .count(),
+        1
+    );
+    drop(std::fs::remove_dir_all(&world.work));
 }
 
 /// A probe that says what it is told to.
@@ -1522,6 +1575,7 @@ async fn an_agent_asks_and_the_answer_reaches_its_inbox_over_the_link() {
     use jidoka_outpost_cli::sync::Mcp;
 
     let world = world(true).await;
+    route_project_to_outpost(&world, "p");
     let tokens = Arc::new(Tokens::default());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/mcp", listener.local_addr().unwrap());
@@ -1611,6 +1665,27 @@ async fn an_agent_asks_and_the_answer_reaches_its_inbox_over_the_link() {
     drop(std::fs::remove_dir_all(&world.work));
 }
 
+fn route_project_to_outpost(world: &World, project: &str) {
+    use jidoka_auth::{Account, ProjectId};
+    use jidoka_factory_store::People as _;
+
+    let owner = Account {
+        forge: "forgejo".to_owned(),
+        id: "1".to_owned(),
+        username: "owner".to_owned(),
+    };
+    let admins = [(owner.forge.clone(), owner.username.clone())];
+    let outpost = world.outpost_endpoint.id().to_string();
+    world
+        .factory
+        .change_directory(&admins, 1, "register Project Outpost", &mut |directory| {
+            let user = directory.forge_sign_in(&owner, 1)?;
+            directory.adopt(user, &ProjectId(project.to_owned()))?;
+            directory.register_outpost(user, &outpost)
+        })
+        .unwrap();
+}
+
 /// The bearer of an Agent's Worker, as the Outpost wrote it for the Agent.
 fn bearer_of(world: &World, worker_name: &str) -> String {
     std::fs::read_to_string(world.work.join(format!("{}.bearer", name(worker_name)))).unwrap()
@@ -1663,6 +1738,7 @@ async fn serving_without_a_program() -> (
     use jidoka_outpost_cli::sync::Mcp;
 
     let world = world(true).await;
+    route_project_to_outpost(&world, "p");
     let tokens = Arc::new(Tokens::default());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/mcp", listener.local_addr().unwrap());
@@ -1865,6 +1941,7 @@ async fn an_outpost_given_no_program_starts_the_agent_of_the_kind_the_factory_sa
     use jidoka_outpost_cli::sync::Mcp;
 
     let world = world(true).await;
+    route_project_to_outpost(&world, "p");
     let tokens = Arc::new(jidoka_outpost_cli::mcp::Tokens::default());
     let link = Remote(client::<Protocol>(
         world.outpost_endpoint.clone(),
@@ -2239,66 +2316,154 @@ async fn agy_and_freehand_prepare_mcp_and_with_agents_filters_advertisement() {
 
 #[tokio::test]
 async fn refused_done_keeps_terminal_open_until_second_done_succeeds() {
-    use jidoka_factory_store::Messages;
+    let world = world(true).await;
+    route_project_to_outpost(&world, "p");
+    let outpost = world.outpost().closing_after(0);
+    let driver = world.factory_driver();
+    world.place_triage(1, "w1");
+    pass(&outpost).await.unwrap();
+
+    let now = jidoka_factory_cli::clock::now_ms();
+    world
+        .outpost_store
+        .record_event("agent_done", r#"{"worker":"w1","outcome":"unknown"}"#, now)
+        .unwrap();
+    pass(&outpost).await.unwrap();
+    assert_eq!(
+        world.terminals(),
+        [name("w1")],
+        "Factory only holds the Event"
+    );
+    let (skipped, failure) = driver.pass();
+    assert!(failure.is_none(), "{failure:?}");
+    assert!(skipped[0].why.contains("not a Pipeline"));
+
+    pass(&outpost).await.unwrap();
+    assert_eq!(world.terminals(), [name("w1")], "Factory refused the Event");
+
+    world
+        .outpost_store
+        .record_event("agent_done", r#"{"worker":"w1","outcome":"dev"}"#, now)
+        .unwrap();
+    pass(&outpost).await.unwrap();
+    assert_eq!(
+        world.terminals(),
+        [name("w1")],
+        "new Event awaits a decision"
+    );
+    let (skipped, failure) = driver.pass();
+    assert!(
+        skipped.is_empty() && failure.is_none(),
+        "{skipped:?} {failure:?}"
+    );
+
+    pass(&outpost).await.unwrap();
+    assert!(
+        !world.terminals().contains(&name("w1")),
+        "new Event was accepted"
+    );
+    drop(std::fs::remove_dir_all(&world.work));
+}
+
+#[tokio::test]
+async fn an_accepted_done_closes_only_after_a_pending_duplicate_is_refused() {
+    let world = world(true).await;
+    route_project_to_outpost(&world, "p");
+    let outpost = world.outpost().closing_after(0);
+    let driver = world.factory_driver();
+    world.place_triage(1, "w1");
+    pass(&outpost).await.unwrap();
+
+    let now = jidoka_factory_cli::clock::now_ms();
+    world
+        .outpost_store
+        .record_event("agent_done", r#"{"worker":"w1","outcome":"dev"}"#, now)
+        .unwrap();
+    pass(&outpost).await.unwrap();
+    let (skipped, failure) = driver.pass();
+    assert!(
+        skipped.is_empty() && failure.is_none(),
+        "{skipped:?} {failure:?}"
+    );
+
+    world
+        .outpost_store
+        .record_event(
+            "agent_done",
+            r#"{"worker":"w1","outcome":"dev"}"#,
+            now - 100,
+        )
+        .unwrap();
+    pass(&outpost).await.unwrap();
+    let mut remaining = world.terminals();
+    let old = name("w1");
+    assert!(remaining.contains(&old), "the duplicate is pending");
+    remaining.retain(|terminal| terminal != &old);
+    assert_eq!(remaining.len(), 1, "the accepted Step placed its successor");
+    let (skipped, failure) = driver.pass();
+    assert!(failure.is_none(), "{failure:?}");
+    assert_eq!(skipped.len(), 1, "the duplicate did not advance");
+    pass(&outpost).await.unwrap();
+    assert_eq!(
+        world.terminals(),
+        remaining,
+        "only the Agent whose earlier Event was accepted should close"
+    );
+    drop(std::fs::remove_dir_all(&world.work));
+}
+
+#[tokio::test]
+async fn a_reviewer_stays_open_across_restart_while_the_factory_waits_for_the_forge() {
+    use jidoka_domain::pipeline::{Course, Outcome, dev};
+    use jidoka_factory_store::{Advance, CourseRow};
 
     let world = world(true).await;
+    route_project_to_outpost(&world, "p");
     let outpost = world.outpost().closing_after(0);
+    let pipeline = dev();
+    let mut course = Course::begin(&pipeline);
+    course
+        .done(&pipeline, &Outcome("planned".to_owned()))
+        .unwrap();
+    course.done(&pipeline, &Outcome("done".to_owned())).unwrap();
+    let outpost_id = world.outpost_endpoint.id().to_string();
     world
         .factory
-        .place(&key_of("p#1"), worker("w1"), 1)
+        .advance(
+            &outpost_id,
+            0,
+            Some(&Advance {
+                issue: "p#1".to_owned(),
+                course: CourseRow::of("dev", &pipeline, &course),
+                next: Some(("reviewer".to_owned(), worker("w1"))),
+                close: false,
+                decision: None,
+            }),
+            1,
+        )
         .unwrap();
-    outpost.pass().await.unwrap();
-    assert_eq!(world.terminals().len(), 1);
+    pass(&outpost).await.unwrap();
 
-    // First agent_done is refused by the Factory via a "done refused:" Reply.
-    world
-        .factory
-        .send_reply("p", "p#1", "developer", "done refused: missing gate", 2)
-        .unwrap();
-    world
+    let seq = world
         .outpost_store
-        .record_event("agent_done", r#"{"worker":"w1","outcome":"done"}"#, 3)
+        .record_event(
+            "agent_done",
+            r#"{"worker":"w1","outcome":"approved","head_sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#,
+            1,
+        )
         .unwrap();
-    outpost.pass().await.unwrap();
-    assert_eq!(
-        world.terminals().len(),
-        1,
-        "terminal stays open when Factory refused done"
-    );
+    assert_eq!(pass(&outpost).await.unwrap().held, seq);
+    let (skipped, failure) = world.factory_driver().pass();
+    assert!(failure.is_none(), "{failure:?}");
+    assert!(skipped[0].why.contains("waiting for the Forge"));
 
-    // Second agent_done with no new refusal Reply closes the terminal cleanly.
-    world
-        .outpost_store
-        .record_event("agent_done", r#"{"worker":"w1","outcome":"done"}"#, 4)
-        .unwrap();
-    outpost.pass().await.unwrap();
+    assert_eq!(world.terminals(), [name("w1")]);
+    let restarted = world.outpost().closing_after(0);
+    assert_eq!(pass(&restarted).await.unwrap().held, seq);
     assert_eq!(
-        world.terminals().len(),
-        0,
-        "terminal closes once subsequent done is accepted"
-    );
-
-    // When a Worker is superseded before close_finished runs, read_replies returns 404
-    // (LinkError::Refused) and close_finished still closes it without leaking.
-    world
-        .factory
-        .place(&key_of("p#2"), worker("w2"), 5)
-        .unwrap();
-    outpost.pass().await.unwrap();
-    assert_eq!(world.terminals().len(), 1);
-    world
-        .factory
-        .supersede(&key_of("p#2"), worker("w2-next"), 6)
-        .unwrap();
-    world
-        .outpost_store
-        .record_event("agent_done", r#"{"worker":"w2","outcome":"done"}"#, 7)
-        .unwrap();
-    outpost.pass().await.unwrap();
-    assert_eq!(
-        world.terminals().len(),
-        1,
-        "superseded worker closes cleanly on 404 while replacement stays open"
+        world.terminals(),
+        [name("w1")],
+        "held does not mean accepted"
     );
     drop(std::fs::remove_dir_all(&world.work));
 }
@@ -2308,6 +2473,7 @@ async fn outpost_collects_and_flushes_session_files_across_restart() {
     use jidoka_outpost_store::Sessions as _;
 
     let world = world(true).await;
+    route_project_to_outpost(&world, "p");
     let outpost = world.outpost().closing_after(0);
     world
         .factory
@@ -2355,6 +2521,7 @@ async fn manager_only_outpost_skips_worker_commands_and_advertises_no_kinds() {
     use jidoka_outpost_cli::quota::CapabilitySpec;
 
     let world = world(true).await;
+    route_project_to_outpost(&world, "p");
     let oid = world.outpost_endpoint.id().to_string();
     // Seed stale Hosts and Capabilities on the Factory to verify manager-only clears them.
     world
@@ -2412,6 +2579,7 @@ async fn outpost_pass_sweeps_stale_clean_worktree_and_retires_superseded_binding
     use std::process::Command;
 
     let world = world(true).await;
+    route_project_to_outpost(&world, "p");
     let origin = world.work.join("origin.git");
     let repo = world.work.join("repos").join("demo");
     let wt_stale = world.work.join("worktrees").join("w-stale");

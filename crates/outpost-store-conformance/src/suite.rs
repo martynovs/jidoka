@@ -56,26 +56,32 @@ pub fn conformance<S: OutpostStore + Secrets + Sessions>(make: impl Fn() -> S) {
 fn commands_are_read_by_cursor_and_start_unapplied(store: &impl OutpostStore) {
     assert_eq!(store.commands_cursor().unwrap(), 0);
     store
-        .record_commands(&[known(1, "w1"), known(2, "w2")])
+        .record_commands(&[known(1, "w1"), known(2, "w2")], 3)
         .unwrap();
-    assert_eq!(store.commands_cursor().unwrap(), 2);
-    store.record_commands(&[known(2, "w2")]).unwrap();
+    assert_eq!(store.commands_cursor().unwrap(), 3);
+    store.record_commands(&[], 5).unwrap();
+    assert_eq!(store.commands_cursor().unwrap(), 5);
+    store
+        .record_commands(&[known(2, "w2"), known(4, "w4")], 4)
+        .unwrap();
     assert_eq!(
         store.commands_cursor().unwrap(),
-        2,
-        "a repeat changes nothing"
+        5,
+        "an older page does not move the cursor back"
     );
+    assert!(store.record_commands(&[known(6, "w6")], u64::MAX).is_err());
     let unapplied = store.unapplied().unwrap();
     assert_eq!(
         unapplied.iter().map(|k| k.id).collect::<Vec<_>>(),
-        [CommandId(1), CommandId(2)]
+        [CommandId(1), CommandId(2), CommandId(4)],
+        "an older page can add a Command, but a failed cursor update cannot"
     );
     assert_eq!(unapplied[0].issue, "i1");
     assert_eq!(unapplied[1].worker, worker("w2"));
 }
 
 fn a_start_is_recorded_with_its_command_and_event(store: &impl OutpostStore) {
-    store.record_commands(&[known(1, "w1")]).unwrap();
+    store.record_commands(&[known(1, "w1")], 1).unwrap();
     assert_eq!(
         store.receive(&grant(1, "w1"), 10).unwrap(),
         Outcome::Started
@@ -171,7 +177,7 @@ fn an_ending_is_recorded_once(store: &impl OutpostStore) {
 
 fn what_runs_and_what_ended_is_remembered(store: &impl OutpostStore) {
     store
-        .record_commands(&[known(1, "w1"), known(2, "w2")])
+        .record_commands(&[known(1, "w1"), known(2, "w2")], 2)
         .unwrap();
     store.receive(&grant(1, "w1"), 1).unwrap();
     store.receive(&grant(2, "w2"), 2).unwrap();

@@ -8,8 +8,8 @@
 
 use jidoka_forge::{Error, Forge, MergeRequestState, Repo};
 use jidoka_forge_conformance::{
-    Model, ModelIssue, ModelMergeRequest, Reply, Request, Stub, conformance, file_reply,
-    percent_decode,
+    Model, ModelIssue, ModelMergeRequest, Reply, Request, Stub, conformance, file_at_reply,
+    file_reply, percent_decode,
 };
 use jidoka_forge_github::Github;
 use serde_json::{Value, json};
@@ -50,13 +50,15 @@ fn mr_json(mr: &ModelMergeRequest) -> Value {
         "draft": mr.draft,
         "merged": mr.state == MergeRequestState::Merged,
         "state": if mr.state == MergeRequestState::Open { "open" } else { "closed" },
-        "head": {"ref": mr.head_branch, "sha": mr.head_sha},
+        "head": {"ref": mr.head_branch, "sha": mr.head_sha,
+            "repo": {"full_name": if mr.from_fork { "other/widgets" } else { "acme/widgets" }}},
         "base": {"ref": mr.base_branch},
     })
 }
 
-fn handle_extra(model: &mut Model, request: &Request, path: &str, query: &str) -> Option<Reply> {
-    if request.method == "POST" && path == "/graphql" {
+fn handle_graphql(model: &mut Model, request: &Request) -> Option<Reply> {
+    let operation = request.body.get("query").and_then(Value::as_str)?;
+    if operation.contains("markPullRequestReadyForReview") {
         let id = request
             .body
             .pointer("/variables/id")
@@ -67,6 +69,32 @@ fn handle_extra(model: &mut Model, request: &Request, path: &str, query: &str) -
             status: 200,
             body: json!({"data": {"markPullRequestReadyForReview": {"pullRequest": {"isDraft": false}}}}),
         });
+    }
+    if operation.contains("mergeStateStatus") {
+        let number = request
+            .body
+            .pointer("/variables/number")
+            .and_then(Value::as_u64)?;
+        let mr = model.merge_requests.get(&number)?;
+        let state = match mr.state {
+            MergeRequestState::Open => "OPEN",
+            MergeRequestState::Merged => "MERGED",
+            MergeRequestState::Closed => "CLOSED",
+        };
+        return Some(Reply {
+            status: 200,
+            body: json!({"data": {"repository": {"pullRequest": {
+                "headRefOid": mr.head_sha, "mergeStateStatus": "CLEAN",
+                "state": state, "isDraft": mr.draft
+            }}}}),
+        });
+    }
+    None
+}
+
+fn handle_extra(model: &mut Model, request: &Request, path: &str, query: &str) -> Option<Reply> {
+    if request.method == "POST" && path == "/graphql" {
+        return handle_graphql(model, request);
     }
     if request.method == "GET" && path == "/repos/acme/widgets" {
         return Some(Reply {
@@ -80,18 +108,27 @@ fn handle_extra(model: &mut Model, request: &Request, path: &str, query: &str) -
     {
         return Some(Reply {
             status: 200,
-            body: json!({"required_status_checks": {"strict": true, "contexts": model.required_checks}, "required_signatures": {"enabled": false}}),
+            body: json!({"required_status_checks": {"strict": true, "contexts": model.required_checks,
+                "checks": model.required_checks.iter().map(|name| json!({"context": name, "app_id": null})).collect::<Vec<_>>()},
+                "required_signatures": {"enabled": false}}),
+        });
+    }
+    if request.method == "GET" && path == "/repos/acme/widgets/rules/branches/main" {
+        return Some(Reply {
+            status: 200,
+            body: json!([]),
         });
     }
     if let Some(rest) = path.strip_prefix("/repos/acme/widgets/commits/")
         && let Some(sha) = rest.strip_suffix("/check-runs")
     {
-        let runs: Vec<Value> = model
-            .checks
-            .get(sha)
-            .into_iter()
-            .flatten()
+        let page: usize = query.strip_prefix("per_page=100&page=")?.parse().ok()?;
+        let checks: &[_] = model.checks.get(sha).map_or(&[], Vec::as_slice);
+        let runs: Vec<Value> = checks
+            .iter()
             .enumerate()
+            .skip((page - 1) * 100)
+            .take(100)
             .map(|(i, (name, conc))| {
                 let status = if conc == "pending" {
                     "in_progress"
@@ -103,7 +140,13 @@ fn handle_extra(model: &mut Model, request: &Request, path: &str, query: &str) -
             .collect();
         return Some(Reply {
             status: 200,
-            body: json!({"check_runs": runs}),
+            body: json!({"total_count": checks.len(), "check_runs": runs}),
+        });
+    }
+    if request.method == "GET" && path.ends_with("/statuses") {
+        return Some(Reply {
+            status: 200,
+            body: json!([]),
         });
     }
     if let Some(cid) = path.strip_prefix("/repos/acme/widgets/issues/comments/")
@@ -119,36 +162,44 @@ fn handle_extra(model: &mut Model, request: &Request, path: &str, query: &str) -
     if let Some(rest) = path.strip_prefix("/repos/acme/widgets/pulls") {
         return Some(handle_pulls(model, request, rest, query));
     }
-    if request.method == "GET"
-        && let Some(rest) = path.strip_prefix(REPO)
-        && let Some(number) = number_of(rest)
-        && rest.trim_start_matches(&format!("/{number}")) == "/comments"
-        && let Some(mr) = model.merge_requests.get(&number)
-    {
-        let list: Vec<Value> = mr
-            .comments
-            .iter()
-            .map(|(id, author, body)| json!({"id": id, "user": {"login": author}, "body": body}))
-            .collect();
-        return Some(Reply {
-            status: 200,
-            body: Value::Array(list),
-        });
+    handle_merge_request_comments(model, request, path)
+}
+
+fn handle_merge_request_comments(
+    model: &mut Model,
+    request: &Request,
+    path: &str,
+) -> Option<Reply> {
+    let rest = path.strip_prefix(REPO)?;
+    let number = number_of(rest)?;
+    if rest.trim_start_matches(&format!("/{number}")) != "/comments" {
+        return None;
     }
-    if request.method == "POST"
-        && let Some(rest) = path.strip_prefix(REPO)
-        && let Some(number) = number_of(rest)
-        && rest.trim_start_matches(&format!("/{number}")) == "/comments"
-        && model.merge_requests.contains_key(&number)
-    {
-        let body = request.body["body"].as_str().unwrap_or_default();
-        let id = model.add_mr_comment(number, "jidoka-bot", body)?;
-        return Some(Reply {
-            status: 201,
-            body: json!({"id": id}),
-        });
+    let mr = model.merge_requests.get(&number)?;
+    match request.method.as_str() {
+        "GET" => {
+            let list = mr
+                .comments
+                .iter()
+                .map(
+                    |(id, author, body)| json!({"id": id, "user": {"login": author}, "body": body}),
+                )
+                .collect();
+            Some(Reply {
+                status: 200,
+                body: Value::Array(list),
+            })
+        }
+        "POST" => {
+            let body = request.body["body"].as_str().unwrap_or_default();
+            let id = model.add_mr_comment(number, "jidoka-bot", body)?;
+            Some(Reply {
+                status: 201,
+                body: json!({"id": id}),
+            })
+        }
+        _ => None,
     }
-    None
 }
 
 fn handle_pulls(model: &mut Model, request: &Request, rest: &str, query: &str) -> Reply {
@@ -159,6 +210,7 @@ fn handle_pulls(model: &mut Model, request: &Request, rest: &str, query: &str) -
                 title: request.body["title"].as_str().unwrap().to_owned(),
                 body: request.body["body"].as_str().unwrap_or_default().to_owned(),
                 head_branch: request.body["head"].as_str().unwrap().to_owned(),
+                from_fork: false,
                 base_branch: request.body["base"].as_str().unwrap().to_owned(),
                 head_sha: "abc1234".to_owned(),
                 draft: request.body["draft"].as_bool().unwrap_or(false),
@@ -177,10 +229,27 @@ fn handle_pulls(model: &mut Model, request: &Request, rest: &str, query: &str) -
                 .map(percent_decode)
                 .unwrap_or_default();
             let branch = head.split_once(':').map_or(head.as_str(), |(_, b)| b);
+            let limit = query
+                .split('&')
+                .find_map(|p| p.strip_prefix("per_page="))
+                .unwrap()
+                .parse::<usize>()
+                .unwrap();
+            let page = query
+                .split('&')
+                .find_map(|p| p.strip_prefix("page="))
+                .unwrap()
+                .parse::<usize>()
+                .unwrap();
             let list: Vec<Value> = model
                 .merge_requests
                 .values()
-                .filter(|m| m.state == MergeRequestState::Open && m.head_branch == branch)
+                .filter(|m| {
+                    (query.contains("state=all") || m.state == MergeRequestState::Open)
+                        && m.head_branch == branch
+                })
+                .skip((page - 1) * limit)
+                .take(limit)
                 .map(mr_json)
                 .collect();
             Reply {
@@ -234,14 +303,19 @@ fn api(model: &mut Model, request: &Request) -> Reply {
     }
     let (path, query) = request.path.split_once('?').unwrap_or((&request.path, ""));
     if let Some(file) = path.strip_prefix("/repos/acme/widgets/contents/") {
-        return file_reply(model, file);
+        return match query.strip_prefix("ref=") {
+            Some(commit) => file_at_reply(model, file, commit),
+            None => file_reply(model, file),
+        };
     }
     if let Some(reply) = handle_extra(model, request, path, query) {
         return reply;
     }
-    let Some(rest) = path.strip_prefix(REPO) else {
-        return missing();
-    };
+    path.strip_prefix(REPO)
+        .map_or_else(missing, |rest| handle_issues(model, request, rest, query))
+}
+
+fn handle_issues(model: &mut Model, request: &Request, rest: &str, query: &str) -> Reply {
     let param = |name: &str| {
         query
             .split('&')
@@ -292,6 +366,10 @@ fn api(model: &mut Model, request: &Request) -> Reply {
                 return missing();
             };
             match (method, rest.trim_start_matches(&format!("/{number}"))) {
+                ("GET", "") => Reply {
+                    status: 200,
+                    body: issue_json(number, issue),
+                },
                 ("POST", "/comments") => {
                     issue
                         .comments
@@ -330,6 +408,50 @@ fn api(model: &mut Model, request: &Request) -> Reply {
 fn github_conforms_to_the_port() {
     let stub = Stub::start(api);
     conformance(&stub, &Github::new(stub.url(), "secret"));
+}
+
+#[test]
+fn github_finds_a_closed_branch_request_only_after_reading_all_pages() {
+    let stub = Stub::start(|model, request| {
+        let Some(page) = request.path.strip_prefix(
+            "/repos/acme/widgets/pulls?state=all&head=acme%3Aji%2Ffeat%2Fclosed&per_page=100&page=",
+        ) else {
+            return missing();
+        };
+        let body = match page {
+            "1" => {
+                let mut pulls = vec![json!({"head": {"ref": "different"}}); 100];
+                pulls[0] = json!({
+                    "number": 7, "title": "Closed", "state": "closed", "merged_at": null,
+                    "head": {"ref": "ji/feat/closed", "sha": "checked",
+                        "repo": {"full_name": "acme/widgets"}},
+                    "base": {"ref": "main"},
+                });
+                Value::Array(pulls)
+            }
+            "2" if model.reject => json!({"unexpected": "page"}),
+            "2" => json!([]),
+            _ => return missing(),
+        };
+        Reply { status: 200, body }
+    });
+    let forge = Github::new(stub.url(), "secret");
+    let repo = Repo {
+        owner: "acme".into(),
+        name: "widgets".into(),
+    };
+    assert_eq!(
+        forge
+            .find_branch_merge_request(&repo, "ji/feat/closed", None)
+            .unwrap()
+            .map(|mr| (mr.number, mr.state)),
+        Some((7, MergeRequestState::Closed))
+    );
+    stub.model().reject = true;
+    assert!(matches!(
+        forge.find_branch_merge_request(&repo, "ji/feat/closed", None),
+        Err(Error::Bad(_))
+    ));
 }
 
 #[test]
@@ -751,7 +873,7 @@ fn uncached_304_errors_and_failures_leave_no_stale_cache() {
 #[test]
 fn conditional_cache_supports_etag_last_modified_and_full_sweep_fallback() {
     use jidoka_forge::http::{Client, ConditionalCache, FULL_SWEEP_EVERY};
-    use std::io::{Read as _, Write as _};
+    use std::io::{BufRead as _, BufReader, Write as _};
     use std::net::TcpListener;
     use std::sync::{Arc, Mutex};
 
@@ -763,20 +885,25 @@ fn conditional_cache_supports_etag_last_modified_and_full_sweep_fallback() {
     let handle = std::thread::spawn(move || {
         for _ in 0..total_calls {
             let (mut stream, _) = listener.accept().unwrap();
-            let mut buf = [0u8; 2048];
-            let n = stream.read(&mut buf).unwrap();
-            let req = String::from_utf8_lossy(&buf[..n]);
-            let has_inm = req.to_ascii_lowercase().contains("if-none-match:");
-            let has_ims = req.to_ascii_lowercase().contains("if-modified-since:");
+            let (mut has_inm, mut has_ims) = (false, false);
+            let mut receiver = BufReader::new(&mut stream);
+            let mut line = String::new();
+            while receiver.read_line(&mut line).unwrap() != 0 && line != "\r\n" {
+                if let Some((header, _)) = line.split_once(':') {
+                    has_inm |= header.eq_ignore_ascii_case("if-none-match");
+                    has_ims |= header.eq_ignore_ascii_case("if-modified-since");
+                }
+                line.clear();
+            }
             headers_clone.lock().unwrap().push((has_inm, has_ims));
             if has_inm && has_ims {
                 stream
-                    .write_all(b"HTTP/1.1 304 Not Modified\r\nContent-Length: 0\r\n\r\n")
+                    .write_all(b"HTTP/1.1 304 Not Modified\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
                     .unwrap();
             } else {
                 let body = r#"{"ok":true}"#;
                 let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nETag: \"v1\"\r\nLast-Modified: Wed, 21 Oct 2015 07:28:00 GMT\r\nContent-Length: {}\r\n\r\n{}",
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nETag: \"v1\"\r\nLast-Modified: Wed, 21 Oct 2015 07:28:00 GMT\r\nContent-Length: {}\r\n\r\n{}",
                     body.len(),
                     body
                 );
@@ -803,29 +930,49 @@ fn conditional_cache_supports_etag_last_modified_and_full_sweep_fallback() {
 }
 
 #[test]
-fn github_check_runs_paginates_and_cache_rejects_uncached_304_and_clears_on_error() {
-    use jidoka_forge::http::{Client, ConditionalCache};
+fn github_check_runs_paginates_and_combines_legacy_statuses() {
     use std::io::{Read as _, Write as _};
     use std::net::TcpListener;
-
-    // 1) Multi-page Github::check_runs (page 1 has 100 runs, page 2 has 1 run).
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let handle = std::thread::spawn(move || {
-        for page in 1..=2usize {
+        for page in 1..=3usize {
             let (mut stream, _) = listener.accept().unwrap();
             let mut buf = [0u8; 2048];
             let _ = stream.read(&mut buf).unwrap();
             let runs: Vec<Value> = if page == 1 {
                 (0..100)
-                    .map(|i| json!({"id": i + 1, "name": format!("c{i}"), "status": "completed", "conclusion": "success"}))
+                    .map(|i| {
+                        let (status, conclusion) = match i {
+                            1 => ("in_progress", None),
+                            3 => ("completed", None),
+                            4 => ("completed", Some("unexpected")),
+                            5 => ("completed", Some("failure")),
+                            6 | 7 => ("completed", Some("action_required")),
+                            _ => ("completed", Some("success")),
+                        };
+                        json!({"id": i + 1, "name": format!("c{i}"), "status": status, "conclusion": conclusion})
+                    })
                     .collect()
             } else {
                 vec![
                     json!({"id": 101, "name": "final", "status": "completed", "conclusion": "action_required"}),
                 ]
             };
-            let body = json!({"check_runs": runs}).to_string();
+            let body = if page == 3 {
+                json!([
+                    {"id": 9, "context": "c0", "state": "failure"},
+                    {"id": 10, "context": "c1", "state": "failure"},
+                    {"id": 11, "context": "c2", "state": "pending"},
+                    {"id": 12, "context": "final", "state": "failure"},
+                    {"id": 13, "context": "c6", "state": "failure"},
+                    {"id": 14, "context": "c6", "state": "success"},
+                    {"id": 15, "context": "c7", "state": "pending"},
+                ])
+                .to_string()
+            } else {
+                json!({"total_count": 101, "check_runs": runs}).to_string()
+            };
             let resp = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nETag: \"p{page}\"\r\nContent-Length: {}\r\n\r\n{}",
                 body.len(),
@@ -843,8 +990,193 @@ fn github_check_runs_paginates_and_cache_rejects_uncached_304_and_clears_on_erro
     handle.join().unwrap();
     assert_eq!(runs.len(), 101);
     assert_eq!(runs[100].name, "final");
+    assert_eq!(runs[0].conclusion, jidoka_forge::CheckConclusion::Fail);
+    assert_eq!(runs[1].conclusion, jidoka_forge::CheckConclusion::Fail);
+    assert_eq!(runs[2].conclusion, jidoka_forge::CheckConclusion::Pending);
+    assert_eq!(runs[3].conclusion, jidoka_forge::CheckConclusion::Pending);
+    assert_eq!(runs[4].conclusion, jidoka_forge::CheckConclusion::Pending);
+    assert_eq!(runs[5].conclusion, jidoka_forge::CheckConclusion::Fail);
+    for run in &runs[6..8] {
+        assert_eq!(
+            run.conclusion,
+            jidoka_forge::CheckConclusion::ActionRequired
+        );
+    }
+    assert_eq!(
+        runs[100].conclusion,
+        jidoka_forge::CheckConclusion::ActionRequiredWithFailure
+    );
+}
 
-    // 2) ConditionalCache rejects uncached 304 and clears cached entry on HTTP 500.
+const CHECK_BASE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const CHECK_HEAD: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+const TEST_MERGE: &str = "cccccccccccccccccccccccccccccccccccccccc";
+
+fn check_candidate() -> Value {
+    json!({
+        "state": "open", "merged": false, "mergeable": true,
+        "head": {"sha": CHECK_HEAD}, "base": {"sha": CHECK_BASE},
+        "merge_commit_sha": TEST_MERGE,
+    })
+}
+
+#[test]
+fn github_effective_checks_require_a_current_test_merge() {
+    let stub = Stub::start(|model, req| {
+        let body = match req.path.strip_prefix("/repos/acme/widgets/") {
+            Some("pulls/7") => {
+                let mut pr = check_candidate();
+                match model.next {
+                    0 => pr["mergeable"] = Value::Null,
+                    1 => pr["head"]["sha"] = json!(TEST_MERGE),
+                    2 => pr["base"]["sha"] = json!(TEST_MERGE),
+                    4 => pr["mergeable"] = json!(false),
+                    5 => pr["merge_commit_sha"] = Value::Null,
+                    6 => pr["state"] = json!("closed"),
+                    7 => pr["merged"] = json!(true),
+                    8 => pr["merged"] = Value::Null,
+                    9 => pr["merge_commit_sha"] = json!("not-a-sha"),
+                    _ => {}
+                }
+                pr
+            }
+            Some(path) if path.strip_prefix("git/commits/") == Some(TEST_MERGE) => {
+                let parents = match model.next {
+                    3 => json!([{"sha": CHECK_HEAD}, {"sha": CHECK_BASE}]),
+                    10 => json!([{"sha": CHECK_BASE}, {"sha": TEST_MERGE}]),
+                    _ => json!([{"sha": CHECK_BASE}]),
+                };
+                json!({"sha": TEST_MERGE, "parents": parents})
+            }
+            _ => return missing(),
+        };
+        Reply { status: 200, body }
+    });
+    let forge = Github::new(stub.url(), "secret");
+    let repo = Repo {
+        owner: "acme".to_owned(),
+        name: "widgets".to_owned(),
+    };
+    for (state, reason) in [
+        (0, "mergeability is not available"),
+        (1, "head changed"),
+        (2, "base changed"),
+        (3, "does not match the observed base and head"),
+        (5, "merge_commit_sha"),
+        (6, "open and unmerged"),
+        (7, "open and unmerged"),
+        (8, "open and unmerged"),
+        (9, "full commit SHA"),
+        (10, "does not match the observed base and head"),
+        (11, "does not match the observed base and head"),
+    ] {
+        stub.model().next = state;
+        let result = forge.merge_request_check_runs(&repo, 7, CHECK_HEAD, CHECK_BASE);
+        assert!(
+            matches!(&result, Err(Error::Bad(why)) if why.contains(reason)),
+            "{result:?}"
+        );
+    }
+    stub.model().next = 4;
+    assert!(matches!(
+        forge.merge_request_check_runs(&repo, 7, CHECK_HEAD, CHECK_BASE),
+        Err(Error::Conflict(why)) if why.contains("merge conflict") && why.contains(CHECK_HEAD)
+    ));
+}
+
+#[test]
+fn github_effective_checks_use_the_test_merge_unless_it_has_no_statuses() {
+    use jidoka_forge::CheckConclusion;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let head_reads = Arc::new(AtomicUsize::new(0));
+    let seen_head_reads = Arc::clone(&head_reads);
+    let stub = Stub::start(move |model, req| {
+        let body = match req.path.strip_prefix("/repos/acme/widgets/") {
+            Some("pulls/7") => check_candidate(),
+            Some(path) if path.strip_prefix("git/commits/") == Some(TEST_MERGE) => {
+                json!({"sha": TEST_MERGE, "parents": [{"sha": CHECK_BASE}, {"sha": CHECK_HEAD}]})
+            }
+            Some(path) => {
+                let Some((sha, endpoint)) = path
+                    .strip_prefix("commits/")
+                    .and_then(|path| path.split_once('/'))
+                else {
+                    return missing();
+                };
+                if sha == CHECK_HEAD {
+                    seen_head_reads.fetch_add(1, Ordering::Relaxed);
+                }
+                match (sha, endpoint, model.next) {
+                    (TEST_MERGE, "check-runs?per_page=100&page=1", 2) => {
+                        json!({"total_count": 1, "check_runs": [{"id": 31, "name": "ci", "status": "completed", "conclusion": "success"}]})
+                    }
+                    (TEST_MERGE, "check-runs?per_page=100&page=1", 4) => {
+                        json!({"total_count": 1, "check_runs": []})
+                    }
+                    (TEST_MERGE, "check-runs?per_page=100&page=1", _) => {
+                        json!({"total_count": 0, "check_runs": []})
+                    }
+                    (TEST_MERGE, "statuses?per_page=100&page=1", 0) => {
+                        json!([{"id": 21, "context": "ci", "state": "failure"}])
+                    }
+                    (TEST_MERGE, "statuses?per_page=100&page=1", 1 | 2 | 4)
+                    | (CHECK_HEAD, "statuses?per_page=100&page=1", _) => json!([]),
+                    (CHECK_HEAD, "check-runs?per_page=100&page=1", _) => {
+                        let conclusion = if model.next == 2 {
+                            "failure"
+                        } else {
+                            "success"
+                        };
+                        json!({"total_count": 1, "check_runs": [{"id": 11, "name": "ci", "status": "completed", "conclusion": conclusion}]})
+                    }
+                    _ => return missing(),
+                }
+            }
+            None => return missing(),
+        };
+        Reply { status: 200, body }
+    });
+    let forge = Github::new(stub.url(), "secret");
+    let repo = Repo {
+        owner: "acme".to_owned(),
+        name: "widgets".to_owned(),
+    };
+    for (state, conclusion) in [
+        (0, CheckConclusion::Fail),
+        (1, CheckConclusion::Pass),
+        (2, CheckConclusion::Pass),
+    ] {
+        stub.model().next = state;
+        let checks = forge
+            .merge_request_check_runs(&repo, 7, CHECK_HEAD, CHECK_BASE)
+            .unwrap();
+        assert_eq!(checks.len(), 1);
+        assert_eq!(checks[0].name, "ci");
+        assert_eq!(checks[0].conclusion, conclusion);
+    }
+    // An unavailable status listing is not an empty listing.
+    stub.model().next = 3;
+    assert!(matches!(
+        forge.merge_request_check_runs(&repo, 7, CHECK_HEAD, CHECK_BASE),
+        Err(Error::NotFound(_))
+    ));
+    stub.model().next = 4;
+    let before = head_reads.load(Ordering::Relaxed);
+    assert!(matches!(
+        forge.merge_request_check_runs(&repo, 7, CHECK_HEAD, CHECK_BASE),
+        Err(Error::Bad(why)) if why.contains("page size does not match total_count")
+    ));
+    assert_eq!(head_reads.load(Ordering::Relaxed), before);
+}
+
+#[test]
+fn conditional_cache_rejects_uncached_304_and_clears_on_error() {
+    use jidoka_forge::http::{Client, ConditionalCache};
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+
     let l2 = TcpListener::bind("127.0.0.1:0").unwrap();
     let a2 = l2.local_addr().unwrap();
     let h2 = std::thread::spawn(move || {
@@ -872,33 +1204,101 @@ fn github_check_runs_paginates_and_cache_rejects_uncached_304_and_clears_on_erro
         Err(Error::Unreachable(_))
     ));
     h2.join().unwrap();
+}
 
-    // 3) > GITHUB_MAX_PAGE full pages of check_runs returns Err(Error::Bad).
-    let l3 = TcpListener::bind("127.0.0.1:0").unwrap();
-    let a3 = l3.local_addr().unwrap();
-    let h3 = std::thread::spawn(move || {
-        let runs: Vec<Value> = (0..100)
-            .map(|i| json!({"id": i + 1, "name": format!("c{i}"), "status": "completed", "conclusion": "success"}))
-            .collect();
-        let body = json!({"check_runs": runs}).to_string();
-        let resp = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
-            body.len(),
-            body
-        );
-        for _ in 0..10 {
-            let (mut s, _) = l3.accept().unwrap();
-            let mut b = [0u8; 1024];
-            let _ = s.read(&mut b).unwrap();
-            s.write_all(resp.as_bytes()).unwrap();
-        }
+const CHECK_RUN_PATH: &str = "/repos/acme/widgets/commits/cafebabe/check-runs?per_page=100&page=";
+
+fn check_page(total_count: u64, ids: std::ops::Range<usize>) -> Value {
+    let runs: Vec<_> = ids
+        .map(|id| {
+            json!({"id": id, "name": format!("c{id}"), "status": "completed", "conclusion": "success"})
+        })
+        .collect();
+    json!({"total_count": total_count, "check_runs": runs})
+}
+
+#[test]
+fn github_check_runs_accepts_the_exact_cap_but_not_more() {
+    let stub = Stub::start(|model, req| {
+        let body = if let Some(page) = req.path.strip_prefix(CHECK_RUN_PATH) {
+            let page: usize = page.parse().unwrap();
+            if !(1..=10).contains(&page) {
+                return missing();
+            }
+            let first = (page - 1) * 100 + 1;
+            check_page(model.next, first..first + 100)
+        } else if req.path == "/repos/acme/widgets/commits/cafebabe/statuses?per_page=100&page=1" {
+            json!([])
+        } else {
+            return missing();
+        };
+        Reply { status: 200, body }
     });
-    let gh3 = Github::new(&format!("http://{a3}"), "secret");
+    let forge = Github::new(stub.url(), "secret");
+    let repo = Repo {
+        owner: "acme".into(),
+        name: "widgets".into(),
+    };
+    stub.model().next = 1000;
+    assert_eq!(forge.check_runs(&repo, "cafebabe").unwrap().len(), 1000);
+    stub.model().next = 1001;
     assert!(matches!(
-        gh3.check_runs(&repo, "cafebabe"),
-        Err(Error::Bad(_))
+        forge.check_runs(&repo, "cafebabe"),
+        Err(Error::Bad(why)) if why.contains("more than 10 GitHub check-run pages")
     ));
-    h3.join().unwrap();
+}
+
+#[test]
+fn github_check_runs_rejects_inconsistent_pages_without_showing_response_data() {
+    let repo = Repo {
+        owner: "acme".into(),
+        name: "widgets".into(),
+    };
+    let first = check_page(200, 1..101);
+    for (reason, pages) in [
+        (
+            "invalid GitHub check-run total_count",
+            vec![json!({"check_runs": []})],
+        ),
+        (
+            "invalid GitHub check-run total_count",
+            vec![json!({"total_count": "0", "check_runs": []})],
+        ),
+        (
+            "check_runs array expected",
+            vec![json!({"total_count": 0, "check_runs": "private output"})],
+        ),
+        (
+            "page size does not match total_count",
+            vec![check_page(101, 1..102)],
+        ),
+        (
+            "page size does not match total_count",
+            vec![first.clone(), check_page(200, 101..200)],
+        ),
+        (
+            "total_count changed",
+            vec![first.clone(), check_page(201, 101..201)],
+        ),
+        ("duplicate GitHub check run ID", vec![first.clone(), first]),
+    ] {
+        let stub = Stub::start(move |_, req| {
+            let Some(page) = req.path.strip_prefix(CHECK_RUN_PATH) else {
+                return missing();
+            };
+            pages
+                .get(page.parse::<usize>().unwrap() - 1)
+                .map_or_else(missing, |body| Reply {
+                    status: 200,
+                    body: body.clone(),
+                })
+        });
+        let result = Github::new(stub.url(), "secret").check_runs(&repo, "cafebabe");
+        assert!(
+            matches!(&result, Err(Error::Bad(why)) if why.contains(reason) && !why.contains("private output")),
+            "{result:?}"
+        );
+    }
 }
 
 #[test]
@@ -945,7 +1345,7 @@ fn github_merge_request_files_lists_changed_filenames() {
         } else {
             Reply {
                 status: 200,
-                body: json!({"commit": {"commit": {"tree": {"sha": "tree-gh-1"}}}}),
+                body: json!({"commit": {"sha": "head-gh-1", "commit": {"tree": {"sha": "tree-gh-1"}}}}),
             }
         }
     });
@@ -955,4 +1355,629 @@ fn github_merge_request_files_lists_changed_filenames() {
         Some("tree-gh-1")
     );
     assert_eq!(gh.branch_head_tree(&repo, "missing").unwrap(), None);
+}
+
+#[test]
+fn github_comparison_reports_only_complete_changed_paths() {
+    let base = "a".repeat(40);
+    let head = "b".repeat(40);
+    let comparison = Stub::start(|model, req| {
+        let base = "a".repeat(40);
+        let head = "b".repeat(40);
+        assert_eq!(
+            req.path,
+            format!("/repos/acme/widgets/compare/{base}...{head}?per_page=1&page=1")
+        );
+        let mut body = json!({"base_commit": {"sha": base}, "merge_base_commit": {"sha": base},
+            "total_commits": 1, "commits": [{"sha": head}]});
+        match model.next {
+            0 => {
+                body["files"] =
+                    json!([{"filename": "new", "previous_filename": "old", "status": "renamed"}]);
+            }
+            1 => {
+                body["files"] = json!([
+                    {"filename": "ordinary", "status": "modified"},
+                    {"filename": "new", "patch": "Private patch"}
+                ]);
+            }
+            2 => {}
+            _ => {
+                body["files"] = json!([{"filename": "ordinary", "status": "modified"}]);
+                body["truncated"] = json!(true);
+            }
+        }
+        Reply { status: 200, body }
+    });
+    let forge = Github::new(comparison.url(), "secret");
+    let repo = Repo {
+        owner: "acme".into(),
+        name: "widgets".into(),
+    };
+    let files = forge.compare_for_merge(&repo, &base, &head).unwrap();
+    assert!(files.up_to_date);
+    assert_eq!(files.paths, Some(vec!["new".to_owned(), "old".to_owned()]));
+    for case in 1..=3 {
+        comparison.model().next = case;
+        let observed = forge.compare_for_merge(&repo, &base, &head).unwrap();
+        assert!(observed.up_to_date);
+        assert_eq!(observed.paths, None, "case {case}");
+    }
+}
+
+#[test]
+fn github_comparison_confirms_behind_even_with_capped_changed_paths() {
+    let base = "a".repeat(40);
+    let head = "b".repeat(40);
+    let comparison = Stub::start(|model, req| {
+        let base = "a".repeat(40);
+        let head = "b".repeat(40);
+        let merge_base = "c".repeat(40);
+        let compare = format!("/repos/acme/widgets/compare/{base}...{head}?per_page=1");
+        let body = if req.path == format!("{compare}&page=1") {
+            let files: Vec<_> = (0..300)
+                .map(|id| json!({"filename": format!("file-{id}"), "status": "added"}))
+                .collect();
+            let compared_base = if model.next == 1 { &head } else { &base };
+            let ancestor = if model.next == 2 {
+                "not a SHA"
+            } else {
+                &merge_base
+            };
+            json!({"base_commit": {"sha": compared_base}, "merge_base_commit": {"sha": ancestor},
+                "total_commits": 2, "commits": [{"sha": "d".repeat(40)}], "files": files})
+        } else {
+            assert_eq!(req.path, format!("{compare}&page=2"));
+            let ancestor = if model.next == 3 { &base } else { &merge_base };
+            let compared_head = if model.next == 4 { &base } else { &head };
+            json!({"base_commit": {"sha": base}, "merge_base_commit": {"sha": ancestor},
+                "total_commits": 2, "commits": [{"sha": compared_head}]})
+        };
+        Reply { status: 200, body }
+    });
+    let forge = Github::new(comparison.url(), "secret");
+    let repo = Repo {
+        owner: "acme".into(),
+        name: "widgets".into(),
+    };
+    let files = forge.compare_for_merge(&repo, &base, &head).unwrap();
+    assert!(!files.up_to_date);
+    assert_eq!(files.paths, None);
+    for case in 1..=4 {
+        comparison.model().next = case;
+        assert!(
+            matches!(
+                forge.compare_for_merge(&repo, &base, &head),
+                Err(Error::Bad(_))
+            ),
+            "case {case}"
+        );
+    }
+}
+
+#[test]
+fn github_distinguishes_comment_surfaces_and_requires_code_resolution_data() {
+    let stub = Stub::start(|model, req| {
+        let body = if req.path == "/graphql" {
+            if model.reject {
+                json!({
+                    "errors": [{"message": "Untrusted error detail"}],
+                    "data": {"repository": {"pullRequest": {"reviewThreads": {
+                        "nodes": [{"comments": {"nodes": [{"body": "Untrusted partial data"}]}}]
+                    }}}}
+                })
+            } else {
+                json!({"data": {"repository": {"pullRequest": {"reviewThreads": {
+                    "pageInfo": {"hasNextPage": false}, "nodes": [{
+                        "id": "T", "isResolved": true, "resolvedBy": {"databaseId": 21}, "comments": {
+                            "pageInfo": {"hasNextPage": false},
+                            "nodes": [{
+                                "fullDatabaseId": "14", "author": {"login": "dev", "databaseId": 20},
+                                "body": "code", "state": "SUBMITTED", "pullRequestReview": {"state": "COMMENTED"}
+                            }]
+                        }
+                    }]
+                }}}}})
+            }
+        } else if req.path.contains("/issues/10/comments?") {
+            json!([{"id": 13, "user": {"id": 20, "login": "dev"}, "body": "issue"}])
+        } else if req.path.contains("/issues/11/comments?") {
+            json!([{"id": 15, "user": {"id": 20, "login": "dev"}, "body": "request"}])
+        } else {
+            assert!(req.path.contains("/pulls/11/reviews?"));
+            json!([{"id": 16, "state": "APPROVED", "body": ""},
+                {"state": "PENDING", "body": {"private": "draft"}}])
+        };
+        Reply { status: 200, body }
+    });
+    let forge = Github::new(stub.url(), "secret");
+    let repo = Repo {
+        owner: "acme".into(),
+        name: "widgets".into(),
+    };
+    let threads = forge.input_threads(&repo, 10, Some(11)).unwrap();
+    assert_eq!(threads[0].source, "issue");
+    assert_eq!(threads[1].source, "merge_request");
+    assert!(threads[2].source.starts_with("code:"));
+    assert!(threads[2].resolved);
+    assert_eq!(threads[2].resolver_id.as_deref(), Some("21"));
+    assert_eq!(threads[2].resolved_through, None);
+    assert_eq!(threads[2].author_ids[&14], "20");
+    assert_eq!(threads[2].comments[0].body, "code");
+    stub.model().reject = true;
+    assert_eq!(forge.input_threads(&repo, 10, None).unwrap(), threads[..1]);
+    assert!(matches!(
+        forge.input_threads(&repo, 10, Some(11)),
+        Err(Error::Bad(why)) if why.contains("GraphQL observation unavailable") && !why.contains("Untrusted")
+    ));
+}
+
+#[test]
+fn github_requires_string_bodies_for_issue_request_and_review_input() {
+    let stub = Stub::start(|model, req| {
+        let surface = if req.path.contains("/issues/10/comments?") {
+            1
+        } else if req.path.contains("/issues/11/comments?") {
+            2
+        } else {
+            assert!(req.path.contains("/pulls/11/reviews?"));
+            3
+        };
+        let mut item = json!({"id": surface, "user": {"id": 20, "login": "dev"},
+            "state": "COMMENTED", "body": ""});
+        if surface == model.next {
+            item.as_object_mut().unwrap().remove("body");
+        }
+        Reply {
+            status: 200,
+            body: json!([item]),
+        }
+    });
+    let forge = Github::new(stub.url(), "secret");
+    let repo = Repo {
+        owner: "acme".into(),
+        name: "widgets".into(),
+    };
+    assert_eq!(
+        forge.input_threads(&repo, 10, None).unwrap()[0].comments[0].body,
+        ""
+    );
+    for surface in 1..=3 {
+        stub.model().next = surface;
+        assert!(matches!(
+            forge.input_threads(&repo, 10, Some(11)),
+            Err(Error::Bad(why)) if why == "GitHub Input body unavailable"
+        ));
+    }
+}
+
+#[test]
+fn github_requires_published_rest_review_states() {
+    let stub = Stub::start(|model, req| {
+        let body = if req.path.contains("/pulls/11/reviews?") {
+            match model.next {
+                0 => json!([
+                    {"id": 1, "state": "APPROVED", "body": "approval", "user": {"id": 17}},
+                    {"id": 2, "state": "CHANGES_REQUESTED", "body": "changes", "user": {"id": 17}},
+                    {"id": 3, "state": "COMMENTED", "body": "comment", "user": {"id": 17}},
+                    {"id": 4, "state": "DISMISSED", "body": "dismissed review", "user": {"id": 17}},
+                    {"id": 5, "state": "PENDING", "body": {"private": "draft"}}
+                ]),
+                1 => json!([{"id": 6, "body": "private draft"}]),
+                2 => json!([{"id": 6, "body": "private draft", "state": null}]),
+                3 => json!([{"id": 6, "body": "private draft", "state": true}]),
+                _ => json!([{"id": 6, "body": "private draft", "state": "REQUEST_CHANGES"}]),
+            }
+        } else if req.path == "/graphql" {
+            model.reject |= model.next != 0;
+            json!({"data": {"repository": {"pullRequest": {"reviewThreads": {
+                "pageInfo": {"hasNextPage": false}, "nodes": []
+            }}}}})
+        } else {
+            json!([])
+        };
+        Reply { status: 200, body }
+    });
+    let forge = Github::new(stub.url(), "secret");
+    let repo = Repo {
+        owner: "acme".into(),
+        name: "widgets".into(),
+    };
+    let threads = forge.input_threads(&repo, 10, Some(11)).unwrap();
+    let bodies: Vec<_> = threads
+        .iter()
+        .map(|thread| thread.comments[0].body.as_str())
+        .collect();
+    assert_eq!(
+        bodies,
+        ["approval", "changes", "comment", "dismissed review"]
+    );
+    for case in 1..=4 {
+        stub.model().next = case;
+        assert!(matches!(
+            forge.input_threads(&repo, 10, Some(11)),
+            Err(Error::Bad(why)) if why == "GitHub review publication unavailable"
+        ));
+        assert!(
+            !stub.model().reject,
+            "queried inline threads after unknown review state"
+        );
+    }
+}
+
+#[test]
+fn github_validates_published_inline_bodies_across_pages() {
+    let stub = Stub::start(|model, req| {
+        let mut root = json!({"fullDatabaseId": "14", "author": {"login": "dev", "databaseId": 20},
+            "body": "published thread", "state": "SUBMITTED", "pullRequestReview": {"state": "APPROVED"}});
+        let mut reply = json!({"fullDatabaseId": "17", "author": {"login": "dev", "databaseId": 22},
+            "body": "published reply", "state": "SUBMITTED", "pullRequestReview": null});
+        if model.next == 1 {
+            root["body"] = Value::Null;
+        } else if model.next == 2 {
+            reply["body"] = json!({"private": "malformed reply"});
+        }
+        let variables = &req.body["variables"];
+        if req.path == "/graphql" {
+            let query = req.body["query"].as_str().unwrap();
+            assert!(query.contains("pullRequestReview { state }"));
+        }
+        let body = if req.path != "/graphql" {
+            json!([])
+        } else if variables["id"] == "mixed" {
+            assert_eq!(variables["after"], "reply-page");
+            json!({"data": {"node": {"comments": {
+                "pageInfo": {"hasNextPage": false}, "nodes": [
+                    {"fullDatabaseId": "16", "author": {"login": "dev", "databaseId": 21},
+                        "state": "PENDING", "pullRequestReview": {"state": "PENDING"}},
+                    reply
+                ]
+            }}}})
+        } else if variables["after"] == "thread-page" {
+            json!({"data": {"repository": {"pullRequest": {"reviewThreads": {
+                "pageInfo": {"hasNextPage": false}, "nodes": [{
+                    "id": "pending-only", "isResolved": false, "comments": {
+                        "pageInfo": {"hasNextPage": false}, "nodes": [
+                            {"fullDatabaseId": "18", "author": {"login": "dev", "databaseId": 20},
+                                "body": null, "state": "PENDING", "pullRequestReview": {"state": "PENDING"}}
+                        ]
+                    }
+                }]
+            }}}}})
+        } else {
+            json!({"data": {"repository": {"pullRequest": {"reviewThreads": {
+                "pageInfo": {"hasNextPage": true, "endCursor": "thread-page"}, "nodes": [{
+                    "id": "mixed", "isResolved": true, "resolvedBy": {"databaseId": 21}, "comments": {
+                        "pageInfo": {"hasNextPage": true, "endCursor": "reply-page"}, "nodes": [
+                            root,
+                            {"fullDatabaseId": "15", "author": {"login": "dev", "databaseId": 21},
+                                "body": {"private": "draft"}, "state": "PENDING", "pullRequestReview": {"state": "PENDING"}}
+                        ]
+                    }
+                }]
+            }}}}})
+        };
+        Reply { status: 200, body }
+    });
+    let forge = Github::new(stub.url(), "secret");
+    let repo = Repo {
+        owner: "acme".into(),
+        name: "widgets".into(),
+    };
+    let threads = forge.input_threads(&repo, 10, Some(11)).unwrap();
+    let code: Vec<_> = threads
+        .iter()
+        .filter(|thread| thread.source.starts_with("code:"))
+        .collect();
+    assert_eq!(code.len(), 1);
+    assert_eq!(code[0].source, "code:mixed");
+    let comments: Vec<_> = code[0]
+        .comments
+        .iter()
+        .map(|comment| (comment.id, comment.body.as_str()))
+        .collect();
+    assert_eq!(
+        comments,
+        [(14, "published thread"), (17, "published reply")]
+    );
+    assert_eq!(
+        code[0].author_ids,
+        std::collections::BTreeMap::from([(14, "20".to_owned()), (17, "22".to_owned())])
+    );
+    assert_eq!(code[0].resolved_through, None);
+    for failure in 1..=2 {
+        stub.model().next = failure;
+        assert!(matches!(
+            forge.input_threads(&repo, 10, Some(11)),
+            Err(Error::Bad(why)) if why == "GitHub Input body unavailable"
+        ));
+    }
+}
+
+#[test]
+fn github_rejects_unverified_inline_comment_publication_without_showing_text() {
+    let stub = Stub::start(|model, req| {
+        let body = if req.path == "/graphql" {
+            let mut comment = json!({
+                "fullDatabaseId": "14", "author": {"login": "dev", "databaseId": 20},
+                "state": "SUBMITTED", "body": "private payload"
+            });
+            match model.next {
+                1 => comment["pullRequestReview"] = json!({"state": "private payload"}),
+                2 => {
+                    comment["pullRequestReview"] = Value::Null;
+                    comment["state"] = Value::Null;
+                }
+                _ => {}
+            }
+            json!({"data": {"repository": {"pullRequest": {"reviewThreads": {
+                "pageInfo": {"hasNextPage": false}, "nodes": [{
+                    "id": "T", "isResolved": false, "comments": {
+                        "pageInfo": {"hasNextPage": false}, "nodes": [comment]
+                    }
+                }]
+            }}}}})
+        } else {
+            json!([])
+        };
+        Reply { status: 200, body }
+    });
+    let forge = Github::new(stub.url(), "secret");
+    let repo = Repo {
+        owner: "acme".into(),
+        name: "widgets".into(),
+    };
+    for case in 0..=2 {
+        stub.model().next = case;
+        assert!(matches!(
+            forge.input_threads(&repo, 10, Some(11)),
+            Err(Error::Bad(why)) if why == "GitHub code comment publication unavailable"
+        ));
+    }
+}
+
+#[test]
+fn github_reads_classic_protection_and_effective_rulesets() {
+    let stub = Stub::start(|model, req| {
+        let path = req.path.split('?').next().unwrap();
+        let body = match path {
+            "/repos/acme/widgets" => json!({"default_branch": "release/main",
+                "allow_merge_commit": true, "allow_squash_merge": true, "allow_rebase_merge": true}),
+            "/repos/acme/widgets/branches/release%2Fmain/protection" => {
+                let restrictions = match model.next {
+                    6 => json!({"users": [{"login": "dev"}], "teams": [], "apps": []}),
+                    7 => json!({"users": [], "teams": [{"slug": "release"}], "apps": []}),
+                    8 => json!({"users": [], "teams": [], "apps": [{"slug": "factory"}]}),
+                    9 => json!({"users": [], "teams": [], "apps": []}),
+                    _ => json!(null),
+                };
+                json!({"restrictions": restrictions,
+                    "required_status_checks": {"strict": false, "contexts": ["classic"],
+                        "checks": [{"context": "classic", "app_id": null}]}})
+            }
+            "/repos/acme/widgets/branches/release%2Fmain/protection/required_signatures" => {
+                json!({"enabled": model.next == 1})
+            }
+            "/repos/acme/widgets/rules/branches/release%2Fmain" => match model.next {
+                2 => json!([{"type": "required_signatures"}]),
+                3 => return missing(),
+                4 => json!([{"type": "merge_queue"}]),
+                5 => json!([{"type": "required_status_checks", "parameters": {
+                    "strict_required_status_checks_policy": true,
+                    "required_status_checks": [{"context": "bound", "integration_id": 88}]
+                }}]),
+                _ => json!([{"type": "required_linear_history"},
+                {"type": "required_status_checks", "parameters": {
+                    "strict_required_status_checks_policy": true,
+                    "required_status_checks": [{"context": "ruleset"}]
+                }}]),
+            },
+            _ => return missing(),
+        };
+        Reply { status: 200, body }
+    });
+    let forge = Github::new(stub.url(), "secret");
+    let repo = Repo {
+        owner: "acme".to_owned(),
+        name: "widgets".to_owned(),
+    };
+    let rules = forge.repo_rules(&repo).unwrap();
+    assert_eq!(rules.required_checks, ["classic", "ruleset"]);
+    assert!(rules.require_up_to_date);
+    assert!(!rules.require_signed_commits);
+    assert_eq!(
+        rules.allowed_merge_methods,
+        [
+            jidoka_forge::MergeMethod::Squash,
+            jidoka_forge::MergeMethod::Rebase
+        ]
+    );
+    for source in [1, 2] {
+        stub.model().next = source;
+        let rules = forge.repo_rules(&repo).unwrap();
+        assert!(rules.require_signed_commits);
+        assert_eq!(rules.allowed_merge_methods, []);
+    }
+    stub.model().next = 3;
+    assert!(matches!(forge.repo_rules(&repo), Err(Error::NotFound(_))));
+    assert_eq!(forge.default_branch(&repo).unwrap(), "release/main");
+    for source in [4, 5] {
+        stub.model().next = source;
+        assert!(matches!(forge.repo_rules(&repo), Err(Error::Bad(_))));
+    }
+    for source in 6..=9 {
+        stub.model().next = source;
+        assert!(matches!(
+            forge.repo_rules(&repo),
+            Err(Error::Bad(message)) if message.contains("restricts who can update the branch")
+        ));
+    }
+}
+
+#[test]
+fn github_requires_native_merge_acceptance_even_with_passing_checks() {
+    let stub = Stub::start(|model, req| {
+        let head = "b".repeat(40);
+        let body = match (req.method.as_str(), req.path.as_str()) {
+            ("POST", "/graphql") => {
+                assert_eq!(
+                    req.body["variables"],
+                    json!({"owner": "acme", "name": "widgets", "number": 1})
+                );
+                let query = req.body["query"].as_str().unwrap();
+                for field in ["mergeStateStatus", "headRefOid", "state", "isDraft"] {
+                    assert!(query.contains(field));
+                }
+                let mut pull = json!({
+                    "headRefOid": head, "mergeStateStatus": "CLEAN", "state": "OPEN",
+                    "isDraft": false
+                });
+                match model.next {
+                    0 => pull["mergeStateStatus"] = json!("BLOCKED"),
+                    1 => pull["mergeStateStatus"] = json!("UNSTABLE"),
+                    2 => pull["mergeStateStatus"] = json!("BEHIND"),
+                    3 => pull["mergeStateStatus"] = json!("HAS_HOOKS"),
+                    4 => pull["mergeStateStatus"] = json!("private payload"),
+                    5 => pull["mergeStateStatus"] = json!("DIRTY"),
+                    6 => pull["headRefOid"] = json!("c".repeat(40)),
+                    7 => pull["state"] = json!("CLOSED"),
+                    8 => pull["isDraft"] = json!(true),
+                    9 => pull["headRefOid"] = Value::Null,
+                    10 => pull = Value::Null,
+                    _ => {}
+                }
+                json!({"data": {"repository": {"pullRequest": pull}}})
+            }
+            ("PUT", "/repos/acme/widgets/pulls/1/merge") => {
+                model.next_comment_id += 1;
+                assert_eq!(req.body, json!({"sha": head, "merge_method": "squash"}));
+                json!({"merged": true})
+            }
+            _ => return api(model, req),
+        };
+        Reply { status: 200, body }
+    });
+    let forge = Github::new(stub.url(), "secret");
+    let repo = Repo {
+        owner: "acme".into(),
+        name: "widgets".into(),
+    };
+    let head = "b".repeat(40);
+    {
+        let mut model = stub.model();
+        model.required_checks.push("suite".into());
+        model
+            .checks
+            .insert(head.clone(), vec![("suite".into(), "success".into())]);
+    }
+    assert_eq!(forge.repo_rules(&repo).unwrap().required_checks, ["suite"]);
+    let checks = forge.check_runs(&repo, &head).unwrap();
+    assert_eq!(checks[0].name, "suite");
+    assert_eq!(checks[0].conclusion, jidoka_forge::CheckConclusion::Pass);
+    let merge = || forge.merge(&repo, 1, &head, jidoka_forge::MergeMethod::Squash);
+    for (state, reason) in [
+        (0, "BLOCKED"),
+        (1, "UNSTABLE"),
+        (2, "BEHIND"),
+        (3, "HAS_HOOKS"),
+        (4, "merge state is unknown"),
+        (7, "not confirmed open and ready"),
+        (8, "not confirmed open and ready"),
+        (9, "head is unavailable"),
+        (10, "merge state is unavailable"),
+    ] {
+        stub.model().next = state;
+        assert!(matches!(
+            merge(),
+            Err(Error::Bad(message)) if message.contains(reason) && !message.contains("private payload")
+        ));
+        assert_eq!(stub.model().next_comment_id, 0);
+    }
+    for (state, reason) in [(5, "DIRTY"), (6, "source head moved")] {
+        stub.model().next = state;
+        assert!(matches!(
+            merge(),
+            Err(Error::Conflict(message)) if message.contains(reason)
+        ));
+        assert_eq!(stub.model().next_comment_id, 0);
+    }
+    stub.model().next = 11;
+    assert!(matches!(
+        forge.merge_if(&repo, 1, &head, jidoka_forge::MergeMethod::Squash, &mut || {
+            Err(Error::Pending("an Input arrived during preflight".to_owned()))
+        }),
+        Err(Error::Pending(reason)) if reason.contains("Input arrived")
+    ));
+    assert_eq!(stub.model().next_comment_id, 0);
+    merge().unwrap();
+    assert_eq!(stub.model().next_comment_id, 1);
+}
+
+#[test]
+fn github_mark_ready_keeps_private_pull_request_data_out_of_errors() {
+    const PRIVATE: &str = "private-pull-request-sentinel";
+    let stub = Stub::start(|model, req| {
+        assert_eq!(req.method, "GET");
+        assert_eq!(req.path, "/repos/acme/widgets/pulls/1");
+        Reply {
+            status: if model.reject { 422 } else { 200 },
+            body: json!({"node_id": {"value": PRIVATE}, "body": PRIVATE}),
+        }
+    });
+    let forge = Github::new(stub.url(), "secret");
+    let repo = Repo {
+        owner: "acme".into(),
+        name: "widgets".into(),
+    };
+    assert!(matches!(
+        forge.mark_ready(&repo, 1),
+        Err(Error::Bad(message)) if message.contains("mark pull request ready")
+            && message.contains("node_id") && !message.contains(PRIVATE)
+    ));
+    stub.model().reject = true;
+    assert!(matches!(
+        forge.mark_ready(&repo, 1),
+        Err(Error::Bad(message)) if message.contains("HTTP 422") && !message.contains(PRIVATE)
+    ));
+}
+
+#[test]
+fn github_requires_a_successful_merge_answer_and_recovers_a_proven_source() {
+    let stub = Stub::start(|model, req| {
+        let head = "b".repeat(40);
+        let result = "c".repeat(40);
+        let body = match req.method.as_str() {
+            "POST" if req.path == "/graphql" => {
+                json!({"data": {"repository": {"pullRequest": {
+                    "headRefOid": head, "mergeStateStatus": "CLEAN", "state": "OPEN", "isDraft": false
+                }}}})
+            }
+            "PUT" => {
+                assert_eq!(req.body["sha"], head);
+                json!({"merged": false, "message": "not merged"})
+            }
+            _ if req.path.contains("/git/commits/") => {
+                assert!(req.path.ends_with(&result));
+                let source = if model.reject { "d".repeat(40) } else { head };
+                json!({"parents": [{"sha": "a".repeat(40)}, {"sha": source}]})
+            }
+            _ => json!({"merged": true, "head": {"sha": head}, "merge_commit_sha": result}),
+        };
+        Reply { status: 200, body }
+    });
+    let forge = Github::new(stub.url(), "secret");
+    let repo = Repo {
+        owner: "acme".into(),
+        name: "widgets".into(),
+    };
+    assert!(matches!(
+        forge.merge(&repo, 1, &"b".repeat(40), jidoka_forge::MergeMethod::Merge),
+        Err(Error::Bad(message)) if message.contains("did not confirm the merge")
+    ));
+    assert_eq!(
+        forge.merged_source_head(&repo, 1).unwrap(),
+        Some("b".repeat(40))
+    );
+    stub.model().reject = true;
+    assert_eq!(forge.merged_source_head(&repo, 1).unwrap(), None);
 }

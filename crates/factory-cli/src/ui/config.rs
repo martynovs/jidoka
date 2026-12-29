@@ -230,6 +230,7 @@ fn pipeline_of(body: wire::PipelineBody) -> Result<Pipeline, String> {
                 name: StepName(step.name),
                 role: step.role,
                 optional: step.optional.unwrap_or(false),
+                factory_merge: step.factory_merge.unwrap_or_default(),
                 routes,
             })
         })
@@ -246,6 +247,7 @@ fn view_of(pipeline: &Pipeline) -> wire::PipelineBody {
                 name: step.name.0.clone(),
                 role: step.role.clone(),
                 optional: Some(step.optional),
+                factory_merge: step.factory_merge.then_some(true),
                 routes: step
                     .routes
                     .iter()

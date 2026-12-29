@@ -75,6 +75,14 @@ curl -fsS https://<host>/api/health
    with a Forge token granting repository + issue + merge request read/write permissions.
    - Tokens are sealed immediately under `JIDOKA_SECRET_SEED`.
 
+A Project id stays bound to its repository even after you remove the Project. You can rotate
+its token or change whether the Factory closes completed issues. Use a new Project id for a
+different Forge or repository so it does not inherit the old Project's work or approvals.
+
+A sign-in Forge name identifies one identity provider. You can rotate its OAuth credentials, but
+use a new name to sign in through a different Forge instance. Removing the old sign-in Forge
+does not free its name for a different instance: existing User accounts still refer to that name.
+
 ## 4. Install and enrol an Outpost (Orca + `mise`)
 
 1. Install the binary atomically on the Agent Host:
@@ -124,10 +132,38 @@ systemctl --user enable --now jidoka-outpost.service
 ## 5. End-to-end Pipeline, Evidence, Self-Update, and Retrospectives
 
 - **Pipeline**: The Factory polls the adopted Forge repository and advances issues through
-  Triage -> Plan -> Develop -> Review -> Merge according to `.jidoka/pipelines.toml` and
-  `.jidoka/roles.toml`.
-- **Guarded paths & Findings**: Blocking Findings gate Step progression, and merge requests touching
-  Guarded paths hold for human approval in the **Inbox & Failures** tab.
+  Triage → Plan → Develop → Review → Merge. The Factory opens a draft on the first observed
+  push, marks it ready after development, and completes the merge Step only after confirming the
+  Forge merge. To enable automatic merges, set the Project's CI mode and an allowed merge method in
+  `.jidoka/merge.toml` on the default branch. For example:
+
+  ```toml
+  ci_mode = "forge"
+  merge_method = "squash"
+  ```
+
+  In a custom Pipeline, the review Step named by `return_to_review` approves a candidate by
+  taking a route directly to the merge Step. The outcome's name is up to the Pipeline.
+
+  Treat the target branch as fixed while the Factory owns the merge. The Forge atomically rejects
+  a different source commit, but its merge API does not also lock the target branch or the other
+  observations. The Factory rechecks the target before dispatch and stops for reconciliation if
+  the Forge reports that it changed.
+  Configure at least one required Forge check on the default branch. On GitHub, the Factory needs
+  to read the test merge commit and its checks, and GitHub must report the pull request as mergeable
+  with passing statuses. Use manual merges if classic branch protection restricts which users,
+  teams, or apps can update the branch. CI mode `main` does not automatically
+  merge until the Factory supports its Repair modes. The merger Role's `merge_returns` in
+  `.jidoka/roles.toml` limits automatic returns for failed checks, required rebases, and blocking
+  Findings (default: 3).
+  Courses already at a legacy Agent-owned merge Step need human reconciliation; the Factory will not
+  send legacy merge Intents. Upgrade the Factory before its Outposts so an Outpost can wait for
+  explicit acceptance of `done` before closing an Agent terminal. To pause automatic merging,
+  remove the Project's merge settings rather than restoring the completion-driven writer.
+- **Guarded paths & Findings**: Blocking Findings gate Step progression. Decide Guarded-path
+  Handoffs in **Inbox & Failures** or through a Manager. Approval applies only to the displayed head
+  and Guarded paths. **Resolve Input** covers the comment text shown; a change to that text can
+  reopen the Input. **Merge Waits** in the Inbox shows what is holding an issue.
 - **`wrq` Evidence**: Steps declaring `[*.steps.evidence]` require passing `wrq` job ids whose
   content hash matches the pushed branch head tree SHA; missing/stale Evidence returns an actionable
   `done refused:` Reply to the Agent without closing its terminal.

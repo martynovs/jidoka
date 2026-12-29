@@ -65,6 +65,17 @@ pub struct ReviewHead {
     pub base_head: Option<String>,
 }
 
+/// The pushed head accepted at one Course visit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AcceptedHead {
+    /// Commit SHA confirmed on the Forge.
+    pub sha: String,
+    /// Tree content hash at that commit.
+    pub tree: String,
+    /// Accepted Evidence references.
+    pub evidence: Vec<String>,
+}
+
 /// Atomic Findings, review-head, post-merge action, and dispute-escalation changes committed
 /// inside [`Findings::advance_with_findings`] in the same transaction as the Course update.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -77,6 +88,8 @@ pub struct FindingsCommit {
     pub close_non_blocking_step: Option<String>,
     /// Optional `(role, last_reviewed_head, base_head)` to upsert into `review_heads`.
     pub review_head: Option<(String, String, Option<String>)>,
+    /// Pushed head accepted at the Course visit being marked done.
+    pub accepted_head: Option<AcceptedHead>,
     /// Declared post-merge human-only actions to persist for `issue`.
     pub post_merge_actions: Vec<PostMergeAction>,
     /// Coordinator Decision request messages `(project, body)` for Findings crossing `dispute_limit`.
@@ -134,6 +147,14 @@ pub trait Findings: Send + Sync {
     /// [`Error::Storage`] when the database fails.
     fn review_head(&self, issue: &str, role: &str) -> Result<Option<ReviewHead>, Error>;
 
+    /// The head accepted at `visit` (the first Course visit is 1).
+    ///
+    /// # Errors
+    /// [`Error::Storage`] when the database fails.
+    fn accepted_head(&self, _issue: &str, _visit: usize) -> Result<Option<AcceptedHead>, Error> {
+        Ok(None)
+    }
+
     /// Persist declared post-merge human-only actions for `issue`.
     ///
     /// # Errors
@@ -151,10 +172,17 @@ pub trait Findings: Send + Sync {
     /// [`Error::Storage`] when the database fails.
     fn post_merge_actions(&self, issue: &str) -> Result<Vec<PostMergeAction>, Error>;
 
-    /// Atomically commit a Course [`Advance`](crate::Advance), optional [`FindingsCommit`], and
-    /// Outpost `driven` cursor update in one database transaction.
+    /// Consume exactly the next stored Event, committing its Course [`Advance`](crate::Advance)
+    /// and [`FindingsCommit`] in the same transaction. An Advance with no visits requires no
+    /// existing Course; otherwise its last visit must finish the Step and visit the Course still
+    /// stands at. A done must come from the Outpost of a current Worker on the issue. Return
+    /// false for a non-next Event, stale Course or Worker, or a done from the wrong Outpost;
+    /// only a next Event moves the cursor. With `fast_after`, place the next Worker on the first
+    /// eligible Host of the Outpost, if it has Hosts.
+    /// Sequence zero applies an administrative change without consuming an Event.
     ///
     /// # Errors
+    /// [`Error::NoHost`] if there are Hosts and none can take the next Worker; the Event stays pending.
     /// [`Error::Refused`] or [`Error::Storage`] when the transaction cannot commit.
     fn advance_with_findings(
         &self,
@@ -162,6 +190,7 @@ pub trait Findings: Send + Sync {
         upto: u64,
         change: Option<&crate::Advance>,
         findings: Option<&FindingsCommit>,
+        fast_after: Option<i64>,
         at: i64,
-    ) -> Result<(), Error>;
+    ) -> Result<bool, Error>;
 }

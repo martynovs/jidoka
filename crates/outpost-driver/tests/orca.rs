@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use jidoka_outpost_driver::orca::{Cli, Orca, Output};
+use jidoka_outpost_driver::orca::{Cli, CliError, Orca, Output};
 use jidoka_outpost_driver::{Change, Driver, Error, Exit, Input, Key, Open, TerminalId};
 use serde_json::{Value, json};
 
@@ -26,7 +26,8 @@ struct FakeState {
     force_error: Option<String>,
     force_json: Option<Value>,
     force_create_error: Option<String>,
-    force_create_json: Option<Value>,
+    force_create_rejection: Option<Value>,
+    replace_created_reply: Option<Result<Output, CliError>>,
 }
 
 struct FakeTerminal {
@@ -98,21 +99,26 @@ fn fake_list(state: &FakeState) -> Output {
     ok_json(&json!({ "ok": true, "result": { "terminals": rows } }))
 }
 
-fn fake_create(state: &mut FakeState, arguments: &[&str]) -> Result<Output, String> {
-    let worktree = flag(arguments, "--worktree").ok_or("missing --worktree")?;
+fn required_flag<'a>(arguments: &'a [&str], name: &str) -> Result<&'a str, CliError> {
+    flag(arguments, name).ok_or_else(|| CliError::Response(format!("missing {name}")))
+}
+
+fn fake_create(state: &mut FakeState, arguments: &[&str]) -> Result<Output, CliError> {
+    let worktree = required_flag(arguments, "--worktree")?;
     let cwd = worktree
         .strip_prefix("path:")
-        .ok_or("bad --worktree")?
+        .ok_or_else(|| CliError::Response("invalid Worktree selector".to_owned()))?
         .to_owned();
     if state.require_registration && !state.registered_paths.contains(&cwd) {
-        return Ok(fail("worktree_not_found: path is not registered in Orca"));
+        return Ok(Output {
+            success: false,
+            ..ok_json(&json!({"ok": false, "error": {
+                "code": "worktree_not_found", "message": "path is not registered in Orca",
+            }}))
+        });
     }
-    let title = flag(arguments, "--title")
-        .ok_or("missing --title")?
-        .to_owned();
-    let command = flag(arguments, "--command")
-        .ok_or("missing --command")?
-        .to_owned();
+    let title = required_flag(arguments, "--title")?.to_owned();
+    let command = required_flag(arguments, "--command")?.to_owned();
     let handle = format!("term_{}", state.next_handle);
     state.next_handle += 1;
     state.terminals.insert(
@@ -126,14 +132,19 @@ fn fake_create(state: &mut FakeState, arguments: &[&str]) -> Result<Output, Stri
             live: true,
         },
     );
-    Ok(ok_json(
-        &json!({ "ok": true, "result": { "terminal": { "handle": handle } } }),
-    ))
+    state.replace_created_reply.take().unwrap_or_else(|| {
+        Ok(ok_json(
+            &json!({ "ok": true, "result": { "terminal": { "handle": handle } } }),
+        ))
+    })
 }
 
 impl Cli for FakeOrca {
-    fn call(&self, arguments: &[&str]) -> Result<Output, String> {
-        let mut state = self.0.lock().map_err(|err| err.to_string())?;
+    fn call(&self, arguments: &[&str]) -> Result<Output, CliError> {
+        let mut state = self
+            .0
+            .lock()
+            .map_err(|why| CliError::Response(why.to_string()))?;
         state
             .calls
             .push(arguments.iter().map(|arg| (*arg).to_owned()).collect());
@@ -183,13 +194,16 @@ impl Cli for FakeOrca {
                 if let Some(error) = state.force_create_error.take() {
                     return Ok(fail(&error));
                 }
-                if let Some(value) = state.force_create_json.take() {
-                    return Ok(ok_json(&value));
+                if let Some(value) = state.force_create_rejection.take() {
+                    return Ok(Output {
+                        success: false,
+                        ..ok_json(&value)
+                    });
                 }
                 fake_create(&mut state, arguments)
             }
             ["terminal", "send", ..] => {
-                let handle = flag(arguments, "--terminal").ok_or("missing --terminal")?;
+                let handle = required_flag(arguments, "--terminal")?;
                 let Some(term) = state.terminals.get_mut(handle) else {
                     return Ok(fail("terminal_not_found"));
                 };
@@ -198,7 +212,7 @@ impl Cli for FakeOrca {
                 Ok(ok_json(&json!({"ok": true, "result": {}})))
             }
             ["terminal", "read", ..] => {
-                let handle = flag(arguments, "--terminal").ok_or("missing --terminal")?;
+                let handle = required_flag(arguments, "--terminal")?;
                 let Some(term) = state.terminals.get(handle) else {
                     return Ok(fail("terminal_not_found"));
                 };
@@ -208,13 +222,15 @@ impl Cli for FakeOrca {
                 })))
             }
             ["terminal", "close", ..] => {
-                let handle = flag(arguments, "--terminal").ok_or("missing --terminal")?;
+                let handle = required_flag(arguments, "--terminal")?;
                 if state.terminals.remove(handle).is_none() {
                     return Ok(fail("terminal_not_found"));
                 }
                 Ok(ok_json(&json!({"ok": true, "result": {}})))
             }
-            _ => Err(format!("unexpected orca call: {arguments:?}")),
+            _ => Err(CliError::Response(format!(
+                "unexpected orca call: {arguments:?}"
+            ))),
         }
     }
 }
@@ -369,6 +385,51 @@ fn persisted_state_restores_labels_across_restart_and_ignores_other_owners() {
 }
 
 #[test]
+fn replacement_waits_until_the_exited_handle_is_acknowledged() {
+    let dir = std::env::temp_dir().join(format!("jidoka-orca-replace-{}", std::process::id()));
+    let state_file = dir.join("orca-terminals.json");
+    let refused_write = state_file.with_extension("json.tmp");
+    let fake = FakeOrca::new();
+    let open = sample_open("n1", "w1");
+    let driver = Orca::with(Box::new(fake.clone()), "o1", Some(state_file.clone()));
+    let first = driver.open(&open).unwrap();
+    fake.0
+        .lock()
+        .unwrap()
+        .terminals
+        .get_mut(&first.0)
+        .unwrap()
+        .live = false;
+    let exit = driver.observe(0).unwrap().remove(0);
+    assert_eq!(exit.terminal, first);
+    assert!(matches!(driver.open(&open), Err(Error::OpenNotStarted(_))));
+
+    std::fs::create_dir(&refused_write).unwrap();
+    assert!(matches!(
+        driver.acknowledge_exit(&first),
+        Err(Error::Driver(_))
+    ));
+    assert_eq!(driver.observe(0).unwrap(), [exit]);
+    assert!(matches!(driver.open(&open), Err(Error::OpenNotStarted(_))));
+    assert_eq!(fake.0.lock().unwrap().terminals.len(), 1);
+
+    std::fs::remove_dir(&refused_write).unwrap();
+    driver.acknowledge_exit(&first).unwrap();
+    let replacement = driver.open(&open).unwrap();
+    assert_ne!(replacement, first);
+
+    let restarted = Orca::with(Box::new(fake), "o1", Some(state_file));
+    let ids: Vec<_> = restarted
+        .list()
+        .unwrap()
+        .into_iter()
+        .map(|term| term.id)
+        .collect();
+    assert_eq!(ids, [replacement]);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn send_read_observe_and_close_cover_all_operations_and_missing_terminals() {
     let fake = FakeOrca::new();
     let driver = Orca::with(Box::new(fake.clone()), "o1", None);
@@ -405,13 +466,21 @@ fn send_read_observe_and_close_cover_all_operations_and_missing_terminals() {
     assert_eq!(obs[0].change, Change::Exited(Exit::Code(0)));
     assert_eq!(driver.observe(1).unwrap().len(), 0);
 
-    // Closing an already-gone terminal is Ok(()).
     driver.close(&id).unwrap();
+    driver.acknowledge_exit(&id).unwrap();
 
-    // Closing a live terminal removes it cleanly.
     let id2 = driver.open(&sample_open("n2", "w2")).unwrap();
     driver.close(&id2).unwrap();
-    assert_eq!(driver.list().unwrap().len(), 0);
+    assert_eq!(driver.list().unwrap().first().unwrap().id, id2);
+    assert_eq!(
+        driver.observe(1).unwrap().first().unwrap().change,
+        Change::Exited(Exit::Code(0))
+    );
+    driver.acknowledge_exit(&id2).unwrap();
+    assert_eq!(
+        driver.list().unwrap(),
+        Vec::<jidoka_outpost_driver::Terminal>::new()
+    );
 }
 
 #[test]
@@ -430,6 +499,10 @@ fn default_program_and_error_paths_are_covered() {
     // Orca::new with a nonexistent binary fails probe as Error::Driver.
     let real = Orca::new("/nonexistent-jidoka-orca-bin", "o1", None);
     assert!(matches!(real.probe(), Err(Error::Driver(_))));
+    assert!(matches!(
+        real.open(&sample_open("n1", "w1")),
+        Err(Error::OpenNotStarted(_))
+    ));
 
     let fake = FakeOrca::new();
     let driver = Orca::with(Box::new(fake.clone()), "o1", None);
@@ -446,14 +519,24 @@ fn default_program_and_error_paths_are_covered() {
     ));
     assert_eq!(fake.0.lock().unwrap().registered_paths.len(), 0);
 
-    // Create returning JSON without a handle fails cleanly.
-    let id = driver.open(&sample_open("n1", "w1")).unwrap();
-    fake.0.lock().unwrap().force_create_json = Some(json!({"ok": true, "result": {}}));
-    assert!(matches!(
-        driver.open(&sample_open("n2", "w2")),
-        Err(Error::Driver(_))
-    ));
+    for rejection in [
+        json!({"ok": false, "error": {"code": "invalid_argument", "message": "request refused"}}),
+        json!({"ok": false, "error": {
+            "code": "runtime_timeout", "message": "not sent", "data": {"requestSent": false},
+        }}),
+        json!({"ok": false, "error": {
+            "code": "runtime_error", "message": "no space", "data": {"effectsApplied": false},
+        }}),
+    ] {
+        fake.0.lock().unwrap().force_create_rejection = Some(rejection);
+        assert!(matches!(
+            driver.open(&sample_open("n1", "w1")),
+            Err(Error::Driver(_))
+        ));
+    }
+    assert!(fake.0.lock().unwrap().terminals.is_empty());
 
+    let id = driver.open(&sample_open("n1", "w1")).unwrap();
     // Non-missing driver error on send/read stays Error::Driver (not NoTerminal).
     fake.0.lock().unwrap().force_error = Some("permission denied".to_owned());
     assert!(matches!(
@@ -462,6 +545,106 @@ fn default_program_and_error_paths_are_covered() {
     ));
     fake.0.lock().unwrap().force_error = Some("permission denied".to_owned());
     assert!(matches!(driver.read(&id, 10), Err(Error::Driver(_))));
+}
+
+#[test]
+#[cfg(unix)]
+fn create_can_be_retried_after_the_cli_could_not_spawn() {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = std::env::temp_dir().join(format!("jidoka-orca-retry-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let program = dir.join("orca");
+    let parked = dir.join("orca.parked");
+    fs::write(
+        &program,
+        r#"#!/bin/sh
+case "$2" in
+    list)
+        if [ ! -e "$0.parked" ]; then
+            mv "$0" "$0.parked" || exit 1
+        fi
+        printf '%s\n' '{"ok":true,"result":{"terminals":[]}}'
+        ;;
+    create)
+        printf '%s\n' '{"ok":true,"result":{"terminal":{"handle":"term_1"}}}'
+        ;;
+    *) exit 1 ;;
+esac
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+    let driver = Orca::new(program.as_path(), "o1", None);
+    let open = sample_open("n1", "w1");
+
+    // The preflight listing succeeded, but the executable vanished before spawn of `terminal create`.
+    let failed = driver.open(&open);
+    assert!(!program.exists());
+    fs::copy(parked, program).unwrap();
+    let retried = driver.open(&open);
+    fs::remove_dir_all(dir).unwrap();
+
+    let error = failed.unwrap_err();
+    assert!(matches!(error, Error::OpenNotStarted(_)), "{error}");
+    assert_eq!(retried.unwrap(), TerminalId("term_1".to_owned()));
+}
+
+#[test]
+fn unreadable_or_lost_create_reply_is_unconfirmed_even_if_the_terminal_is_not_listed() {
+    let successful = |stdout: &str| Output {
+        success: true,
+        stdout: stdout.to_owned(),
+        stderr: String::new(),
+    };
+    let failed = |stdout: &str| Output {
+        success: false,
+        ..successful(stdout)
+    };
+    for (reply, register_first) in [
+        (Ok(successful("")), false),
+        (Ok(successful(r#"{"ok":true,"result":"#)), true),
+        (Ok(successful("worktree_not_found: not registered")), false),
+        (Ok(successful(r#"{"ok":true,"result":{}}"#)), false),
+        (Ok(successful(r#"{"ok":false}"#)), false),
+        (Ok(successful(r#"{"result":{"handle":"invented"}}"#)), false),
+        (
+            Ok(failed(
+                r#"{"ok":false,"error":{"code":"runtime_timeout","message":"no reply"}}"#,
+            )),
+            false,
+        ),
+        (
+            Ok(failed(
+                r#"{"ok":false,"error":{"code":"runtime_unavailable","message":"connection closed"}}"#,
+            )),
+            false,
+        ),
+        (Ok(failed("")), false),
+        (
+            Err(CliError::Response("could not read the response".to_owned())),
+            false,
+        ),
+    ] {
+        let fake = FakeOrca::new();
+        {
+            let mut state = fake.0.lock().unwrap();
+            state.require_registration = register_first;
+            state.replace_created_reply = Some(reply);
+        }
+        let driver = Orca::with(Box::new(fake.clone()), "o1", None);
+
+        let error = driver.open(&sample_open("n1", "w1")).unwrap_err();
+        assert!(matches!(error, Error::UnconfirmedOpen(_)), "{error}");
+        assert_eq!(
+            driver.list().unwrap(),
+            Vec::<jidoka_outpost_driver::Terminal>::new()
+        );
+        let state = fake.0.lock().unwrap();
+        assert_eq!(state.registered_paths.len(), usize::from(register_first));
+        assert_eq!(state.terminals.len(), 1);
+    }
 }
 
 #[test]
@@ -485,8 +668,14 @@ fn tracked_terminal_omitted_from_list_is_probed_directly_and_never_respawned() {
     assert_eq!(reopened, id);
     assert_eq!(fake.0.lock().unwrap().terminals.len(), 1);
 
-    // When `terminal read` reports `"exited"`, `list` reports `State::Exited`;
-    // a transient error propagates instead of dropping the handle; `not_found` prunes it.
+    fake.0.lock().unwrap().force_json = Some(json!({"ok": true, "result": {"terminals": []}}));
+    assert_eq!(
+        driver.observe(0).unwrap(),
+        Vec::<jidoka_outpost_driver::Observation>::new()
+    );
+
+    // A direct probe can confirm exit even after the terminal disappears. Keep it
+    // listed until acknowledgement; propagate a transient failure without forgetting it.
     let exited_driver = Orca::with(
         Box::new(StubCli {
             responses: std::sync::Mutex::new(std::collections::VecDeque::from([
@@ -498,6 +687,10 @@ fn tracked_terminal_omitted_from_list_is_probed_directly_and_never_respawned() {
                 fail("runtime_timeout"),
                 ok_json(&json!({"ok": true, "result": {"terminals": []}})),
                 fail("terminal_handle_stale"),
+                ok_json(&json!({"ok": true, "result": {"terminals": []}})),
+                fail("terminal_handle_stale"),
+                ok_json(&json!({"ok": true, "result": {"terminals": []}})),
+                ok_json(&json!({"ok": true, "result": {"terminals": []}})),
                 ok_json(&json!({"ok": true, "result": {"terminals": []}})),
             ])),
         }),
@@ -512,9 +705,22 @@ fn tracked_terminal_omitted_from_list_is_probed_directly_and_never_respawned() {
     assert_eq!(ex_list.len(), 1);
     assert!(matches!(ex_list[0].state, State::Exited(_)));
     assert!(matches!(exited_driver.list(), Err(Error::Driver(_))));
-    assert_eq!(exited_driver.list().unwrap().len(), 0);
-    // Subsequent list needs no fallback read because the missing handle was pruned.
-    assert_eq!(exited_driver.list().unwrap().len(), 0);
+    assert_eq!(exited_driver.list().unwrap(), ex_list);
+    let observations = exited_driver.observe(0).unwrap();
+    assert_eq!(observations.len(), 1);
+    assert_eq!(observations[0].terminal, ex_id);
+    assert_eq!(observations[0].change, Change::Exited(Exit::Code(0)));
+    assert_eq!(exited_driver.list().unwrap(), ex_list);
+    assert_eq!(
+        exited_driver.observe(observations[0].seq).unwrap(),
+        Vec::<jidoka_outpost_driver::Observation>::new()
+    );
+    exited_driver.acknowledge_exit(&ex_id).unwrap();
+    exited_driver.acknowledge_exit(&ex_id).unwrap();
+    assert_eq!(
+        exited_driver.list().unwrap(),
+        Vec::<jidoka_outpost_driver::Terminal>::new()
+    );
 }
 
 #[test]
@@ -631,12 +837,12 @@ struct StubCli {
 }
 
 impl Cli for StubCli {
-    fn call(&self, _arguments: &[&str]) -> Result<Output, String> {
+    fn call(&self, _arguments: &[&str]) -> Result<Output, CliError> {
         self.responses
             .lock()
-            .map_err(|error| error.to_string())?
+            .map_err(|why| CliError::Response(why.to_string()))?
             .pop_front()
-            .ok_or_else(|| "no stubbed response left".to_owned())
+            .ok_or_else(|| CliError::Response("no stubbed response left".to_owned()))
     }
 }
 

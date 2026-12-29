@@ -6,6 +6,7 @@
 )]
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use base64::Engine as _;
@@ -57,6 +58,20 @@ fn query_of(location: &str, name: &str) -> String {
         .unwrap()
         .1
         .into_owned()
+}
+
+fn callback(origin: &str, begun: &Answer) -> Option<(String, String)> {
+    let attempt = begun
+        .headers
+        .get("set-cookie")?
+        .split(';')
+        .next()?
+        .to_owned();
+    let state = query_of(begun.headers.get("location")?, "state");
+    Some((
+        format!("{origin}/api/sign-in/forge/callback?state={state}&code=c"),
+        attempt,
+    ))
 }
 
 const ISSUER: &str = "https://forge.example";
@@ -185,16 +200,8 @@ async fn a_person_signs_in_to_the_ui_api_that_serve_runs_with_an_account_of_a_fo
     );
     assert_eq!(query_of(&location, "code_challenge_method"), "S256");
     *nonce.lock().unwrap() = query_of(&location, "nonce");
-    let attempt = begun.headers["set-cookie"]
-        .split(';')
-        .next()
-        .unwrap()
-        .to_owned();
-    let callback = format!(
-        "{origin}/api/sign-in/forge/callback?state={}&code=c",
-        query_of(&location, "state")
-    );
-    let back = call("GET", callback, vec![("cookie", attempt)]).await;
+    let (url, attempt) = callback(&origin, &begun).unwrap();
+    let back = call("GET", url, vec![("cookie", attempt)]).await;
     assert_eq!(back.status, 302, "{}", back.body);
     let signed_in = back.headers["set-cookie"]
         .split(';')
@@ -240,6 +247,83 @@ async fn a_person_signs_in_to_the_ui_api_that_serve_runs_with_an_account_of_a_fo
         .status,
         401
     );
+
+    stop.send(()).unwrap();
+    serving.await.unwrap();
+    drop(std::fs::remove_dir_all(dir));
+}
+
+#[tokio::test]
+async fn moving_a_github_browser_address_does_not_send_an_old_code_to_the_new_address() {
+    let dir =
+        std::env::temp_dir().join(format!("jidoka-serve-sign-in-moved-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let exchanges = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&exchanges);
+    let github =
+        Stub::start(
+            move |_, request| match (request.method.as_str(), request.path.as_str()) {
+                ("POST", "/login/oauth/access_token") => {
+                    seen.fetch_add(1, Ordering::Relaxed);
+                    Reply {
+                        status: 200,
+                        body: json!({"access_token": "t"}),
+                    }
+                }
+                ("GET", "/user") => Reply {
+                    status: 200,
+                    body: json!({"id": 7, "login": "root"}),
+                },
+                _ => Reply {
+                    status: 404,
+                    body: Value::Null,
+                },
+            },
+        );
+    let store = Sqlite::open(&dir.join("factory.db")).unwrap();
+    let vault = Vault::new(Arc::new(Seed::new(&[Secret::new(SEED)]).unwrap()));
+    let mut row = ForgeRow {
+        name: "forge".to_owned(),
+        kind: "github".to_owned(),
+        url: "https://old.example".to_owned(),
+        api: Some(github.url().to_owned()),
+        client_id: "client".to_owned(),
+        issuer: None,
+        pkce: false,
+        secret_last_four: String::new(),
+    };
+    let sealed = vault
+        .seal("forge/forge/client_secret", &Secret::new("the-secret"))
+        .unwrap();
+    store.set_sign_in_forge(&row, Some(&sealed)).unwrap();
+    let port = free_port();
+    let origin = format!("http://127.0.0.1:{port}");
+    let arguments = arguments(&dir, port, &["--origin", &origin, "--admin", "forge:root"]);
+    let (stop, serving) = serving(arguments, &origin).await;
+    let start = format!("{origin}/api/sign-in/forge/start");
+
+    let begun = call("GET", start.clone(), vec![]).await;
+    assert_eq!(begun.status, 302);
+    assert!(begun.headers["location"].starts_with("https://old.example/login/oauth/authorize?"));
+    github.url().clone_into(&mut row.url);
+    store.set_sign_in_forge(&row, None).unwrap();
+
+    let (url, attempt) = callback(&origin, &begun).unwrap();
+    assert_eq!(
+        call("GET", url, vec![("cookie", attempt)]).await.status,
+        403
+    );
+    assert_eq!(exchanges.load(Ordering::Relaxed), 0);
+
+    let begun = call("GET", start, vec![]).await;
+    assert_eq!(begun.status, 302);
+    assert!(begun.headers["location"].starts_with(github.url()));
+    let (url, attempt) = callback(&origin, &begun).unwrap();
+    assert_eq!(
+        call("GET", url, vec![("cookie", attempt)]).await.status,
+        302
+    );
+    assert_eq!(exchanges.load(Ordering::Relaxed), 1);
 
     stop.send(()).unwrap();
     serving.await.unwrap();

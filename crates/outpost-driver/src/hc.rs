@@ -8,7 +8,7 @@ use std::sync::Mutex;
 use serde_json::Value;
 
 use crate::cli::Program;
-pub use crate::cli::{Cli, Output};
+pub use crate::cli::{Cli, CliError, Output};
 use crate::{
     Change, Driver, Error, Exit, Input, Key, Observation, Open, Probe, State, Terminal, TerminalId,
 };

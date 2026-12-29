@@ -493,7 +493,7 @@ async fn run_prepared<D: Driver + 'static>(
         .with_git(worker_git)
         .with_wrq_activity(wrq_activity, wrq_proxy_enabled)
         .with_update_command(update_argv)
-        .with_worktrees(crate::worktree::Worktrees::new(args.git))
+        .with_worktrees(crate::worktree::Worktrees::new(args.git).with_agent_user(args.agent_user))
         .with_manager_only(args.manager_only);
     if !args.manager_only {
         outpost = outpost

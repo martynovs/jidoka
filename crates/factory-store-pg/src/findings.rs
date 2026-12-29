@@ -2,7 +2,7 @@
 
 use jidoka_domain::finding::{FindingStatus, PostMergeAction, Severity};
 use jidoka_factory_store::{
-    Advance, Error, Findings, FindingsCommit, NewFinding, ReviewHead, StoredFinding,
+    AcceptedHead, Advance, Error, Findings, FindingsCommit, NewFinding, ReviewHead, StoredFinding,
 };
 
 use crate::engine::{Postgres, signed, storage, unsigned};
@@ -192,40 +192,187 @@ impl Findings for Postgres {
             .collect())
     }
 
+    fn accepted_head(&self, issue: &str, visit: usize) -> Result<Option<AcceptedHead>, Error> {
+        let visit = i64::try_from(visit).map_err(|error| Error::Storage(error.to_string()))?;
+        self.lock()?
+            .query_opt(
+                "SELECT sha, tree, evidence FROM accepted_heads WHERE issue = $1 AND visit = $2",
+                &[&issue, &visit],
+            )
+            .map_err(storage)?
+            .map(|row| {
+                let evidence: String = row.get(2);
+                Ok(AcceptedHead {
+                    sha: row.get(0),
+                    tree: row.get(1),
+                    evidence: serde_json::from_str(&evidence)
+                        .map_err(|error| Error::Storage(error.to_string()))?,
+                })
+            })
+            .transpose()
+    }
+
     fn advance_with_findings(
         &self,
         outpost: &str,
         upto: u64,
         change: Option<&Advance>,
         findings: Option<&FindingsCommit>,
+        fast_after: Option<i64>,
         at: i64,
-    ) -> Result<(), Error> {
-        self.transact(|transaction| {
+    ) -> Result<bool, Error> {
+        self.transact(|tx| {
+            let event = if upto == 0 {
+                None
+            } else {
+                let stream = crate::enrolments::active_stream(tx, outpost)?;
+                let seq = signed(upto)?;
+                if !drive_event(tx, &stream, seq)? {
+                    return Ok(false);
+                }
+                Some((stream, seq))
+            };
             if let Some(change) = change {
-                crate::engine::write_course(transaction, change, at)?;
+                if let Some((stream, seq)) = event
+                    && (!course_matches(tx, change)?
+                        || !admit_done(tx, outpost, &stream, seq, &change.issue, at)?)
+                {
+                    return Ok(false);
+                }
+                // Admission released only the outgoing Worker's slot, inside this transaction.
+                if let (Some((_, worker)), Some(fast_after)) = (&change.next, fast_after) {
+                    crate::fleet::place_next_worker(tx, worker, outpost, fast_after, at)?;
+                }
+                crate::engine::write_course(tx, change, at)?;
                 if let Some(commit) = findings {
-                    write_findings_commit(transaction, &change.issue, commit, at)?;
+                    write_findings_commit(tx, change, commit, at)?;
                 }
             }
-            let stream = crate::enrolments::active_stream(transaction, outpost)?;
-            transaction
-                .execute(
-                    "INSERT INTO driven (outpost, seq) VALUES ($1, $2)
-                     ON CONFLICT (outpost) DO UPDATE SET seq = GREATEST(driven.seq, excluded.seq)",
-                    &[&stream, &signed(upto)?],
-                )
-                .map_err(storage)?;
-            Ok(())
+            Ok(true)
         })
     }
 }
 
-fn write_findings_commit(
+fn drive_event(tx: &mut postgres::Transaction<'_>, stream: &str, seq: i64) -> Result<bool, Error> {
+    tx.execute(
+        "INSERT INTO driven (outpost, seq)
+         SELECT outpost, seq FROM outpost_events WHERE outpost = $1 AND seq = $2
+           AND COALESCE((SELECT seq FROM driven WHERE outpost = $1), 0) = $2 - 1
+         ON CONFLICT (outpost) DO UPDATE SET seq = excluded.seq",
+        &[&stream, &seq],
+    )
+    .map(|changed| changed != 0)
+    .map_err(storage)
+}
+
+fn course_matches(tx: &mut postgres::Transaction<'_>, change: &Advance) -> Result<bool, Error> {
+    let Some(((step, _), earlier)) = change.course.visits.split_last() else {
+        return tx
+            .query_one(
+                "SELECT NOT EXISTS (SELECT 1 FROM courses WHERE issue = $1)",
+                &[&change.issue],
+            )
+            .map(|row| row.get(0))
+            .map_err(storage);
+    };
+    course_at(
+        tx,
+        &change.issue,
+        &change.course.pipeline,
+        &step.0,
+        earlier.len(),
+    )
+}
+
+pub(crate) fn course_at(
     tx: &mut postgres::Transaction<'_>,
     issue: &str,
+    pipeline: &str,
+    step: &str,
+    visit: usize,
+) -> Result<bool, Error> {
+    let visit = i32::try_from(visit).map_err(|error| Error::Storage(error.to_string()))?;
+    tx.query_one(
+        "SELECT EXISTS (SELECT 1 FROM courses
+         WHERE issue = $1 AND pipeline = $2 AND state = 'at' AND step = $3
+           AND COALESCE((SELECT MAX(position) + 1 FROM course_visits WHERE issue = $1), 0) = $4)",
+        &[&issue, &pipeline, &step, &visit],
+    )
+    .map(|row| row.get(0))
+    .map_err(storage)
+}
+
+fn admit_done(
+    tx: &mut postgres::Transaction<'_>,
+    outpost: &str,
+    stream: &str,
+    seq: i64,
+    issue: &str,
+    at: i64,
+) -> Result<bool, Error> {
+    #[derive(serde::Deserialize)]
+    struct Done<'a> {
+        #[serde(borrow)]
+        worker: std::borrow::Cow<'a, str>,
+    }
+
+    let row = tx
+        .query_opt(
+            "SELECT body FROM outpost_events WHERE outpost = $1 AND seq = $2 AND kind = 'agent_done'",
+            &[&stream, &seq],
+        )
+        .map_err(storage)?;
+    let Some(row) = row else {
+        return Ok(true);
+    };
+    let Ok(done) = serde_json::from_str::<Done<'_>>(row.get(0)) else {
+        return Ok(false);
+    };
+    let worker = done.worker.as_ref();
+    let accepted = tx
+        .execute(
+            "UPDATE outpost_events SET done_accepted = TRUE WHERE outpost = $1 AND seq = $2
+               AND EXISTS (
+                   SELECT 1 FROM ledgers l JOIN commands c
+                       ON c.issue = l.issue AND c.role = l.role AND c.worker = l.current
+                   LEFT JOIN worker_hosts b ON b.worker = c.worker
+                   WHERE l.issue = $3 AND l.current = $4 AND COALESCE(b.outpost, c.claimed_outpost) = $5
+               )",
+            &[&stream, &seq, &issue, &worker, &outpost],
+        )
+        .map_err(storage)?
+        != 0;
+    if accepted {
+        tx.execute(
+            "INSERT INTO worker_heard (worker, heard, waiting_until) VALUES ($1, $2, $3)
+             ON CONFLICT (worker) DO UPDATE SET heard = GREATEST(worker_heard.heard, excluded.heard),
+                 waiting_until = excluded.waiting_until",
+            &[&worker, &at, &i64::MAX],
+        )
+        .map_err(storage)?;
+    }
+    Ok(accepted)
+}
+
+fn write_findings_commit(
+    tx: &mut postgres::Transaction<'_>,
+    change: &Advance,
     commit: &FindingsCommit,
     at: i64,
 ) -> Result<(), Error> {
+    let issue = change.issue.as_str();
+    if let Some(head) = &commit.accepted_head {
+        let visit = i64::try_from(change.course.visits.len())
+            .map_err(|error| Error::Storage(error.to_string()))?;
+        let evidence = serde_json::to_string(&head.evidence)
+            .map_err(|error| Error::Storage(error.to_string()))?;
+        tx.execute(
+            "INSERT INTO accepted_heads (issue, visit, sha, tree, evidence)
+             VALUES ($1, $2, $3, $4, $5) ON CONFLICT (issue, visit) DO NOTHING",
+            &[&issue, &visit, &head.sha, &head.tree, &evidence],
+        )
+        .map_err(storage)?;
+    }
     for &(id, status, bounce_count) in &commit.updates {
         let bounce = i32::try_from(bounce_count).map_err(|e| Error::Storage(e.to_string()))?;
         let status_s = status.as_str();

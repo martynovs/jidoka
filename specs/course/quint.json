@@ -5,12 +5,16 @@
   "invariants": [
     "OnlyTheRightWorkerMoves",
     "AtHasItsWorker",
+    "MergeHasNoWorker",
     "NoWorkerFromTheFuture",
-    "CompletedHasNoWorker"
+    "CompletedHasNoWorker",
+    "CompletedHasConfirmedHead"
   ],
   "witnesses": [
     "NeverCompleted",
-    "NeverSentBack"
+    "NeverSentBack",
+    "NeverReturnedToDevelopment",
+    "NeverReturnedToReview"
   ],
   "mutants": [
     {
@@ -22,6 +26,11 @@
       "knob": "CURRENT_CHECKED",
       "to": "false",
       "violates": "OnlyTheRightWorkerMoves"
+    },
+    {
+      "knob": "HEAD_CHECKED",
+      "to": "false",
+      "violates": "CompletedHasConfirmedHead"
     }
   ],
   "crate": "jidoka-factory-cli",

@@ -2,6 +2,7 @@
 //! ([ADR 0010](../../../docs/adr/0010-secrets-are-envelope-encrypted.md)). The store keeps a secret sealed and never reads it; what seals and
 //! opens it is `jidoka_secrets::Vault`.
 
+use jidoka_auth::{forge_endpoint, forge_identity_endpoint};
 use jidoka_secrets::Sealed;
 
 use crate::Error;
@@ -22,6 +23,25 @@ pub struct ProjectRow {
     /// The last four characters of its token, which is all that is ever shown of it; none when it has no token or the token is too short.
     /// Read from the store, and not written.
     pub token_last_four: String,
+}
+
+impl ProjectRow {
+    /// Check that this setting preserves the repository the id was first given.
+    ///
+    /// # Errors
+    /// [`Error::ProjectRepository`] when the Forge kind, endpoint or repository changes.
+    pub fn check_repository(&self, forge: &str, url: &str, repo: &str) -> Result<(), Error> {
+        if self.forge == forge
+            && self.repo == repo
+            && (self.url == url
+                || forge_endpoint(url)
+                    .is_some_and(|endpoint| forge_endpoint(&self.url).as_ref() == Some(&endpoint)))
+        {
+            Ok(())
+        } else {
+            Err(Error::ProjectRepository)
+        }
+    }
 }
 
 /// What the Factory is set to do, as a Factory admin says it.
@@ -64,6 +84,38 @@ pub struct ForgeRow {
     pub secret_last_four: String,
 }
 
+impl ForgeRow {
+    /// Check that this setting preserves the authority the name was first given.
+    ///
+    /// # Errors
+    /// [`Error::ForgeAuthority`] when the kind or identity endpoint changes.
+    pub fn check_authority(&self, kind: &str, url: &str, api: Option<&str>) -> Result<(), Error> {
+        if self.kind == kind
+            && forge_identity_endpoint(kind, url, api).is_some_and(|endpoint| {
+                forge_identity_endpoint(&self.kind, &self.url, self.api.as_deref()).as_ref()
+                    == Some(&endpoint)
+            })
+        {
+            Ok(())
+        } else {
+            Err(Error::ForgeAuthority)
+        }
+    }
+}
+
+/// The authority bound to a Forge name independently of whether it is offered for sign-in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForgeIdentity {
+    /// The name stored with a User's account.
+    pub name: String,
+    /// The kind of Forge.
+    pub kind: String,
+    /// Its address.
+    pub url: String,
+    /// The API of a GitHub that is not github.com.
+    pub api: Option<String>,
+}
+
 /// The name of the secret that is the client secret of a Forge to sign in with: the context it is sealed for.
 #[must_use]
 pub fn forge_secret(name: &str) -> String {
@@ -84,14 +136,15 @@ pub trait Registry: Send + Sync {
     /// [`Error::Storage`] when the database fails.
     fn projects(&self) -> Result<Vec<ProjectRow>, Error>;
 
-    /// Make a Project tracked as `project` says, replacing what it was; with a `token`, that is its token from now on, and without one the
-    /// token it had is kept. The two are written together.
+    /// Track a Project and its settings; with a `token`, that is its token from now on, and without one the token it had is kept.
+    /// The repository bound to its id and the settings and token are written together.
     ///
     /// # Errors
+    /// [`Error::ProjectRepository`] when the id has another repository, or its existing work has no known repository;
     /// [`Error::Storage`] when the database fails, or when another Project has the repository.
     fn set_project(&self, project: &ProjectRow, token: Option<&Sealed>) -> Result<(), Error>;
 
-    /// Stop tracking a Project, and forget its token. Whether there was one.
+    /// Stop tracking a Project, and forget its token. The id remains bound to its repository. Whether it was tracked.
     ///
     /// # Errors
     /// [`Error::Storage`] when the database fails.
@@ -103,14 +156,27 @@ pub trait Registry: Send + Sync {
     /// [`Error::Storage`] when the database fails.
     fn sign_in_forges(&self) -> Result<Vec<ForgeRow>, Error>;
 
-    /// Make a Forge one that a person may sign in with, as `forge` says, replacing what it was; with a `secret`, that is the secret of its
-    /// application from now on, and without one the secret it had is kept. The two are written together.
+    /// The persisted Forge identities, including ones no longer offered for sign-in.
     ///
     /// # Errors
     /// [`Error::Storage`] when the database fails.
+    fn forge_identities(&self) -> Result<Vec<ForgeIdentity>, Error>;
+
+    /// Whether a sign-in Forge has ever been configured, including ones no longer offered.
+    ///
+    /// # Errors
+    /// [`Error::Storage`] when the database fails.
+    fn has_sign_in_forge_history(&self) -> Result<bool, Error>;
+
+    /// Make a Forge one that a person may sign in with, as `forge` says; with a `secret`, that is the secret of its
+    /// application from now on, and without one the secret it had is kept. The two are written together.
+    ///
+    /// # Errors
+    /// [`Error::ForgeAuthority`] when the name was established for a different or unknown identity endpoint or kind;
+    /// [`Error::Storage`] when the database fails.
     fn set_sign_in_forge(&self, forge: &ForgeRow, secret: Option<&Sealed>) -> Result<(), Error>;
 
-    /// Stop offering a Forge, and forget its secret. Whether there was one.
+    /// Stop offering a Forge, and forget its secret. Its name stays bound to its authority. Whether it was offered.
     ///
     /// # Errors
     /// [`Error::Storage`] when the database fails.

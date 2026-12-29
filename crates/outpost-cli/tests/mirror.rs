@@ -171,6 +171,41 @@ fn mirror_bootstrap_push_cap_lease_and_sync_round_trip() {
     drop(std::fs::remove_dir_all(&root));
 }
 
+#[test]
+fn mirror_publishes_the_sampled_commit_when_head_advances_during_bundling() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let root =
+        std::env::temp_dir().join(format!("jidoka-mirror-moving-head-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let (upstream, url) = init_upstream(&root);
+    let worktree = root.join("worktree");
+    let branch = "jidoka/1";
+    Mirrors::new("git", root.join("mirrors"))
+        .bootstrap_clone("p", &url, &worktree, branch)
+        .unwrap();
+    git(&worktree, &["commit", "--allow-empty", "-m", "Sampled"]);
+    let sampled = git(&worktree, &["rev-parse", "HEAD"]);
+    git(&worktree, &["commit", "--allow-empty", "-m", "Later"]);
+    let later = git(&worktree, &["rev-parse", "HEAD"]);
+    git(&worktree, &["branch", "later", &later]);
+    git(&worktree, &["reset", "--quiet", "--hard", &sampled]);
+
+    let wrapper = root.join("git");
+    std::fs::write(&wrapper, "#!/bin/sh\nif [ \"$1\" = -C ] && [ \"$3\" = bundle ]; then git -C \"$2\" reset --quiet --hard later || exit; fi\nexec git \"$@\"\n").unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let pushed = Mirrors::new(wrapper, root.join("mirrors"))
+        .push("p", &url, &worktree, branch)
+        .unwrap();
+    assert_eq!(git(&worktree, &["rev-parse", "HEAD"]), later);
+    assert_eq!(pushed, sampled);
+    assert_eq!(
+        git(&upstream, &["rev-parse", "refs/heads/jidoka/1"]),
+        sampled
+    );
+    drop(std::fs::remove_dir_all(&root));
+}
+
 struct EmptyReplies;
 
 impl Replies for EmptyReplies {
@@ -197,6 +232,59 @@ async fn mcp_call(url: &str, bearer: &str, method: &str, params: Value) -> Value
     })
     .await
     .unwrap()
+}
+
+async fn rejects_done_for_a_different_published_head(
+    url: &str,
+    bearer: &str,
+    store: &Sqlite,
+    worktree: &Path,
+) {
+    let previous_head = git(worktree, &["rev-parse", "HEAD"]);
+    let overridden = mcp_call(
+        url,
+        bearer,
+        "tools/call",
+        json!({
+            "name": "done",
+            "arguments": {"outcome": "ready", "head_sha": "deadbeef"}
+        }),
+    )
+    .await;
+    assert_eq!(
+        overridden.pointer("/result/isError"),
+        Some(&json!(true)),
+        "{overridden}"
+    );
+    assert!(
+        overridden
+            .pointer("/result/content/0/text")
+            .and_then(Value::as_str)
+            .unwrap()
+            .contains(&previous_head)
+    );
+    assert!(
+        !store
+            .events_after(0, 50)
+            .unwrap()
+            .iter()
+            .any(|e| e.kind == "agent_done")
+    );
+}
+
+async fn assert_mcp_git_tools(url: &str, bearer: &str) {
+    let listed = mcp_call(url, bearer, "tools/list", json!({})).await;
+    let names: Vec<&str> = listed
+        .pointer("/result/tools")
+        .and_then(Value::as_array)
+        .unwrap()
+        .iter()
+        .map(|t| t.get("name").and_then(Value::as_str).unwrap())
+        .collect();
+    assert!(
+        names.contains(&"push") && names.contains(&"sync"),
+        "{names:?}"
+    );
 }
 
 #[tokio::test]
@@ -231,18 +319,7 @@ async fn mcp_push_sync_and_auto_push_on_done() {
         drop(axum::serve(listener, router).await);
     });
 
-    // tools/list includes push and sync.
-    let listed = mcp_call(&mcp_url, &bearer, "tools/list", json!({})).await;
-    let names: Vec<&str> = listed["result"]["tools"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|t| t["name"].as_str().unwrap())
-        .collect();
-    assert!(
-        names.contains(&"push") && names.contains(&"sync"),
-        "{names:?}"
-    );
+    assert_mcp_git_tools(&mcp_url, &bearer).await;
 
     // push without a binding returns isError and records push_refused.
     let call_tool = |name: &str, args: Value| {
@@ -289,6 +366,8 @@ async fn mcp_push_sync_and_auto_push_on_done() {
     let synced = call_tool("sync", json!({})).await;
     assert_eq!(synced["result"]["isError"], json!(false), "{synced}");
 
+    rejects_done_for_a_different_published_head(&mcp_url, &bearer, &store, &wt).await;
+
     std::fs::write(wt.join("f2.txt"), "v2\n").unwrap();
     git(&wt, &["add", "f2.txt"]);
     git(&wt, &["commit", "-m", "v2"]);
@@ -299,15 +378,114 @@ async fn mcp_push_sync_and_auto_push_on_done() {
         git(&upstream, &["rev-parse", &format!("refs/heads/{branch}")]),
         expected_head
     );
+    let event = store
+        .events_after(0, 50)
+        .unwrap()
+        .into_iter()
+        .find(|e| e.kind == "agent_done")
+        .unwrap();
+    let body: Value = serde_json::from_str(&event.body).unwrap();
+    assert_eq!(body["pushed_head_sha"], expected_head);
     assert!(
-        store
-            .events_after(0, 50)
-            .unwrap()
-            .iter()
-            .any(|e| e.kind == "agent_done")
+        body.get("head_sha").is_none(),
+        "a push does not claim a review"
     );
+    let wire = jidoka_outpost_cli::events::to_wire(&event).unwrap();
+    assert!(matches!(
+        wire.body, jidoka_protocol::types::EventBody::AgentDone(done)
+            if done.pushed_head_sha.as_deref() == Some(expected_head.as_str())
+    ));
 
     git_reg.unbind(&worker);
+    task.abort();
+    drop(std::fs::remove_dir_all(&root));
+}
+
+#[tokio::test]
+async fn a_read_only_done_must_name_the_commit_in_its_own_worktree() {
+    use jidoka_outpost_cli::worktree::Worktrees;
+
+    let root = std::env::temp_dir().join(format!("jidoka-mcp-review-{}", std::process::id()));
+    drop(std::fs::remove_dir_all(&root));
+    std::fs::create_dir_all(&root).unwrap();
+    let (upstream, forge) = init_upstream(&root);
+    let wt = root.join("review");
+    git(&root, &["clone", &forge, wt.to_str().unwrap()]);
+    let first = git(&wt, &["rev-parse", "HEAD"]);
+
+    let seed = root.join("seed");
+    git(
+        &seed,
+        &["commit", "--allow-empty", "-m", "new published head"],
+    );
+    git(&seed, &["push", "origin", "main"]);
+    let second = git(&upstream, &["rev-parse", "HEAD"]);
+    // The Forge going offline must not make MCP infer the reviewed commit from anything but its Worktree.
+    std::fs::rename(upstream, root.join("offline.git")).unwrap();
+
+    let tokens = Arc::new(Tokens::default());
+    let store = Arc::new(Sqlite::memory().unwrap());
+    let bearer = tokens
+        .mint(&WorkerId("review-a".to_owned()), &["done"])
+        .unwrap();
+    tokens.mark_read_only(&bearer, Some((Worktrees::new("git"), wt.clone())));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mcp_url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    let app = router(
+        Arc::clone(&tokens),
+        Arc::clone(&store),
+        Arc::new(EmptyReplies),
+    );
+    let task = tokio::spawn(async move {
+        drop(axum::serve(listener, app).await);
+    });
+
+    let done =
+        |head| json!({"name": "done", "arguments": {"outcome": "approved", "head_sha": head}});
+    let rejected = mcp_call(&mcp_url, &bearer, "tools/call", done(&second)).await;
+    assert_eq!(rejected["result"]["isError"], true);
+    assert!(
+        rejected["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains(&first)
+    );
+    assert_eq!(store.events_after(0, 10).unwrap(), Vec::new());
+
+    let accepted = mcp_call(&mcp_url, &bearer, "tools/call", done(&first)).await;
+    assert_eq!(accepted["result"]["isError"], false);
+    let from_first = &store.events_after(0, 10).unwrap()[0];
+    let body: Value = serde_json::from_str(&from_first.body).unwrap();
+    assert_eq!(body["head_sha"], first);
+    assert!(body.get("pushed_head_sha").is_none());
+
+    let without_head = mcp_call(
+        &mcp_url,
+        &bearer,
+        "tools/call",
+        json!({"name": "done", "arguments": {"outcome": "approved"}}),
+    )
+    .await;
+    assert_eq!(without_head["result"]["isError"], false);
+    let unnamed = &store.events_after(from_first.seq, 10).unwrap()[0];
+    let body: Value = serde_json::from_str(&unnamed.body).unwrap();
+    assert!(body.get("head_sha").is_none());
+
+    let fresh = root.join("refreshed");
+    git(
+        &root,
+        &["clone", seed.to_str().unwrap(), fresh.to_str().unwrap()],
+    );
+    let next = tokens
+        .mint(&WorkerId("review-b".to_owned()), &["done"])
+        .unwrap();
+    tokens.mark_read_only(&next, Some((Worktrees::new("git"), fresh)));
+    let accepted = mcp_call(&mcp_url, &next, "tools/call", done(&second)).await;
+    assert_eq!(accepted["result"]["isError"], false);
+    let from_second = &store.events_after(unnamed.seq, 10).unwrap()[0];
+    let body: Value = serde_json::from_str(&from_second.body).unwrap();
+    assert_eq!(body["head_sha"], second);
+    assert_eq!(git(&wt, &["rev-parse", "HEAD"]), first);
     task.abort();
     drop(std::fs::remove_dir_all(&root));
 }

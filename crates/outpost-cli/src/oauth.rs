@@ -21,6 +21,7 @@ use base64::Engine as _;
 use jidoka_protocol::client::Error as LinkError;
 use jidoka_protocol::client::jidoka_link::{
     Api, ask_for_manager, manager_decide, manager_inbox, manager_reply, take_manager_token,
+    write_guarded_handoff_decision, write_input_resolution,
 };
 use jidoka_protocol::types as wire;
 use serde::{Deserialize, Serialize};
@@ -87,6 +88,22 @@ pub trait ManagerLink: Send + Sync {
         message: u64,
         head_sha: Option<&str>,
         body: &str,
+    ) -> Pin<Box<dyn Future<Output = Result<wire::RequestAnswered, ManagerErr>> + Send + '_>>;
+
+    /// Explicitly resolve an Input shown in the human Inbox.
+    fn resolve_input(
+        &self,
+        token: &str,
+        message: u64,
+    ) -> Pin<Box<dyn Future<Output = Result<(), ManagerErr>> + Send + '_>>;
+
+    /// Decide a Guarded-path Handoff for the head shown in the Inbox.
+    fn decide_guarded_handoff(
+        &self,
+        token: &str,
+        message: u64,
+        head_sha: &str,
+        approve: bool,
     ) -> Pin<Box<dyn Future<Output = Result<wire::RequestAnswered, ManagerErr>> + Send + '_>>;
 
     /// Decide an optional-Step Message with the Manager's bearer token.
@@ -216,6 +233,60 @@ impl<A: Api + Send + Sync> ManagerLink for OverLink<A> {
                 Err(LinkError::Refused(manager_reply::Refusal::Status409)) => {
                     Err(ManagerErr::Refused)
                 }
+                Err(error) => Err(ManagerErr::Link(error.to_string())),
+            }
+        })
+    }
+
+    fn resolve_input(
+        &self,
+        token: &str,
+        message: u64,
+    ) -> Pin<Box<dyn Future<Output = Result<(), ManagerErr>> + Send + '_>> {
+        let token = token.to_owned();
+        Box::pin(async move {
+            use write_input_resolution::Refusal;
+            match self
+                .0
+                .write_input_resolution(write_input_resolution::Request {
+                    message: message.to_string(),
+                    body: wire::ManagerInputResolution { token },
+                })
+                .await
+            {
+                Ok(()) => Ok(()),
+                Err(LinkError::Refused(Refusal::Status403)) => Err(ManagerErr::Unauthorized),
+                Err(LinkError::Refused(Refusal::Status409)) => Err(ManagerErr::Refused),
+                Err(error) => Err(ManagerErr::Link(error.to_string())),
+            }
+        })
+    }
+
+    fn decide_guarded_handoff(
+        &self,
+        token: &str,
+        message: u64,
+        head_sha: &str,
+        approve: bool,
+    ) -> Pin<Box<dyn Future<Output = Result<wire::RequestAnswered, ManagerErr>> + Send + '_>> {
+        let (token, head_sha) = (token.to_owned(), head_sha.to_owned());
+        Box::pin(async move {
+            use write_guarded_handoff_decision::Refusal;
+            match self
+                .0
+                .write_guarded_handoff_decision(write_guarded_handoff_decision::Request {
+                    message: message.to_string(),
+                    body: wire::ManagerGuardedHandoffDecision {
+                        token,
+                        head_sha,
+                        approve,
+                    },
+                })
+                .await
+            {
+                Ok(answered) => Ok(answered),
+                Err(LinkError::Refused(Refusal::Status403)) => Err(ManagerErr::Unauthorized),
+                Err(LinkError::Refused(Refusal::Status409)) => Err(ManagerErr::Refused),
                 Err(error) => Err(ManagerErr::Link(error.to_string())),
             }
         })
@@ -797,7 +868,7 @@ fn manager_tools() -> Value {
             },
             {
                 "name": "manager_reply",
-                "description": "Reply to a Message in an approved Project's human Inbox.",
+                "description": "Reply to a Message in an approved Project's human Inbox. Use manager_resolve_input for Inputs or manager_decide_guarded_handoff for Guarded-path Handoffs.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -806,6 +877,28 @@ fn manager_tools() -> Value {
                         "headSha": {"type": "string"}
                     },
                     "required": ["message", "body"]
+                }
+            },
+            {
+                "name": "manager_resolve_input",
+                "description": "Resolve the Input shown in an approved Project's human Inbox, once its Forge comment has been addressed. Newer comments still hold the merge.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {"message": {"type": "integer", "minimum": 1}},
+                    "required": ["message"]
+                }
+            },
+            {
+                "name": "manager_decide_guarded_handoff",
+                "description": "Approve or decline a Guarded-path Handoff for the exact commit shown in the Inbox.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "message": {"type": "integer", "minimum": 1},
+                        "headSha": {"type": "string", "minLength": 1},
+                        "approve": {"type": "boolean"}
+                    },
+                    "required": ["message", "headSha", "approve"]
                 }
             },
             {
@@ -906,6 +999,23 @@ async fn call_manager_tool(
                 Err(err) => tool_err(&st.issuer, id, &err),
             }
         }
+        "manager_resolve_input" => {
+            let Some(message) = args
+                .and_then(|a| a.get("message"))
+                .and_then(Value::as_u64)
+                .filter(|id| *id != 0 && i64::try_from(*id).is_ok())
+            else {
+                return mcp_err(id, -32602, "a positive message id is required");
+            };
+            match st.link.resolve_input(token, message).await {
+                Ok(()) => mcp_ok(
+                    id,
+                    &json!({"content": [{"type": "text", "text": "Input resolved in the Factory."}], "isError": false}),
+                ),
+                Err(err) => tool_err(&st.issuer, id, &err),
+            }
+        }
+        "manager_decide_guarded_handoff" => guarded_decision(st, token, id, args).await,
         "manager_decide" => {
             let Some(message) = args.and_then(|a| a.get("message")).and_then(Value::as_u64) else {
                 return mcp_err(id, -32602, "message is required");
@@ -922,6 +1032,53 @@ async fn call_manager_tool(
             }
         }
         _ => mcp_err(id, -32602, "unknown tool"),
+    }
+}
+
+async fn guarded_decision(
+    st: &OAuthState,
+    token: &str,
+    id: &Value,
+    args: Option<&Value>,
+) -> Response {
+    let Some(message) = args
+        .and_then(|a| a.get("message"))
+        .and_then(Value::as_u64)
+        .filter(|id| *id != 0)
+    else {
+        return mcp_err(id, -32602, "a positive message id is required");
+    };
+    let Some(head_sha) = args
+        .and_then(|a| a.get("headSha"))
+        .and_then(Value::as_str)
+        .filter(|sha| !sha.trim().is_empty())
+    else {
+        return mcp_err(id, -32602, "headSha is required");
+    };
+    let Some(approve) = args.and_then(|a| a.get("approve")).and_then(Value::as_bool) else {
+        return mcp_err(id, -32602, "approve is required");
+    };
+    match st
+        .link
+        .decide_guarded_handoff(token, message, head_sha, approve)
+        .await
+    {
+        Ok(_) => {
+            let text = if approve {
+                "Guarded-path changes approved"
+            } else {
+                "Guarded-path changes declined"
+            };
+            mcp_ok(
+                id,
+                &json!({"content": [{"type": "text", "text": text}], "isError": false}),
+            )
+        }
+        Err(ManagerErr::Refused) => mcp_ok(
+            id,
+            &json!({"content": [{"type": "text", "text": "Decision not recorded. Check write Access and refresh the Inbox for the current Guarded-path Handoff and head."}], "isError": true}),
+        ),
+        Err(err) => tool_err(&st.issuer, id, &err),
     }
 }
 

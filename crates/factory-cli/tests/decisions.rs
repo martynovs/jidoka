@@ -14,7 +14,7 @@ use jidoka_factory_cli::coordinator;
 use jidoka_factory_cli::decisions::{decide, is_about_a_step};
 use jidoka_factory_cli::drive::Driver;
 use jidoka_factory_store::{
-    Error, Event, Inbox, Issue, Kind, MessageId, Messages, Replier, Store, WorkerId,
+    Error, Event, Fleet, Inbox, Issue, Kind, MessageId, Messages, Replier, Store, WorkerId,
 };
 use jidoka_factory_store_sqlite::Sqlite;
 
@@ -40,6 +40,10 @@ fn world() -> World {
         )
         .unwrap();
     store.set_kinds("o1", &["claude-code".to_owned()]).unwrap();
+    store.set_hosts("o1", &[("host".to_owned(), 1)]).unwrap();
+    store
+        .bind(&WorkerId("triage-p-1".to_owned()), "o1", "host")
+        .unwrap();
     store
         .touch_outpost(
             "o1",
@@ -284,7 +288,7 @@ fn the_coordinator_cannot_answer_a_step_request_with_text_and_a_waiting_coordina
 
 #[tokio::test]
 async fn the_coordinator_decides_over_the_link_and_only_what_is_its_own_to_decide() {
-    use jidoka_factory_cli::service::Service;
+    use jidoka_factory_cli::{outposts::Outposts, service::Service};
     use jidoka_protocol::client::Error as LinkError;
     use jidoka_protocol::client::jidoka_link::{Api, decide_step, read_requests};
     use jidoka_protocol::types::CoordinatorDecides;
@@ -303,7 +307,11 @@ async fn the_coordinator_decides_over_the_link_and_only_what_is_its_own_to_decid
             3,
         )
         .unwrap();
-    let service = Service::new(Arc::clone(&world.store), "o1".to_owned());
+    let registered = Outposts::fixed(["o1".to_owned(), "o2".to_owned()]);
+    let service = Service::new(Arc::clone(&world.store), "o1".to_owned())
+        .with_enrolment(registered.clone(), Arc::default());
+    let unrelated = Service::new(Arc::clone(&world.store), "o2".to_owned())
+        .with_enrolment(registered, Arc::default());
     let boss = world
         .store
         .current_workers()
@@ -311,8 +319,13 @@ async fn the_coordinator_decides_over_the_link_and_only_what_is_its_own_to_decid
         .into_iter()
         .find(|one| one.key == coordinator::key_of("p"))
         .unwrap()
-        .worker
-        .0;
+        .worker;
+    world
+        .store
+        .set_hosts("o1", &[("host".to_owned(), 1)])
+        .unwrap();
+    world.store.bind(&boss, "o1", "host").unwrap();
+    let boss = boss.0;
     let asked = service
         .read_requests(read_requests::Request {
             id: boss.clone(),
@@ -322,6 +335,16 @@ async fn the_coordinator_decides_over_the_link_and_only_what_is_its_own_to_decid
         .await
         .unwrap();
     assert_eq!(asked.requests[0].from, "p#1 step look");
+    assert!(matches!(
+        unrelated
+            .decide_step(decide_step::Request {
+                id: boss.clone(),
+                message: request.0.to_string(),
+                body: CoordinatorDecides { run: true },
+            })
+            .await,
+        Err(LinkError::Refused(decide_step::Refusal::Status404))
+    ));
     let call = |id: &str, message: MessageId, run: bool| {
         let (service, id) = (&service, id.to_owned());
         async move {

@@ -6,18 +6,13 @@
     reason = "test assertions"
 )]
 
-use std::collections::BTreeSet;
 use std::sync::Mutex;
 
 use jidoka_domain::intent::{IntentKind, VisibleId};
-use jidoka_domain::merge::{
-    CheckConclusion, CheckRun, CiMode, MergeConfig, MergeDecision, MergeMethod, RepoRules,
-};
+use jidoka_domain::merge::{CheckRun, MergeMethod, RepoRules};
 use jidoka_factory_cli::intents::{IntentError, Outcome, execute};
-use jidoka_factory_cli::merge::{
-    InputPoll, STATUS_MARKER, StatusUpdate, evaluate_merge, poll_inputs, upsert_status_comment,
-};
-use jidoka_factory_store::{ForgeIntent, Inbox, Intents as _, Kind, MessageId, Messages as _};
+use jidoka_factory_cli::merge::{STATUS_MARKER, StatusUpdate, upsert_status_comment};
+use jidoka_factory_store::{ForgeIntent, Intents as _};
 use jidoka_factory_store_sqlite::Sqlite;
 use jidoka_forge::{Comment, Error, Forge, Issue, MergeRequest, MergeRequestState, Repo};
 
@@ -302,7 +297,7 @@ fn intents_reconcile_before_send_without_duplicates() {
 }
 
 #[test]
-fn status_comment_upserts_inputs_route_and_merge_evaluates() {
+fn updates_the_single_status_comment() {
     let store = Sqlite::memory().unwrap();
     let forge = FakeForge::new();
     let r = repo();
@@ -345,231 +340,4 @@ fn status_comment_upserts_inputs_route_and_merge_evaluates() {
             .body
             .contains("Step: merge")
     );
-}
-
-#[test]
-fn inputs_route_to_active_role_or_human_and_coordinator_and_merge_evaluates() {
-    let store = Sqlite::memory().unwrap();
-    let forge = FakeForge::new();
-    let r = repo();
-    forge
-        .open_merge_request(&r, "ji/feat/2", "main", "Feat 2", "Body", false)
-        .unwrap();
-
-    // Poll comments: ignore bot and unauthorized users, deliver write/admin user as Input.
-    {
-        let mut s = forge.0.lock().unwrap();
-        s.comments.push(Comment {
-            id: 10,
-            author: "stranger".to_owned(),
-            body: "drive-by".to_owned(),
-        });
-        s.comments.push(Comment {
-            id: 11,
-            author: "alice".to_owned(),
-            body: "Please rename foo".to_owned(),
-        });
-        s.comments.push(Comment {
-            id: 12,
-            author: "alice".to_owned(),
-            body: "Also check docs".to_owned(),
-        });
-    }
-    let allowed = BTreeSet::from(["alice".to_owned()]);
-    let mut seen = BTreeSet::new();
-    let delivered = poll_inputs(
-        &store,
-        &forge,
-        &r,
-        &InputPoll {
-            project: "widgets",
-            issue_id: "widgets#2",
-            number: 1,
-            active_role: Some("developer"),
-            bot_login: "jidoka-bot",
-            allowed_authors: &allowed,
-            now_ms: 300,
-        },
-        &mut seen,
-    )
-    .unwrap();
-    assert_eq!(delivered.len(), 2);
-    let agent_msgs = store
-        .inbox(
-            Some("widgets"),
-            &Inbox::Agent {
-                issue: "widgets#2".to_owned(),
-                role: "developer".to_owned(),
-            },
-            false,
-            MessageId(0),
-            10,
-        )
-        .unwrap();
-    assert_eq!(agent_msgs.len(), 2);
-    assert_eq!(agent_msgs[0].1.kind, Kind::Input);
-
-    // When active_role is None, new Inputs go to both Human and Coordinator Inboxes.
-    forge.0.lock().unwrap().comments.push(Comment {
-        id: 13,
-        author: "alice".to_owned(),
-        body: "Needs human + coord".to_owned(),
-    });
-    let both = poll_inputs(
-        &store,
-        &forge,
-        &r,
-        &InputPoll {
-            project: "widgets",
-            issue_id: "widgets#2",
-            number: 1,
-            active_role: None,
-            bot_login: "jidoka-bot",
-            allowed_authors: &allowed,
-            now_ms: 400,
-        },
-        &mut seen,
-    )
-    .unwrap();
-    assert_eq!(both.len(), 2);
-
-    // Merge evaluation: Ready once CI passes and open_inputs == 0.
-    forge.0.lock().unwrap().checks.push(CheckRun {
-        name: "ci".to_owned(),
-        conclusion: CheckConclusion::Pass,
-        completed_at_ms: 500,
-    });
-    let cfg = MergeConfig {
-        ci_mode: CiMode::Forge,
-        repair_mode: None,
-        merge_method: Some(MergeMethod::Squash),
-    };
-    let (_, decision) = evaluate_merge(&forge, &r, 1, &cfg, true, 0).unwrap();
-    assert_eq!(forge.merge_request_files(&r, 1).unwrap().len(), 0);
-    assert_eq!(
-        decision,
-        MergeDecision::Ready {
-            method: MergeMethod::Squash
-        }
-    );
-}
-
-fn sample_merge_forge() -> FakeForge {
-    let forge = FakeForge::new();
-    let mut s = forge.0.lock().unwrap();
-    s.mrs.push(MergeRequest {
-        number: 1,
-        head_branch: "ji/feat/1".to_owned(),
-        base_branch: "main".to_owned(),
-        head_sha: "sha1".to_owned(),
-        draft: false,
-        state: MergeRequestState::Open,
-        title: "Feat".to_owned(),
-        body: String::new(),
-    });
-    s.rules = Some(RepoRules {
-        default_branch: "main".to_owned(),
-        allowed_merge_methods: vec![MergeMethod::Squash],
-        required_checks: vec!["ci".to_owned()],
-        require_up_to_date: true,
-        require_signed_commits: false,
-    });
-    drop(s);
-    forge
-}
-
-#[test]
-fn poll_merge_checks_dedups_failures_and_handles_action_required() {
-    use jidoka_domain::merge::CheckPollTracker;
-    use jidoka_factory_cli::merge::{MergePoll, MergePollOutcome, poll_merge_checks};
-    use jidoka_factory_store::Store as _;
-
-    let store = Sqlite::memory().unwrap();
-    let forge = sample_merge_forge();
-    let r = repo();
-    let check = |conclusion, completed_at_ms| CheckRun {
-        name: "ci".to_owned(),
-        conclusion,
-        completed_at_ms,
-    };
-    // Superseded older Fail + newer Pass -> Ready!
-    forge.0.lock().unwrap().checks = vec![
-        check(CheckConclusion::Fail, 10),
-        check(CheckConclusion::Pass, 20),
-    ];
-    let cfg = MergeConfig {
-        ci_mode: CiMode::Forge,
-        repair_mode: None,
-        merge_method: Some(MergeMethod::Squash),
-    };
-    let mut tracker = CheckPollTracker::default();
-    let poll = MergePoll {
-        project: "widgets",
-        number: 1,
-        config: &cfg,
-        up_to_date: true,
-        open_inputs: 0,
-        now_ms: 100,
-    };
-    assert_eq!(
-        poll_merge_checks(&store, &forge, &r, &poll, &mut tracker).unwrap(),
-        MergePollOutcome::Decision(MergeDecision::Ready {
-            method: MergeMethod::Squash
-        })
-    );
-
-    // Failing check on sha1 -> reported once, then deduplicated on repeat poll.
-    forge.0.lock().unwrap().checks = vec![check(CheckConclusion::Fail, 30)];
-    assert!(matches!(
-        poll_merge_checks(&store, &forge, &r, &poll, &mut tracker).unwrap(),
-        MergePollOutcome::Decision(MergeDecision::ReturnToDevelopment { .. })
-    ));
-    assert_eq!(
-        poll_merge_checks(&store, &forge, &r, &poll, &mut tracker).unwrap(),
-        MergePollOutcome::FailuresAlreadyReported {
-            head_sha: "sha1".to_owned()
-        }
-    );
-
-    // ACTION_REQUIRED on sha2 -> emits checks_awaiting_approval Event + human Inbox Handoff once.
-    {
-        let mut s = forge.0.lock().unwrap();
-        s.mrs[0].head_sha = "sha2".to_owned();
-        s.checks = vec![check(CheckConclusion::ActionRequired, 40)];
-    }
-    let first = poll_merge_checks(&store, &forge, &r, &poll, &mut tracker).unwrap();
-    assert!(matches!(
-        first,
-        MergePollOutcome::WaitingForApproval {
-            handoff_id: Some(_),
-            ..
-        }
-    ));
-    let second = poll_merge_checks(&store, &forge, &r, &poll, &mut tracker).unwrap();
-    assert!(matches!(
-        second,
-        MergePollOutcome::WaitingForApproval {
-            handoff_id: None,
-            ..
-        }
-    ));
-    assert!(
-        store
-            .events(0, 100)
-            .unwrap()
-            .iter()
-            .any(|e| e.kind == "checks_awaiting_approval" && e.body.contains("sha2"))
-    );
-
-    // Stale branch return is NOT deduplicated by CheckPollTracker.
-    let stale_poll = MergePoll {
-        up_to_date: false,
-        ..poll
-    };
-    for _ in 0..2 {
-        assert!(matches!(
-            poll_merge_checks(&store, &forge, &r, &stale_poll, &mut tracker).unwrap(),
-            MergePollOutcome::Decision(MergeDecision::ReturnToDevelopment { .. })
-        ));
-    }
 }

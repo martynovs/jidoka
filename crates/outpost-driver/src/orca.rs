@@ -8,7 +8,7 @@ use std::sync::{Mutex, PoisonError};
 use serde_json::{Value, json};
 
 use crate::cli::Program;
-pub use crate::cli::{Cli, Output};
+pub use crate::cli::{Cli, CliError, Output};
 use crate::{
     Change, Driver, Error, Exit, Input, Key, Observation, Open, Probe, State, Terminal, TerminalId,
 };
@@ -19,23 +19,16 @@ struct Tracked {
     name: String,
     labels: BTreeMap<String, String>,
     cwd: PathBuf,
+    // The cursor is process-local; a restart rediscovers exits from the retained handles.
+    exit_seq: Option<u64>,
 }
 
 #[derive(Default)]
 struct OrcaState {
     tracked: BTreeMap<String, Tracked>,
-    log: Vec<Observation>,
-}
-
-impl OrcaState {
-    fn record(&mut self, handle: &str, change: Change) {
-        let seq = u64::try_from(self.log.len()).unwrap_or(u64::MAX) + 1;
-        self.log.push(Observation {
-            seq,
-            terminal: TerminalId(handle.to_owned()),
-            change,
-        });
-    }
+    dirty: bool,
+    unpersisted: BTreeSet<String>,
+    last_seq: u64,
 }
 
 /// The `orca` terminal driver of one Outpost.
@@ -157,6 +150,7 @@ fn load_tracked(path: &Path, owner: &str) -> BTreeMap<String, Tracked> {
                 name: name.to_owned(),
                 labels,
                 cwd,
+                exit_seq: None,
             },
         );
     }
@@ -214,6 +208,37 @@ fn is_unregistered_worktree(message: &str) -> bool {
         || lower.contains("not a registered")
 }
 
+fn is_create_rejection(response: &Value) -> bool {
+    let Some(error) = response.get("error") else {
+        return false;
+    };
+    let code = match error {
+        Value::String(message) => Some(message.as_str()),
+        _ if error.get("message").is_some_and(Value::is_string) => {
+            error.get("code").and_then(Value::as_str)
+        }
+        _ => None,
+    };
+    let Some(code) = code.filter(|code| !code.trim().is_empty()) else {
+        return false;
+    };
+    if error.pointer("/data/requestSent") == Some(&Value::Bool(false))
+        || error.pointer("/data/effectsApplied") == Some(&Value::Bool(false))
+    {
+        return true;
+    }
+    // Orca can emit an error envelope when it lost or could not read the runtime's reply.
+    !matches!(
+        code,
+        "runtime_timeout"
+            | "timeout"
+            | "runtime_unavailable"
+            | "remote_runtime_unavailable"
+            | "invalid_runtime_response"
+            | "runtime_error"
+    )
+}
+
 fn missing(terminal: &TerminalId, error: Error) -> Error {
     match error {
         Error::Driver(message) if is_missing(&message) => Error::NoTerminal(terminal.0.clone()),
@@ -269,15 +294,23 @@ impl Orca {
             state_path,
             state: Mutex::new(OrcaState {
                 tracked,
-                log: Vec::new(),
+                ..OrcaState::default()
             }),
         }
     }
 
-    fn persist(&self, tracked: &BTreeMap<String, Tracked>) -> Result<(), Error> {
+    fn persist(&self, state: &mut OrcaState) -> Result<(), Error> {
         if let Some(path) = &self.state_path {
-            save_tracked(path, &self.owner, tracked)?;
+            state.dirty = true;
+            save_tracked(path, &self.owner, &state.tracked).map_err(|error| {
+                driver(format!(
+                    "persist Orca terminal identities at {}: {error}",
+                    path.display()
+                ))
+            })?;
         }
+        state.dirty = false;
+        state.unpersisted.clear();
         Ok(())
     }
 
@@ -317,7 +350,7 @@ impl Orca {
             .unwrap_or_default())
     }
 
-    fn probe_tracked(&self, handle: &str) -> Result<Option<State>, Error> {
+    fn probe_tracked(&self, handle: &str) -> Result<State, Error> {
         let read = match self.json(&[
             "terminal",
             "read",
@@ -328,7 +361,9 @@ impl Orca {
             "--json",
         ]) {
             Ok(read) => read,
-            Err(Error::Driver(message)) if is_missing(&message) => return Ok(None),
+            Err(Error::Driver(message)) if is_missing(&message) => {
+                return Ok(State::Exited(Exit::Code(0)));
+            }
             Err(other) => return Err(other),
         };
         let status = read
@@ -337,9 +372,46 @@ impl Orca {
             .or_else(|| read.pointer("/result/terminal/verdict"))
             .and_then(Value::as_str);
         if status == Some("exited") {
-            Ok(Some(State::Exited(Exit::Code(0))))
+            Ok(State::Exited(Exit::Code(0)))
         } else {
-            Ok(Some(State::Running))
+            Ok(State::Running)
+        }
+    }
+
+    fn request_create(&self, args: &[&str]) -> Result<Value, Error> {
+        let output = self.cli.call(args).map_err(|error| match error {
+            CliError::Spawn(detail) => Error::OpenNotStarted(detail),
+            CliError::Response(detail) => Error::UnconfirmedOpen(detail),
+        })?;
+        let stdout = output.stdout.trim();
+        let stderr = output.stderr.trim();
+        let reply = if !output.success && stdout.is_empty() {
+            stderr
+        } else {
+            stdout
+        };
+        match serde_json::from_str::<Value>(reply) {
+            Ok(value) if value.get("ok") == Some(&Value::Bool(false)) => {
+                let detail = format!("orca error: {value}");
+                if is_create_rejection(&value) {
+                    Err(Error::Driver(detail))
+                } else {
+                    Err(Error::UnconfirmedOpen(detail))
+                }
+            }
+            Ok(value) if output.success && value.get("ok") == Some(&Value::Bool(true)) => Ok(value),
+            Err(_)
+                if !output.success
+                    && stdout.is_empty()
+                    && !stderr.starts_with('{')
+                    && (stderr.eq_ignore_ascii_case("disk full")
+                        || is_unregistered_worktree(stderr)) =>
+            {
+                Err(driver(format!("orca terminal create: {stderr}")))
+            }
+            _ => Err(Error::UnconfirmedOpen(format!(
+                "unreadable Orca terminal create response (stdout {stdout:?}, stderr {stderr:?})"
+            ))),
         }
     }
 
@@ -358,7 +430,7 @@ impl Orca {
             &command,
             "--json",
         ];
-        match self.json(&args) {
+        match self.request_create(&args) {
             Ok(created) => Ok(created),
             Err(Error::Driver(message)) if is_unregistered_worktree(&message) => {
                 if let Some(repo_root) = parent_git_repo(&open.cwd) {
@@ -380,7 +452,7 @@ impl Orca {
                     let _ =
                         self.json(&["repo", "add", "--path", &cwd, "--kind", "folder", "--json"])?;
                 }
-                self.json(&args)
+                self.request_create(&args)
             }
             Err(other) => Err(other),
         }
@@ -414,33 +486,50 @@ impl Driver for Orca {
         if open.argv.is_empty() {
             return Err(driver("orca open requires a program in argv"));
         }
-        for terminal in self.list()? {
-            if terminal.name == open.name && matches!(terminal.state, State::Running) {
-                return Ok(terminal.id);
+        let terminals = self.list().map_err(|error| {
+            let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if state.unpersisted.contains(&open.name) {
+                Error::UnconfirmedOpen(error.to_string())
+            } else {
+                Error::OpenNotStarted(error.to_string())
             }
+        })?;
+        if let Some(terminal) = terminals
+            .into_iter()
+            .find(|terminal| terminal.name == open.name)
+        {
+            return match terminal.state {
+                State::Running => Ok(terminal.id),
+                State::Exited(_) => Err(Error::OpenNotStarted(format!(
+                    "Orca terminal {} has an unacknowledged exit",
+                    terminal.id.0
+                ))),
+            };
         }
         let created = self.create_terminal(open)?;
-        let handle = created
-            .pointer("/result/terminal/handle")
-            .or_else(|| created.pointer("/result/handle"))
-            .and_then(Value::as_str)
-            .ok_or_else(|| {
-                driver(format!(
-                    "orca created a terminal without a handle: {created}"
-                ))
-            })?
+        let handle = ["/result/terminal/handle", "/result/handle"]
+            .into_iter()
+            .find_map(|path| {
+                created
+                    .pointer(path)
+                    .and_then(Value::as_str)
+                    .filter(|handle| !handle.is_empty())
+            })
+            .ok_or_else(|| Error::UnconfirmedOpen("Orca returned no terminal handle".to_owned()))?
             .to_owned();
         let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.tracked.retain(|_, tracked| tracked.name != open.name);
         guard.tracked.insert(
             handle.clone(),
             Tracked {
                 name: open.name.clone(),
                 labels: open.labels.clone(),
                 cwd: open.cwd.clone(),
+                exit_seq: None,
             },
         );
-        self.persist(&guard.tracked)?;
+        guard.unpersisted.insert(open.name.clone());
+        self.persist(&mut guard)
+            .map_err(|error| Error::UnconfirmedOpen(error.to_string()))?;
         Ok(TerminalId(handle))
     }
 
@@ -449,7 +538,11 @@ impl Driver for Orca {
         let mut out = Vec::new();
         let mut seen = BTreeSet::new();
         let missing: Vec<(String, Tracked)> = {
-            let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            // Outpost adopts by listing; retry the saved handle before exposing its identity.
+            if guard.dirty {
+                self.persist(&mut guard)?;
+            }
             for entry in entries {
                 let Some(handle) = entry.get("handle").and_then(Value::as_str) else {
                     continue;
@@ -463,7 +556,7 @@ impl Driver for Orca {
                     .and_then(Value::as_str)
                     .filter(|path| !path.is_empty())
                     .map_or_else(|| tracked.cwd.clone(), PathBuf::from);
-                let state = if is_live(&entry) {
+                let state = if tracked.exit_seq.is_none() && is_live(&entry) {
                     State::Running
                 } else {
                     State::Exited(Exit::Code(0))
@@ -483,27 +576,20 @@ impl Driver for Orca {
                 .map(|(handle, tracked)| (handle.clone(), tracked.clone()))
                 .collect()
         };
-        // A tracked terminal omitted by `terminal list` (for example by a row limit) is still probed directly so `open` never respawns a duplicate.
-        let mut gone = Vec::new();
+        // A row limit can hide a running terminal. A confirmed exit stays identifiable until acknowledged.
         for (handle, tracked) in missing {
-            if let Some(state) = self.probe_tracked(&handle)? {
-                out.push(Terminal {
-                    id: TerminalId(handle),
-                    name: tracked.name,
-                    labels: tracked.labels,
-                    cwd: tracked.cwd,
-                    state,
-                });
+            let state = if tracked.exit_seq.is_some() {
+                State::Exited(Exit::Code(0))
             } else {
-                gone.push(handle);
-            }
-        }
-        if !gone.is_empty() {
-            let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            for handle in gone {
-                guard.tracked.remove(&handle);
-            }
-            self.persist(&guard.tracked)?;
+                self.probe_tracked(&handle)?
+            };
+            out.push(Terminal {
+                id: TerminalId(handle),
+                name: tracked.name,
+                labels: tracked.labels,
+                cwd: tracked.cwd,
+                state,
+            });
         }
         Ok(out)
     }
@@ -573,32 +659,59 @@ impl Driver for Orca {
 
     fn observe(&self, after: u64) -> Result<Vec<Observation>, Error> {
         let entries = self.live_entries()?;
-        let live: BTreeSet<String> = entries
+        let listed: BTreeMap<_, _> = entries
             .iter()
-            .filter(|entry| is_live(entry))
-            .filter_map(|entry| entry.get("handle").and_then(Value::as_str))
-            .map(str::to_owned)
+            .filter_map(|entry| Some((entry.get("handle")?.as_str()?, is_live(entry))))
             .collect();
         let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let gone: Vec<String> = guard
+        if guard.dirty {
+            self.persist(&mut guard)?;
+        }
+        let OrcaState {
+            tracked, last_seq, ..
+        } = &mut *guard;
+        let mut observations = Vec::new();
+        for (handle, tracked) in tracked {
+            if tracked.exit_seq.is_none() {
+                let exited = match listed.get(handle.as_str()) {
+                    Some(live) => !*live,
+                    None => matches!(self.probe_tracked(handle)?, State::Exited(_)),
+                };
+                if exited {
+                    *last_seq += 1;
+                    tracked.exit_seq = Some(*last_seq);
+                }
+            }
+            if let Some(seq) = tracked.exit_seq.filter(|seq| *seq > after) {
+                observations.push(Observation {
+                    seq,
+                    terminal: TerminalId(handle.clone()),
+                    change: Change::Exited(Exit::Code(0)),
+                });
+            }
+        }
+        observations.sort_unstable_by_key(|observation| observation.seq);
+        Ok(observations)
+    }
+
+    fn acknowledge_exit(&self, terminal: &TerminalId) -> Result<(), Error> {
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if guard
             .tracked
-            .keys()
-            .filter(|handle| !live.contains(*handle))
-            .cloned()
-            .collect();
-        for handle in &gone {
-            guard.tracked.remove(handle);
-            guard.record(handle, Change::Exited(Exit::Code(0)));
+            .get(&terminal.0)
+            .is_none_or(|tracked| tracked.exit_seq.is_none())
+        {
+            return Ok(());
         }
-        if !gone.is_empty() {
-            self.persist(&guard.tracked)?;
+        if let Some((handle, tracked)) = guard.tracked.remove_entry(&terminal.0) {
+            let dirty = guard.dirty;
+            if let Err(error) = self.persist(&mut guard) {
+                guard.tracked.insert(handle, tracked);
+                guard.dirty = dirty;
+                return Err(error);
+            }
         }
-        Ok(guard
-            .log
-            .iter()
-            .filter(|observation| observation.seq > after)
-            .cloned()
-            .collect())
+        Ok(())
     }
 
     fn close(&self, terminal: &TerminalId) -> Result<(), Error> {
@@ -615,8 +728,14 @@ impl Driver for Orca {
         match result {
             Ok(_) | Err(Error::NoTerminal(_)) => {
                 let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-                if guard.tracked.remove(&terminal.0).is_some() {
-                    self.persist(&guard.tracked)?;
+                let OrcaState {
+                    tracked, last_seq, ..
+                } = &mut *guard;
+                if let Some(record) = tracked.get_mut(&terminal.0)
+                    && record.exit_seq.is_none()
+                {
+                    *last_seq += 1;
+                    record.exit_seq = Some(*last_seq);
                 }
                 Ok(())
             }

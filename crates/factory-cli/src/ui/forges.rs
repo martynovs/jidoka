@@ -7,11 +7,11 @@ use jidoka_auth::UserId;
 use jidoka_auth_forge::Draft;
 use jidoka_contract::api::{Refused, jidoka_api};
 use jidoka_contract::types as wire;
-use jidoka_factory_store::{ForgeRow, Sealed, forge_secret};
+use jidoka_factory_store::{Error, ForgeRow, Sealed, forge_secret};
 use jidoka_secrets::Secret;
 
 use super::config::{Shared, factory_admin, refused};
-use super::{Backing, Ui, blocking, failure, refuse};
+use super::{Backing, Ui, blocking, failure, kept, refuse};
 use crate::clock;
 
 /// The longest secret that is one.
@@ -53,7 +53,7 @@ fn row_of(
         url: made.url,
         api: made.api,
         client_id: made.client_id,
-        issuer: setting.issuer.as_ref().map(|_| made.issuer),
+        issuer: made.issuer,
         pkce: made.pkce,
         secret_last_four: String::new(),
     })
@@ -126,12 +126,16 @@ async fn set<S: Backing + 'static>(
     let row = row_of(&name, &setting, secret)?;
     let changed =
         serde_json::json!({"forge": name, "by": user.0, "set": true, "secret": sealed.is_some()});
-    let saved = blocking(&ui.store, move |store| {
+    let saved = kept(&ui.store, move |store| {
         store.set_sign_in_forge(&row, sealed.as_ref())?;
         store.record_change("forge_changed", &changed.to_string(), clock::now_ms())?;
         store.sign_in_forges()
     })
-    .await?;
+    .await?
+    .map_err(|error| match error {
+        Error::ForgeAuthority => refused(&error.to_string()),
+        _ => failure(&error.to_string()),
+    })?;
     saved
         .into_iter()
         .find(|row| row.name == name)

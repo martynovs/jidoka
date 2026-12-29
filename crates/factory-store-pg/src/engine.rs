@@ -1,14 +1,19 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Mutex, MutexGuard};
 
+use jidoka_auth::ProjectId;
 use jidoka_domain::command::{CommandId, Factory, Record, Refusal, Status, WorkerId};
 use jidoka_domain::cursor::{Batch, Held};
 use jidoka_domain::pipeline::{Next, Outcome, Pipeline, State as CourseState, Step, StepName};
 use jidoka_factory_store::{
-    Advance, Answer, Contact, CourseRow, Current, Error, Event, Issue, Key, RoleSetting, Store,
-    Stored, course_scope,
+    Advance, Answer, Contact, CourseRow, Current, Error, Event, Findings, Issue, Key, RoleSetting,
+    Store, Stored, course_scope,
 };
 use postgres::{Client, GenericClient, NoTls, Transaction};
+
+use crate::directory;
+
+const WRITE_LOCK: &str = "SELECT pg_advisory_xact_lock(7281001)";
 
 const TABLES: &str = "
 CREATE TABLE IF NOT EXISTS ledgers (
@@ -16,8 +21,9 @@ CREATE TABLE IF NOT EXISTS ledgers (
     PRIMARY KEY (issue, role)
 );
 CREATE TABLE IF NOT EXISTS commands (
-    id BIGINT PRIMARY KEY, issue TEXT NOT NULL, role TEXT NOT NULL, worker TEXT NOT NULL, status TEXT NOT NULL
+    id BIGINT PRIMARY KEY, issue TEXT NOT NULL, role TEXT NOT NULL, worker TEXT NOT NULL, status TEXT NOT NULL, claimed_outpost TEXT
 );
+ALTER TABLE commands ADD COLUMN IF NOT EXISTS claimed_outpost TEXT;
 CREATE TABLE IF NOT EXISTS superseded (
     seq BIGINT PRIMARY KEY, issue TEXT NOT NULL, role TEXT NOT NULL, worker TEXT NOT NULL
 );
@@ -85,8 +91,12 @@ CREATE TABLE IF NOT EXISTS failures (
     events BIGINT NOT NULL, standing TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS courses (
-    issue TEXT PRIMARY KEY, pipeline TEXT NOT NULL, state TEXT NOT NULL, step TEXT
+    issue TEXT PRIMARY KEY, pipeline TEXT NOT NULL, state TEXT NOT NULL, step TEXT,
+    legacy BOOLEAN NOT NULL DEFAULT FALSE
 );
+-- Existing Courses get TRUE once; future inserts always default to FALSE.
+ALTER TABLE courses ADD COLUMN IF NOT EXISTS legacy BOOLEAN NOT NULL DEFAULT TRUE;
+ALTER TABLE courses ALTER COLUMN legacy SET DEFAULT FALSE;
 CREATE TABLE IF NOT EXISTS course_visits (
     issue TEXT NOT NULL, position INTEGER NOT NULL, step TEXT NOT NULL, outcome TEXT NOT NULL,
     PRIMARY KEY (issue, position)
@@ -124,7 +134,71 @@ CREATE TABLE IF NOT EXISTS forge_intents (
     visible_id TEXT NOT NULL,
     body TEXT NOT NULL,
     decided_at BIGINT NOT NULL,
-    completed_at BIGINT
+    completed_at BIGINT,
+    retired_at BIGINT
+);
+ALTER TABLE forge_intents ADD COLUMN IF NOT EXISTS retired_at BIGINT;
+CREATE TABLE IF NOT EXISTS merge_progress (
+    issue TEXT PRIMARY KEY, project TEXT NOT NULL, version BIGINT NOT NULL,
+    number BIGINT, intent TEXT, wait TEXT, wait_since BIGINT, finalized BOOLEAN NOT NULL,
+    decision BIGINT, return_history TEXT NOT NULL DEFAULT '[]', check_head TEXT, check_since BIGINT,
+    receipt BOOLEAN NOT NULL DEFAULT FALSE, legacy_head TEXT,
+    conflict BIGINT, conflict_head TEXT,
+    UNIQUE (project, number)
+);
+ALTER TABLE merge_progress ADD COLUMN IF NOT EXISTS decision BIGINT;
+ALTER TABLE merge_progress ADD COLUMN IF NOT EXISTS decision_subject TEXT;
+ALTER TABLE merge_progress ADD COLUMN IF NOT EXISTS return_history TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE merge_progress ADD COLUMN IF NOT EXISTS check_head TEXT;
+ALTER TABLE merge_progress ADD COLUMN IF NOT EXISTS check_since BIGINT;
+ALTER TABLE merge_progress ADD COLUMN IF NOT EXISTS receipt BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE merge_progress ADD COLUMN IF NOT EXISTS legacy_head TEXT;
+ALTER TABLE merge_progress ADD COLUMN IF NOT EXISTS conflict BIGINT;
+ALTER TABLE merge_progress ADD COLUMN IF NOT EXISTS conflict_head TEXT;
+CREATE INDEX IF NOT EXISTS merge_progress_waits ON merge_progress (project, issue) WHERE NOT finalized AND wait IS NOT NULL;
+CREATE TABLE IF NOT EXISTS check_handoffs (
+    project TEXT NOT NULL, number BIGINT NOT NULL, head TEXT NOT NULL, check_name TEXT NOT NULL,
+    message BIGINT NOT NULL REFERENCES messages (id),
+    PRIMARY KEY (project, number, head, check_name)
+);
+CREATE TABLE IF NOT EXISTS merge_handoffs (
+    issue TEXT NOT NULL, subject TEXT NOT NULL,
+    message BIGINT REFERENCES messages (id),
+    PRIMARY KEY (issue, subject)
+);
+CREATE TABLE IF NOT EXISTS guarded_handoffs (
+    project TEXT NOT NULL, issue TEXT NOT NULL, number BIGINT NOT NULL, head TEXT NOT NULL,
+    message BIGINT NOT NULL UNIQUE REFERENCES messages (id), approved BOOLEAN NOT NULL DEFAULT FALSE,
+    paths TEXT[], superseded BOOLEAN NOT NULL DEFAULT FALSE
+);
+ALTER TABLE guarded_handoffs ADD COLUMN IF NOT EXISTS paths TEXT[];
+ALTER TABLE guarded_handoffs ADD COLUMN IF NOT EXISTS superseded BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE guarded_handoffs DROP CONSTRAINT IF EXISTS guarded_handoffs_pkey;
+CREATE UNIQUE INDEX IF NOT EXISTS current_guarded_handoff
+    ON guarded_handoffs (project, number, head) WHERE NOT superseded;
+UPDATE messages SET open = FALSE WHERE open AND id IN (
+    SELECT message FROM guarded_handoffs WHERE paths IS NULL
+);
+CREATE TABLE IF NOT EXISTS forge_input_epochs (
+    issue TEXT PRIMARY KEY, epoch BIGINT NOT NULL CHECK (epoch >= 0)
+);
+CREATE TABLE IF NOT EXISTS forge_input_messages (
+    message BIGINT PRIMARY KEY REFERENCES messages (id),
+    issue TEXT NOT NULL, source TEXT NOT NULL, comment BIGINT NOT NULL, revision TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS forge_input_comments ON forge_input_messages (issue, source, comment, revision);
+CREATE TABLE IF NOT EXISTS forge_input_coverage (
+    message BIGINT PRIMARY KEY REFERENCES forge_input_messages (message),
+    earlier TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS forge_input_resolutions (
+    issue TEXT NOT NULL, source TEXT NOT NULL, comment BIGINT NOT NULL, revision TEXT NOT NULL,
+    PRIMARY KEY (issue, source, comment, revision)
+);
+CREATE TABLE IF NOT EXISTS accepted_heads (
+    issue TEXT NOT NULL, visit BIGINT NOT NULL CHECK (visit > 0),
+    sha TEXT NOT NULL, tree TEXT NOT NULL, evidence TEXT NOT NULL,
+    PRIMARY KEY (issue, visit)
 );
 CREATE TABLE IF NOT EXISTS findings (
     id BIGSERIAL PRIMARY KEY,
@@ -201,8 +275,10 @@ CREATE TABLE IF NOT EXISTS pipelines (
 );
 CREATE TABLE IF NOT EXISTS pipeline_steps (
     scope TEXT NOT NULL, name TEXT NOT NULL, position INTEGER NOT NULL, step TEXT NOT NULL, role TEXT NOT NULL, optional BOOLEAN NOT NULL,
+    factory_merge BOOLEAN NOT NULL DEFAULT FALSE,
     PRIMARY KEY (scope, name, position)
 );
+ALTER TABLE pipeline_steps ADD COLUMN IF NOT EXISTS factory_merge BOOLEAN NOT NULL DEFAULT FALSE;
 CREATE TABLE IF NOT EXISTS pipeline_routes (
     scope TEXT NOT NULL, name TEXT NOT NULL, step TEXT NOT NULL, outcome TEXT NOT NULL, next TEXT,
     PRIMARY KEY (scope, name, step, outcome)
@@ -211,9 +287,16 @@ CREATE TABLE IF NOT EXISTS projects (
     id TEXT PRIMARY KEY, forge TEXT NOT NULL, url TEXT NOT NULL, repo TEXT NOT NULL, close_on_completion BOOLEAN NOT NULL,
     UNIQUE (url, repo)
 );
-CREATE TABLE IF NOT EXISTS sign_in_forges (
-    name TEXT PRIMARY KEY, kind TEXT NOT NULL, url TEXT NOT NULL, api TEXT, client_id TEXT NOT NULL, issuer TEXT, pkce BOOLEAN NOT NULL
+CREATE TABLE IF NOT EXISTS project_repositories (
+    id TEXT PRIMARY KEY, forge TEXT NOT NULL, url TEXT NOT NULL, repo TEXT NOT NULL
 );
+INSERT INTO project_repositories (id, forge, url, repo)
+    SELECT id, forge, url, repo FROM projects ON CONFLICT (id) DO NOTHING;
+CREATE TABLE IF NOT EXISTS sign_in_forges (
+    name TEXT PRIMARY KEY, kind TEXT NOT NULL, url TEXT NOT NULL, api TEXT, client_id TEXT NOT NULL, issuer TEXT, pkce BOOLEAN NOT NULL,
+    enabled BOOLEAN NOT NULL DEFAULT TRUE
+);
+ALTER TABLE sign_in_forges ADD COLUMN IF NOT EXISTS enabled BOOLEAN NOT NULL DEFAULT TRUE;
 CREATE TABLE IF NOT EXISTS settings (
     only_row INTEGER PRIMARY KEY CHECK (only_row = 1), poll_secs INTEGER NOT NULL
 );
@@ -229,8 +312,9 @@ ALTER TABLE hosts ADD COLUMN IF NOT EXISTS avail_ram_mb BIGINT;
 ALTER TABLE hosts ADD COLUMN IF NOT EXISTS free_disk_mb BIGINT;
 ALTER TABLE hosts ADD COLUMN IF NOT EXISTS cpu_load_pct INTEGER;
 CREATE TABLE IF NOT EXISTS worker_hosts (
-    worker TEXT PRIMARY KEY, outpost TEXT NOT NULL, host TEXT NOT NULL
+    worker TEXT PRIMARY KEY, outpost TEXT NOT NULL, host TEXT
 );
+ALTER TABLE worker_hosts ALTER COLUMN host DROP NOT NULL;
 CREATE TABLE IF NOT EXISTS manager_requests (
     id TEXT PRIMARY KEY, outpost TEXT NOT NULL, minutes INTEGER NOT NULL, created BIGINT NOT NULL, state TEXT NOT NULL,
     decided_by BIGINT, decided_at BIGINT, token_hash TEXT UNIQUE
@@ -247,8 +331,10 @@ CREATE TABLE IF NOT EXISTS driven (
 );
 CREATE TABLE IF NOT EXISTS outpost_events (
     outpost TEXT NOT NULL, seq BIGINT NOT NULL, at BIGINT NOT NULL, kind TEXT NOT NULL, body TEXT NOT NULL,
+    done_accepted BOOLEAN NOT NULL DEFAULT FALSE,
     PRIMARY KEY (outpost, seq)
 );
+ALTER TABLE outpost_events ADD COLUMN IF NOT EXISTS done_accepted BOOLEAN NOT NULL DEFAULT FALSE;
 ";
 
 #[expect(
@@ -312,6 +398,10 @@ impl Postgres {
         })
     }
 
+    pub(crate) fn merge_lock_target(&self) -> (&str, &str) {
+        (&self.url, &self.schema)
+    }
+
     /// The connection, made again first if the database ended it (a restart, a failover, a proxy that dropped it): the call that found it
     /// gone failed, and the next one finds it back.
     pub(crate) fn lock(&self) -> Result<MutexGuard<'_, Client>, Error> {
@@ -332,9 +422,7 @@ impl Postgres {
     ) -> Result<T, Error> {
         let mut client = self.lock()?;
         let mut transaction = client.transaction().map_err(storage)?;
-        transaction
-            .execute("SELECT pg_advisory_xact_lock(7281001)", &[])
-            .map_err(storage)?;
+        transaction.execute(WRITE_LOCK, &[]).map_err(storage)?;
         let value = body(&mut transaction)?;
         transaction.commit().map_err(storage)?;
         Ok(value)
@@ -461,6 +549,60 @@ fn body(key: &Key, worker: &WorkerId, command: CommandId) -> String {
     .to_string()
 }
 
+pub(crate) fn adopt_issue_in(
+    transaction: &mut Transaction<'_>,
+    issue: &Issue,
+    role: &str,
+    worker: &WorkerId,
+    at: i64,
+) -> Result<Option<CommandId>, Error> {
+    let fresh = transaction
+        .execute(
+            "INSERT INTO issues (project, number, title) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
+            &[&issue.project, &signed(issue.number)?, &issue.title],
+        )
+        .map_err(storage)?;
+    if fresh == 0 {
+        return Ok(None);
+    }
+    let body =
+        serde_json::json!({"project": issue.project, "number": issue.number, "title": issue.title})
+            .to_string();
+    transaction
+        .execute(
+            "INSERT INTO events (seq, at, kind, body)
+             SELECT COALESCE(MAX(seq), 0) + 1, $1, $2, $3 FROM events",
+            &[&at, &"issue_registered", &body],
+        )
+        .map_err(storage)?;
+    let key = Key {
+        issue: format!("{}#{}", issue.project, issue.number),
+        role: role.to_owned(),
+    };
+    place_in(transaction, &key, worker, at).map(Some)
+}
+
+fn claim_routed(
+    transaction: &mut Transaction<'_>,
+    outpost: &str,
+    issue: &str,
+    routed: Option<&str>,
+    claimed: bool,
+) -> Result<bool, Error> {
+    if let Some(routed) = routed {
+        return Ok(routed == outpost);
+    }
+    if claimed {
+        // Old unbound claims did not record their Outpost.
+        return Ok(false);
+    }
+    match issue.rsplit_once('#') {
+        Some((project, _)) => Ok(directory::directory_of(directory::load(transaction)?, &[])?
+            .routes(outpost, &ProjectId(project.to_owned()))),
+        None => Ok(true),
+    }
+}
+
 impl Store for Postgres {
     fn place(&self, key: &Key, worker: WorkerId, at: i64) -> Result<CommandId, Error> {
         self.transact(|transaction| place_in(transaction, key, &worker, at))
@@ -473,42 +615,22 @@ impl Store for Postgres {
         worker: WorkerId,
         at: i64,
     ) -> Result<Option<CommandId>, Error> {
-        self.transact(|transaction| {
-            let fresh = transaction
-                .execute(
-                    "INSERT INTO issues (project, number, title) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
-                    &[&issue.project, &signed(issue.number)?, &issue.title],
-                )
-                .map_err(storage)?;
-            if fresh == 0 {
-                return Ok(None);
-            }
-            let body = serde_json::json!({"project": issue.project, "number": issue.number, "title": issue.title}).to_string();
-            transaction
-                .execute(
-                    "INSERT INTO events (seq, at, kind, body)
-                     SELECT COALESCE(MAX(seq), 0) + 1, $1, $2, $3 FROM events",
-                    &[&at, &"issue_registered", &body],
-                )
-                .map_err(storage)?;
-            let key = Key {
-                issue: format!("{}#{}", issue.project, issue.number),
-                role: role.to_owned(),
-            };
-            place_in(transaction, &key, &worker, at).map(Some)
-        })
+        self.transact(|transaction| adopt_issue_in(transaction, issue, role, &worker, at))
     }
 
     fn supersede(&self, key: &Key, worker: WorkerId, at: i64) -> Result<CommandId, Error> {
         self.transact(|transaction| supersede_in(transaction, key, &worker, at))
     }
 
-    fn claim(&self, command: CommandId, at: i64) -> Result<Option<Answer>, Error> {
+    fn claim(&self, outpost: &str, command: CommandId, at: i64) -> Result<Option<Answer>, Error> {
         self.transact(|transaction| {
+            let id = signed(command.0)?;
             let found = transaction
                 .query_opt(
-                    "SELECT issue, role FROM commands WHERE id = $1",
-                    &[&signed(command.0)?],
+                    "SELECT c.issue, c.role, COALESCE(b.outpost, c.claimed_outpost), c.status = 'claimed'
+                     FROM commands c LEFT JOIN worker_hosts b ON b.worker = c.worker
+                     WHERE c.id = $1 AND (c.claimed_outpost IS NULL OR c.claimed_outpost = $2)",
+                    &[&id, &outpost],
                 )
                 .map_err(storage)?;
             let Some(found) = found else {
@@ -518,6 +640,9 @@ impl Store for Postgres {
                 issue: found.get(0),
                 role: found.get(1),
             };
+            if !claim_routed(transaction, outpost, &key.issue, found.get(2), found.get(3))? {
+                return Ok(None);
+            }
             let before = load(transaction, &key)?;
             let mut after = before.clone();
             let Some(claim) = after.claim(command) else {
@@ -535,6 +660,14 @@ impl Store for Postgres {
                 &after,
                 (at, kind, &body(&key, &claim.worker, command)),
             )?;
+            if claim.granted {
+                transaction
+                    .execute(
+                        "UPDATE commands SET claimed_outpost = $2 WHERE id = $1 AND claimed_outpost IS NULL",
+                        &[&id, &outpost],
+                    )
+                    .map_err(storage)?;
+            }
             let standing = after
                 .commands()
                 .get(&command)
@@ -649,6 +782,19 @@ impl Store for Postgres {
         events_of(&rows)
     }
 
+    fn done_decision(&self, outpost: &str, seq: u64) -> Result<Option<bool>, Error> {
+        let mut client = self.lock()?;
+        let stream = crate::enrolments::active_stream(&mut *client, outpost)?;
+        let row = client
+            .query_opt(
+                "SELECT e.done_accepted FROM outpost_events e JOIN driven d ON d.outpost = e.outpost
+                 WHERE e.outpost = $1 AND e.seq = $2 AND e.kind = 'agent_done' AND d.seq >= e.seq",
+                &[&stream, &signed(seq)?],
+            )
+            .map_err(storage)?;
+        Ok(row.map(|row| row.get(0)))
+    }
+
     fn course(&self, issue: &str) -> Result<Option<CourseRow>, Error> {
         read_course(&mut *self.lock()?, issue)
     }
@@ -694,6 +840,19 @@ impl Store for Postgres {
         }))
     }
 
+    fn worker_outpost(&self, worker: &WorkerId) -> Result<Option<String>, Error> {
+        Ok(self
+            .lock()?
+            .query_opt(
+                "SELECT COALESCE(b.outpost, c.claimed_outpost)
+                 FROM commands c LEFT JOIN worker_hosts b ON b.worker = c.worker
+                 WHERE c.worker = $1 ORDER BY c.id DESC LIMIT 1",
+                &[&worker.0],
+            )
+            .map_err(storage)?
+            .and_then(|row| row.get(0)))
+    }
+
     fn driven(&self, outpost: &str) -> Result<u64, Error> {
         let mut client = self.lock()?;
         let stream = crate::enrolments::active_stream(&mut *client, outpost)?;
@@ -730,16 +889,18 @@ impl Store for Postgres {
     }
 
     fn unwait(&self, worker: &WorkerId, at: i64) -> Result<(), Error> {
-        self.lock()?
-            .execute(
+        self.transact(|tx| {
+            tx.execute(
                 "INSERT INTO worker_heard (worker, heard, waiting_until) VALUES ($1, $2, NULL)
                  ON CONFLICT (worker) DO UPDATE SET
                     heard = GREATEST(worker_heard.heard, excluded.heard),
-                    waiting_until = NULL",
-                &[&worker.0, &at],
+                    waiting_until = NULL
+                 WHERE worker_heard.waiting_until IS DISTINCT FROM $3",
+                &[&worker.0, &at, &i64::MAX],
             )
             .map(drop)
             .map_err(storage)
+        })
     }
 
     fn current_workers(&self) -> Result<Vec<Current>, Error> {
@@ -1023,20 +1184,8 @@ impl Store for Postgres {
         change: Option<&Advance>,
         at: i64,
     ) -> Result<(), Error> {
-        self.transact(|transaction| {
-            if let Some(change) = change {
-                write_course(transaction, change, at)?;
-            }
-            let stream = crate::enrolments::active_stream(transaction, outpost)?;
-            transaction
-                .execute(
-                    "INSERT INTO driven (outpost, seq) VALUES ($1, $2)
-                     ON CONFLICT (outpost) DO UPDATE SET seq = GREATEST(driven.seq, excluded.seq)",
-                    &[&stream, &signed(upto)?],
-                )
-                .map_err(storage)?;
-            Ok(())
-        })
+        self.advance_with_findings(outpost, upto, change, None, None, at)
+            .map(drop)
     }
 }
 
@@ -1047,6 +1196,18 @@ pub(crate) fn write_course(
     at: i64,
 ) -> Result<(), Error> {
     write_course_rows(transaction, &change.issue, &change.course)?;
+    if (change.course.state == CourseState::Completed
+        || matches!(&change.course.state, CourseState::At(step) if change.course.definition.is_factory_merge(step)))
+        && let Some((project, _)) = change.issue.rsplit_once('#')
+    {
+        transaction
+            .execute(
+                "INSERT INTO merge_progress (issue, project, version, finalized)
+             VALUES ($1, $2, 0, FALSE) ON CONFLICT (issue) DO NOTHING",
+                &[&change.issue, &project],
+            )
+            .map_err(storage)?;
+    }
     let body = serde_json::json!({
         "issue": change.issue,
         "pipeline": change.course.pipeline,
@@ -1105,8 +1266,8 @@ fn write_pipeline(
             .map_err(|error| Error::Storage(format!("a Pipeline has too many steps: {error}")))?;
         client
             .execute(
-                "INSERT INTO pipeline_steps (scope, name, position, step, role, optional)
-                 VALUES ($1, $2, $3, $4, $5, $6)",
+                "INSERT INTO pipeline_steps (scope, name, position, step, role, optional, factory_merge)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7)",
                 &[
                     &scope,
                     &name,
@@ -1114,6 +1275,7 @@ fn write_pipeline(
                     &step.name.0,
                     &step.role,
                     &step.optional,
+                    &step.factory_merge,
                 ],
             )
             .map_err(storage)?;
@@ -1152,7 +1314,7 @@ fn read_pipeline(
     // The Steps in their order, each with its routes: a Step with none has one row, with no outcome.
     let rows = client
         .query(
-            "SELECT steps.step, steps.role, steps.optional, routes.outcome, routes.next
+            "SELECT steps.step, steps.role, steps.optional, steps.factory_merge, routes.outcome, routes.next
              FROM pipeline_steps AS steps
              LEFT JOIN pipeline_routes AS routes
                ON routes.scope = steps.scope AND routes.name = steps.name AND routes.step = steps.step
@@ -1169,11 +1331,12 @@ fn read_pipeline(
                 name: StepName(step),
                 role: row.get(1),
                 optional: row.get(2),
+                factory_merge: row.get(3),
                 routes: BTreeMap::new(),
             });
         }
-        let outcome: Option<String> = row.get(3);
-        let next: Option<String> = row.get(4);
+        let outcome: Option<String> = row.get(4);
+        let next: Option<String> = row.get(5);
         if let (Some(outcome), Some(last)) = (outcome, steps.last_mut()) {
             last.routes.insert(
                 Outcome(outcome),
@@ -1190,7 +1353,7 @@ fn read_pipeline(
 fn read_course(client: &mut impl GenericClient, issue: &str) -> Result<Option<CourseRow>, Error> {
     let Some(row) = client
         .query_opt(
-            "SELECT pipeline, state, step FROM courses WHERE issue = $1",
+            "SELECT pipeline, state, step, legacy FROM courses WHERE issue = $1",
             &[&issue],
         )
         .map_err(storage)?
@@ -1225,6 +1388,7 @@ fn read_course(client: &mut impl GenericClient, issue: &str) -> Result<Option<Co
         definition,
         state,
         visits,
+        legacy: row.get(3),
     }))
 }
 
@@ -1370,13 +1534,13 @@ fn open(url: &str, schema: &str) -> Result<Client, Error> {
     let mut client = Client::connect(url, NoTls).map_err(storage)?;
     client
         .batch_execute(&format!(
-            "CREATE SCHEMA IF NOT EXISTS {schema}; SET search_path TO {schema}; {TABLES}"
+            "{WRITE_LOCK}; CREATE SCHEMA IF NOT EXISTS {schema}; SET search_path TO {schema}; {TABLES}"
         ))
         .map_err(storage)?;
     Ok(client)
 }
 
-fn supersede_in(
+pub(crate) fn supersede_in(
     transaction: &mut Transaction<'_>,
     key: &Key,
     worker: &WorkerId,

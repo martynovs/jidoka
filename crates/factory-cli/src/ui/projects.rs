@@ -5,11 +5,11 @@ use axum::http::StatusCode;
 use jidoka_auth::UserId;
 use jidoka_contract::api::{Refused, jidoka_api};
 use jidoka_contract::types as wire;
-use jidoka_factory_store::{ProjectRow, Sealed, project_token};
+use jidoka_factory_store::{Error, ProjectRow, Sealed, project_token};
 use jidoka_secrets::Secret;
 
 use super::config::{Shared, factory_admin, name_ok, refused};
-use super::{Backing, Ui, blocking, failure, refuse};
+use super::{Backing, Ui, blocking, failure, kept, refuse};
 use crate::clock;
 
 /// The kinds of Forge a Project may be on.
@@ -119,12 +119,16 @@ async fn set<S: Backing + 'static>(
     }
     let changed =
         serde_json::json!({"project": id, "by": user.0, "set": true, "token": sealed.is_some()});
-    let saved = blocking(&ui.store, move |store| {
+    let saved = kept(&ui.store, move |store| {
         store.set_project(&row, sealed.as_ref())?;
         store.record_change("project_changed", &changed.to_string(), clock::now_ms())?;
         store.projects()
     })
-    .await?;
+    .await?
+    .map_err(|error| match error {
+        Error::ProjectRepository => refused(&error.to_string()),
+        _ => failure(&error.to_string()),
+    })?;
     saved
         .into_iter()
         .find(|row| row.id == id)

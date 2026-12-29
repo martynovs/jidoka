@@ -17,12 +17,12 @@ fn draft(name: &str, kind: &str, url: &str) -> Draft {
 #[test]
 fn a_forge_is_made_with_its_secret_and_what_the_forge_does_not_say_is_its_address() {
     let gitlab = config_of(
-        &draft("gitlab", "gitlab", "https://gitlab.example/"),
+        &draft("gitlab", "gitlab", "https://GitLab.example:443/"),
         "  the-secret\n",
     )
     .unwrap();
-    assert_eq!(gitlab.url, "https://gitlab.example");
-    assert_eq!(gitlab.issuer, "https://gitlab.example");
+    assert_eq!(gitlab.url, "https://GitLab.example:443");
+    assert_eq!(gitlab.issuer, None);
     assert_eq!(gitlab.client_secret, "the-secret");
     assert!(gitlab.pkce && gitlab.kind.openid());
 
@@ -40,7 +40,7 @@ fn a_forge_is_made_with_its_secret_and_what_the_forge_does_not_say_is_its_addres
         ..draft("own", "forgejo", "http://127.0.0.1:3000")
     };
     let own = config_of(&own, "s").unwrap();
-    assert_eq!(own.issuer, "https://forge.example");
+    assert_eq!(own.issuer.as_deref(), Some("https://forge.example"));
     assert!(!own.pkce);
     assert_eq!(
         [Kind::Github, Kind::Gitlab, Kind::Forgejo, Kind::Gitea].map(Kind::name),
@@ -99,9 +99,28 @@ fn what_is_not_a_forge_to_sign_in_with_is_refused_with_what_is_wrong() {
         ),
         (with_id(" "), "s", "id and the secret"),
         (with_api("http://api.example"), "s", "not https"),
+        (
+            with_api("https://api.example?instance=other"),
+            "s",
+            "not https",
+        ),
+        (
+            draft("a", "gitlab", "https://x.example#instance"),
+            "s",
+            "not https",
+        ),
     ] {
         let error = config_of(&made, secret).unwrap_err();
         assert!(error.to_string().contains(said), "{made:?}: {error}");
+    }
+    let url = "https://gitlab.example?token=never-print";
+    for (draft, field) in [
+        (draft("a", "gitlab", url), "Forge URL"),
+        (with_api(url), "API URL"),
+    ] {
+        let error = config_of(&draft, "s").unwrap_err().to_string();
+        assert!(error.contains(field));
+        assert!(!error.contains("never-print"));
     }
     // Loopback over plain http is allowed, as a Forge beside the Factory and the tests are.
     for url in [
@@ -134,7 +153,7 @@ fn a_name_that_does_not_fit_a_path_is_refused_and_the_secret_is_never_shown() {
 
 #[test]
 fn a_github_that_is_not_github_com_says_where_its_api_is() {
-    config_of(&draft("gh", "github", "https://github.com"), "s").unwrap();
+    config_of(&draft("gh", "github", "https://GitHub.COM:443/"), "s").unwrap();
     let error = config_of(&draft("gh", "github", "https://ghes.example"), "s").unwrap_err();
     assert!(
         error.to_string().contains("says where its API is"),

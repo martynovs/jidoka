@@ -53,6 +53,16 @@ fn the_code_has_the_dev_pipeline_and_a_pipeline_is_read_from_toml() {
     let docs = parse(DOCS).unwrap();
     assert_eq!(docs.steps().count(), 2);
     assert_eq!(docs.role_of(docs.first_step()), Some("writer"));
+    assert!(!docs.has_factory_merge());
+
+    let store = Sqlite::memory().unwrap();
+    let repo = Repo(Mutex::new(Some(
+        include_str!("../../../.jidoka/pipelines.toml").replace("[dev.", "[configured."),
+    )));
+    assert_eq!(
+        resolve(&store, &repo, "widgets#1", "configured").unwrap(),
+        Some(dev())
+    );
 }
 
 #[test]
@@ -66,6 +76,7 @@ fn what_is_not_a_pipeline_is_refused_with_why() {
         "[[steps]]\nname = \"a\"\nrole = \"r\"\n",
         "[[steps]]\nname = \"a\"\nrole = \"r\"\nroutes = { x = 3 }\n",
         "[[steps]]\nname = \"a\"\nrole = \"r\"\nends = [3]\n",
+        "[[steps]]\nname = \"a\"\nrole = \"r\"\nfactory_merge = \"true\"\nends = [\"merged\"]\n",
         // A route to a Step that is not there.
         "[[steps]]\nname = \"a\"\nrole = \"r\"\nroutes = { x = \"nowhere\" }\n",
         // A Step that only leads back to itself has no way out.

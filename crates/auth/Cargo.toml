@@ -8,6 +8,9 @@ license.workspace = true
 [package.metadata.jidoka]
 layer = "services"
 
+[dependencies]
+url = "2"
+
 [lints]
 workspace = true
 

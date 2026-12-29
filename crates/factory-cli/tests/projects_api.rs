@@ -10,7 +10,9 @@ use std::sync::Arc;
 
 use jidoka_auth::{Access, Account, ProjectId, UserId};
 use jidoka_factory_cli::ui::{Callers, Ui};
-use jidoka_factory_store::{People as _, Registry as _, Store as _};
+use jidoka_factory_store::{
+    MergeEffect, MergeProgress, Merges as _, People as _, Registry as _, Store as _,
+};
 use jidoka_factory_store_sqlite::Sqlite;
 use jidoka_secrets::{Secret, Seed, Vault};
 use serde_json::{Value, json};
@@ -57,8 +59,7 @@ fn vault() -> Arc<Vault> {
     )))
 }
 
-/// Four Users: `root` a Factory admin; `bob` the admin of the Project `widgets`; `eve` who reads it; `mallory` who has no Access. With a
-/// vault or without.
+/// Four Users: `root` a Factory admin, and `bob`, `eve` and `mallory` with no Factory Access.
 async fn serve(sealing: bool) -> Served {
     let store = Arc::new(Sqlite::memory().unwrap());
     let account = |id: &str, name: &str| Account {
@@ -66,18 +67,16 @@ async fn serve(sealing: bool) -> Served {
         id: id.to_owned(),
         username: name.to_owned(),
     };
-    let widgets = ProjectId("widgets".to_owned());
     store
         .change_directory(&admins(), 1, "set up", &mut |directory| {
             let root = directory.forge_sign_in(&account("1", "root"), 1)?;
             for name in ["bob", "eve", "mallory"] {
                 directory.invite(root, "gitlab", name, 1_000)?;
             }
-            let bob = directory.forge_sign_in(&account("2", "bob"), 2)?;
-            let eve = directory.forge_sign_in(&account("3", "eve"), 2)?;
+            directory.forge_sign_in(&account("2", "bob"), 2)?;
+            directory.forge_sign_in(&account("3", "eve"), 2)?;
             directory.forge_sign_in(&account("4", "mallory"), 2)?;
-            directory.adopt(bob, &widgets)?;
-            directory.grant(bob, &widgets, eve, Access::Read)
+            Ok(())
         })
         .unwrap();
     let vault = vault();
@@ -147,6 +146,23 @@ fn setting(token: Option<&str>) -> Value {
 #[tokio::test]
 async fn the_projects_the_factory_tracks_are_a_factory_admins_alone() {
     let served = serve(true).await;
+    let (status, before) = call(
+        &served.base,
+        "PUT",
+        "/api/projects/widgets",
+        Some(ROOT),
+        Some(setting(None)),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let widgets = ProjectId("widgets".to_owned());
+    served
+        .store
+        .change_directory(&admins(), 3, "Project Access", &mut |directory| {
+            directory.adopt(UserId(BOB), &widgets)?;
+            directory.grant(UserId(BOB), &widgets, UserId(EVE), Access::Read)
+        })
+        .unwrap();
     for (method, path, sent) in [
         ("GET", "/api/projects", None),
         ("GET", "/api/projects/widgets", None),
@@ -169,7 +185,17 @@ async fn the_projects_the_factory_tracks_are_a_factory_admins_alone() {
             );
         }
     }
-    assert_eq!(served.store.projects().unwrap(), []);
+    assert_eq!(
+        call(
+            &served.base,
+            "GET",
+            "/api/projects/widgets",
+            Some(ROOT),
+            None
+        )
+        .await,
+        (200, before)
+    );
 }
 
 #[tokio::test]
@@ -241,6 +267,77 @@ async fn a_token_is_sealed_when_it_is_given_and_never_shown_but_its_last_four_ch
         json!({"project": "widgets", "by": ROOT, "set": true, "token": true})
     );
     assert!(events.iter().all(|event| !event.body.contains("glpat")));
+}
+
+#[tokio::test]
+async fn a_repository_cannot_take_over_another_repositorys_merge_work() {
+    let served = serve(true).await;
+    let path = "/api/projects/widgets";
+    let original = call(
+        &served.base,
+        "PUT",
+        path,
+        Some(ROOT),
+        Some(setting(Some(TOKEN))),
+    )
+    .await;
+    assert_eq!(original.0, 200);
+    let progress = MergeProgress {
+        number: Some(42),
+        wait: Some("waiting for required Forge checks".to_owned()),
+        ..MergeProgress::default()
+    };
+    assert!(
+        served
+            .store
+            .save_merge("widgets#1", &progress, MergeEffect::default(), 10)
+            .unwrap()
+    );
+
+    let mut mirror = setting(Some("another-secret-1234"));
+    mirror["repo"] = json!("acme/mirror");
+    let (status, refused) = call(&served.base, "PUT", path, Some(ROOT), Some(mirror.clone())).await;
+    assert_eq!(status, 422);
+    assert!(
+        refused["message"]
+            .as_str()
+            .unwrap()
+            .contains("new Project id")
+    );
+    assert_eq!(
+        call(&served.base, "GET", path, Some(ROOT), None).await,
+        original
+    );
+    assert_eq!(
+        call(&served.base, "DELETE", path, Some(ROOT), None).await.0,
+        204
+    );
+    assert_eq!(
+        call(&served.base, "PUT", path, Some(ROOT), Some(mirror.clone()))
+            .await
+            .0,
+        422
+    );
+    assert_eq!(
+        call(
+            &served.base,
+            "PUT",
+            "/api/projects/mirror",
+            Some(ROOT),
+            Some(mirror),
+        )
+        .await
+        .0,
+        200
+    );
+    assert_eq!(
+        served.store.unfinished_merges("widgets").unwrap(),
+        ["widgets#1"]
+    );
+    assert_eq!(
+        served.store.unfinished_merges("mirror").unwrap(),
+        Vec::<String>::new()
+    );
 }
 
 #[tokio::test]

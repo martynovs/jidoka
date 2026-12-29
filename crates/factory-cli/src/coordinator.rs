@@ -139,10 +139,9 @@ pub fn restart_on_exit<S: Store>(store: &S, worker: &WorkerId, at: i64) -> Resul
     }
 }
 
-/// Whether the Coordinator of `project` has any open unescalated Decision request awaiting an answer.
+/// Whether the Coordinator of `project` has an open Decision request it can answer.
 ///
-/// Alerts do not carry a reply lifecycle, so they are surfaced in [`requests`] for visibility
-/// without making an otherwise idle Coordinator permanently non-idle.
+/// Alerts and Inputs are surfaced in [`requests`] for visibility, but do not require a Coordinator decision.
 ///
 /// # Errors
 /// [`Error`] when the store fails.
@@ -150,7 +149,7 @@ pub fn has_open_requests<S: Messages>(store: &S, project: &str) -> Result<bool, 
     Ok(!requests_filtered(store, project, MessageId(0), 1, false)?.is_empty())
 }
 
-/// The Decision requests and unhidden Failure Alerts waiting for the Coordinator of `project` after `after`.
+/// The Decision requests, open Inputs and unhidden Failure Alerts in the Coordinator's Inbox after `after`.
 ///
 /// # Errors
 /// [`Error`] when the store fails.
@@ -168,7 +167,7 @@ fn requests_filtered<S: Messages>(
     project: &str,
     after: MessageId,
     limit: u32,
-    include_alerts: bool,
+    include_information: bool,
 ) -> Result<Vec<(MessageId, jidoka_factory_store::Message)>, Error> {
     let mut escalated: Option<std::collections::BTreeSet<MessageId>> = None;
     let mut found = Vec::new();
@@ -177,7 +176,7 @@ fn requests_filtered<S: Messages>(
         let page = store.inbox(
             Some(project),
             &Inbox::Coordinator,
-            !include_alerts,
+            !include_information,
             cursor,
             100,
         )?;
@@ -186,7 +185,10 @@ fn requests_filtered<S: Messages>(
         };
         cursor = *last;
         for (id, message) in page {
-            if include_alerts && message.kind == Kind::Alert && !message.hidden {
+            if include_information
+                && ((message.kind == Kind::Alert && !message.hidden)
+                    || (message.kind == Kind::Input && message.state == State::Open))
+            {
                 found.push((id, message));
                 if found.len() >= limit as usize {
                     break;

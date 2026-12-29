@@ -8,8 +8,10 @@
 
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use jidoka_factory_store::{Key, Store, WorkerId};
-use jidoka_factory_store_conformance::conformance;
+use jidoka_factory_store::{Key, Merges, Store, WorkerId};
+use jidoka_factory_store_conformance::{
+    competing_merge_decisions, conformance, merge_claims_are_exclusive,
+};
 use jidoka_factory_store_pg::Postgres;
 
 static NEXT: AtomicU32 = AtomicU32::new(0);
@@ -31,6 +33,62 @@ fn fresh() -> Postgres {
 #[ignore = "needs a Postgres: just itest"]
 fn postgres_conforms() {
     conformance(fresh);
+}
+
+#[test]
+#[ignore = "needs a Postgres: just itest"]
+fn competing_merge_decisions_admit_one_winner() {
+    let schema = format!(
+        "t{}_{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    );
+    let first = Postgres::connect(&url(), &schema).unwrap();
+    let second = Postgres::connect(&url(), &schema).unwrap();
+    competing_merge_decisions(&first, &second);
+}
+
+#[test]
+#[ignore = "needs a Postgres: just itest"]
+fn postgres_merge_claims_are_held_across_connections_and_scoped_by_schema() {
+    let schema = format!(
+        "t{}_{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    );
+    let first = Postgres::connect(&url(), &schema).unwrap();
+    let second = Postgres::connect(&url(), &schema.to_ascii_uppercase()).unwrap();
+    merge_claims_are_exclusive(&first, &second);
+
+    let separate = fresh();
+    let _claim = first.try_lock_merge("widgets#3").unwrap().unwrap();
+    assert!(separate.try_lock_merge("widgets#3").unwrap().is_some());
+}
+
+#[test]
+#[ignore = "needs a Postgres: just itest"]
+fn postgres_a_merge_guard_refuses_to_continue_after_its_connection_ends() {
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    let name = format!("merge_fence_{}_{id}", std::process::id());
+    let tag = format!("jd-merge-fence-{}-{id}", std::process::id());
+    let first = Postgres::connect(&format!("{}?application_name={tag}", url()), &name).unwrap();
+    let claim = first.try_lock_merge("widgets#1").unwrap().unwrap();
+    let mut admin = postgres::Client::connect(&url(), postgres::NoTls).unwrap();
+    let ended = admin
+        .query_one(
+            "SELECT pg_terminate_backend(a.pid, 5000) FROM pg_stat_activity a
+             WHERE a.application_name = $1 AND EXISTS (
+                 SELECT 1 FROM pg_locks WHERE pid = a.pid AND locktype = 'advisory'
+             )",
+            &[&tag],
+        )
+        .unwrap()
+        .get::<_, bool>(0);
+    assert!(ended);
+    assert!(claim.check().is_err());
+
+    let second = Postgres::connect(&url(), &name).unwrap();
+    assert!(second.try_lock_merge("widgets#1").unwrap().is_some());
 }
 
 #[test]

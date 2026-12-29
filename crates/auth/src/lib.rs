@@ -8,7 +8,9 @@ mod pending;
 mod rules;
 mod signin;
 
-pub use login::{Attempt, ForgeLogin, LoginFailure};
+pub use login::{
+    Attempt, ForgeLogin, LoginFailure, forge_endpoint, forge_identity_endpoint, github_api,
+};
 pub use passkey::{Asserted, Ceremony, PasskeyFailure, Passkeys, Registered};
 pub use pending::{Pending, PendingBook, PendingId, Refusal as PendingRefusal};
 pub use rules::*;

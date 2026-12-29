@@ -10,8 +10,8 @@ use jidoka_domain::pipeline::{Course, Outcome, Pipeline, State as CourseState, S
 use crate::AccessRefusal;
 use crate::{
     Admins, Bound, CancelEnrolment, Directory, EnrolRefusal, Enrolment, Enrolments, Failures,
-    Fleet, ForgeRow, HostRow, Manager, ManagerRequest, Managers, Messages, Pendings, People,
-    ProjectRow, Registry, Sealed, Settings, SignIns,
+    Fleet, ForgeIdentity, ForgeRow, HostRow, Manager, ManagerRequest, Managers, Messages, Pendings,
+    People, ProjectRow, Registry, Sealed, Settings, SignIns,
 };
 
 /// The issue and Role that one record of Commands is for.
@@ -81,6 +81,8 @@ pub struct CourseRow {
     pub state: CourseState,
     /// The Steps marked done so far, with their outcomes.
     pub visits: Vec<(StepName, Outcome)>,
+    /// Whether this Course was already stored when the Factory took over the merge Step.
+    pub legacy: bool,
 }
 
 impl CourseRow {
@@ -92,6 +94,7 @@ impl CourseRow {
             definition: definition.clone(),
             state: course.state().clone(),
             visits: course.visits().to_vec(),
+            legacy: false,
         }
     }
 
@@ -225,6 +228,12 @@ pub enum Error {
     /// The rules of Access refused the change.
     #[error("refused: {0:?}")]
     Access(jidoka_auth::Refusal),
+    /// The User no longer has write or admin Access to the Project of the Guarded-path Handoff.
+    #[error("write or admin Access to the Project is required")]
+    GuardedAccess,
+    /// The Manager has no current authorization to decide the Guarded-path Handoff.
+    #[error("the Manager has no current authorization for this Project")]
+    GuardedManager,
     /// The rules of sign-ins refused the change.
     #[error("refused: {0:?}")]
     SignIn(jidoka_auth::SignInRefusal),
@@ -234,6 +243,20 @@ pub enum Error {
     /// A batch of Events that is not one stretch of a stream, each Event one after the last.
     #[error("malformed: {0}")]
     Malformed(String),
+    /// The Host no longer has room or does not take this Role's work.
+    #[error("no eligible Host")]
+    NoHost,
+    /// A sign-in Forge name cannot identify accounts from another authority.
+    #[error(
+        "this sign-in Forge name is reserved; use a new name for a different identity endpoint or kind"
+    )]
+    ForgeAuthority,
+    /// A Project id cannot reuse work from another repository.
+    #[error("this Project id is reserved; use a new Project id for a different repository")]
+    ProjectRepository,
+    /// The issue's Forge Inputs were withdrawn or Project Access changed after this snapshot began.
+    #[error("Forge Input snapshot predates a withdrawal or Project Access change")]
+    StaleForgeInputSnapshot,
     /// The database failed.
     #[error("storage: {0}")]
     Storage(String),
@@ -253,11 +276,12 @@ pub trait Store: Send + Sync {
     /// As [`Store::place`].
     fn supersede(&self, key: &Key, worker: WorkerId, at: i64) -> Result<CommandId, Error>;
 
-    /// Answer a claim from the store; `None` when there is no such Command. A grant is recorded, with an Event.
+    /// Answer a claim from the Outpost. `None` when the Command is unknown or not routed to it.
+    /// The granting Outpost is recorded with the Command, so it alone can retry an unbound claim.
     ///
     /// # Errors
     /// [`Error::Storage`] when the database fails.
-    fn claim(&self, id: CommandId, at: i64) -> Result<Option<Answer>, Error>;
+    fn claim(&self, outpost: &str, id: CommandId, at: i64) -> Result<Option<Answer>, Error>;
 
     /// Register an issue that the Factory has no record of, and in the same transaction make `worker` the first current Worker of `role` on
     /// it, with an Event for each. `None` when the issue was registered before: nothing is written.
@@ -308,6 +332,12 @@ pub trait Store: Send + Sync {
     /// [`Error::Storage`] when the database fails.
     fn outpost_events(&self, outpost: &str, after: u64, limit: u32) -> Result<Vec<Event>, Error>;
 
+    /// Whether this exact done Event advanced a Course, or `None` while the Event is undecided.
+    ///
+    /// # Errors
+    /// [`Error::Storage`] when the database fails.
+    fn done_decision(&self, outpost: &str, seq: u64) -> Result<Option<bool>, Error>;
+
     /// How an issue's Course stands; `None` when it has none.
     ///
     /// # Errors
@@ -325,6 +355,12 @@ pub trait Store: Send + Sync {
     /// # Errors
     /// [`Error::Storage`] when the database fails.
     fn worker_standing(&self, worker: &WorkerId) -> Result<Option<(Key, bool)>, Error>;
+
+    /// The Worker's bound Outpost or, absent a binding, the Outpost granted its start Command.
+    ///
+    /// # Errors
+    /// [`Error::Storage`] when the database fails.
+    fn worker_outpost(&self, worker: &WorkerId) -> Result<Option<String>, Error>;
 
     /// How far the Events of an Outpost have been looked at to move Courses: the place of the last one, 0 before any.
     ///
@@ -401,7 +437,7 @@ pub trait Store: Send + Sync {
     /// [`Error::Storage`] when the database fails.
     fn hear(&self, worker: &WorkerId, at: i64, waiting_until: Option<i64>) -> Result<(), Error>;
 
-    /// Clear any `waiting_until` deadline on `worker` and record it as heard at `at` (e.g. when a `done` is refused and the Worker must keep working).
+    /// Clear a Worker's wait for an answer and record it as heard at `at`, unless its done has already been accepted.
     ///
     /// # Errors
     /// [`Error::Storage`] when the database fails.
@@ -425,9 +461,9 @@ pub trait Store: Send + Sync {
     /// [`Error::Storage`] when the database fails.
     fn outpost_contact(&self, outpost: &str) -> Result<Option<Contact>, Error>;
 
-    /// Look at the Events of an Outpost up to `upto`, and apply what they changed (`None` when they changed nothing), all in one
-    /// transaction: the Course is written, the next Step's Worker is made current (placed, or superseding the Role's Worker before it) and
-    /// the place looked at is moved on, so a crash repeats nothing and loses nothing.
+    /// Consume the next stored Event without Findings, with the same cursor and Course checks
+    /// as [`crate::Findings::advance_with_findings`]. Sequence zero writes an administrative
+    /// change without moving the cursor.
     ///
     /// # Errors
     /// [`Error::Refused`] when the rules refuse the Worker, [`Error::Storage`] when the database fails.
@@ -458,6 +494,7 @@ trait Engine:
     + Enrolments
     + crate::Quotas
     + crate::Intents
+    + crate::Merges
     + crate::Findings
     + crate::Usage
     + crate::Updates
@@ -477,6 +514,7 @@ impl<T> Engine for T where
         + Enrolments
         + crate::Quotas
         + crate::Intents
+        + crate::Merges
         + crate::Findings
         + crate::Usage
         + crate::Updates
@@ -499,6 +537,7 @@ impl Dynamic {
         + Enrolments
         + crate::Quotas
         + crate::Intents
+        + crate::Merges
         + crate::Findings
         + crate::Usage
         + crate::Updates
@@ -621,6 +660,14 @@ impl Registry for Dynamic {
 
     fn sign_in_forges(&self) -> Result<Vec<ForgeRow>, Error> {
         self.0.sign_in_forges()
+    }
+
+    fn forge_identities(&self) -> Result<Vec<ForgeIdentity>, Error> {
+        self.0.forge_identities()
+    }
+
+    fn has_sign_in_forge_history(&self) -> Result<bool, Error> {
+        self.0.has_sign_in_forge_history()
     }
 
     fn set_sign_in_forge(&self, forge: &ForgeRow, secret: Option<&Sealed>) -> Result<(), Error> {
@@ -932,8 +979,8 @@ impl Store for Dynamic {
         self.0.supersede(key, worker, at)
     }
 
-    fn claim(&self, id: CommandId, at: i64) -> Result<Option<Answer>, Error> {
-        self.0.claim(id, at)
+    fn claim(&self, outpost: &str, id: CommandId, at: i64) -> Result<Option<Answer>, Error> {
+        self.0.claim(outpost, id, at)
     }
 
     fn adopt_issue(
@@ -970,6 +1017,10 @@ impl Store for Dynamic {
         self.0.outpost_events(outpost, after, limit)
     }
 
+    fn done_decision(&self, outpost: &str, seq: u64) -> Result<Option<bool>, Error> {
+        self.0.done_decision(outpost, seq)
+    }
+
     fn course(&self, issue: &str) -> Result<Option<CourseRow>, Error> {
         self.0.course(issue)
     }
@@ -980,6 +1031,10 @@ impl Store for Dynamic {
 
     fn worker_standing(&self, worker: &WorkerId) -> Result<Option<(Key, bool)>, Error> {
         self.0.worker_standing(worker)
+    }
+
+    fn worker_outpost(&self, worker: &WorkerId) -> Result<Option<String>, Error> {
+        self.0.worker_outpost(worker)
     }
 
     fn driven(&self, outpost: &str) -> Result<u64, Error> {
@@ -1087,12 +1142,52 @@ impl Fleet for Dynamic {
         self.0.bind(worker, outpost, host)
     }
 
+    fn adopt_placed_issue(
+        &self,
+        issue: &Issue,
+        role: &str,
+        worker: &WorkerId,
+        placement: crate::HostPlacement<'_>,
+        at: i64,
+    ) -> Result<Option<CommandId>, Error> {
+        self.0
+            .adopt_placed_issue(issue, role, worker, placement, at)
+    }
+
+    fn replace_on_host(
+        &self,
+        key: &Key,
+        current: &WorkerId,
+        worker: &WorkerId,
+        placement: crate::HostPlacement<'_>,
+        at: i64,
+    ) -> Result<bool, Error> {
+        self.0.replace_on_host(key, current, worker, placement, at)
+    }
+
+    fn refresh_worker(
+        &self,
+        key: &Key,
+        current: &WorkerId,
+        worker: &WorkerId,
+        course: &CourseRow,
+        placement: crate::OutpostPlacement<'_>,
+        at: i64,
+    ) -> Result<bool, Error> {
+        self.0
+            .refresh_worker(key, current, worker, course, placement, at)
+    }
+
     fn bound(&self) -> Result<Vec<Bound>, Error> {
         self.0.bound()
     }
 
     fn commands_for(&self, outpost: &str, after: u64, limit: u32) -> Result<Vec<Stored>, Error> {
         self.0.commands_for(outpost, after, limit)
+    }
+
+    fn pending_project_commands_through(&self, through: u64) -> Result<Vec<Stored>, Error> {
+        self.0.pending_project_commands_through(through)
     }
 
     fn routed_to(&self, command: CommandId) -> Result<Option<String>, Error> {
@@ -1232,6 +1327,193 @@ impl crate::Intents for Dynamic {
     }
 }
 
+impl crate::Merges for Dynamic {
+    fn try_lock_merge(&self, issue: &str) -> Result<Option<Box<dyn crate::MergeLock + '_>>, Error> {
+        self.0.try_lock_merge(issue)
+    }
+
+    fn merge_progress(&self, issue: &str) -> Result<crate::MergeProgress, Error> {
+        self.0.merge_progress(issue)
+    }
+
+    fn unfinished_merges(&self, project: &str) -> Result<Vec<String>, Error> {
+        self.0.unfinished_merges(project)
+    }
+
+    fn merge_waits(&self, project: &str) -> Result<Vec<(String, String)>, Error> {
+        self.0.merge_waits(project)
+    }
+
+    fn save_merge(
+        &self,
+        issue: &str,
+        next: &crate::MergeProgress,
+        effect: crate::MergeEffect<'_>,
+        at: i64,
+    ) -> Result<bool, Error> {
+        self.0.save_merge(issue, next, effect, at)
+    }
+
+    fn ensure_check_handoff(
+        &self,
+        project: &str,
+        number: u64,
+        head: &str,
+        check: &str,
+        body: &str,
+        at: i64,
+    ) -> Result<(), Error> {
+        self.0
+            .ensure_check_handoff(project, number, head, check, body, at)
+    }
+
+    fn retire_check_handoffs(
+        &self,
+        project: &str,
+        number: u64,
+        head: Option<&str>,
+        awaiting: Option<&[String]>,
+        at: i64,
+    ) -> Result<(), Error> {
+        self.0
+            .retire_check_handoffs(project, number, head, awaiting, at)
+    }
+
+    fn ensure_merge_handoff(
+        &self,
+        issue: &str,
+        subject: &str,
+        body: &str,
+        at: i64,
+    ) -> Result<(), Error> {
+        self.0.ensure_merge_handoff(issue, subject, body, at)
+    }
+
+    fn has_merge_handoff(&self, issue: &str, subject: &str) -> Result<bool, Error> {
+        self.0.has_merge_handoff(issue, subject)
+    }
+
+    fn ensure_guarded_handoff(
+        &self,
+        project: &str,
+        issue: &str,
+        number: u64,
+        head: &str,
+        paths: &[String],
+        body: &str,
+        at: i64,
+    ) -> Result<crate::GuardedHandoff, Error> {
+        self.0
+            .ensure_guarded_handoff(project, issue, number, head, paths, body, at)
+    }
+
+    fn clear_guarded_handoff(
+        &self,
+        project: &str,
+        number: u64,
+        head: &str,
+        at: i64,
+    ) -> Result<(), Error> {
+        self.0.clear_guarded_handoff(project, number, head, at)
+    }
+
+    fn retire_guarded_heads(
+        &self,
+        project: &str,
+        number: u64,
+        current_head: Option<&str>,
+        at: i64,
+    ) -> Result<(), Error> {
+        self.0
+            .retire_guarded_heads(project, number, current_head, at)
+    }
+
+    fn guarded_handoff(&self, message: MessageId) -> Result<Option<crate::GuardedHandoff>, Error> {
+        self.0.guarded_handoff(message)
+    }
+
+    fn decide_guarded_handoff_as(
+        &self,
+        message: MessageId,
+        expected_head: &str,
+        actor: &crate::GuardedActor,
+        approve: bool,
+        at: i64,
+    ) -> Result<Replied, Error> {
+        self.0
+            .decide_guarded_handoff_as(message, expected_head, actor, approve, at)
+    }
+
+    fn forge_input_epoch(&self, issue: &str) -> Result<u64, Error> {
+        self.0.forge_input_epoch(issue)
+    }
+
+    fn deliver_forge_input(
+        &self,
+        project: &str,
+        issue: &str,
+        source: &str,
+        comment: &crate::ForgeInputComment,
+        earlier: &[crate::ForgeInputComment],
+        inboxes: &[Inbox],
+        body: &str,
+        at: i64,
+        epoch: u64,
+    ) -> Result<bool, Error> {
+        self.0.deliver_forge_input(
+            project, issue, source, comment, earlier, inboxes, body, at, epoch,
+        )
+    }
+
+    fn forge_input_resolved(
+        &self,
+        issue: &str,
+        source: &str,
+        comment: &crate::ForgeInputComment,
+    ) -> Result<bool, Error> {
+        self.0.forge_input_resolved(issue, source, comment)
+    }
+
+    fn retire_missing_forge_inputs(
+        &self,
+        project: &str,
+        issue: &str,
+        prefix: &str,
+        present: &std::collections::BTreeMap<String, std::collections::BTreeSet<u64>>,
+        at: i64,
+        epoch: u64,
+    ) -> Result<(), Error> {
+        self.0
+            .retire_missing_forge_inputs(project, issue, prefix, present, at, epoch)
+    }
+
+    fn withdraw_forge_inputs(&self, project: &str, issue: &str, at: i64) -> Result<(), Error> {
+        self.0.withdraw_forge_inputs(project, issue, at)
+    }
+
+    fn resolve_native_forge_input(
+        &self,
+        project: &str,
+        issue: &str,
+        source: &str,
+        comments: &[u64],
+        at: i64,
+        epoch: u64,
+    ) -> Result<(), Error> {
+        self.0
+            .resolve_native_forge_input(project, issue, source, comments, at, epoch)
+    }
+
+    fn resolve_forge_input(
+        &self,
+        message: MessageId,
+        actor: &crate::GuardedActor,
+        at: i64,
+    ) -> Result<(), Error> {
+        self.0.resolve_forge_input(message, actor, at)
+    }
+}
+
 impl crate::Findings for Dynamic {
     fn record_finding(&self, finding: &crate::NewFinding, at: i64) -> Result<u64, Error> {
         self.0.record_finding(finding, at)
@@ -1274,6 +1556,14 @@ impl crate::Findings for Dynamic {
         self.0.review_head(issue, role)
     }
 
+    fn accepted_head(
+        &self,
+        issue: &str,
+        visit: usize,
+    ) -> Result<Option<crate::AcceptedHead>, Error> {
+        self.0.accepted_head(issue, visit)
+    }
+
     fn record_post_merge_actions(
         &self,
         issue: &str,
@@ -1296,9 +1586,10 @@ impl crate::Findings for Dynamic {
         upto: u64,
         change: Option<&Advance>,
         findings: Option<&crate::FindingsCommit>,
+        fast_after: Option<i64>,
         at: i64,
-    ) -> Result<(), Error> {
+    ) -> Result<bool, Error> {
         self.0
-            .advance_with_findings(outpost, upto, change, findings, at)
+            .advance_with_findings(outpost, upto, change, findings, fast_after, at)
     }
 }

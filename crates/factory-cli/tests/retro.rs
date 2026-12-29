@@ -13,8 +13,8 @@ use jidoka_factory_cli::retro::{
     aggregate_usage_from_store, derive_misses_from_store, render_misses, render_usage,
 };
 use jidoka_factory_store::{
-    Advance, CourseRow, Event, Failures, Findings as _, Key, MessageId, Messages, NewFinding,
-    Store, WorkerId,
+    Advance, CourseRow, Event, Failures, Findings as _, Fleet, Key, MessageId, Messages,
+    NewFinding, Store, WorkerId,
 };
 use jidoka_factory_store_sqlite::Sqlite;
 
@@ -194,6 +194,7 @@ fn invalid_outcome_and_unknown_pipeline_send_actionable_done_refused_replies() {
         name: StepName("implement".to_owned()),
         role: "developer".to_owned(),
         optional: false,
+        factory_merge: false,
         routes: BTreeMap::from([(Outcome("ready".to_owned()), Next::End)]),
     }])
     .unwrap();
@@ -224,6 +225,12 @@ fn invalid_outcome_and_unknown_pipeline_send_actionable_done_refused_replies() {
         )
         .unwrap();
     store.set_kinds("o1", &["claude".to_owned()]).unwrap();
+    store.set_hosts("o1", &[("host".to_owned(), 2)]).unwrap();
+    for worker in ["w7", "t8"] {
+        store
+            .bind(&WorkerId(worker.to_owned()), "o1", "host")
+            .unwrap();
+    }
     store
         .accept_events(
             "o1",
@@ -289,6 +296,7 @@ fn findings_refusals_send_actionable_done_refused_replies() {
         name: StepName("implement".to_owned()),
         role: "developer".to_owned(),
         optional: false,
+        factory_merge: false,
         routes: BTreeMap::from([(Outcome("ready".to_owned()), Next::End)]),
     }])
     .unwrap();
@@ -308,6 +316,10 @@ fn findings_refusals_send_actionable_done_refused_replies() {
         )
         .unwrap();
     store.set_kinds("o1", &["claude".to_owned()]).unwrap();
+    store.set_hosts("o1", &[("host".to_owned(), 1)]).unwrap();
+    store
+        .bind(&WorkerId("w7".to_owned()), "o1", "host")
+        .unwrap();
     let fid = store
         .record_finding(
             &NewFinding {

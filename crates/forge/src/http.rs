@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
@@ -205,6 +205,60 @@ impl Client {
     /// # Errors
     /// [`Error`]: unreachable, denied, not found, or bad.
     pub fn call(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Value, Error> {
+        self.call_with_status(method, path, body)
+            .map(|(_, value)| value)
+    }
+
+    /// Call the API within a caller's shared deadline, including the response body.
+    ///
+    /// # Errors
+    /// [`Error`] on expiry, non-2xx, or unreadable responses.
+    pub fn call_before(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+        deadline: Instant,
+    ) -> Result<Value, Error> {
+        self.send(method, path, body, Some(deadline), None)
+            .map(|(_, value)| value)
+    }
+
+    /// Call the API and distinguish different successful HTTP statuses.
+    ///
+    /// # Errors
+    /// [`Error`] on non-2xx or unreadable responses.
+    pub fn call_with_status(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Result<(u16, Value), Error> {
+        self.send(method, path, body, None, None)
+    }
+
+    /// Call the API and expose one non-success status for provider-specific classification.
+    ///
+    /// # Errors
+    /// [`Error`] on any other non-2xx, or an unreadable success response.
+    pub fn call_allowing_status(
+        &self,
+        method: &str,
+        path: &str,
+        body: &Value,
+        allowed: u16,
+    ) -> Result<(u16, Value), Error> {
+        self.send(method, path, Some(body), None, Some(allowed))
+    }
+
+    fn send(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+        deadline: Option<Instant>,
+        allowed: Option<u16>,
+    ) -> Result<(u16, Value), Error> {
         let what = format!("{method} {path}");
         let request = self.request(method, path);
         let request = if let Some(json) = body {
@@ -215,15 +269,32 @@ impl Client {
             request.body(String::new())
         }
         .map_err(|error| Error::Bad(format!("{what}: {error}")))?;
-        let mut response = self
-            .agent
-            .run(request)
-            .map_err(|error| Error::Unreachable(format!("{what}: {error}")))?;
+        let mut response = if let Some(deadline) = deadline {
+            let time = deadline.saturating_duration_since(Instant::now());
+            if time.is_zero() {
+                return Err(Error::Unreachable(format!(
+                    "{what}: observation deadline expired"
+                )));
+            }
+            let request = self
+                .agent
+                .configure_request(request)
+                .timeout_global(Some(time))
+                .build();
+            self.agent.run(request)
+        } else {
+            self.agent.run(request)
+        }
+        .map_err(|error| Error::Unreachable(format!("{what}: {error}")))?;
         let status = response.status().as_u16();
         if !(200..300).contains(&status) {
-            return Err(from_status(status, &what));
+            return if Some(status) == allowed {
+                Ok((status, read_json(&mut response, &what).unwrap_or_default()))
+            } else {
+                Err(from_status(status, &what))
+            };
         }
-        read_json(&mut response, &what)
+        Ok((status, read_json(&mut response, &what)?))
     }
 
     /// `GET` `path` (with its query), sending `If-None-Match` and/or `If-Modified-Since` when given.
@@ -280,6 +351,15 @@ impl Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_expired_observation_never_opens_a_connection() {
+        let client = Client::new("http://127.0.0.1:1", ("Authorization", String::new()));
+        assert!(matches!(
+            client.call_before("POST", "/graphql", None, Instant::now()),
+            Err(Error::Unreachable(message)) if message.contains("observation deadline expired")
+        ));
+    }
 
     #[test]
     fn cache_state_evicts_oldest_at_capacity() {

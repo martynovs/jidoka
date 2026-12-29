@@ -8,6 +8,7 @@ use jidoka_protocol::client::jidoka_link::{
     Api, advertise, answer_request, ask_for_manager, claim, decide_step, enrol, escalate_request,
     manager_decide, manager_inbox, manager_reply, read_brief, read_commands, read_held,
     read_replies, read_requests, read_superseded, report_events, send_notice, take_manager_token,
+    write_guarded_handoff_decision, write_input_resolution,
 };
 use jidoka_protocol::types as wire;
 
@@ -158,6 +159,25 @@ impl Api for StubLink {
         &self,
         _: manager_decide::Request,
     ) -> impl Future<Output = Result<manager_decide::Answer, manager_decide::Error>> + Send {
+        ready(Err(LinkError::Request("unused".to_owned())))
+    }
+    fn write_guarded_handoff_decision(
+        &self,
+        _: write_guarded_handoff_decision::Request,
+    ) -> impl Future<
+        Output = Result<
+            write_guarded_handoff_decision::Answer,
+            write_guarded_handoff_decision::Error,
+        >,
+    > + Send {
+        ready(Err(LinkError::Request("unused".to_owned())))
+    }
+
+    fn write_input_resolution(
+        &self,
+        _: write_input_resolution::Request,
+    ) -> impl Future<Output = Result<write_input_resolution::Answer, write_input_resolution::Error>> + Send
+    {
         ready(Err(LinkError::Request("unused".to_owned())))
     }
 }

@@ -565,11 +565,13 @@ fn remove_clean_worktree_deletes_worktree_branch_and_markers() {
 fn sweep_clean_worktrees_removes_idle_clean_and_preserves_active_or_dirty() {
     let root = temp_dir("sweep-clean");
     let origin = root.join("origin.git");
-    let repo = root.join("repo");
+    let repo = root.join("repos").join("repo");
     let wt_clean = root.join("worktrees").join("w-clean");
     let wt_active = root.join("worktrees").join("w-active");
     let wt_dirty = root.join("worktrees").join("w-dirty");
+    let wt_wrong = root.join("worktrees").join("w-wrong");
     std::fs::create_dir_all(&origin).unwrap();
+    std::fs::create_dir_all(repo.parent().unwrap()).unwrap();
     git(&origin, &["init", "--bare", "-b", "main"]);
     git(
         &root,
@@ -584,6 +586,7 @@ fn sweep_clean_worktrees_removes_idle_clean_and_preserves_active_or_dirty() {
         (&wt_clean, "ji/feature/10-clean"),
         (&wt_active, "ji/feature/11-active"),
         (&wt_dirty, "ji/feature/12-dirty"),
+        (&wt_wrong, "ji/feature/14-wrong"),
     ] {
         git(
             &repo,
@@ -591,12 +594,13 @@ fn sweep_clean_worktrees_removes_idle_clean_and_preserves_active_or_dirty() {
         );
     }
     std::fs::write(wt_dirty.join("untracked.txt"), "wip\n").unwrap();
+    std::fs::copy(wt_active.join(".git"), wt_wrong.join(".git")).unwrap();
     // Non-directory and non-git entries under worktrees/ are safely ignored.
     std::fs::write(root.join("worktrees").join("marker.session"), "").unwrap();
     std::fs::create_dir_all(root.join("worktrees").join("not-a-wt")).unwrap();
 
     // Repo without origin/HEAD fails closed (default_ref == "HEAD") and is preserved.
-    let no_origin_repo = root.join("no-origin-repo");
+    let no_origin_repo = root.join("repos").join("no-origin-repo");
     let wt_no_origin = root.join("worktrees").join("w-no-origin");
     std::fs::create_dir_all(&no_origin_repo).unwrap();
     git(&no_origin_repo, &["init", "-b", "main"]);
@@ -625,6 +629,7 @@ fn sweep_clean_worktrees_removes_idle_clean_and_preserves_active_or_dirty() {
     assert!(!wt_clean.exists());
     assert!(wt_active.exists());
     assert!(wt_dirty.exists());
+    assert!(wt_wrong.exists());
     assert!(wt_no_origin.exists());
     let branches = git(&repo, &["branch", "--list"]);
     assert!(!branches.contains("ji/feature/10-clean"), "{branches}");

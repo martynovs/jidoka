@@ -530,7 +530,7 @@ async fn a_poll_that_panics_is_logged_and_the_next_one_still_runs() {
         owner: "acme".into(),
         name: "widgets".into(),
     };
-    let project = Project::new("widgets", repo, Box::new(Panicking));
+    let project = Project::new("widgets", "forgejo", repo, Box::new(Panicking));
     assert!(format!("{project:?}").contains("acme/widgets"));
     let store = Arc::new(jidoka_factory_store::Dynamic::new(
         Sqlite::memory().unwrap(),
@@ -852,9 +852,9 @@ fn the_triage_worker_goes_on_a_host_that_takes_it_and_its_issue_waits_when_none_
     assert_eq!(
         bound
             .iter()
-            .map(|bound| (bound.outpost.as_str(), bound.host.as_str()))
+            .map(|bound| (bound.outpost.as_str(), bound.host.as_deref()))
             .collect::<Vec<_>>(),
-        [("o1", "a")]
+        [("o1", Some("a"))]
     );
     assert_eq!(
         store
@@ -869,6 +869,163 @@ fn the_triage_worker_goes_on_a_host_that_takes_it_and_its_issue_waits_when_none_
     let (registered, troubles) = poller.poll();
     assert_eq!(registered.len(), 0);
     assert!(troubles[0].what.contains("takes new work"), "{troubles:?}");
+}
+
+fn triage_done(
+    seq: i64,
+    outcome: &str,
+) -> jidoka_protocol::client::jidoka_link::report_events::Request {
+    use jidoka_protocol::client::jidoka_link::report_events;
+    use jidoka_protocol::types as wire;
+
+    report_events::Request {
+        body: wire::EventBatch {
+            events: vec![wire::Event {
+                seq: wire::Cursor(seq),
+                at: "2026-11-22T00:00:00Z".to_owned(),
+                body: wire::EventBody::AgentDone(
+                    serde_json::from_value(json!({
+                        "kind": "agent_done",
+                        "worker": "triage-widgets-1",
+                        "outcome": outcome
+                    }))
+                    .unwrap(),
+                ),
+            }],
+        },
+    }
+}
+
+fn stale_triage_placement_is_refused(store: &Sqlite) {
+    use jidoka_factory_store::{Error, Fleet, HostPlacement, Issue, WorkerId};
+
+    assert!(matches!(
+        store.adopt_placed_issue(
+            &Issue {
+                project: "widgets".to_owned(),
+                number: 2,
+                title: "second".to_owned(),
+            },
+            "triage",
+            &WorkerId("triage-widgets-2".to_owned()),
+            HostPlacement {
+                outpost: "o1",
+                host: "a",
+                fast_after: 0,
+            },
+            0,
+        ),
+        Err(Error::NoHost)
+    ));
+    assert!(store.issue("widgets#2").unwrap().is_none());
+}
+
+#[tokio::test]
+async fn pending_and_refused_done_keep_the_slot_and_acceptance_transfers_it() {
+    use jidoka_domain::pipeline::{Next, Outcome, Pipeline, Step, StepName};
+    use jidoka_factory_cli::{drive::Driver, service::Service};
+    use jidoka_factory_store::{Fleet, HostVitals, project_scope};
+    use jidoka_protocol::client::jidoka_link::Api;
+
+    let dir = Dir::new("one-slot-done");
+    let stub = Stub::start(|model, request| {
+        match request
+            .path
+            .strip_prefix("/api/v1/repos/acme/widgets/contents/")
+        {
+            Some(path) => jidoka_forge_conformance::file_reply(model, path),
+            None => forgejo(model, request),
+        }
+    });
+    stub.model().add(issue("first", true));
+    let store = Arc::new(Sqlite::memory().unwrap());
+    let pipeline = Pipeline::new(vec![Step {
+        name: StepName("plan".to_owned()),
+        role: "planner".to_owned(),
+        optional: false,
+        factory_merge: false,
+        routes: [(Outcome("done".to_owned()), Next::End)].into(),
+    }])
+    .unwrap();
+    store
+        .set_pipeline(&project_scope("widgets"), "plan-only", Some(&pipeline))
+        .unwrap();
+    store.set_kinds("o1", &["claude-code".to_owned()]).unwrap();
+    let advertise = |vitals| {
+        store
+            .set_hosts_with_vitals("o1", &[("a".to_owned(), 1, vitals)])
+            .unwrap();
+    };
+    advertise(None);
+    let list = json!([config(
+        &dir,
+        "forgejo",
+        stub.url(),
+        "acme/widgets",
+        "widgets"
+    )])
+    .to_string();
+    let outposts = vec!["o1".to_owned()];
+    let poller =
+        Poller::new(Arc::clone(&store), projects(&list).unwrap()).with_outposts(outposts.clone());
+    let service = Service::new(Arc::clone(&store), "o1".to_owned());
+    let driver = || Driver::new(Arc::clone(&store), outposts.clone());
+    assert_eq!(poller.poll().0.len(), 1);
+    stub.model().add(issue("second", true));
+    let cannot_register = || {
+        let (registered, troubles) = poller.poll();
+        assert_eq!(registered, Vec::new());
+        assert!(troubles[0].what.contains("takes new work"), "{troubles:?}");
+        assert!(store.issue("widgets#2").unwrap().is_none());
+    };
+
+    service
+        .report_events(triage_done(1, "not-a-pipeline"))
+        .await
+        .unwrap();
+    assert_eq!(store.done_decision("o1", 1).unwrap(), None);
+    cannot_register();
+    let driver_before_restart = driver();
+    assert!(driver_before_restart.pass().1.is_none());
+    assert_eq!(store.done_decision("o1", 1).unwrap(), Some(false));
+    cannot_register();
+
+    service
+        .report_events(triage_done(2, "plan-only"))
+        .await
+        .unwrap();
+    cannot_register();
+    advertise(Some(HostVitals {
+        avail_ram_mb: Some(1),
+        ..HostVitals::default()
+    }));
+    let (skipped, error) = driver_before_restart.pass();
+    assert!(error.is_none(), "{error:?}");
+    assert!(skipped[0].why.contains("host_pressured:"), "{skipped:?}");
+    assert_eq!(store.done_decision("o1", 2).unwrap(), None);
+    assert_eq!(store.commands_after(0, 10).unwrap().len(), 1);
+    assert_eq!(store.bound().unwrap().len(), 1);
+
+    advertise(None);
+    cannot_register();
+    let (skipped, error) = driver().pass();
+    assert!(
+        error.is_none() && skipped.is_empty(),
+        "{error:?} {skipped:?}"
+    );
+    assert_eq!(store.done_decision("o1", 2).unwrap(), Some(true));
+    let planner = store.commands_after(1, 10).unwrap().remove(0);
+    assert_eq!(planner.key.role, "planner");
+    assert!(
+        store
+            .bound()
+            .unwrap()
+            .iter()
+            .any(|bound| bound.worker == planner.worker && bound.host.as_deref() == Some("a"))
+    );
+    cannot_register();
+
+    stale_triage_placement_is_refused(&store);
 }
 
 #[test]
@@ -907,6 +1064,15 @@ fn an_issue_waits_when_what_the_layers_say_of_triage_cannot_be_read() {
 /// A stand-in Forgejo for the issues of `acme/widgets`: their listing with their labels, and what closes and labels one.
 fn forgejo_that_writes(model: &mut Model, request: &Request) -> Reply {
     let ok = |body: Value| Reply { status: 200, body };
+    let issue_json = |number: u64, issue: &ModelIssue| {
+        json!({
+            "number": number,
+            "title": issue.title,
+            "body": issue.body,
+            "state": if issue.open { "open" } else { "closed" },
+            "labels": issue.labels.iter().map(|name| json!({"name": name})).collect::<Vec<_>>(),
+        })
+    };
     let path = request.path.split('?').next().unwrap();
     let base = "/api/v1/repos/acme/widgets";
     match (request.method.as_str(), path.strip_prefix(base).unwrap()) {
@@ -915,10 +1081,20 @@ fn forgejo_that_writes(model: &mut Model, request: &Request) -> Reply {
                 .issues
                 .iter()
                 .filter(|(_, issue)| issue.open)
-                .map(|(number, issue)| json!({"number": number, "title": issue.title, "body": "", "state": "open", "labels": issue.labels.iter().map(|name| json!({"name": name})).collect::<Vec<_>>()}))
+                .map(|(&number, issue)| issue_json(number, issue))
                 .collect();
             let page: usize = request.path.split("page=").nth(1).unwrap().parse().unwrap();
             ok(Value::Array(if page == 1 { open } else { vec![] }))
+        }
+        ("GET", path) if path.starts_with("/issues/") => {
+            let number = path.strip_prefix("/issues/").unwrap().parse().unwrap();
+            model.issues.get(&number).map_or_else(
+                || Reply {
+                    status: 404,
+                    body: json!({"message": "not found"}),
+                },
+                |issue| ok(issue_json(number, issue)),
+            )
         }
         ("GET", "") => ok(json!({"default_branch": "main", "allow_merge_commits": true})),
         ("GET", "/labels" | "/pulls") => ok(json!([])),
@@ -950,17 +1126,38 @@ fn forgejo_that_writes(model: &mut Model, request: &Request) -> Reply {
     }
 }
 
+fn non_merge_pipeline() -> jidoka_domain::pipeline::Pipeline {
+    jidoka_factory_cli::pipelines::parse(
+        "[[steps]]\nname = 'plan'\nrole = 'planner'\nends = ['planned']",
+    )
+    .unwrap()
+}
+
 #[test]
 fn an_issue_whose_pipeline_completed_is_labelled_and_closed_on_the_forge() {
-    use jidoka_domain::pipeline::{State, StepName, dev};
-    use jidoka_factory_store::{Advance, CourseRow};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use jidoka_domain::pipeline::{State, StepName};
+    use jidoka_factory_store::{Advance, CourseRow, Merges};
 
     let dir = Dir::new("completed");
-    let stub = Stub::start(forgejo_that_writes);
+    let merge_writes = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&merge_writes);
+    let stub = Stub::start(move |model, request| {
+        if request.method == "POST" && request.path.ends_with("/merge") {
+            counted.fetch_add(1, Ordering::SeqCst);
+            return Reply {
+                status: 500,
+                body: json!({}),
+            };
+        }
+        forgejo_that_writes(model, request)
+    });
     {
         let mut model = stub.model();
         model.add(issue("running", true));
         model.add(issue("done", true));
+        model.add(issue("done and closed by a User", true));
     }
     let store = Arc::new(Sqlite::memory().unwrap());
     let list = json!([config(
@@ -972,12 +1169,13 @@ fn an_issue_whose_pipeline_completed_is_labelled_and_closed_on_the_forge() {
     )])
     .to_string();
     let poller = Poller::new(Arc::clone(&store), projects(&list).unwrap());
-    assert_eq!(poller.poll().0.len(), 2);
+    assert_eq!(poller.poll().0.len(), 3);
     let course = |issue: &str, state: State| Advance {
         issue: issue.to_owned(),
         course: CourseRow {
-            pipeline: "dev".to_owned(),
-            definition: dev(),
+            legacy: false,
+            pipeline: "planning".to_owned(),
+            definition: non_merge_pipeline(),
             state,
             visits: Vec::new(),
         },
@@ -996,224 +1194,31 @@ fn an_issue_whose_pipeline_completed_is_labelled_and_closed_on_the_forge() {
     store
         .advance("o1", 0, Some(&course("widgets#2", State::Completed)), 2)
         .unwrap();
+    let closed = course("widgets#3", State::Completed);
+    store.advance("o1", 0, Some(&closed), 3).unwrap();
+    stub.model().issues.get_mut(&3).unwrap().open = false;
 
     let (registered, troubles) = poller.poll();
     assert_eq!((registered.len(), troubles.len()), (0, 0), "{troubles:?}");
-    let model = stub.model();
-    assert!(model.issues[&1].open, "a Course under way leaves its issue");
-    assert_eq!(model.issues[&1].labels, Vec::<String>::new());
-    assert!(!model.issues[&2].open);
-    assert_eq!(model.issues[&2].labels, ["completed"]);
-}
-
-fn stub_mr_json(draft: bool, merged: bool) -> Value {
-    json!({
-        "number": 7,
-        "title": "done (#1)",
-        "state": if merged { "closed" } else { "open" },
-        "merged": merged,
-        "draft": draft,
-        "head": {"ref": "ji/feature/1-done", "sha": "abc123"},
-        "base": {"ref": "main"},
-        "html_url": "https://forge.example/acme/widgets/pulls/7"
-    })
-}
-
-struct MrStubState {
-    open: std::sync::atomic::AtomicBool,
-    draft: std::sync::atomic::AtomicBool,
-    merged: std::sync::atomic::AtomicBool,
-    fail_merge: std::sync::atomic::AtomicBool,
-    fail_close: std::sync::atomic::AtomicBool,
-}
-
-fn mr_stub_reply(state: &MrStubState, model: &mut Model, request: &Request) -> Reply {
-    use std::sync::atomic::Ordering;
-    let path = request.path.split('?').next().unwrap();
-    let base = "/api/v1/repos/acme/widgets";
-    let draft = state.draft.load(Ordering::SeqCst);
-    let merged = state.merged.load(Ordering::SeqCst);
-    match (request.method.as_str(), path.strip_prefix(base).unwrap()) {
-        ("GET", p) if p.starts_with("/branches/") => Reply {
-            status: 200,
-            body: json!({"name": "ji/feature/1-done", "commit": {"id": "abc123", "tree": {"sha": "tree123"}}}),
-        },
-        ("GET", "/pulls") => Reply {
-            status: 200,
-            body: if state.open.load(Ordering::SeqCst) && !merged {
-                json!([stub_mr_json(draft, false)])
-            } else {
-                json!([])
-            },
-        },
-        ("POST", "/pulls") => {
-            assert!(!merged, "must not re-open an already merged branch");
-            state.open.store(true, Ordering::SeqCst);
-            Reply {
-                status: 201,
-                body: stub_mr_json(draft, false),
-            }
-        }
-        ("PATCH", "/pulls/7") => {
-            state.draft.store(false, Ordering::SeqCst);
-            Reply {
-                status: 200,
-                body: stub_mr_json(false, false),
-            }
-        }
-        ("GET", "/pulls/7") => Reply {
-            status: 200,
-            body: stub_mr_json(draft, merged),
-        },
-        ("POST", "/pulls/7/merge") if state.fail_merge.load(Ordering::SeqCst) => Reply {
-            status: 405,
-            body: json!({"message": "not mergeable"}),
-        },
-        ("POST", "/pulls/7/merge") => {
-            state.merged.store(true, Ordering::SeqCst);
-            Reply {
-                status: 200,
-                body: json!({}),
-            }
-        }
-        ("PATCH", "/issues/1") if state.fail_close.load(Ordering::SeqCst) => Reply {
-            status: 500,
-            body: json!({"message": "transient close failure"}),
-        },
-        _ => forgejo_that_writes(model, request),
+    {
+        let model = stub.model();
+        assert!(model.issues[&1].open, "a Course under way leaves its issue");
+        assert_eq!(model.issues[&1].labels, Vec::<String>::new());
+        assert!(!model.issues[&2].open);
+        assert_eq!(model.issues[&2].labels, ["completed"]);
+        assert_eq!(model.issues[&3].labels, ["completed"]);
     }
-}
+    assert_eq!(merge_writes.load(Ordering::SeqCst), 0);
 
-#[test]
-fn a_completed_pipeline_with_a_pushed_branch_opens_and_merges_its_merge_request_before_closing() {
-    use jidoka_domain::pipeline::{State, dev};
-    use jidoka_factory_store::{Advance, CourseRow, Intents as _};
-    use std::sync::atomic::{AtomicBool, Ordering};
-
-    let dir = Dir::new("land-branch");
-    let state = Arc::new(MrStubState {
-        open: AtomicBool::new(false),
-        draft: AtomicBool::new(true),
-        merged: AtomicBool::new(false),
-        fail_merge: AtomicBool::new(true),
-        fail_close: AtomicBool::new(true),
-    });
-    let state_c = Arc::clone(&state);
-    let stub = Stub::start(move |model, request| mr_stub_reply(&state_c, model, request));
-    stub.model().add(issue("done", true));
-    let store = Arc::new(Sqlite::memory().unwrap());
-    let list = json!([config(
-        &dir,
-        "forgejo",
-        stub.url(),
-        "acme/widgets",
-        "widgets"
-    )])
-    .to_string();
-    let poller = Poller::new(Arc::clone(&store), projects(&list).unwrap());
-    assert_eq!(poller.poll().0.len(), 1);
-    store
-        .advance(
-            "o1",
-            0,
-            Some(&Advance {
-                issue: "widgets#1".to_owned(),
-                course: CourseRow {
-                    pipeline: "dev".to_owned(),
-                    definition: dev(),
-                    state: State::Completed,
-                    visits: Vec::new(),
-                },
-                next: None,
-                close: false,
-                decision: None,
-            }),
-            1,
-        )
-        .unwrap();
-
-    // First poll opens MR #7 (as draft), marks it ready, fails merge, and leaves issue #1 open.
-    let (_, troubles) = poller.poll();
-    assert_eq!(troubles.len(), 1, "{troubles:?}");
-    assert!(state.open.load(Ordering::SeqCst));
-    assert!(!state.draft.load(Ordering::SeqCst));
-    assert!(!state.merged.load(Ordering::SeqCst));
-    assert!(stub.model().issues[&1].open);
-
-    // Second poll merges MR #7, labels completed, but close fails transiently.
-    state.fail_merge.store(false, Ordering::SeqCst);
-    let (_, troubles) = poller.poll();
-    assert_eq!(troubles.len(), 1, "{troubles:?}");
-    assert!(state.merged.load(Ordering::SeqCst));
-    assert!(stub.model().issues[&1].open);
-    assert_eq!(store.pending_intents("widgets").unwrap().len(), 0);
-
-    // Third poll sees the completed merge Intent, skips re-opening/re-merging even though the branch still exists, and closes issue #1.
-    state.fail_close.store(false, Ordering::SeqCst);
-    let (_, troubles) = poller.poll();
-    assert_eq!(troubles.len(), 0, "{troubles:?}");
-    assert!(!stub.model().issues[&1].open);
-    assert_eq!(stub.model().issues[&1].labels, ["completed"]);
-}
-
-#[test]
-fn a_completed_pipeline_with_an_existing_open_merge_request_merges_and_closes_on_first_poll() {
-    use jidoka_domain::pipeline::{State, dev};
-    use jidoka_factory_store::{Advance, CourseRow};
-    use std::sync::atomic::{AtomicBool, Ordering};
-
-    let dir = Dir::new("land-existing-mr");
-    let state = Arc::new(MrStubState {
-        open: AtomicBool::new(true),
-        draft: AtomicBool::new(false),
-        merged: AtomicBool::new(false),
-        fail_merge: AtomicBool::new(false),
-        fail_close: AtomicBool::new(false),
-    });
-    let state_c = Arc::clone(&state);
-    let stub = Stub::start(move |model, request| mr_stub_reply(&state_c, model, request));
-    stub.model().add(issue("done", true));
-    let store = Arc::new(Sqlite::memory().unwrap());
-    let list = json!([config(
-        &dir,
-        "forgejo",
-        stub.url(),
-        "acme/widgets",
-        "widgets"
-    )])
-    .to_string();
-    let poller = Poller::new(Arc::clone(&store), projects(&list).unwrap());
-    assert_eq!(poller.poll().0.len(), 1);
-    store
-        .advance(
-            "o1",
-            0,
-            Some(&Advance {
-                issue: "widgets#1".to_owned(),
-                course: CourseRow {
-                    pipeline: "dev".to_owned(),
-                    definition: dev(),
-                    state: State::Completed,
-                    visits: Vec::new(),
-                },
-                next: None,
-                close: false,
-                decision: None,
-            }),
-            1,
-        )
-        .unwrap();
-
-    let (_, troubles) = poller.poll();
-    assert_eq!(troubles.len(), 0, "{troubles:?}");
-    assert!(state.merged.load(Ordering::SeqCst));
-    assert!(!stub.model().issues[&1].open);
-    assert_eq!(stub.model().issues[&1].labels, ["completed"]);
+    let finalized = store.merge_progress(&closed.issue).unwrap();
+    assert!(finalized.finalized);
+    store.advance("o1", 0, Some(&closed), 4).unwrap();
+    assert_eq!(store.merge_progress(&closed.issue).unwrap(), finalized);
 }
 
 #[test]
 fn what_could_not_be_written_to_the_forge_is_written_at_the_next_poll() {
-    use jidoka_domain::pipeline::{State, dev};
+    use jidoka_domain::pipeline::State;
     use jidoka_factory_store::{Advance, CourseRow};
 
     let dir = Dir::new("closing");
@@ -1250,8 +1255,9 @@ fn what_could_not_be_written_to_the_forge_is_written_at_the_next_poll() {
             Some(&Advance {
                 issue: "widgets#1".to_owned(),
                 course: CourseRow {
-                    pipeline: "dev".to_owned(),
-                    definition: dev(),
+                    legacy: false,
+                    pipeline: "planning".to_owned(),
+                    definition: non_merge_pipeline(),
                     state: State::Completed,
                     visits: Vec::new(),
                 },
@@ -1288,7 +1294,7 @@ fn what_could_not_be_written_to_the_forge_is_written_at_the_next_poll() {
 
 #[test]
 fn a_project_that_closes_no_issue_has_its_completed_issues_labelled_and_left_open() {
-    use jidoka_domain::pipeline::{State, dev};
+    use jidoka_domain::pipeline::State;
     use jidoka_factory_store::{Advance, CourseRow};
 
     let dir = Dir::new("keeps-open");
@@ -1316,8 +1322,9 @@ fn a_project_that_closes_no_issue_has_its_completed_issues_labelled_and_left_ope
             Some(&Advance {
                 issue: "widgets#1".to_owned(),
                 course: CourseRow {
-                    pipeline: "dev".to_owned(),
-                    definition: dev(),
+                    legacy: false,
+                    pipeline: "planning".to_owned(),
+                    definition: non_merge_pipeline(),
                     state: State::Completed,
                     visits: Vec::new(),
                 },
@@ -1337,6 +1344,16 @@ fn a_project_that_closes_no_issue_has_its_completed_issues_labelled_and_left_ope
         writes.load(std::sync::atomic::Ordering::SeqCst),
         written,
         "labelled once, not at every poll"
+    );
+
+    configured["close_on_completion"] = json!(true);
+    let closing = Poller::new(store, projects(&json!([configured]).to_string()).unwrap());
+    assert_eq!(closing.poll().1.len(), 0);
+    assert!(!stub.model().issues[&1].open);
+    assert_eq!(stub.model().issues[&1].labels, ["completed"]);
+    assert_eq!(
+        writes.load(std::sync::atomic::Ordering::SeqCst),
+        written + 1
     );
 }
 
@@ -1563,8 +1580,8 @@ fn a_failure_that_cannot_be_kept_or_resolved_is_trouble_and_a_project_is_named_b
     let poller = Poller::new(
         Arc::clone(&store),
         vec![
-            Project::new("widgets", repo(), forge()).at("https://forge.example"),
-            Project::new("gadgets", repo(), forge()),
+            Project::new("widgets", "forgejo", repo(), forge()).at("https://forge.example"),
+            Project::new("gadgets", "forgejo", repo(), forge()),
         ],
     );
     poller.poll();
@@ -1582,6 +1599,7 @@ fn a_failure_that_cannot_be_kept_or_resolved_is_trouble_and_a_project_is_named_b
         vec![
             Project::new(
                 "gadgets-too",
+                "forgejo",
                 repo(),
                 Box::new(Switch(std::sync::atomic::AtomicBool::new(false))),
             )
@@ -1613,6 +1631,7 @@ fn a_failure_that_cannot_be_kept_or_resolved_is_trouble_and_a_project_is_named_b
         Arc::clone(&store),
         vec![Project::new(
             "widgets",
+            "forgejo",
             repo(),
             Box::new(Switch(std::sync::atomic::AtomicBool::new(false))),
         )],
@@ -1783,6 +1802,14 @@ impl jidoka_factory_store::Registry for Gone {
     ) -> Result<Vec<jidoka_factory_store::ForgeRow>, jidoka_factory_store::Error> {
         Err(gone())
     }
+    fn forge_identities(
+        &self,
+    ) -> Result<Vec<jidoka_factory_store::ForgeIdentity>, jidoka_factory_store::Error> {
+        Err(gone())
+    }
+    fn has_sign_in_forge_history(&self) -> Result<bool, jidoka_factory_store::Error> {
+        Err(gone())
+    }
     fn set_sign_in_forge(
         &self,
         _: &jidoka_factory_store::ForgeRow,
@@ -1867,6 +1894,37 @@ impl jidoka_factory_store::Fleet for Gone {
     ) -> Result<(), jidoka_factory_store::Error> {
         Err(gone())
     }
+    fn adopt_placed_issue(
+        &self,
+        _: &jidoka_factory_store::Issue,
+        _: &str,
+        _: &jidoka_factory_store::WorkerId,
+        _: jidoka_factory_store::HostPlacement<'_>,
+        _: i64,
+    ) -> Result<Option<jidoka_factory_store::CommandId>, jidoka_factory_store::Error> {
+        Err(gone())
+    }
+    fn replace_on_host(
+        &self,
+        _: &jidoka_factory_store::Key,
+        _: &jidoka_factory_store::WorkerId,
+        _: &jidoka_factory_store::WorkerId,
+        _: jidoka_factory_store::HostPlacement<'_>,
+        _: i64,
+    ) -> Result<bool, jidoka_factory_store::Error> {
+        Err(gone())
+    }
+    fn refresh_worker(
+        &self,
+        _: &jidoka_factory_store::Key,
+        _: &jidoka_factory_store::WorkerId,
+        _: &jidoka_factory_store::WorkerId,
+        _: &jidoka_factory_store::CourseRow,
+        _: jidoka_factory_store::OutpostPlacement<'_>,
+        _: i64,
+    ) -> Result<bool, jidoka_factory_store::Error> {
+        Err(gone())
+    }
     fn bound(&self) -> Result<Vec<jidoka_factory_store::Bound>, jidoka_factory_store::Error> {
         Err(gone())
     }
@@ -1875,6 +1933,12 @@ impl jidoka_factory_store::Fleet for Gone {
         _: &str,
         _: u64,
         _: u32,
+    ) -> Result<Vec<jidoka_factory_store::Stored>, jidoka_factory_store::Error> {
+        Err(gone())
+    }
+    fn pending_project_commands_through(
+        &self,
+        _: u64,
     ) -> Result<Vec<jidoka_factory_store::Stored>, jidoka_factory_store::Error> {
         Err(gone())
     }

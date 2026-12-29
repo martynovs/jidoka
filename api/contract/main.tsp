@@ -84,7 +84,7 @@ model OutpostNotFound {
 model MessageView {
   id: Seq;
 
-  /** `request`, `escalation`, `handoff`, `notice`, `reply` or `alert`. */
+  /** `request`, `escalation`, `handoff`, `notice`, `reply`, `input` or `alert`. */
   kind: string;
 
   /** The Project it belongs to; none for an Outpost's. */
@@ -102,6 +102,9 @@ model MessageView {
   /** Whether it awaits a reply. */
   open: boolean;
 
+  /** Whether the caller has write Access to its Project. */
+  canAct?: boolean;
+
   /** Who replied, `coordinator` or `person`, once someone did. */
   repliedBy?: string;
 
@@ -110,6 +113,9 @@ model MessageView {
 
   /** The branch head commit SHA a Handoff is bound to, if any. */
   headSha?: string;
+
+  /** The merge request number when this is a Guarded-path Handoff. */
+  guardedMergeRequest?: int64;
 
   /** Non-closing steering follow-up replies recorded on an Escalation or Handoff. */
   followUps?: string[];
@@ -139,6 +145,12 @@ model FailureView {
 
   /** `open`, `cleared`, `replaced` or `closed`. */
   standing: string;
+}
+
+/** The issue and reason for a current merge Wait. */
+model MergeWaitView {
+  issue: string;
+  reason: string;
 }
 
 /** What a person says in reply to a Message. */
@@ -196,6 +208,16 @@ model MessageRefused {
   message: string;
 }
 
+/** IDs of tracked Projects whose human Inboxes the signed-in User may read. */
+@route("/api/inbox/projects")
+@get
+op listInboxProjects(): string[] | NotSignedIn;
+
+/** The current merge Waits in a Project, for a User with read Access to the Project. */
+@route("/api/projects/{project}/merge-waits")
+@get
+op listMergeWaits(@path project: string): MergeWaitView[] | NotSignedIn | Forbidden;
+
 /** The Messages of a Project's `human` or `coordinator` Inbox, after a cursor; for a User with read Access to the Project. */
 @route("/api/projects/{project}/inboxes/{inbox}/messages")
 @get
@@ -239,6 +261,26 @@ model StepDecision {
 @route("/api/messages/{id}/decide")
 @post
 op decideStep(@path id: Seq, @body decision: StepDecision): Replied | NotSignedIn | Forbidden | MessageNotFound | MessageRefused;
+
+/** An explicit Guarded-path decision for the head shown in the Handoff. */
+model GuardedHandoffDecision {
+  headSha: string;
+  approve: boolean;
+}
+
+/** Approve or decline the Guarded-path Handoff for the current open merge request head. Requires write Access to the Project. */
+@route("/api/messages/{id}/guarded-handoff-decision")
+@post
+op decideGuardedHandoff(@path id: Seq, @body decision: GuardedHandoffDecision): Replied | NotSignedIn | Forbidden | MessageNotFound | MessageRefused;
+
+model InputResolved {
+  @statusCode _: 204;
+}
+
+/** Resolve the Input shown in the human Inbox. Requires write Access to the Project. Newer comments in the thread still hold the merge. */
+@route("/api/messages/{id}/resolve-input")
+@post
+op resolveInput(@path id: Seq): InputResolved | NotSignedIn | Forbidden | MessageNotFound | MessageRefused;
 
 /** A Forge a person may sign in with, as the sign-in page lists it. */
 model ForgeView {
@@ -617,6 +659,9 @@ model PipelineStep {
 
   /** Whether the Project's Coordinator decides if it runs; it then has a `not_run` outcome. Not optional when left out. */
   optional?: boolean;
+
+  /** Whether the Factory performs the merge Job without a Worker. */
+  factoryMerge?: boolean;
 
   /** Where each outcome leads. */
   routes: PipelineRoute[];

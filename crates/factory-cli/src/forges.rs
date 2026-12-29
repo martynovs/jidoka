@@ -82,7 +82,9 @@ impl<S: Registry> ForgeLogin for Stored<S> {
         redirect_uri: &str,
         code: &str,
         attempt: &Attempt,
+        authorized_at: &str,
     ) -> Result<Account, LoginFailure> {
-        self.current().identify(forge, redirect_uri, code, attempt)
+        self.current()
+            .identify(forge, redirect_uri, code, attempt, authorized_at)
     }
 }

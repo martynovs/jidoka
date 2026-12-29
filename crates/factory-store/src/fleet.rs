@@ -1,9 +1,10 @@
 //! The Hosts of the Outposts, with their slots and their faults, and the Host that each current Worker is on
 //! ([events](../../../docs/events.md#a-host-or-an-outpost-that-fails)).
 
+use jidoka_domain::agent::AgentKind;
 use jidoka_domain::command::{CommandId, WorkerId};
 
-use crate::{Error, Stored};
+use crate::{CourseRow, Error, Issue, Key, Stored};
 
 /// Lightweight live Host pressure vitals reported by an Outpost.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -14,6 +15,50 @@ pub struct HostVitals {
     pub free_disk_mb: Option<u64>,
     /// Normalized CPU load percentage (e.g. `85` = 85% of cores).
     pub cpu_load_pct: Option<u32>,
+}
+
+/// Default minimum available RAM in MiB before a Host is considered pressured.
+pub const DEFAULT_MIN_AVAIL_RAM_MB: u64 = 1024;
+
+/// Default minimum free disk space in MiB before a Host is considered pressured.
+pub const DEFAULT_MIN_FREE_DISK_MB: u64 = 2048;
+
+/// Default maximum normalized CPU load percentage before a Host is considered pressured.
+pub const DEFAULT_MAX_CPU_LOAD_PCT: u32 = 90;
+
+/// Thresholds that determine whether a Host's live vitals mark it pressured for new placements.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PressureThresholds {
+    /// Minimum available RAM (MiB).
+    pub min_avail_ram_mb: u64,
+    /// Minimum free disk space on the Worktree volume (MiB).
+    pub min_free_disk_mb: u64,
+    /// Maximum normalized 1-minute CPU load percentage.
+    pub max_cpu_load_pct: u32,
+}
+
+impl Default for PressureThresholds {
+    fn default() -> Self {
+        Self {
+            min_avail_ram_mb: DEFAULT_MIN_AVAIL_RAM_MB,
+            min_free_disk_mb: DEFAULT_MIN_FREE_DISK_MB,
+            max_cpu_load_pct: DEFAULT_MAX_CPU_LOAD_PCT,
+        }
+    }
+}
+
+/// Whether a Host's live vitals breach any pressure threshold.
+#[must_use]
+pub fn is_pressured(vitals: &HostVitals, thresholds: &PressureThresholds) -> bool {
+    vitals
+        .avail_ram_mb
+        .is_some_and(|ram| ram < thresholds.min_avail_ram_mb)
+        || vitals
+            .free_disk_mb
+            .is_some_and(|disk| disk < thresholds.min_free_disk_mb)
+        || vitals
+            .cpu_load_pct
+            .is_some_and(|cpu| cpu >= thresholds.max_cpu_load_pct)
 }
 
 /// A Host an Outpost says it has, as it is kept.
@@ -31,15 +76,37 @@ pub struct HostRow {
     pub vitals: Option<HostVitals>,
 }
 
-/// A Worker, and the Host it was started on.
+/// A Worker's Outpost and its Host, if the Factory placed it on one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Bound {
     /// The Worker.
     pub worker: WorkerId,
-    /// The Outpost of its Host.
+    /// The Worker's Outpost.
     pub outpost: String,
-    /// The name of its Host.
-    pub host: String,
+    /// The name of its Host if it was placed on one.
+    pub host: Option<String>,
+}
+
+/// A selected Host for new work of a Role.
+#[derive(Debug, Clone, Copy)]
+pub struct HostPlacement<'a> {
+    /// The Outpost that owns the Host.
+    pub outpost: &'a str,
+    /// The Host's name on that Outpost.
+    pub host: &'a str,
+    /// How long the Host may have been faulty and still take this Role; negative requires a healthy Host.
+    pub fast_after: i64,
+}
+
+/// An Outpost selected for new work of a Role, not yet assigned to a Host.
+#[derive(Debug, Clone, Copy)]
+pub struct OutpostPlacement<'a> {
+    /// The selected Outpost.
+    pub outpost: &'a str,
+    /// The Role's required Agent kind.
+    pub kind: AgentKind,
+    /// How long a Host may have been faulty and still take this Role.
+    pub fast_after: i64,
 }
 
 /// The Hosts, and where the Workers are.
@@ -80,20 +147,68 @@ pub trait Fleet: Send + Sync {
     /// [`Error::Storage`] when the database fails or the Outpost has no such Host.
     fn bind(&self, worker: &WorkerId, outpost: &str, host: &str) -> Result<(), Error>;
 
-    /// Every Worker bound to a Host, in the order of Worker.
+    /// Register an issue and bind its first Worker atomically; none if the issue was already registered.
+    ///
+    /// # Errors
+    /// [`Error::NoHost`] if the selected Host cannot take the Worker, or an error from registration.
+    fn adopt_placed_issue(
+        &self,
+        issue: &Issue,
+        role: &str,
+        worker: &WorkerId,
+        placement: HostPlacement<'_>,
+        at: i64,
+    ) -> Result<Option<CommandId>, Error>;
+
+    /// Replace the named current Worker on a healthy Host that still has room.
+    ///
+    /// # Errors
+    /// [`Error::NoHost`] if the Host cannot take the Worker, or an error from replacement.
+    fn replace_on_host(
+        &self,
+        key: &Key,
+        current: &WorkerId,
+        worker: &WorkerId,
+        placement: HostPlacement<'_>,
+        at: i64,
+    ) -> Result<bool, Error>;
+
+    /// Supersede the current Worker of an unchanged Course visit, binding its replacement to
+    /// the selected Outpost and reusing its Host when possible.
+    ///
+    /// # Errors
+    /// [`Error::NoHost`] if the Outpost is no longer eligible by Access, Agent kind, or available slot.
+    fn refresh_worker(
+        &self,
+        key: &Key,
+        current: &WorkerId,
+        worker: &WorkerId,
+        course: &CourseRow,
+        placement: OutpostPlacement<'_>,
+        at: i64,
+    ) -> Result<bool, Error>;
+
+    /// Every Worker bound to an Outpost, in the order of Worker.
     ///
     /// # Errors
     /// [`Error::Storage`] when the database fails.
     fn bound(&self) -> Result<Vec<Bound>, Error>;
 
-    /// The Commands after a cursor that an Outpost may read, in order, up to `limit`: those of Workers bound to a Host of that Outpost and
-    /// those of Workers bound to none, which any Outpost may read.
+    /// The Commands after a cursor, in order, up to `limit`: those routed to the Outpost and those without a route.
+    /// The caller checks the receiving Outpost's current Project Access for unrouted Project Commands.
     ///
     /// # Errors
     /// [`Error::Storage`] when the database fails.
     fn commands_for(&self, outpost: &str, after: u64, limit: u32) -> Result<Vec<Stored>, Error>;
 
-    /// The Outpost whose Host the Worker of a Command is bound to; none when it is bound to none, or there is no such Command.
+    /// Current unbound Project Commands still offered at or before the cursor, in order.
+    /// The caller checks the receiving Outpost's current Project Access.
+    ///
+    /// # Errors
+    /// [`Error::Storage`] when the database fails.
+    fn pending_project_commands_through(&self, through: u64) -> Result<Vec<Stored>, Error>;
+
+    /// The Outpost a Command is routed to by a binding or an earlier claim; none for an unrouted or unknown Command.
     ///
     /// # Errors
     /// [`Error::Storage`] when the database fails.

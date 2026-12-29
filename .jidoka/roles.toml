@@ -63,18 +63,6 @@ never try to post comments directly to the Forge, because the Factory embeds you
 visit.
 """
 
-[merger]
-kind = "agy"
-rotation = "issue"
-candidates = [
-  { kind = "agy", model = "gemini-4-neon-medium", subscription = "agy-gemini", max_utilization_pct = 85 },
-  { kind = "codex", model = "gpt-6.2-sol", effort = "medium", subscription = "codex-pro", max_utilization_pct = 90 },
-]
-section = """
-Merge the approved change into the main branch of this repository: rebase the branch on it, let `just ci gate` pass once more, and
-fast-forward the main branch to it. Say when it is merged.
-"""
-
 [coordinator]
 kind = "agy"
 candidates = [

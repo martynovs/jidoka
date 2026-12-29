@@ -5,11 +5,12 @@
 
 use jidoka_auth::ProjectId;
 use jidoka_factory_store::{
-    Admins, Consent, Error, Inbox, ManagerRequest, Managers, Message, MessageId, Messages, People,
-    Replied, Replier, Store,
+    Admins, Consent, Error, GuardedActor, GuardedHandoff, Inbox, ManagerRequest, Managers, Merges,
+    Message, MessageId, Messages, People, Replied, Replier, Store,
 };
 
 use crate::cookie;
+use crate::wrq::BranchTrees as _;
 
 /// The most Projects one request may name.
 pub const MAX_PROJECTS: usize = 32;
@@ -162,6 +163,89 @@ pub fn reply<S: Store + Messages + Managers + People>(
     });
     store.record_change("manager_acted", &acted.to_string(), now)?;
     Ok(Ok(replied))
+}
+
+pub(crate) fn guarded_head_matches(
+    projects: Option<&crate::poll::Projects>,
+    handoff: &GuardedHandoff,
+    expected_head: &str,
+) -> Result<(), &'static str> {
+    if handoff.paths.is_none() {
+        return Err("this Handoff does not identify its Guarded paths; refresh the Inbox");
+    }
+    let stale = "this merge request is closed or its head changed; refresh the Inbox";
+    if handoff.head != expected_head {
+        return Err(stale);
+    }
+    let unavailable = "cannot verify the merge request on the Forge; try again later";
+    let projects = projects.ok_or(unavailable)?;
+    let current = projects
+        .merge_request(&handoff.project, handoff.number)
+        .map_err(|error| {
+            tracing::warn!(project = %handoff.project, number = handoff.number, %error, "could not verify Guarded-path Handoff");
+            unavailable
+        })?;
+    if current.number != handoff.number
+        || current.state != jidoka_forge::MergeRequestState::Open
+        || current.head_sha != expected_head
+    {
+        return Err(stale);
+    }
+    // The Forge can still report the old merge request head after the branch has moved.
+    let published = projects
+        .revision(&handoff.project, &current.head_branch)
+        .map_err(|error| {
+            tracing::warn!(project = %handoff.project, branch = %current.head_branch, %error, "could not verify Guarded-path Handoff");
+            unavailable
+        })?;
+    if published.is_none_or(|revision| revision.sha != expected_head) {
+        return Err(stale);
+    }
+    Ok(())
+}
+
+pub(crate) fn decide_guarded<S: Messages + Merges + Managers + People>(
+    store: &S,
+    admins: &Admins,
+    outpost: &str,
+    projects: Option<&crate::poll::Projects>,
+    message: MessageId,
+    decision: &jidoka_protocol::types::ManagerGuardedHandoffDecision,
+) -> Result<Result<Replied, Refusal>, Error> {
+    let token_id = cookie::id_of(&decision.token).0;
+    let Some(manager) = store.manager_of(&token_id, outpost, crate::clock::now_ms())? else {
+        return Ok(Err(Refusal::Token));
+    };
+    let Some(handoff) = store.guarded_handoff(message)? else {
+        return Ok(Err(Refusal::Message));
+    };
+    let project = ProjectId(handoff.project.clone());
+    if !manager.projects.contains(&project.0)
+        || !store.directory(admins)?.may_answer(manager.user, &project)
+        || !store
+            .message(message)?
+            .is_some_and(|message| matches!(message.state, jidoka_domain::message::State::Open))
+        || guarded_head_matches(projects, &handoff, &decision.head_sha).is_err()
+    {
+        return Ok(Err(Refusal::Message));
+    }
+    let actor = GuardedActor::Manager {
+        user: manager.user,
+        outpost: manager.outpost,
+        authorization_id: manager.request,
+    };
+    match store.decide_guarded_handoff_as(
+        message,
+        &decision.head_sha,
+        &actor,
+        decision.approve,
+        crate::clock::now_ms(),
+    ) {
+        Ok(replied) => Ok(Ok(replied)),
+        Err(Error::GuardedManager) => Ok(Err(Refusal::Token)),
+        Err(Error::GuardedAccess | Error::Message(_)) => Ok(Err(Refusal::Message)),
+        Err(error) => Err(error),
+    }
 }
 
 /// The Manager reads the human Inbox of a Project it may act on, with the Access of the User that approved it.

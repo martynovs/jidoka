@@ -161,10 +161,12 @@ fn a_worker_that_waits_has_a_failure_of_its_own_or_is_done_has_no_new_failure_an
     look(&store, 10 + WAIT + 3);
     assert_eq!(names(&silent(&store, true)), ["c1"]);
 
-    // A Worker that said its Step is done is not silent, however long it is, and the time it was heard no longer matters.
+    // A Worker whose done was accepted is no longer watched for silence.
     let store = self::store();
     look(&store, 0);
-    say(&store, "w1", Said::Done, 5);
+    store
+        .hear(&WorkerId("w1".to_owned()), 5, Some(i64::MAX))
+        .unwrap();
     look(&store, 10 * LIMIT);
     assert_eq!(names(&silent(&store, true)), ["c1"]);
 
@@ -270,7 +272,7 @@ fn which_events_show_a_worker_working_and_which_name_no_current_worker() {
     assert_eq!(said_by("worker_started"), Some(Said::Working));
     assert_eq!(said_by("worker_status"), Some(Said::Working));
     assert_eq!(said_by("agent_asked"), Some(Said::Asked));
-    assert_eq!(said_by("agent_done"), Some(Said::Done));
+    assert_eq!(said_by("agent_done"), Some(Said::Working));
     assert_eq!(said_by("worker_exited"), None);
     let store = store();
     for body in [
@@ -394,6 +396,7 @@ fn event(seq: u64, kind: &str, body: &str) -> Event {
 
 #[test]
 fn a_store_that_fails_stops_the_pass_at_the_event_that_needed_it() {
+    use jidoka_factory_store::Fleet as _;
     // A question that cannot be put to the Coordinator stops the pass, and the Event is looked at again.
     let (store, other) = broken_store();
     let driver = Driver::new(Arc::clone(&store), vec!["o1".to_owned()]);
@@ -413,6 +416,10 @@ fn a_store_that_fails_stops_the_pass_at_the_event_that_needed_it() {
 
     // Reading the Course of a Worker that is done fails: the pass stops there too.
     let (store, other) = broken_store();
+    store.set_hosts("o1", &[("host".to_owned(), 1)]).unwrap();
+    store
+        .bind(&WorkerId("w1".to_owned()), "o1", "host")
+        .unwrap();
     let driver = Driver::new(Arc::clone(&store), vec!["o1".to_owned()]);
     other.execute_batch("DROP TABLE courses").unwrap();
     store
@@ -925,6 +932,7 @@ fn step_worker_exit_respects_done_course_state_and_cap() {
                 Some(&Advance {
                     issue: issue.to_owned(),
                     course: CourseRow {
+                        legacy: false,
                         pipeline: "dev".to_owned(),
                         definition: dev(),
                         state,
@@ -960,9 +968,11 @@ fn step_worker_exit_respects_done_course_state_and_cap() {
         .unwrap()
     };
 
-    // Step Worker that already reported done (waiting_until == FOREVER) does NOT restart.
+    // A Worker whose done was accepted does not restart.
     place("p#2", "developer", "wd", LIMIT + 8);
-    say(&store, "wd", Said::Done, LIMIT + 9);
+    store
+        .hear(&WorkerId("wd".to_owned()), LIMIT + 9, Some(i64::MAX))
+        .unwrap();
     assert!(!try_restart("wd", LIMIT + 10));
 
     // Step Worker on a Completed Course does NOT restart.

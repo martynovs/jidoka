@@ -497,6 +497,66 @@ async fn manager_oauth_rejects_bad_authorize_denied_consent_and_bad_token() {
 }
 
 #[tokio::test]
+async fn manager_mcp_resolves_an_input_explicitly() {
+    use jidoka_factory_store::{ForgeInputComment, Inbox, Merges, MessageId};
+    let (base, store, user, task) = start_stack().await;
+    store
+        .change_directory(&[], 2, "register", &mut |directory| {
+            directory.register_outpost(user, "o1")
+        })
+        .unwrap();
+    let (bearer, now) = mint_manager_bearer(&base, &store, user).await;
+    let (project, issue, source) = ("jidoka", "jidoka#16", "issue:1");
+    let comment = ForgeInputComment {
+        id: 42,
+        revision: "initial".to_owned(),
+    };
+    store
+        .deliver_forge_input(
+            project,
+            issue,
+            source,
+            &comment,
+            &[],
+            &[Inbox::Human],
+            "Revisit the test",
+            now,
+            0,
+        )
+        .unwrap();
+    let inbox = store
+        .inbox(Some(project), &Inbox::Human, true, MessageId(0), 10)
+        .unwrap();
+    let message = inbox[0].0.0;
+    let response = http_req(
+        "POST",
+        format!("{base}/manager/mcp"),
+        Some(bearer),
+        Some("application/json"),
+        Some(
+            json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": "manager_resolve_input", "arguments": {"message": message}},
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(response.status, 200);
+    let response: Value = serde_json::from_str(&response.body).unwrap();
+    assert_eq!(response["result"]["isError"], false, "{response}");
+    assert!(store.forge_input_resolved(issue, source, &comment).unwrap());
+    assert!(
+        store
+            .events(0, 100)
+            .unwrap()
+            .iter()
+            .any(|event| { event.kind == "manager_acted" && event.body.contains("resolve_input") })
+    );
+    task.abort();
+}
+
+#[tokio::test]
 async fn manager_mcp_tools_read_reply_and_decide_with_audit_events() {
     let (base, store, user, task) = start_stack().await;
     let (bearer, now) = mint_manager_bearer(&base, &store, user).await;
@@ -551,17 +611,21 @@ async fn manager_mcp_tools_read_reply_and_decide_with_audit_events() {
         .0,
         202
     );
-    assert_eq!(
-        call_mcp(
-            json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list"}),
-            bearer.clone()
-        )
-        .await
-        .1["result"]["tools"]
+    let tools = call_mcp(
+        json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list"}),
+        bearer.clone(),
+    )
+    .await
+    .1;
+    assert!(
+        tools["result"]["tools"]
             .as_array()
             .unwrap()
-            .len(),
-        3
+            .iter()
+            .any(|tool| {
+                tool["name"] == "manager_decide_guarded_handoff"
+                    && tool["inputSchema"]["required"] == json!(["message", "headSha", "approve"])
+            })
     );
     assert_eq!(
         call_mcp(
@@ -623,6 +687,11 @@ async fn manager_mcp_tools_read_reply_and_decide_with_audit_events() {
             "manager_decide",
             json!({"message": ask_msg.0, "run": false}),
         ),
+        (
+            21,
+            "manager_decide_guarded_handoff",
+            json!({"message": head_msg.0, "headSha": "cafe1234", "approve": false}),
+        ),
     ] {
         let (status, _, www) = call_mcp(
             json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": name, "arguments": args}}),
@@ -643,6 +712,11 @@ async fn manager_mcp_tools_read_reply_and_decide_with_audit_events() {
         (16, "manager_decide", json!({})),
         (17, "manager_decide", json!({"message": 1})),
         (18, "nope", json!({})),
+        (
+            22,
+            "manager_decide_guarded_handoff",
+            json!({"message": head_msg.0, "headSha": "cafe1234"}),
+        ),
     ] {
         assert_eq!(call_mcp(json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": name, "arguments": args}}), bearer.clone()).await.1["error"]["code"], -32602);
     }
@@ -683,25 +757,41 @@ async fn manager_decide_via_escalated_inbox_message_and_oauth_pkce_checks() {
         .unwrap();
     let driver = Driver::new(Arc::clone(&store), vec!["o1".to_owned()]);
     store
+        .change_directory(&[], now, "register", &mut |directory| {
+            directory.register_outpost(user, "o1")
+        })
+        .unwrap();
+    let claim_worker = |role: &str| {
+        let start = store
+            .commands_after(0, 20)
+            .unwrap()
+            .into_iter()
+            .rfind(|command| command.key.role == role)
+            .unwrap();
+        assert!(
+            store
+                .claim("o1", start.id, now)
+                .unwrap()
+                .unwrap()
+                .claim
+                .granted
+        );
+        start.worker.0
+    };
+    let triage = claim_worker("triage");
+    store
         .accept_events(
             "o1",
             &[Event {
                 seq: 1,
                 at: now,
                 kind: "agent_done".to_owned(),
-                body: json!({"worker": "triage-jidoka-16", "outcome": "ui"}).to_string(),
+                body: json!({"worker": triage, "outcome": "ui"}).to_string(),
             }],
         )
         .unwrap();
     let _ = driver.pass();
-    let writer = store
-        .current_workers()
-        .unwrap()
-        .into_iter()
-        .find(|w| w.key.role == "writer")
-        .unwrap()
-        .worker
-        .0;
+    let writer = claim_worker("writer");
     store
         .accept_events(
             "o1",
@@ -873,6 +963,23 @@ async fn manager_mcp_surfaces_link_errors_cleanly() {
             _: u64,
             _: Option<&str>,
             _: &str,
+        ) -> Pin<Box<dyn Future<Output = Result<wire::RequestAnswered, ManagerErr>> + Send + '_>>
+        {
+            Box::pin(async { Err(ManagerErr::Link("offline".to_owned())) })
+        }
+        fn resolve_input(
+            &self,
+            _: &str,
+            _: u64,
+        ) -> Pin<Box<dyn Future<Output = Result<(), ManagerErr>> + Send + '_>> {
+            Box::pin(async { Err(ManagerErr::Link("offline".to_owned())) })
+        }
+        fn decide_guarded_handoff(
+            &self,
+            _: &str,
+            _: u64,
+            _: &str,
+            _: bool,
         ) -> Pin<Box<dyn Future<Output = Result<wire::RequestAnswered, ManagerErr>> + Send + '_>>
         {
             Box::pin(async { Err(ManagerErr::Link("offline".to_owned())) })

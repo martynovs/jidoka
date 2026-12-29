@@ -154,7 +154,10 @@ model AgentDone {
   kind: "agent_done";
   worker: WorkerId;
   outcome: string;
+  /** The commit explicitly named by the Agent. */
   head_sha?: string;
+  /** The commit confirmed by the Outpost's push. */
+  pushed_head_sha?: string;
   base_head?: string;
   findings_json?: string;
   answers_json?: string;
@@ -265,9 +268,12 @@ model EventBatch {
 /** How far the Factory holds this Outpost's Event stream without a gap. */
 model Held {
   held: Cursor;
+
+  /** Decision on the requested `agent_done` sequence: true if it advanced a Course, false if gone past without acceptance, absent if undecided or not requested. */
+  done_accepted?: boolean;
 }
 
-/** Read the Commands after a cursor, up to `limit`. The Outpost reads on from `next`. */
+/** Read up to `limit` Commands. Still-offered Project work may replay below the cursor after an Access change; `next` only advances the forward cursor. */
 @route("/commands")
 @get
 op readCommands(@query after: Cursor, @query limit?: int32 = 100): CommandPage;
@@ -304,10 +310,10 @@ op claim(@path id: CommandId): ClaimGranted | ClaimRefused;
 @post
 op reportEvents(@body batch: EventBatch): Held;
 
-/** Ask how far the Factory holds this Outpost's Event stream, as the Outpost does after a restart or a reconnect. */
+/** Ask how far the Factory holds this Outpost's Event stream and, optionally, for the decision on an exact submitted `agent_done` Event. */
 @route("/events/held")
 @get
-op readHeld(): Held;
+op readHeld(@query done?: Cursor): Held;
 
 /** Lightweight live Host pressure vitals reported by an Outpost alongside its Host slots. */
 model HostVitals {
@@ -405,6 +411,9 @@ model Brief {
 
   /** Whether the Worker's Role runs under driver-enforced read-only restrictions (no shell, no writes). */
   readOnly?: boolean;
+
+  /** Review the published commit without push or sync, and verify any reported head against the review checkout. */
+  verifyHead?: boolean;
 }
 
 /** The Factory has no Worker of that id. */
@@ -615,6 +624,8 @@ model ManagerInboxMessage {
   body: string;
   answered: boolean;
   headSha?: string;
+  /** The merge request number when this is a Guarded-path Handoff. */
+  guardedMergeRequest?: int64;
   followUps?: string[];
 }
 
@@ -638,6 +649,13 @@ model ManagerDecides {
 @route("/manager/messages/{message}/decide")
 @post
 op managerDecide(@path message: Cursor, @body decides: ManagerDecides): RequestAnswered | ManagerRefused | RequestRefused;
+
+/** An explicit Guarded-path decision for the head shown in the Handoff, with the Manager's authorizing token. */
+model ManagerGuardedHandoffDecision {
+  token: string;
+  headSha: string;
+  approve: boolean;
+}
 
 /** A one-time enrolment code an unregistered Outpost presents to register its endpoint id under the code's owner. */
 model EnrolRequest {
@@ -706,3 +724,23 @@ op readPendingUpdate(): UpdateCheck;
 @route("/update/status")
 @post
 op reportUpdateStatus(@body report: UpdateStatusReport): UpdateAck;
+
+// The generated irpc variants are ordered by operation id; keep new ids after the existing ones.
+/** Approve or decline a Guarded-path Handoff for the current open merge request head. */
+@route("/manager/messages/{message}/guarded-handoff-decision")
+@post
+op writeGuardedHandoffDecision(@path message: Cursor, @body decides: ManagerGuardedHandoffDecision): RequestAnswered | ManagerRefused | RequestRefused;
+
+/** The authorization of the Manager resolving an Input. */
+model ManagerInputResolution {
+  token: string;
+}
+
+model InputResolved {
+  @statusCode _: 204;
+}
+
+/** Resolve the Input shown in the human Inbox. Newer comments in the thread still hold the merge. */
+@route("/manager/inputs/{message}/resolve")
+@post
+op writeInputResolution(@path message: Cursor, @body resolution: ManagerInputResolution): InputResolved | ManagerRefused | RequestRefused;

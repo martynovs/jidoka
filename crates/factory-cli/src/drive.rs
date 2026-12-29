@@ -7,14 +7,15 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use crate::layers::{Files, LayerError, NoFiles, project_of, resolve};
 use crate::outposts::Outposts;
 use crate::pipelines;
-use jidoka_domain::pipeline::{Course, Outcome, Pipeline, State, StepName};
+use jidoka_domain::pipeline::{Course, MergeOutcome, Outcome, State, StepName};
 use jidoka_factory_store::{
-    Advance, CourseRow, Decision, Event, Failures, Findings, Fleet, Messages, People, Store, Usage,
-    WorkerId,
+    AcceptedHead, Advance, CourseRow, Decision, Event, Failures, Findings, Fleet, Messages,
+    OutpostPlacement, People, Store, Usage, WorkerId,
 };
 use serde_json::Value;
 
@@ -23,6 +24,19 @@ use crate::faults;
 use crate::poll::TRIAGE;
 
 const PAGE: u32 = 100;
+const FORGE_VISIBILITY_GRACE: Duration = Duration::from_secs(30);
+
+struct Done<'a> {
+    body: &'a Value,
+    outpost: &'a str,
+    seq: u64,
+}
+
+struct EventWait {
+    seq: u64,
+    why: String,
+    forge_visibility_since: Option<Instant>,
+}
 
 /// What a pass found wrong with an Event that it then went past.
 #[derive(Debug, PartialEq, Eq)]
@@ -45,7 +59,8 @@ pub struct Driver<S> {
     /// The same files, remembered, for the limits of Workers that are looked at every pass.
     limits_files: Arc<dyn Files>,
     /// Where each Outpost's stream waited at the last pass that did, and why.
-    waiting: Mutex<BTreeMap<String, (u64, String)>>,
+    waiting: Mutex<BTreeMap<String, EventWait>>,
+    forge_visibility_now: Option<Box<dyn Fn() -> Instant + Send + Sync>>,
     /// Issue ids currently holding a typed Wait during this pass.
     waiting_issues: Mutex<BTreeMap<String, crate::reconcile::WaitingIssue>>,
     /// When each currently-silent Worker was first seen with an open `SILENT` Failure.
@@ -70,6 +85,7 @@ impl<S: Store + Failures + Messages + Fleet + People + Findings + Usage> Driver<
             files: Arc::new(NoFiles),
             limits_files: Arc::new(NoFiles),
             waiting: Mutex::new(BTreeMap::new()),
+            forge_visibility_now: None,
             waiting_issues: Mutex::new(BTreeMap::new()),
             silent_since: Mutex::new(BTreeMap::new()),
             wrq: Arc::new(crate::wrq::NoWrq),
@@ -89,6 +105,16 @@ impl<S: Store + Failures + Messages + Fleet + People + Findings + Usage> Driver<
     #[must_use]
     pub fn with_branches(mut self, branches: Arc<dyn crate::wrq::BranchTrees>) -> Self {
         self.branches = branches;
+        self
+    }
+
+    /// Supply the monotonic clock used only for the Forge visibility grace period.
+    #[must_use]
+    pub fn with_forge_visibility_clock(
+        mut self,
+        now: impl Fn() -> Instant + Send + Sync + 'static,
+    ) -> Self {
+        self.forge_visibility_now = Some(Box::new(now));
         self
     }
 
@@ -130,11 +156,16 @@ impl<S: Store + Failures + Messages + Fleet + People + Findings + Usage> Driver<
         {
             return (skipped, Some(error));
         }
+        let pending = match crate::reconcile::undriven_done_workers(&*self.store, &outposts) {
+            Ok(pending) => pending,
+            Err(error) => return (skipped, Some(error)),
+        };
         // The Workers on a Host that has stayed faulty past their Role's slow threshold are replaced where there is room.
         if let Err(error) = crate::hosts::replace(
             &*self.store,
             &*self.limits_files,
             &outposts,
+            &pending,
             clock::now_ms(),
         ) {
             return (skipped, Some(error));
@@ -146,6 +177,7 @@ impl<S: Store + Failures + Messages + Fleet + People + Findings + Usage> Driver<
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .keys()
+            .chain(&pending)
             .cloned()
             .collect();
         let looked = crate::silence::sweep_with_wrq_busy(
@@ -160,9 +192,10 @@ impl<S: Store + Failures + Messages + Fleet + People + Findings + Usage> Driver<
                 .silent_since
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            crate::silence::respond_to_silent(
+            crate::silence::respond_to_silent_except(
                 &*self.store,
                 &mut seen,
+                &pending,
                 crate::silence::DEFAULT_SILENCE_RESTARTS,
                 crate::silence::DEFAULT_SILENCE_GRACE_MS,
                 now,
@@ -175,11 +208,12 @@ impl<S: Store + Failures + Messages + Fleet + People + Findings + Usage> Driver<
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .clone();
-            crate::reconcile::sweep(
+            crate::reconcile::sweep_with_pending(
                 &*self.store,
                 &*self.limits_files,
                 &outposts,
                 &waiting_issues,
+                &pending,
                 now,
             )
             .map(drop)
@@ -203,19 +237,30 @@ impl<S: Store + Failures + Messages + Fleet + People + Findings + Usage> Driver<
                 return Ok(());
             }
             for event in &events {
-                self.note(outpost, event)?;
-                let reacted = self.react(event);
+                let reacted = if event.kind == "agent_done" {
+                    self.react(outpost, event)
+                } else {
+                    self.note(outpost, event)?;
+                    Ok(None)
+                };
                 let waiting_issue = reacted
                     .as_ref()
                     .ok()
                     .and_then(|c| c.as_ref().map(|(a, _)| a.issue.clone()));
-                let outcome = match reacted.and_then(|opt| match opt {
-                    Some((advance, pending)) => self
-                        .runnable(outpost, Some(advance))
-                        .map(|adv| adv.map(|a| (a, pending))),
-                    None => Ok(None),
-                }) {
-                    Ok(outcome) => outcome,
+                let applied = reacted.and_then(|outcome| {
+                    let (change, pending) = outcome.map_or((None, None), |(a, p)| (Some(a), p));
+                    let fast_after = self.runnable(outpost, change.as_ref())?;
+                    self.apply(
+                        outpost,
+                        event.seq,
+                        change.as_ref(),
+                        pending.as_ref(),
+                        fast_after,
+                        skipped,
+                    )
+                });
+                match applied {
+                    Ok(()) => {}
                     Err(Reaction::Nothing(why)) => {
                         skipped.push(Skipped {
                             outpost: outpost.to_owned(),
@@ -223,9 +268,13 @@ impl<S: Store + Failures + Messages + Fleet + People + Findings + Usage> Driver<
                             why,
                             again: false,
                         });
-                        None
+                        self.store
+                            .advance(outpost, event.seq, None, clock::now_ms())?;
                     }
-                    Err(Reaction::Wait(why)) => {
+                    Err(Reaction::Wait {
+                        why,
+                        forge_visibility_since,
+                    }) => {
                         if let Some(issue) = waiting_issue {
                             self.waiting_issues
                                 .lock()
@@ -233,103 +282,122 @@ impl<S: Store + Failures + Messages + Fleet + People + Findings + Usage> Driver<
                                 .entry(issue)
                                 .or_insert(crate::reconcile::WaitingIssue::Other);
                         }
-                        let before = self
-                            .waiting
-                            .lock()
-                            .unwrap_or_else(PoisonError::into_inner)
-                            .insert(outpost.to_owned(), (event.seq, why.clone()));
+                        let again =
+                            self.remember_wait(outpost, event.seq, &why, forge_visibility_since);
                         skipped.push(Skipped {
                             outpost: outpost.to_owned(),
                             seq: event.seq,
-                            again: before == Some((event.seq, why.clone())),
+                            again,
                             why,
                         });
                         return Ok(());
                     }
                     Err(Reaction::Store(error)) => return Err(error),
-                };
-                let (change, pending) = outcome.map_or((None, None), |(a, p)| (Some(a), p));
-                self.apply(
-                    outpost,
-                    event.seq,
-                    change.as_ref(),
-                    pending.as_ref(),
-                    skipped,
-                )?;
+                }
             }
         }
     }
 
-    /// A change that places the Worker of a Step only when the Outpost says it can run the kind of Agent of the Step's Role. An Outpost that has
-    /// said nothing is waited for, with the Events after the one that needs it; one that says what it runs, and not this kind, is not.
-    fn runnable(
+    fn remember_wait(
         &self,
         outpost: &str,
-        change: Option<Advance>,
-    ) -> Result<Option<Advance>, Reaction> {
-        let Some((role, worker)) = change.as_ref().and_then(|change| change.next.as_ref()) else {
-            return Ok(change);
+        seq: u64,
+        why: &str,
+        forge_visibility_since: Option<Instant>,
+    ) -> bool {
+        let mut waiting = self.waiting.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(before) = waiting.get_mut(outpost)
+            && before.seq == seq
+        {
+            before.forge_visibility_since =
+                before.forge_visibility_since.or(forge_visibility_since);
+            let again = before.why == why;
+            if !again {
+                why.clone_into(&mut before.why);
+            }
+            return again;
+        }
+        waiting.insert(
+            outpost.to_owned(),
+            EventWait {
+                seq,
+                why: why.to_owned(),
+                forge_visibility_since,
+            },
+        );
+        false
+    }
+
+    /// The first Forge mismatch, not the Outpost's Event time, starts the grace period.
+    fn forge_visibility_wait(&self, done: &Done<'_>) -> Option<Instant> {
+        let now = self
+            .forge_visibility_now
+            .as_ref()
+            .map_or_else(Instant::now, |now| now());
+        let since = self
+            .waiting
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(done.outpost)
+            .filter(|wait| wait.seq == done.seq)
+            .and_then(|wait| wait.forge_visibility_since)
+            .unwrap_or(now);
+        (now.duration_since(since) < FORGE_VISIBILITY_GRACE).then_some(since)
+    }
+
+    /// A change that places the Worker of a Step only when the Outpost says it can run the kind of Agent of the Step's Role. An Outpost that has
+    /// said nothing is waited for, with the Events after the one that needs it; one that says what it runs, and not this kind, is not.
+    fn runnable(&self, outpost: &str, change: Option<&Advance>) -> Result<Option<i64>, Reaction> {
+        let Some(change) = change else {
+            return Ok(None);
         };
-        let issue = change.as_ref().map_or("", |change| change.issue.as_str());
-        let resolved = resolve(&*self.store, &*self.files, issue, role)?;
+        let Some((role, _)) = &change.next else {
+            return Ok(None);
+        };
+        let resolved = resolve(&*self.store, &*self.files, &change.issue, role)?;
         let kind = resolved.kind.name();
         let said = self.store.kinds(outpost)?;
         if said.iter().any(|said| said == kind) {
-            self.on_a_host(outpost, issue, worker, role, resolved.fast_after)?;
-            self.waiting_issues
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .remove(issue);
-            return Ok(change);
+            return Ok(Some(resolved.fast_after));
         }
         let why =
             format!("the Outpost does not advertise {kind}, the kind of Agent of the {role} Role");
         // An Outpost that has said nothing is not up yet: the Event waits for it. One that says what it runs, and not this, is not going to
         // run it: that is the configuration of a Role, and one Project's must not stop the Events of the others, so the Event is gone past.
         Err(if said.is_empty() {
-            Reaction::Wait(why)
+            Reaction::wait(why)
         } else {
             Reaction::nothing(why)
         })
     }
 
-    /// The Worker of a Step goes on the Host of the Outpost that takes new work of its Role, the one with the lowest name; an Outpost that
-    /// says no Hosts places it on none. When no Host takes it the Event waits, as it does for a kind of Agent, and is looked at again.
-    fn on_a_host(
+    fn host_wait(
         &self,
         outpost: &str,
         issue: &str,
-        worker: &WorkerId,
         role: &str,
-        fast: i64,
+        fast_after: i64,
     ) -> Result<(), Reaction> {
-        let Some(hosts) = crate::hosts::restore(&*self.store, &*self.limits_files, outpost)? else {
-            return Ok(());
+        self.waiting_issues
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(
+                issue.to_owned(),
+                crate::reconcile::WaitingIssue::Host {
+                    outpost: outpost.to_owned(),
+                    fast_after,
+                },
+            );
+        let pressured = crate::hosts::pressured_names(&*self.store, &[outpost.to_owned()])?;
+        let why = if pressured.is_empty() {
+            format!("no Host of the Outpost takes new work of the {role} Role")
+        } else {
+            format!(
+                "host_pressured: no Host of the Outpost takes new work of the {role} Role (pressured: {})",
+                pressured.join(", ")
+            )
         };
-        let Some(host) = hosts.place(fast, clock::now_ms()) else {
-            self.waiting_issues
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .insert(
-                    issue.to_owned(),
-                    crate::reconcile::WaitingIssue::Host {
-                        outpost: outpost.to_owned(),
-                        fast_after: fast,
-                    },
-                );
-            let pressured = crate::hosts::pressured_names(&*self.store, &[outpost.to_owned()])?;
-            let why = if pressured.is_empty() {
-                format!("no Host of the Outpost takes new work of the {role} Role")
-            } else {
-                format!(
-                    "host_pressured: no Host of the Outpost takes new work of the {role} Role (pressured: {})",
-                    pressured.join(", ")
-                )
-            };
-            return Err(Reaction::Wait(why));
-        };
-        self.store.bind(worker, outpost, &host)?;
-        Ok(())
+        Err(Reaction::wait(why))
     }
 
     fn track_wrq_busy(&self, kind: &str, body: &str) {
@@ -447,14 +515,26 @@ impl<S: Store + Failures + Messages + Fleet + People + Findings + Usage> Driver<
         seq: u64,
         change: Option<&Advance>,
         pending: Option<&jidoka_factory_store::FindingsCommit>,
+        fast_after: Option<i64>,
         skipped: &mut Vec<Skipped>,
-    ) -> Result<(), jidoka_factory_store::Error> {
+    ) -> Result<(), Reaction> {
         let now = clock::now_ms();
         let advanced = self
             .store
-            .advance_with_findings(outpost, seq, change, pending, now);
+            .advance_with_findings(outpost, seq, change, pending, fast_after, now);
+        if let Some(change) = change {
+            if let (Err(jidoka_factory_store::Error::NoHost), Some((role, _)), Some(fast)) =
+                (&advanced, &change.next, fast_after)
+            {
+                return self.host_wait(outpost, &change.issue, role, fast);
+            }
+            self.waiting_issues
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&change.issue);
+        }
         // A Coordinator that was idle is asked: its time to answer starts now.
-        if advanced.is_ok() {
+        if matches!(advanced, Ok(true)) {
             if let Some(decision) = change.and_then(|change| change.decision.as_ref()) {
                 crate::coordinator::wake(&*self.store, &decision.project, now)?;
             }
@@ -472,20 +552,19 @@ impl<S: Store + Failures + Messages + Fleet + People + Findings + Usage> Driver<
                     why: format!("the rules refused it: {refusal:?}"),
                     again: false,
                 });
-                self.store.advance(outpost, seq, None, clock::now_ms())
+                self.store.advance(outpost, seq, None, clock::now_ms())?;
+                Ok(())
             }
-            other => other,
+            other => other.map(drop).map_err(Reaction::from),
         }
     }
 
-    /// What one Event changes: nothing for an Event that is not a done, or a done that moves no Course.
+    /// What a done Event changes once the reporting Outpost and the Worker are verified.
     fn react(
         &self,
+        outpost: &str,
         event: &Event,
     ) -> Result<Option<(Advance, Option<jidoka_factory_store::FindingsCommit>)>, Reaction> {
-        if event.kind != "agent_done" {
-            return Ok(None);
-        }
         let body: Value = serde_json::from_str(&event.body)
             .map_err(|error| Reaction::nothing(format!("a done that is not JSON: {error}")))?;
         let (Some(worker), Some(outcome)) = (
@@ -501,6 +580,19 @@ impl<S: Store + Failures + Messages + Fleet + People + Findings + Usage> Driver<
                 worker.0
             )));
         };
+        let Some(owner) = self.store.worker_outpost(&worker)? else {
+            return Err(Reaction::nothing(format!(
+                "the done of {} has no recorded Outpost binding or claim",
+                worker.0
+            )));
+        };
+        if owner != outpost {
+            return Err(Reaction::nothing(format!(
+                "the done of {} was not reported by its Outpost",
+                worker.0
+            )));
+        }
+        self.note(outpost, event)?;
         let existing = self.store.course(&key.issue)?;
         match existing {
             None if key.role == TRIAGE => Ok(self
@@ -510,24 +602,32 @@ impl<S: Store + Failures + Messages + Fleet + People + Findings + Usage> Driver<
                 "the done of {} on an issue with no Course",
                 worker.0
             ))),
-            Some(row) => {
-                self.carry_on_with_findings(&worker, &key.issue, &key.role, &row, outcome, &body)
-            }
+            Some(row) => self.carry_on_with_findings(
+                &worker,
+                &key,
+                &row,
+                outcome,
+                &Done {
+                    body: &body,
+                    outpost,
+                    seq: event.seq,
+                },
+            ),
         }
     }
 
     fn carry_on_with_findings(
         &self,
         worker: &WorkerId,
-        issue: &str,
-        role: &str,
+        key: &jidoka_factory_store::Key,
         row: &CourseRow,
         outcome: &str,
-        body: &Value,
+        done: &Done<'_>,
     ) -> Result<Option<(Advance, Option<jidoka_factory_store::FindingsCommit>)>, Reaction> {
-        let step_name = match row.course().state() {
+        let (issue, role) = (key.issue.as_str(), key.role.as_str());
+        let step_name = match &row.state {
             State::At(step) => {
-                if row.definition.role_of(step) != Some(role) {
+                if row.definition.worker_role_of(step) != Some(role) || legacy_merge(row, step) {
                     return Err(Reaction::nothing(format!(
                         "the done of the {role} Role on a Course at {}",
                         step.0
@@ -537,22 +637,26 @@ impl<S: Store + Failures + Messages + Fleet + People + Findings + Usage> Driver<
             }
             _ => None,
         };
-        if let Some(step) = &step_name {
-            self.verify_step_evidence(worker, issue, role, &row.pipeline, step, body)?;
-        }
+        let accepted = match &step_name {
+            Some(step) => self.accept_head(worker, key, row, step, done)?,
+            None => None,
+        };
         let gate = match &step_name {
             Some(step) => pipelines::step_gate(&*self.files, issue, &row.pipeline, step)?,
             None => None,
         };
-        let payload = crate::findings::parse_event_payload(body)
+        let payload = crate::findings::parse_event_payload(done.body)
             .map_err(Reaction::nothing)?
             .unwrap_or_default();
-        let (computed, commit) = match &step_name {
+        let (computed, mut commit) = match &step_name {
             Some(step) => {
                 self.plan_step_findings(worker, issue, role, step, gate.as_ref(), &payload)?
             }
             None => (None, None),
         };
+        if let Some(commit) = &mut commit {
+            commit.accepted_head = accepted;
+        }
         let effective = computed.as_ref().map_or(outcome, |o| o.0.as_str());
         match carry_on(issue, row, effective) {
             Ok(next) => Ok(next.map(|adv| (adv, commit))),
@@ -637,119 +741,233 @@ impl<S: Store + Failures + Messages + Fleet + People + Findings + Usage> Driver<
         Ok(())
     }
 
-    fn verify_step_evidence(
+    fn accept_head(
         &self,
         worker: &WorkerId,
-        issue: &str,
-        role: &str,
-        pipeline: &str,
+        key: &jidoka_factory_store::Key,
+        row: &CourseRow,
         step: &str,
-        body: &Value,
-    ) -> Result<(), Reaction> {
-        let Some(req) = pipelines::step_evidence(&*self.files, issue, pipeline, step)? else {
-            return Ok(());
-        };
+        done: &Done<'_>,
+    ) -> Result<Option<AcceptedHead>, Reaction> {
+        let body = done.body;
+        let issue = key.issue.as_str();
+        let req = pipelines::step_evidence(&*self.files, issue, &row.pipeline, step)?;
+        let (review, capture_head) = merge_head_use(row, step, req.is_some());
+        if !capture_head && req.is_none() {
+            return Ok(None);
+        }
         let Some((project, number)) = issue.rsplit_once('#') else {
             return Err(Reaction::nothing(format!(
-                "evidence required on malformed issue id {issue:?}"
+                "cannot identify the branch for {issue:?}"
             )));
         };
-        let submitted = match parse_evidence_ids(body) {
+        let reject = |why: &str| {
+            self.send_done_refusal(worker, project, issue, &key.role, why)?;
+            Err(Reaction::nothing(format!(
+                "done refused for {issue}: {why}"
+            )))
+        };
+        let ids = match parse_evidence_ids(body) {
             Ok(ids) => ids,
-            Err(err) => {
-                return self.refuse_evidence(
-                    worker,
-                    project,
-                    issue,
-                    role,
-                    &format!("done refused: {err}"),
-                );
-            }
+            Err(error) => return reject(&format!("done refused: {error}")),
         };
         let title = self
             .store
             .issue(issue)?
-            .map_or_else(String::new, |row| row.title);
+            .map_or_else(String::new, |issue| issue.title);
         let branch = crate::brief::branch_of(number, &title);
-        let head_tree = match self.branches.head_tree(project, &branch) {
-            Ok(Some(tree)) => tree,
-            Ok(None) => {
-                return self.refuse_evidence(
-                    worker,
-                    project,
-                    issue,
-                    role,
-                    &format!(
-                        "done refused: branch `{branch}` does not exist on the Forge yet. Push your commits with `push`, run the required wrq job(s) ({}), and call `done` again.",
-                        req.jobs.join(", ")
-                    ),
-                );
+        let (sha, tree) = if capture_head {
+            let sha = match reported_head(body, review) {
+                Ok(sha) => sha,
+                Err(why) => return reject(why),
+            };
+            match self.branches.revision(project, &branch) {
+                Ok(Some(head)) if head.sha == sha => (Some(head.sha), head.tree),
+                observation => {
+                    let why = match &observation {
+                        Ok(_) => format!("the Forge does not show `{branch}` at `{sha}`"),
+                        Err(error) => {
+                            format!("cannot verify `{branch}` at `{sha}` on the Forge: {error}")
+                        }
+                    };
+                    if let Some(since) = self.forge_visibility_wait(done) {
+                        return Err(Reaction::Wait {
+                            why: format!("waiting for the Forge to show {branch} at {sha}: {why}"),
+                            forge_visibility_since: Some(since),
+                        });
+                    }
+                    if let Ok(Some(head)) = &observation
+                        && review
+                    {
+                        self.refresh_review(worker, key, row, project, done.outpost)?;
+                        return Err(Reaction::nothing(format!(
+                            "done refused for {issue}: the Forge shows `{branch}` at `{}`, not `{sha}`",
+                            head.sha
+                        )));
+                    }
+                    let next = if matches!(observation, Ok(Some(_))) {
+                        "Read the current branch head before reporting `done` again."
+                    } else {
+                        "Retry `done` when the Forge can verify the commit you reviewed."
+                    };
+                    return reject(&format!("done refused: {why}. {next}"));
+                }
             }
-            Err(why) => return Err(Reaction::Wait(format!("forge_branch_tree: {why}"))),
+        } else {
+            let Some(tree) = self
+                .branches
+                .head_tree(project, &branch)
+                .map_err(Reaction::wait)?
+            else {
+                let jobs = req
+                    .as_ref()
+                    .map_or_else(String::new, |req| req.jobs.join(", "));
+                return reject(&format!(
+                    "done refused: branch `{branch}` does not exist on the Forge yet. Push your commits with `push`, run the required wrq job(s) ({jobs}), and call `done` again."
+                ));
+            };
+            (None, tree)
         };
+        if let Some(req) = req
+            && let Err(error) = self.verify_evidence(project, issue, &tree, &req, &ids)
+        {
+            return match error {
+                Reaction::Nothing(why) => reject(&why),
+                other => Err(other),
+            };
+        }
+        Ok(sha.map(|sha| AcceptedHead {
+            sha,
+            tree,
+            evidence: ids,
+        }))
+    }
+
+    fn refresh_review(
+        &self,
+        worker: &WorkerId,
+        key: &jidoka_factory_store::Key,
+        row: &CourseRow,
+        project: &str,
+        reporting: &str,
+    ) -> Result<(), Reaction> {
+        let role = resolve(&*self.store, &*self.files, &key.issue, &key.role)?;
         let now = clock::now_ms();
-        let mut records = BTreeMap::new();
-        let mut wrq_answered = false;
-        let unique_ids: BTreeSet<&str> = submitted.iter().map(String::as_str).collect();
-        for id in unique_ids {
-            if !crate::wrq::valid_job_id(id) {
+        let directory = self.store.directory(&[])?;
+        let replacement = replacement_for(&key.issue, &key.role, now);
+        let outposts = self.outposts.ids();
+        let others = outposts
+            .iter()
+            .map(String::as_str)
+            .filter(|id| *id != reporting);
+        for outpost in std::iter::once(reporting).chain(others) {
+            if !crate::hosts::takes(&*self.store, &*self.files, &directory, outpost, key, now)? {
                 continue;
             }
-            match self.wrq.get_job(id) {
-                Ok(rec) => {
-                    wrq_answered = true;
-                    records.insert(id.to_owned(), rec);
-                }
-                Err(crate::wrq::WrqError::NotFound(_)) => {
-                    wrq_answered = true;
-                }
-                Err(err) => {
-                    faults::wrq_down(
-                        &*self.store,
-                        self.wrq.name(),
-                        project,
-                        &err.to_string(),
-                        now,
-                    )?;
-                    return Err(Reaction::Wait(format!("wrq_unavailable: {err}")));
-                }
+            let placement = OutpostPlacement {
+                outpost,
+                kind: role.kind,
+                fast_after: role.fast_after,
+            };
+            let refreshed =
+                match self
+                    .store
+                    .refresh_worker(key, worker, &replacement, row, placement, now)
+                {
+                    Err(jidoka_factory_store::Error::NoHost) => continue,
+                    result => result?,
+                };
+            if refreshed {
+                self.store.send_reply(
+                    project,
+                    &key.issue,
+                    &key.role,
+                    "The Forge branch changed before the earlier review could be accepted. Review the commit in your new Worktree before calling `done`.",
+                    now,
+                )?;
             }
+            return Ok(());
         }
-        if wrq_answered {
-            faults::wrq_cleared(&*self.store, self.wrq.name(), now)?;
-        }
+        self.waiting_issues
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(key.issue.clone(), crate::reconcile::WaitingIssue::Other);
+        Err(Reaction::wait(format!(
+            "waiting for an eligible Outpost with room to review the current Forge head for {}",
+            key.issue
+        )))
+    }
+
+    fn verify_evidence(
+        &self,
+        project: &str,
+        issue: &str,
+        head_tree: &str,
+        req: &jidoka_domain::evidence::EvidenceRequirement,
+        submitted: &[String],
+    ) -> Result<(), Reaction> {
         let expected = jidoka_domain::evidence::ExpectedContext {
             project: project.to_owned(),
             issue: issue.to_owned(),
-            head_tree,
+            head_tree: head_tree.to_owned(),
         };
-        if let Err(mismatches) =
-            jidoka_domain::evidence::verify_evidence(&req, &expected, &submitted, &records)
-        {
-            let reply = jidoka_domain::evidence::format_refusal(&mismatches);
-            return self.refuse_evidence(worker, project, issue, role, &reply);
-        }
-        Ok(())
-    }
-
-    fn refuse_evidence(
-        &self,
-        worker: &WorkerId,
-        project: &str,
-        issue: &str,
-        role: &str,
-        reply: &str,
-    ) -> Result<(), Reaction> {
-        let now = clock::now_ms();
-        self.store.send_reply(project, issue, role, reply, now)?;
-        self.store.unwait(worker, now)?;
-        Err(Reaction::nothing(format!(
-            "evidence refused for {issue} ({role})"
-        )))
+        crate::wrq::verify(
+            &*self.store,
+            &*self.wrq,
+            req,
+            &expected,
+            submitted,
+            clock::now_ms(),
+        )
+        .map_err(|error| match error {
+            crate::wrq::EvidenceError::Store(error) => Reaction::Store(error),
+            crate::wrq::EvidenceError::Unavailable(why) => Reaction::wait(why),
+            crate::wrq::EvidenceError::Refused(why) => Reaction::nothing(why),
+        })
     }
 }
 
 const MAX_EVIDENCE_IDS: usize = 32;
+
+pub(crate) fn merge_head_use(row: &CourseRow, step: &str, requires_evidence: bool) -> (bool, bool) {
+    if !row.definition.has_factory_merge() {
+        return (false, false);
+    }
+    let source = |outcome| {
+        row.definition.steps().any(|merge| {
+            row.definition
+                .merge_source(&merge.name, outcome)
+                .is_some_and(|source| source.0 == step)
+        })
+    };
+    let review = source(MergeOutcome::ReturnToReview);
+    (
+        review,
+        review || requires_evidence || source(MergeOutcome::ReturnToDevelopment),
+    )
+}
+
+fn reported_head(body: &Value, review: bool) -> Result<&str, &'static str> {
+    let declared = body.get("head_sha").and_then(Value::as_str);
+    let pushed = body.get("pushed_head_sha").and_then(Value::as_str);
+    if review && pushed.is_some() {
+        return Err("done refused: a review must not publish the commit it reviews.");
+    }
+    if let (Some(declared), Some(pushed)) = (declared, pushed)
+        && declared != pushed
+    {
+        return Err("done refused: `head_sha` does not match the published commit.");
+    }
+    let sha = if review {
+        declared
+    } else {
+        pushed.or(declared)
+    };
+    sha.filter(|sha| {
+        matches!(sha.len(), 40 | 64) && sha.bytes().all(|byte| byte.is_ascii_hexdigit())
+    })
+    .ok_or("done refused: supply the full published commit SHA in `head_sha`.")
+}
 
 fn parse_evidence_ids(body: &Value) -> Result<Vec<String>, String> {
     let Some(val) = body.get("evidence_json") else {
@@ -796,8 +1014,24 @@ impl<S: Store + Failures + Messages + Fleet + People + Findings + Usage> Driver<
                 "Triage named {outcome:?}, which is not a Pipeline"
             )));
         };
+        if pipeline.has_factory_merge()
+            && let Some(project) = project_of(issue)
+        {
+            match pipelines::merge_evidence(&pipeline, &*self.files, project, outcome) {
+                Ok(_) => {}
+                Err(pipelines::EvidencePolicyError::Read(error)) => return Err(error.into()),
+                Err(pipelines::EvidencePolicyError::Invalid(why)) => {
+                    let reply = format!("done refused: Pipeline `{outcome}`: {why}.");
+                    self.send_done_refusal(worker, project, issue, TRIAGE, &reply)?;
+                    return Err(Reaction::nothing(why));
+                }
+            }
+        }
         let course = Course::begin(&pipeline);
-        Ok(Some(advance(issue, outcome, &pipeline, &course)))
+        Ok(Some(advance(
+            issue,
+            CourseRow::of(outcome, &pipeline, &course),
+        )))
     }
 }
 
@@ -808,41 +1042,72 @@ fn carry_on(issue: &str, row: &CourseRow, outcome: &str) -> Result<Option<Advanc
     course
         .done(pipeline, &Outcome(outcome.to_owned()))
         .map_err(|refusal| Reaction::nothing(format!("{refusal:?}: {outcome:?}")))?;
-    Ok(Some(advance(issue, &row.pipeline, pipeline, &course)))
+    Ok(Some(advance(issue, advanced_row(row, &course))))
+}
+
+fn advanced_row(row: &CourseRow, course: &Course) -> CourseRow {
+    let mut advanced = CourseRow::of(&row.pipeline, &row.definition, course);
+    advanced.legacy = row.legacy;
+    advanced
 }
 
 /// The change that a Course in its new state makes: stored, and with the Worker of the Step it stands at.
-fn advance(issue: &str, pipeline_name: &str, pipeline: &Pipeline, course: &Course) -> Advance {
-    let next = match course.state() {
-        State::At(step) => pipeline.role_of(step).map(|role| {
-            (
-                role.to_owned(),
-                worker_for(issue, role, course.visits().len()),
-            )
-        }),
+fn advance(issue: &str, course: CourseRow) -> Advance {
+    let next = match &course.state {
+        State::At(step) if !legacy_merge(&course, step) => {
+            course.definition.worker_role_of(step).map(|role| {
+                (
+                    role.to_owned(),
+                    worker_for(issue, role, course.visits.len()),
+                )
+            })
+        }
         // An optional Step waits for a decision, and a completed Course has no Step: neither places a Worker.
-        State::Deciding(_) | State::Completed => None,
+        State::At(_) | State::Deciding(_) | State::Completed => None,
     };
     // The Coordinator of the Project is asked whether an optional Step runs, with the Course that reaches it.
-    let decision = match (course.state(), project_of(issue)) {
+    let decision = match (&course.state, project_of(issue)) {
         (State::Deciding(step), Some(project)) => Some(Decision {
             project: project.to_owned(),
             step: step.0.clone(),
             body: format!(
-                "The Pipeline {pipeline_name} of the issue {issue} reached the optional Step {}. Decide whether it runs, with `decide`.",
-                step.0
+                "The Pipeline {} of the issue {issue} reached the optional Step {}. Decide whether it runs, with `decide`.",
+                course.pipeline, step.0
             ),
         }),
         _ => None,
     };
     Advance {
         issue: issue.to_owned(),
-        course: CourseRow::of(pipeline_name, pipeline, course),
-        next,
         // Every Worker of the issue ends with the Course.
-        close: *course.state() == State::Completed,
+        close: course.state == State::Completed,
+        course,
+        next,
         decision,
     }
+}
+
+/// The Course change after the Factory's mechanical merge Job ends.
+///
+/// # Errors
+/// The Course is not at a Factory-owned merge Step or the outcome is not one of its routes.
+pub fn mechanical_merge_advance(
+    issue: &str,
+    row: &CourseRow,
+    outcome: MergeOutcome,
+) -> Result<Advance, String> {
+    let mut course = row.course();
+    course
+        .merge_done(&row.definition, outcome)
+        .map_err(|why| format!("{why:?}"))?;
+    Ok(advance(issue, advanced_row(row, &course)))
+}
+
+pub(crate) fn legacy_merge(row: &CourseRow, step: &StepName) -> bool {
+    row.legacy
+        && !row.definition.is_factory_merge(step)
+        && row.definition.role_of(step) == Some("merger")
+        && row.definition.outcomes_of(step).contains(&"merged")
 }
 
 /// The Course of an issue after a decision on its optional Step: it runs, or the Course follows the Step's route for not being run.
@@ -857,7 +1122,7 @@ pub fn decided(issue: &str, row: &CourseRow, step: &str, run: bool) -> Result<Ad
     course
         .decide(&row.definition, run)
         .map_err(|refusal| format!("{refusal:?}"))?;
-    Ok(advance(issue, &row.pipeline, &row.definition, &course))
+    Ok(advance(issue, advanced_row(row, &course)))
 }
 
 /// The Worker of the visit of a Step that a Course has reached: its id is the Factory's own, and each visit's is another.
@@ -874,12 +1139,22 @@ fn fnv(text: &str) -> u64 {
 /// Why an Event moves nothing, or why it could not be looked at.
 enum Reaction {
     /// The Event is not to be gone past yet: what it needs may come, and the next pass looks at it again.
-    Wait(String),
+    Wait {
+        why: String,
+        forge_visibility_since: Option<Instant>,
+    },
     Nothing(String),
     Store(jidoka_factory_store::Error),
 }
 
 impl Reaction {
+    fn wait(why: String) -> Self {
+        Self::Wait {
+            why,
+            forge_visibility_since: None,
+        }
+    }
+
     fn nothing(why: impl Into<String>) -> Self {
         Self::Nothing(why.into())
     }
@@ -896,7 +1171,7 @@ impl From<LayerError> for Reaction {
         match error {
             LayerError::Store(error) => Self::Store(error),
             // A file that could not be read says nothing yet: the Event waits for it, and the layers below do not answer in its place.
-            files @ LayerError::Files(_) => Self::Wait(files.to_string()),
+            files @ LayerError::Files(_) => Self::wait(files.to_string()),
         }
     }
 }
@@ -909,7 +1184,7 @@ fn working<S: Failures>(store: &S, body: &str) -> Result<(), jidoka_factory_stor
         .map_or(Ok(()), |worker| faults::working(store, worker))
 }
 
-/// The Worker that a person replaces the current one of an issue and Role with: its id is the Factory's own, made from the time.
+/// A replacement for the current Worker of an issue and Role, named by the Factory from the time.
 #[must_use]
 pub fn replacement_for(issue: &str, role: &str, at: i64) -> WorkerId {
     WorkerId(format!("{role}-r{at}-{:016x}", fnv(issue)))

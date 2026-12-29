@@ -2,14 +2,18 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 
+use jidoka_auth::ProjectId;
 use jidoka_domain::command::{CommandId, Factory, Record, Refusal, Status, WorkerId};
 use jidoka_domain::cursor::{Batch, Held};
 use jidoka_domain::pipeline::{Next, Outcome, Pipeline, State as CourseState, Step, StepName};
 use jidoka_factory_store::{
-    Advance, Answer, Contact, CourseRow, Current, Error, Event, Issue, Key, RoleSetting, Store,
-    Stored, course_scope,
+    Advance, Answer, Contact, CourseRow, Current, Error, Event, Findings, Issue, Key, RoleSetting,
+    Store, Stored, course_scope,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+
+use crate::directory;
+use crate::merges::MergeClaims;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS ledgers (
@@ -17,7 +21,7 @@ CREATE TABLE IF NOT EXISTS ledgers (
     PRIMARY KEY (issue, role)
 );
 CREATE TABLE IF NOT EXISTS commands (
-    id INTEGER PRIMARY KEY, issue TEXT NOT NULL, role TEXT NOT NULL, worker TEXT NOT NULL, status TEXT NOT NULL
+    id INTEGER PRIMARY KEY, issue TEXT NOT NULL, role TEXT NOT NULL, worker TEXT NOT NULL, status TEXT NOT NULL, claimed_outpost TEXT
 );
 CREATE TABLE IF NOT EXISTS superseded (
     seq INTEGER PRIMARY KEY AUTOINCREMENT, issue TEXT NOT NULL, role TEXT NOT NULL, worker TEXT NOT NULL
@@ -84,7 +88,8 @@ CREATE TABLE IF NOT EXISTS failures (
     events INTEGER NOT NULL, standing TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS courses (
-    issue TEXT PRIMARY KEY, pipeline TEXT NOT NULL, state TEXT NOT NULL, step TEXT
+    issue TEXT PRIMARY KEY, pipeline TEXT NOT NULL, state TEXT NOT NULL, step TEXT,
+    legacy INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS course_visits (
     issue TEXT NOT NULL, position INTEGER NOT NULL, step TEXT NOT NULL, outcome TEXT NOT NULL,
@@ -122,7 +127,52 @@ CREATE TABLE IF NOT EXISTS forge_intents (
     visible_id TEXT NOT NULL,
     body TEXT NOT NULL,
     decided_at INTEGER NOT NULL,
-    completed_at INTEGER
+    completed_at INTEGER,
+    retired_at INTEGER
+);
+CREATE TABLE IF NOT EXISTS merge_progress (
+    issue TEXT PRIMARY KEY, project TEXT NOT NULL, version INTEGER NOT NULL,
+    number INTEGER, intent TEXT, wait TEXT, wait_since INTEGER, finalized INTEGER NOT NULL,
+    decision INTEGER, decision_subject TEXT, return_history TEXT NOT NULL DEFAULT '[]', check_head TEXT, check_since INTEGER,
+    receipt INTEGER NOT NULL DEFAULT 0, legacy_head TEXT, conflict INTEGER, conflict_head TEXT,
+    UNIQUE (project, number)
+);
+CREATE INDEX IF NOT EXISTS merge_progress_waits ON merge_progress (project, issue) WHERE NOT finalized AND wait IS NOT NULL;
+CREATE TABLE IF NOT EXISTS check_handoffs (
+    project TEXT NOT NULL, number INTEGER NOT NULL, head TEXT NOT NULL, check_name TEXT NOT NULL,
+    message INTEGER NOT NULL REFERENCES messages (id),
+    PRIMARY KEY (project, number, head, check_name)
+);
+CREATE TABLE IF NOT EXISTS merge_handoffs (
+    issue TEXT NOT NULL, subject TEXT NOT NULL,
+    message INTEGER REFERENCES messages (id),
+    PRIMARY KEY (issue, subject)
+);
+CREATE TABLE IF NOT EXISTS guarded_handoffs (
+    project TEXT NOT NULL, issue TEXT NOT NULL, number INTEGER NOT NULL, head TEXT NOT NULL,
+    message INTEGER PRIMARY KEY REFERENCES messages (id), approved INTEGER NOT NULL DEFAULT 0,
+    paths TEXT, superseded INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS forge_input_epochs (
+    issue TEXT PRIMARY KEY, epoch INTEGER NOT NULL CHECK (typeof(epoch) = 'integer' AND epoch >= 0)
+);
+CREATE TABLE IF NOT EXISTS forge_input_messages (
+    message INTEGER PRIMARY KEY REFERENCES messages (id),
+    issue TEXT NOT NULL, source TEXT NOT NULL, comment INTEGER NOT NULL, revision TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS forge_input_comments ON forge_input_messages (issue, source, comment, revision);
+CREATE TABLE IF NOT EXISTS forge_input_coverage (
+    message INTEGER PRIMARY KEY REFERENCES forge_input_messages (message),
+    earlier TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS forge_input_resolutions (
+    issue TEXT NOT NULL, source TEXT NOT NULL, comment INTEGER NOT NULL, revision TEXT NOT NULL,
+    PRIMARY KEY (issue, source, comment, revision)
+);
+CREATE TABLE IF NOT EXISTS accepted_heads (
+    issue TEXT NOT NULL, visit INTEGER NOT NULL CHECK (visit > 0),
+    sha TEXT NOT NULL, tree TEXT NOT NULL, evidence TEXT NOT NULL,
+    PRIMARY KEY (issue, visit)
 );
 CREATE TABLE IF NOT EXISTS findings (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -199,6 +249,7 @@ CREATE TABLE IF NOT EXISTS pipelines (
 );
 CREATE TABLE IF NOT EXISTS pipeline_steps (
     scope TEXT NOT NULL, name TEXT NOT NULL, position INTEGER NOT NULL, step TEXT NOT NULL, role TEXT NOT NULL, optional BOOLEAN NOT NULL,
+    factory_merge INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (scope, name, position)
 );
 CREATE TABLE IF NOT EXISTS pipeline_routes (
@@ -209,8 +260,14 @@ CREATE TABLE IF NOT EXISTS projects (
     id TEXT PRIMARY KEY, forge TEXT NOT NULL, url TEXT NOT NULL, repo TEXT NOT NULL, close_on_completion BOOLEAN NOT NULL,
     UNIQUE (url, repo)
 );
+CREATE TABLE IF NOT EXISTS project_repositories (
+    id TEXT PRIMARY KEY, forge TEXT NOT NULL, url TEXT NOT NULL, repo TEXT NOT NULL
+);
+INSERT INTO project_repositories (id, forge, url, repo)
+    SELECT id, forge, url, repo FROM projects WHERE TRUE ON CONFLICT (id) DO NOTHING;
 CREATE TABLE IF NOT EXISTS sign_in_forges (
-    name TEXT PRIMARY KEY, kind TEXT NOT NULL, url TEXT NOT NULL, api TEXT, client_id TEXT NOT NULL, issuer TEXT, pkce BOOLEAN NOT NULL
+    name TEXT PRIMARY KEY, kind TEXT NOT NULL, url TEXT NOT NULL, api TEXT, client_id TEXT NOT NULL, issuer TEXT, pkce BOOLEAN NOT NULL,
+    enabled BOOLEAN NOT NULL DEFAULT TRUE
 );
 CREATE TABLE IF NOT EXISTS settings (
     only_row INTEGER PRIMARY KEY CHECK (only_row = 1), poll_secs INTEGER NOT NULL
@@ -224,7 +281,7 @@ CREATE TABLE IF NOT EXISTS hosts (
     PRIMARY KEY (outpost, name)
 );
 CREATE TABLE IF NOT EXISTS worker_hosts (
-    worker TEXT PRIMARY KEY, outpost TEXT NOT NULL, host TEXT NOT NULL
+    worker TEXT PRIMARY KEY, outpost TEXT NOT NULL, host TEXT
 );
 CREATE TABLE IF NOT EXISTS manager_requests (
     id TEXT PRIMARY KEY, outpost TEXT NOT NULL, minutes INTEGER NOT NULL, created INTEGER NOT NULL, state TEXT NOT NULL,
@@ -242,6 +299,7 @@ CREATE TABLE IF NOT EXISTS driven (
 );
 CREATE TABLE IF NOT EXISTS outpost_events (
     outpost TEXT NOT NULL, seq INTEGER NOT NULL, at INTEGER NOT NULL, kind TEXT NOT NULL, body TEXT NOT NULL,
+    done_accepted INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (outpost, seq)
 );
 ";
@@ -284,6 +342,7 @@ pub(crate) fn signed(value: u64) -> Result<i64, Error> {
 /// The Factory's store in one SQLite database.
 pub struct Sqlite {
     connection: Mutex<Connection>,
+    pub(crate) merge_claims: MergeClaims,
 }
 
 fn ensure_column(
@@ -291,7 +350,7 @@ fn ensure_column(
     table: &str,
     column: &str,
     sql_type: &str,
-) -> Result<(), Error> {
+) -> Result<bool, Error> {
     let mut stmt = connection
         .prepare(&format!("PRAGMA table_info({table})"))
         .map_err(storage)?;
@@ -307,7 +366,54 @@ fn ensure_column(
             )
             .map_err(storage)?;
     }
+    Ok(!has_col)
+}
+
+fn allow_hostless_bindings(connection: &Connection) -> Result<(), Error> {
+    let host_required = connection
+        .query_row(
+            "SELECT \"notnull\" FROM pragma_table_info('worker_hosts') WHERE name = 'host'",
+            [],
+            |row| row.get::<_, bool>(0),
+        )
+        .map_err(storage)?;
+    if host_required {
+        connection
+            .execute_batch(
+                "ALTER TABLE worker_hosts RENAME TO old_worker_hosts;
+                 CREATE TABLE worker_hosts (worker TEXT PRIMARY KEY, outpost TEXT NOT NULL, host TEXT);
+                 INSERT INTO worker_hosts (worker, outpost, host)
+                 SELECT worker, outpost, host FROM old_worker_hosts;
+                 DROP TABLE old_worker_hosts;",
+            )
+            .map_err(storage)?;
+    }
     Ok(())
+}
+
+fn migrate_guarded_handoffs(connection: &Connection) -> Result<(), Error> {
+    if ensure_column(connection, "guarded_handoffs", "paths", "TEXT")? {
+        connection
+            .execute_batch(
+                "ALTER TABLE guarded_handoffs RENAME TO old_guarded_handoffs;
+                 CREATE TABLE guarded_handoffs (
+                     project TEXT NOT NULL, issue TEXT NOT NULL, number INTEGER NOT NULL, head TEXT NOT NULL,
+                     message INTEGER PRIMARY KEY REFERENCES messages (id), approved INTEGER NOT NULL DEFAULT 0,
+                     paths TEXT, superseded INTEGER NOT NULL DEFAULT 0
+                 );
+                 INSERT INTO guarded_handoffs (project, issue, number, head, message, approved)
+                 SELECT project, issue, number, head, message, approved FROM old_guarded_handoffs;
+                 DROP TABLE old_guarded_handoffs;
+                 UPDATE messages SET open = 0 WHERE open AND id IN (SELECT message FROM guarded_handoffs);",
+            )
+            .map_err(storage)?;
+    }
+    connection
+        .execute_batch(
+            "CREATE UNIQUE INDEX IF NOT EXISTS current_guarded_handoff
+             ON guarded_handoffs (project, number, head) WHERE NOT superseded;",
+        )
+        .map_err(storage)
 }
 
 impl Sqlite {
@@ -316,7 +422,10 @@ impl Sqlite {
     /// # Errors
     /// [`Error::Storage`] when the database cannot be made.
     pub fn memory() -> Result<Self, Error> {
-        Self::with(Connection::open_in_memory().map_err(storage)?)
+        Self::with(
+            Connection::open_in_memory().map_err(storage)?,
+            MergeClaims::Memory(Mutex::default()),
+        )
     }
 
     /// A store in the file at `path`, made if it is not there.
@@ -324,23 +433,80 @@ impl Sqlite {
     /// # Errors
     /// [`Error::Storage`] when the file cannot be opened.
     pub fn open(path: &Path) -> Result<Self, Error> {
-        Self::with(Connection::open(path).map_err(storage)?)
+        let connection = Connection::open(path).map_err(storage)?;
+        Self::with(connection, MergeClaims::file(path)?)
     }
 
-    fn with(connection: Connection) -> Result<Self, Error> {
+    fn with(mut connection: Connection, merge_claims: MergeClaims) -> Result<Self, Error> {
         // Another process of the same user may write the file, as the commands that decide do while the Factory serves.
         connection
             .execute_batch("PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;")
             .map_err(storage)?;
-        connection.execute_batch(SCHEMA).map_err(storage)?;
-        ensure_column(&connection, "role_settings", "read_only", "INTEGER")?;
-        ensure_column(&connection, "messages", "head", "TEXT")?;
-        ensure_column(&connection, "messages", "follow_ups", "TEXT")?;
-        ensure_column(&connection, "hosts", "avail_ram_mb", "INTEGER")?;
-        ensure_column(&connection, "hosts", "free_disk_mb", "INTEGER")?;
-        ensure_column(&connection, "hosts", "cpu_load_pct", "INTEGER")?;
+        let migration = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(storage)?;
+        migration.execute_batch(SCHEMA).map_err(storage)?;
+        ensure_column(&migration, "commands", "claimed_outpost", "TEXT")?;
+        ensure_column(
+            &migration,
+            "outpost_events",
+            "done_accepted",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
+        if ensure_column(
+            &migration,
+            "courses",
+            "legacy",
+            "INTEGER NOT NULL DEFAULT 0",
+        )? {
+            migration
+                .execute("UPDATE courses SET legacy = 1", [])
+                .map_err(storage)?;
+        }
+        ensure_column(
+            &migration,
+            "sign_in_forges",
+            "enabled",
+            "BOOLEAN NOT NULL DEFAULT TRUE",
+        )?;
+        ensure_column(&migration, "role_settings", "read_only", "INTEGER")?;
+        ensure_column(&migration, "messages", "head", "TEXT")?;
+        ensure_column(&migration, "messages", "follow_ups", "TEXT")?;
+        ensure_column(
+            &migration,
+            "pipeline_steps",
+            "factory_merge",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
+        ensure_column(&migration, "forge_intents", "retired_at", "INTEGER")?;
+        ensure_column(&migration, "merge_progress", "decision", "INTEGER")?;
+        ensure_column(&migration, "merge_progress", "decision_subject", "TEXT")?;
+        allow_hostless_bindings(&migration)?;
+        ensure_column(
+            &migration,
+            "merge_progress",
+            "return_history",
+            "TEXT NOT NULL DEFAULT '[]'",
+        )?;
+        ensure_column(&migration, "merge_progress", "check_head", "TEXT")?;
+        ensure_column(&migration, "merge_progress", "check_since", "INTEGER")?;
+        ensure_column(
+            &migration,
+            "merge_progress",
+            "receipt",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
+        ensure_column(&migration, "merge_progress", "legacy_head", "TEXT")?;
+        ensure_column(&migration, "merge_progress", "conflict", "INTEGER")?;
+        ensure_column(&migration, "merge_progress", "conflict_head", "TEXT")?;
+        ensure_column(&migration, "hosts", "avail_ram_mb", "INTEGER")?;
+        ensure_column(&migration, "hosts", "free_disk_mb", "INTEGER")?;
+        ensure_column(&migration, "hosts", "cpu_load_pct", "INTEGER")?;
+        migrate_guarded_handoffs(&migration)?;
+        migration.commit().map_err(storage)?;
         Ok(Self {
             connection: Mutex::new(connection),
+            merge_claims,
         })
     }
 
@@ -497,6 +663,59 @@ fn body(key: &Key, worker: &WorkerId, command: CommandId) -> String {
     .to_string()
 }
 
+pub(crate) fn adopt_issue_in(
+    transaction: &Transaction<'_>,
+    issue: &Issue,
+    role: &str,
+    worker: &WorkerId,
+    at: i64,
+) -> Result<Option<CommandId>, Error> {
+    let fresh = transaction
+        .execute(
+            "INSERT OR IGNORE INTO issues (project, number, title) VALUES (?1, ?2, ?3)",
+            params![issue.project, signed(issue.number)?, issue.title],
+        )
+        .map_err(storage)?;
+    if fresh == 0 {
+        return Ok(None);
+    }
+    let body =
+        serde_json::json!({"project": issue.project, "number": issue.number, "title": issue.title})
+            .to_string();
+    transaction
+        .execute(
+            "INSERT INTO events (at, kind, body) VALUES (?1, ?2, ?3)",
+            params![at, "issue_registered", body],
+        )
+        .map_err(storage)?;
+    let key = Key {
+        issue: format!("{}#{}", issue.project, issue.number),
+        role: role.to_owned(),
+    };
+    place_in(transaction, &key, worker, at).map(Some)
+}
+
+fn claim_routed(
+    connection: &Connection,
+    outpost: &str,
+    issue: &str,
+    routed: Option<&str>,
+    claimed: bool,
+) -> Result<bool, Error> {
+    if let Some(routed) = routed {
+        return Ok(routed == outpost);
+    }
+    if claimed {
+        // Old unbound claims did not record their Outpost.
+        return Ok(false);
+    }
+    match issue.rsplit_once('#') {
+        Some((project, _)) => Ok(directory::directory_of(directory::load(connection)?, &[])?
+            .routes(outpost, &ProjectId(project.to_owned()))),
+        None => Ok(true),
+    }
+}
+
 impl Store for Sqlite {
     fn place(&self, key: &Key, worker: WorkerId, at: i64) -> Result<CommandId, Error> {
         self.transact(|transaction| place_in(transaction, key, &worker, at))
@@ -509,53 +728,41 @@ impl Store for Sqlite {
         worker: WorkerId,
         at: i64,
     ) -> Result<Option<CommandId>, Error> {
-        self.transact(|transaction| {
-            let fresh = transaction
-                .execute(
-                    "INSERT OR IGNORE INTO issues (project, number, title) VALUES (?1, ?2, ?3)",
-                    params![issue.project, signed(issue.number)?, issue.title],
-                )
-                .map_err(storage)?;
-            if fresh == 0 {
-                return Ok(None);
-            }
-            let body = serde_json::json!({"project": issue.project, "number": issue.number, "title": issue.title}).to_string();
-            transaction
-                .execute(
-                    "INSERT INTO events (at, kind, body) VALUES (?1, ?2, ?3)",
-                    params![at, "issue_registered", body],
-                )
-                .map_err(storage)?;
-            let key = Key {
-                issue: format!("{}#{}", issue.project, issue.number),
-                role: role.to_owned(),
-            };
-            place_in(transaction, &key, &worker, at).map(Some)
-        })
+        self.transact(|transaction| adopt_issue_in(transaction, issue, role, &worker, at))
     }
 
     fn supersede(&self, key: &Key, worker: WorkerId, at: i64) -> Result<CommandId, Error> {
         self.transact(|transaction| supersede_in(transaction, key, &worker, at))
     }
 
-    fn claim(&self, command: CommandId, at: i64) -> Result<Option<Answer>, Error> {
+    fn claim(&self, outpost: &str, command: CommandId, at: i64) -> Result<Option<Answer>, Error> {
         self.transact(|transaction| {
-            let key = transaction
+            let id = signed(command.0)?;
+            let found = transaction
                 .query_row(
-                    "SELECT issue, role FROM commands WHERE id = ?1",
-                    params![signed(command.0)?],
+                    "SELECT c.issue, c.role, COALESCE(b.outpost, c.claimed_outpost), c.status = 'claimed'
+                     FROM commands c LEFT JOIN worker_hosts b ON b.worker = c.worker
+                     WHERE c.id = ?1 AND (c.claimed_outpost IS NULL OR c.claimed_outpost = ?2)",
+                    params![id, outpost],
                     |row| {
-                        Ok(Key {
-                            issue: row.get(0)?,
-                            role: row.get(1)?,
-                        })
+                        Ok((
+                            Key {
+                                issue: row.get(0)?,
+                                role: row.get(1)?,
+                            },
+                            row.get::<_, Option<String>>(2)?,
+                            row.get::<_, bool>(3)?,
+                        ))
                     },
                 )
                 .optional()
                 .map_err(storage)?;
-            let Some(key) = key else {
+            let Some((key, routed, claimed)) = found else {
                 return Ok(None);
             };
+            if !claim_routed(transaction, outpost, &key.issue, routed.as_deref(), claimed)? {
+                return Ok(None);
+            }
             let before = load(transaction, &key)?;
             let mut after = before.clone();
             let Some(claim) = after.claim(command) else {
@@ -573,6 +780,14 @@ impl Store for Sqlite {
                 &after,
                 (at, kind, &body(&key, &claim.worker, command)),
             )?;
+            if claim.granted {
+                transaction
+                    .execute(
+                        "UPDATE commands SET claimed_outpost = ?2 WHERE id = ?1 AND claimed_outpost IS NULL",
+                        params![id, outpost],
+                    )
+                    .map_err(storage)?;
+            }
             let standing = after
                 .commands()
                 .get(&command)
@@ -694,6 +909,20 @@ impl Store for Sqlite {
         events_of(&mut statement, params![stream, signed(after)?, limit])
     }
 
+    fn done_decision(&self, outpost: &str, seq: u64) -> Result<Option<bool>, Error> {
+        let connection = self.lock()?;
+        let stream = crate::enrolments::active_stream(&connection, outpost)?;
+        connection
+            .query_row(
+                "SELECT e.done_accepted FROM outpost_events e JOIN driven d ON d.outpost = e.outpost
+                 WHERE e.outpost = ?1 AND e.seq = ?2 AND e.kind = 'agent_done' AND d.seq >= e.seq",
+                params![stream, signed(seq)?],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(storage)
+    }
+
     fn course(&self, issue: &str) -> Result<Option<CourseRow>, Error> {
         let connection = self.lock()?;
         read_course(&connection, issue)
@@ -737,6 +966,20 @@ impl Store for Sqlite {
                 },
             )
             .optional()
+            .map_err(storage)
+    }
+
+    fn worker_outpost(&self, worker: &WorkerId) -> Result<Option<String>, Error> {
+        self.lock()?
+            .query_row(
+                "SELECT COALESCE(b.outpost, c.claimed_outpost)
+                 FROM commands c LEFT JOIN worker_hosts b ON b.worker = c.worker
+                 WHERE c.worker = ?1 ORDER BY c.id DESC LIMIT 1",
+                [&worker.0],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()
+            .map(Option::flatten)
             .map_err(storage)
     }
 
@@ -786,8 +1029,9 @@ impl Store for Sqlite {
                 "INSERT INTO worker_heard (worker, heard, waiting_until) VALUES (?1, ?2, NULL)
                  ON CONFLICT (worker) DO UPDATE SET
                     heard = MAX(heard, excluded.heard),
-                    waiting_until = NULL",
-                params![worker.0, at],
+                    waiting_until = NULL
+                 WHERE waiting_until IS NOT ?3",
+                params![worker.0, at, i64::MAX],
             )
             .map(drop)
             .map_err(storage)
@@ -1094,20 +1338,8 @@ impl Store for Sqlite {
         change: Option<&Advance>,
         at: i64,
     ) -> Result<(), Error> {
-        self.transact(|transaction| {
-            if let Some(change) = change {
-                write_course(transaction, change, at)?;
-            }
-            let stream = crate::enrolments::active_stream(transaction, outpost)?;
-            transaction
-                .execute(
-                    "INSERT INTO driven (outpost, seq) VALUES (?1, ?2)
-                     ON CONFLICT (outpost) DO UPDATE SET seq = MAX(driven.seq, excluded.seq)",
-                    params![stream, signed(upto)?],
-                )
-                .map_err(storage)?;
-            Ok(())
-        })
+        self.advance_with_findings(outpost, upto, change, None, None, at)
+            .map(drop)
     }
 }
 
@@ -1118,6 +1350,18 @@ pub(crate) fn write_course(
     at: i64,
 ) -> Result<(), Error> {
     write_course_rows(transaction, &change.issue, &change.course)?;
+    if (change.course.state == CourseState::Completed
+        || matches!(&change.course.state, CourseState::At(step) if change.course.definition.is_factory_merge(step)))
+        && let Some((project, _)) = change.issue.rsplit_once('#')
+    {
+        transaction
+            .execute(
+                "INSERT INTO merge_progress (issue, project, version, finalized)
+             VALUES (?1, ?2, 0, 0) ON CONFLICT (issue) DO NOTHING",
+                params![change.issue, project],
+            )
+            .map_err(storage)?;
+    }
     let body = serde_json::json!({
         "issue": change.issue,
         "pipeline": change.course.pipeline,
@@ -1175,9 +1419,17 @@ fn write_pipeline(
             i64::try_from(position).map_err(|error| Error::Storage(error.to_string()))?;
         transaction
             .execute(
-                "INSERT INTO pipeline_steps (scope, name, position, step, role, optional)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![scope, name, position, step.name.0, step.role, step.optional],
+                "INSERT INTO pipeline_steps (scope, name, position, step, role, optional, factory_merge)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    scope,
+                    name,
+                    position,
+                    step.name.0,
+                    step.role,
+                    step.optional,
+                    step.factory_merge,
+                ],
             )
             .map_err(storage)?;
         for (outcome, next) in &step.routes {
@@ -1217,7 +1469,7 @@ fn read_pipeline(
     // The Steps in their order, each with its routes: a Step with none has one row, with no outcome.
     let mut statement = connection
         .prepare_cached(
-            "SELECT steps.step, steps.role, steps.optional, routes.outcome, routes.next
+            "SELECT steps.step, steps.role, steps.optional, steps.factory_merge, routes.outcome, routes.next
              FROM pipeline_steps AS steps
              LEFT JOIN pipeline_routes AS routes
                ON routes.scope = steps.scope AND routes.name = steps.name AND routes.step = steps.step
@@ -1231,19 +1483,21 @@ fn read_pipeline(
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
                 row.get::<_, bool>(2)?,
-                row.get::<_, Option<String>>(3)?,
+                row.get::<_, bool>(3)?,
                 row.get::<_, Option<String>>(4)?,
+                row.get::<_, Option<String>>(5)?,
             ))
         })
         .map_err(storage)?;
     let mut steps: Vec<Step> = Vec::new();
     for row in rows {
-        let (step, role, optional, outcome, next) = row.map_err(storage)?;
+        let (step, role, optional, factory_merge, outcome, next) = row.map_err(storage)?;
         if steps.last().is_none_or(|last| last.name.0 != step) {
             steps.push(Step {
                 name: StepName(step),
                 role,
                 optional,
+                factory_merge,
                 routes: BTreeMap::new(),
             });
         }
@@ -1261,15 +1515,15 @@ fn read_pipeline(
 
 /// The Course of an issue, with the Pipeline it follows, as the rows say.
 fn read_course(connection: &Connection, issue: &str) -> Result<Option<CourseRow>, Error> {
-    let row: Option<(String, String, Option<String>)> = connection
+    let row: Option<(String, String, Option<String>, bool)> = connection
         .query_row(
-            "SELECT pipeline, state, step FROM courses WHERE issue = ?1",
+            "SELECT pipeline, state, step, legacy FROM courses WHERE issue = ?1",
             params![issue],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
         .optional()
         .map_err(storage)?;
-    let Some((pipeline, state, step)) = row else {
+    let Some((pipeline, state, step, legacy)) = row else {
         return Ok(None);
     };
     let state = match (state.as_str(), step) {
@@ -1299,6 +1553,7 @@ fn read_course(connection: &Connection, issue: &str) -> Result<Option<CourseRow>
         definition,
         state,
         visits,
+        legacy,
     }))
 }
 
@@ -1454,7 +1709,7 @@ fn place_in(
     Ok(command)
 }
 
-fn supersede_in(
+pub(crate) fn supersede_in(
     transaction: &Transaction<'_>,
     key: &Key,
     worker: &WorkerId,
@@ -1516,7 +1771,7 @@ mod tests {
         vec![
             storage_error(&store.place(&key(), worker.clone(), 1)),
             storage_error(&store.supersede(&key(), worker, 1)),
-            storage_error(&store.claim(CommandId(1), 1)),
+            storage_error(&store.claim("o1", CommandId(1), 1)),
             storage_error(&store.commands_after(0, 10)),
             storage_error(&store.superseded_after(0, 10)),
             storage_error(&store.accept_events("o1", &[event])),
@@ -1620,6 +1875,55 @@ mod tests {
             .join(),
         );
         assert!(storage_error(&store.held("o1")));
+    }
+
+    #[test]
+    fn migrated_guarded_approval_cannot_authorize_a_path_set() {
+        use jidoka_factory_store::{Merges, MessageId, Messages, State};
+
+        let connection = Connection::open_in_memory().unwrap();
+        connection.execute_batch(SCHEMA).unwrap();
+        connection
+            .execute_batch(
+                "DROP TABLE guarded_handoffs;
+                 CREATE TABLE guarded_handoffs (
+                     project TEXT NOT NULL, issue TEXT NOT NULL, number INTEGER NOT NULL, head TEXT NOT NULL,
+                     message INTEGER NOT NULL UNIQUE REFERENCES messages (id), approved INTEGER NOT NULL DEFAULT 0,
+                     PRIMARY KEY (project, number, head)
+                 );
+                 INSERT INTO messages (id, kind, project, inbox, hidden, body, open, replier, reply, head)
+                 VALUES (1, 'handoff', 'widgets', 'human', 0, 'Review Guarded paths', 0, 'person', 'Approved', 'a'),
+                        (2, 'handoff', 'widgets', 'human', 0, 'Review Guarded paths', 1, NULL, NULL, 'b');
+                 INSERT INTO guarded_handoffs (project, issue, number, head, message, approved)
+                 VALUES ('widgets', 'widgets#1', 42, 'a', 1, 1), ('widgets', 'widgets#1', 42, 'b', 2, 0);",
+            )
+            .unwrap();
+
+        let store = Sqlite::with(connection, MergeClaims::Memory(Mutex::default())).unwrap();
+        let historical = store.guarded_handoff(MessageId(1)).unwrap().unwrap();
+        assert_eq!(historical.paths, None);
+        assert!(!historical.approved);
+        assert_eq!(
+            store.message(MessageId(2)).unwrap().unwrap().state,
+            State::Closed(None)
+        );
+        let fresh = store
+            .ensure_guarded_handoff(
+                "widgets",
+                "widgets#1",
+                42,
+                "a",
+                &[".wrq.toml".to_owned()],
+                "Review .wrq.toml",
+                10,
+            )
+            .unwrap();
+        assert_ne!(fresh.message, historical.message);
+        assert!(!fresh.approved);
+        assert_eq!(
+            store.message(fresh.message).unwrap().unwrap().state,
+            State::Open
+        );
     }
 
     #[test]

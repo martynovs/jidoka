@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use jidoka_domain::failure::{Resolution, Subject, Thing};
 use jidoka_domain::message::{Inbox, Kind, Sender, State as MessageState};
 use jidoka_domain::pipeline::State;
-use jidoka_factory_store::{Error, Failures, Fleet, MessageId, Messages, Store};
+use jidoka_factory_store::{Error, Failures, Fleet, MessageId, Messages, Store, WorkerId};
 
 use crate::faults::{self, STRANDED_COURSE};
 use crate::hosts;
@@ -45,6 +45,18 @@ pub fn sweep<S: Store + Fleet + Failures + Messages>(
     waiting: &BTreeMap<String, WaitingIssue>,
     now: i64,
 ) -> Result<usize, Error> {
+    let pending = undriven_done_workers(store, outposts)?;
+    sweep_with_pending(store, files, outposts, waiting, &pending, now)
+}
+
+pub(crate) fn sweep_with_pending<S: Store + Fleet + Failures + Messages>(
+    store: &S,
+    files: &dyn Files,
+    outposts: &[String],
+    waiting: &BTreeMap<String, WaitingIssue>,
+    undriven_done: &BTreeSet<String>,
+    now: i64,
+) -> Result<usize, Error> {
     let courses = store.active_courses()?;
     let current = store.current_workers()?;
     let mut restored_hosts: BTreeMap<String, jidoka_domain::hosts::Hosts> = BTreeMap::new();
@@ -53,7 +65,6 @@ pub fn sweep<S: Store + Fleet + Failures + Messages>(
             restored_hosts.insert(outpost.clone(), h);
         }
     }
-    let undriven_done = undriven_done_workers(store, outposts)?;
 
     let mut stranded: BTreeMap<String, String> = BTreeMap::new();
     for (issue, row) in &courses {
@@ -63,7 +74,7 @@ pub fn sweep<S: Store + Fleet + Failures + Messages>(
             row,
             &current,
             &restored_hosts,
-            &undriven_done,
+            undriven_done,
             waiting,
             now,
         )? {
@@ -91,8 +102,8 @@ pub fn sweep<S: Store + Fleet + Failures + Messages>(
     Ok(stranded.len())
 }
 
-/// Workers with an `agent_done` Event still queued past `store.driven(outpost)`.
-fn undriven_done_workers<S: Store>(
+/// Workers with their own Outpost's `agent_done` Event queued past `store.driven(outpost)`.
+pub(crate) fn undriven_done_workers<S: Store>(
     store: &S,
     outposts: &[String],
 ) -> Result<BTreeSet<String>, Error> {
@@ -109,8 +120,12 @@ fn undriven_done_workers<S: Store>(
                 if event.kind == "agent_done"
                     && let Ok(val) = serde_json::from_str::<serde_json::Value>(&event.body)
                     && let Some(worker) = val.get("worker").and_then(serde_json::Value::as_str)
+                    && !workers.contains(worker)
                 {
-                    workers.insert(worker.to_owned());
+                    let worker = WorkerId(worker.to_owned());
+                    if store.worker_outpost(&worker)?.as_deref() == Some(outpost.as_str()) {
+                        workers.insert(worker.0);
+                    }
                 }
             }
         }
@@ -172,8 +187,13 @@ fn check_course<S: Store + Messages>(
                 )))
             }
         }
+        State::At(step)
+            if row.definition.is_factory_merge(step) || crate::drive::legacy_merge(row, step) =>
+        {
+            Ok(None)
+        }
         State::At(step) => {
-            let role = row.definition.role_of(step);
+            let role = row.definition.worker_role_of(step);
             let step_worker = role.and_then(|r| {
                 current
                     .iter()

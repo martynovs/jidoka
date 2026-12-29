@@ -26,8 +26,7 @@ pub enum State {
 /// What a terminal is opened with.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Open {
-    /// A unique name. Opening a name that is in use returns that terminal and starts no second program, so a retry after an unknown
-    /// outcome cannot start a second Agent.
+    /// A unique name. Opening a name that is already known to the driver returns that terminal and starts no second program.
     pub name: String,
     /// The program and its arguments: an argument list, not a shell line.
     pub argv: Vec<String>,
@@ -117,9 +116,15 @@ pub enum Error {
     /// The driver failed or cannot be reached.
     #[error("driver: {0}")]
     Driver(String),
+    /// This open attempt could not send a create request.
+    #[error("terminal open did not start: {0}")]
+    OpenNotStarted(String),
+    /// The terminal may have started, but the driver could not confirm the launch.
+    #[error("terminal open could not be confirmed: {0}")]
+    UnconfirmedOpen(String),
 }
 
-/// The seven operations.
+/// Terminal operations used by an Outpost.
 pub trait Driver: Send + Sync {
     /// Say which driver this is and whether it answers.
     ///
@@ -130,10 +135,14 @@ pub trait Driver: Send + Sync {
     /// Open a terminal and start the program, or return the terminal that already has `open.name`.
     ///
     /// # Errors
-    /// [`Error::Driver`] when the program cannot be started.
+    /// [`Error::OpenNotStarted`] when the attempt could not send a create request, or
+    /// [`Error::Driver`] for another driver failure. [`Error::UnconfirmedOpen`] means
+    /// a create reply is lost or unreadable, or the terminal identity could not
+    /// be persisted. An unconfirmed terminal may be running but absent from
+    /// [`Self::list`]; that absence does not justify retrying the launch.
     fn open(&self, open: &Open) -> Result<TerminalId, Error>;
 
-    /// The terminals, whoever opened them: an Outpost filters by its own labels to adopt after a restart.
+    /// The terminals visible to the driver, with their labels so an Outpost can identify its Workers after a restart.
     ///
     /// # Errors
     /// [`Error::Driver`] when the driver fails.
@@ -156,6 +165,14 @@ pub trait Driver: Send + Sync {
     /// # Errors
     /// [`Error::Driver`] when the driver fails.
     fn observe(&self, after: u64) -> Result<Vec<Observation>, Error>;
+
+    /// Release any retained identity for an observed exit after the Outpost records it durably.
+    ///
+    /// # Errors
+    /// [`Error::Driver`] when the driver cannot persist the acknowledgement.
+    fn acknowledge_exit(&self, _terminal: &TerminalId) -> Result<(), Error> {
+        Ok(())
+    }
 
     /// End the program and remove the terminal. Closing a terminal that is gone is not an error.
     ///

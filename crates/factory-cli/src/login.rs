@@ -104,8 +104,12 @@ impl<S: People + Pendings + SignIns> Login<S> {
             .authorize_url(forge, &self.redirect_uri(forge), &attempt)
             .ok_or(Refusal::NoSuchForge)?;
         let value = random()?;
+        let authorized_at = location
+            .split_once('?')
+            .map_or(location.as_str(), |(url, _)| url);
         let kept = json!({
             "forge": forge,
+            "authorized_at": authorized_at,
             "state": attempt.state,
             "nonce": attempt.nonce,
             "verifier": attempt.verifier,
@@ -151,11 +155,12 @@ impl<S: People + Pendings + SignIns> Login<S> {
             .and_then(|payload| serde_json::from_str(&payload).ok())
             .ok_or_else(|| refused("this browser did not begin a sign-in, or it took too long"))?;
         let field = |name: &str| kept.get(name).and_then(Value::as_str).map(str::to_owned);
-        let (Some(kept_forge), Some(kept_state), Some(nonce), Some(verifier)) = (
+        let (Some(kept_forge), Some(kept_state), Some(nonce), Some(verifier), Some(authorized_at)) = (
             field("forge"),
             field("state"),
             field("nonce"),
             field("verifier"),
+            kept.get("authorized_at").and_then(Value::as_str),
         ) else {
             return Err(refused("the attempt was not one"));
         };
@@ -177,6 +182,7 @@ impl<S: People + Pendings + SignIns> Login<S> {
                     nonce,
                     verifier,
                 },
+                authorized_at,
             )
             .map_err(|failure| {
                 tracing::warn!(forge, ?failure, "a Forge did not say who a code is");

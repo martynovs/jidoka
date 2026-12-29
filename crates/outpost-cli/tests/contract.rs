@@ -9,7 +9,8 @@
 use std::collections::BTreeSet;
 use std::future::{Future, ready};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use jidoka_outpost_cli::events::to_wire;
 use jidoka_outpost_cli::sync::{Error, Outpost, Settings};
@@ -21,13 +22,15 @@ use jidoka_protocol::client::jidoka_link::{
     Api, advertise, answer_request, ask_for_manager, claim, decide_step, escalate_request,
     manager_decide, manager_inbox, manager_reply, read_brief, read_commands, read_held,
     read_replies, read_requests, read_superseded, report_events, send_notice, take_manager_token,
+    write_guarded_handoff_decision, write_input_resolution,
 };
 use jidoka_protocol::types as wire;
 use jidoka_testkit::FakeDriver;
 
 /// A Factory that answers each operation with a function of the test's choosing.
 struct Link {
-    read_commands: fn() -> Result<read_commands::Answer, read_commands::Error>,
+    read_commands:
+        fn(&read_commands::Request) -> Result<read_commands::Answer, read_commands::Error>,
     claim: fn() -> Result<claim::Answer, claim::Error>,
     read_held: fn() -> Result<read_held::Answer, read_held::Error>,
     report_events:
@@ -57,7 +60,7 @@ fn start(id: &str, worker: &str) -> wire::Command {
 
 fn silent() -> Link {
     Link {
-        read_commands: || {
+        read_commands: |_| {
             Ok(wire::CommandPage {
                 commands: vec![],
                 next: cursor(0),
@@ -68,7 +71,12 @@ fn silent() -> Link {
                 reason: wire::RefusalReason::NotFound,
             })))
         },
-        read_held: || Ok(wire::Held { held: cursor(0) }),
+        read_held: || {
+            Ok(wire::Held {
+                held: cursor(0),
+                done_accepted: None,
+            })
+        },
         report_events: |request| {
             Ok(wire::Held {
                 held: request
@@ -76,6 +84,7 @@ fn silent() -> Link {
                     .events
                     .last()
                     .map_or(cursor(0), |event| event.seq.clone()),
+                done_accepted: None,
             })
         },
         read_superseded: || {
@@ -107,9 +116,9 @@ fn silent() -> Link {
 impl Api for Link {
     fn read_commands(
         &self,
-        _: read_commands::Request,
+        request: read_commands::Request,
     ) -> impl Future<Output = Result<read_commands::Answer, read_commands::Error>> + Send {
-        ready((self.read_commands)())
+        ready((self.read_commands)(&request))
     }
 
     fn claim(
@@ -221,6 +230,26 @@ impl Api for Link {
         ready(Err(LinkError::Request("not under test".to_owned())))
     }
 
+    fn write_guarded_handoff_decision(
+        &self,
+        _: write_guarded_handoff_decision::Request,
+    ) -> impl Future<
+        Output = Result<
+            write_guarded_handoff_decision::Answer,
+            write_guarded_handoff_decision::Error,
+        >,
+    > + Send {
+        ready(Err(LinkError::Request("not under test".to_owned())))
+    }
+
+    fn write_input_resolution(
+        &self,
+        _: write_input_resolution::Request,
+    ) -> impl Future<Output = Result<write_input_resolution::Answer, write_input_resolution::Error>> + Send
+    {
+        ready(Err(LinkError::Request("not under test".to_owned())))
+    }
+
     fn read_replies(
         &self,
         _: read_replies::Request,
@@ -297,7 +326,7 @@ fn contract(outcome: &Result<jidoka_outpost_cli::sync::Report, Error>) -> bool {
 #[tokio::test]
 async fn an_answer_the_outpost_cannot_use_is_a_contract_error() {
     let mut link = silent();
-    link.read_commands = || {
+    link.read_commands = |_| {
         Ok(wire::CommandPage {
             commands: vec![wire::Command {
                 id: wire::CommandId("one".to_owned()),
@@ -309,7 +338,7 @@ async fn an_answer_the_outpost_cannot_use_is_a_contract_error() {
     assert!(contract(&outpost(link).pass().await));
 
     let mut link = silent();
-    link.read_commands = || {
+    link.read_commands = |_| {
         Ok(wire::CommandPage {
             commands: vec![wire::Command {
                 body: wire::CommandBody::StopWorker(wire::StopWorker {
@@ -324,7 +353,7 @@ async fn an_answer_the_outpost_cannot_use_is_a_contract_error() {
     assert!(contract(&outpost(link).pass().await));
 
     let mut link = silent();
-    link.read_commands = || {
+    link.read_commands = |_| {
         Ok(wire::CommandPage {
             commands: vec![start("1", "w1")],
             next: cursor(-1),
@@ -357,18 +386,54 @@ async fn an_answer_the_outpost_cannot_use_is_a_contract_error() {
     assert!(contract(&outpost(link).pass().await));
 
     let mut link = silent();
-    link.read_held = || Ok(wire::Held { held: cursor(-3) });
+    link.read_held = || {
+        Ok(wire::Held {
+            held: cursor(-3),
+            done_accepted: None,
+        })
+    };
     assert!(contract(&outpost(link).pass().await));
 }
 
 #[tokio::test]
-async fn a_page_that_does_not_move_the_cursor_ends_the_reading() {
+async fn an_empty_page_advances_and_reoffered_start_claims_are_retried() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static READS: AtomicUsize = AtomicUsize::new(0);
     let mut link = silent();
-    link.read_commands = || {
+    link.read_commands = |request| {
+        let coordinator = |id, worker, issue: &str| {
+            let mut command = start(id, worker);
+            if let wire::CommandBody::StartWorker(start) = &mut command.body {
+                start.issue = wire::IssueId(issue.to_owned());
+                start.role = wire::RoleName("coordinator".to_owned());
+            }
+            command
+        };
+        let (after, commands) = match READS.fetch_add(1, Ordering::Relaxed) {
+            0 => ("3", vec![]),
+            1 => (
+                "5",
+                vec![coordinator("1", "c1", "p#0"), coordinator("3", "c3", "q#0")],
+            ),
+            2 => ("5", vec![start("2", "w2")]),
+            3 => ("5", vec![]),
+            _ => panic!("an empty or nonadvancing page ends the reading"),
+        };
+        assert_eq!(request.after.as_deref(), Some(after));
         Ok(wire::CommandPage {
-            commands: vec![start("1", "w1")],
-            next: cursor(0),
+            commands,
+            next: cursor(5),
         })
+    };
+    link.claim = || {
+        if READS.load(Ordering::Relaxed) == 3 {
+            Ok(wire::ClaimGranted {
+                command: start("2", "w2"),
+            })
+        } else {
+            (silent().claim)()
+        }
     };
     link.read_superseded = || {
         Ok(wire::SupersededPage {
@@ -379,8 +444,52 @@ async fn a_page_that_does_not_move_the_cursor_ends_the_reading() {
             next: cursor(0),
         })
     };
-    let report = outpost(link).pass().await.unwrap();
-    assert_eq!((report.read, report.stopped), (0, 0));
+    let work_dir = fresh_root().with_extension("reoffered-start");
+    let store = Arc::new(Sqlite::memory().unwrap());
+    store
+        .record_commands(
+            &[
+                Known {
+                    id: CommandId(2),
+                    issue: "i1".to_owned(),
+                    role: "developer".to_owned(),
+                    worker: WorkerId("w2".to_owned()),
+                },
+                Known {
+                    id: CommandId(3),
+                    issue: "q#0".to_owned(),
+                    role: "coordinator".to_owned(),
+                    worker: WorkerId("c3".to_owned()),
+                },
+            ],
+            3,
+        )
+        .unwrap();
+    let outpost = Outpost::new(
+        link,
+        Arc::clone(&store),
+        Arc::new(FakeDriver::default()),
+        Settings {
+            work_dir: work_dir.clone(),
+            ..settings()
+        },
+    );
+
+    let before = outpost.pass().await.unwrap();
+    assert_eq!((before.read, before.refused, before.stopped), (0, 2, 0));
+    assert_eq!(READS.load(Ordering::Relaxed), 1);
+    let replay = outpost.pass().await.unwrap();
+    assert_eq!((replay.read, replay.refused, replay.stopped), (2, 2, 0));
+    assert_eq!(store.commands_cursor().unwrap(), 5);
+    assert_eq!(store.unapplied().unwrap()[0].id, CommandId(1));
+    let repeated = outpost.pass().await.unwrap();
+    assert_eq!(
+        (repeated.read, repeated.started, repeated.refused),
+        (1, 1, 0)
+    );
+    let unoffered = outpost.pass().await.unwrap();
+    assert_eq!((unoffered.started, unoffered.refused), (0, 0));
+    drop(std::fs::remove_dir_all(work_dir));
 }
 
 #[tokio::test]
@@ -391,7 +500,12 @@ async fn events_are_sent_again_only_while_the_factory_moves_its_cursor() {
         .record_event("worker_exited", r#"{"worker":"w1","status":1}"#, 1_000)
         .unwrap();
     let mut link = silent();
-    link.report_events = |_| Ok(wire::Held { held: cursor(0) });
+    link.report_events = |_| {
+        Ok(wire::Held {
+            held: cursor(0),
+            done_accepted: None,
+        })
+    };
     let stuck = Outpost::new(link, Arc::clone(&store), Arc::clone(&driver), settings())
         .pass()
         .await
@@ -405,11 +519,11 @@ async fn events_are_sent_again_only_while_the_factory_moves_its_cursor() {
 #[tokio::test]
 async fn a_link_that_fails_is_a_link_error() {
     let mut link = silent();
-    link.read_commands = || Err(LinkError::Request("down".to_owned()));
+    link.read_commands = |_| Err(LinkError::Request("down".to_owned()));
     assert!(matches!(outpost(link).pass().await, Err(Error::Link(_))));
 
     let mut link = silent();
-    link.read_commands = || {
+    link.read_commands = |_| {
         Ok(wire::CommandPage {
             commands: vec![start("1", "w1")],
             next: cursor(1),
@@ -520,7 +634,7 @@ fn fault() -> jidoka_outpost_store::Error {
 }
 
 impl OutpostStore for FaultStore {
-    fn record_commands(&self, _: &[Known]) -> Result<(), jidoka_outpost_store::Error> {
+    fn record_commands(&self, _: &[Known], _: u64) -> Result<(), jidoka_outpost_store::Error> {
         Err(fault())
     }
     fn commands_cursor(&self) -> Result<u64, jidoka_outpost_store::Error> {
@@ -552,7 +666,9 @@ impl OutpostStore for FaultStore {
         _: &str,
         _: i64,
     ) -> Result<bool, jidoka_outpost_store::Error> {
-        Err(fault())
+        Err(jidoka_outpost_store::Error::Storage(
+            "could not record Worker exit".to_owned(),
+        ))
     }
     fn running(&self) -> Result<Vec<Known>, jidoka_outpost_store::Error> {
         Err(fault())
@@ -567,6 +683,9 @@ impl OutpostStore for FaultStore {
         Err(fault())
     }
     fn events_after(&self, _: u64, _: u32) -> Result<Vec<Event>, jidoka_outpost_store::Error> {
+        Err(fault())
+    }
+    fn done_events_after(&self, _: u64, _: u32) -> Result<Vec<Event>, jidoka_outpost_store::Error> {
         Err(fault())
     }
 }
@@ -673,7 +792,7 @@ async fn a_store_or_a_driver_that_fails_is_reported_as_such() {
     assert!(matches!(adopting.pass().await, Err(Error::Driver(_))));
 
     let mut link = silent();
-    link.read_commands = || {
+    link.read_commands = |_| {
         Ok(wire::CommandPage {
             commands: vec![start("1", "w1")],
             next: cursor(1),
@@ -697,7 +816,7 @@ async fn a_store_or_a_driver_that_fails_is_reported_as_such() {
 struct Hollow;
 
 impl OutpostStore for Hollow {
-    fn record_commands(&self, _: &[Known]) -> Result<(), jidoka_outpost_store::Error> {
+    fn record_commands(&self, _: &[Known], _: u64) -> Result<(), jidoka_outpost_store::Error> {
         Ok(())
     }
     fn commands_cursor(&self) -> Result<u64, jidoka_outpost_store::Error> {
@@ -746,6 +865,9 @@ impl OutpostStore for Hollow {
     fn events_after(&self, _: u64, _: u32) -> Result<Vec<Event>, jidoka_outpost_store::Error> {
         Ok(Vec::new())
     }
+    fn done_events_after(&self, _: u64, _: u32) -> Result<Vec<Event>, jidoka_outpost_store::Error> {
+        Ok(Vec::new())
+    }
 }
 
 impl jidoka_outpost_store::Sessions for Hollow {
@@ -788,7 +910,7 @@ async fn a_failure_that_is_not_the_drivers_ends_the_pass_at_once() {
 #[tokio::test]
 async fn a_work_directory_that_cannot_be_made_is_a_driver_error() {
     let mut link = silent();
-    link.read_commands = || {
+    link.read_commands = |_| {
         Ok(wire::CommandPage {
             commands: vec![start("1", "w1")],
             next: cursor(1),
@@ -860,7 +982,7 @@ async fn a_grant_for_a_worker_the_outpost_knows_is_superseded_starts_nothing() {
             next: cursor(1),
         })
     };
-    link.read_commands = || {
+    link.read_commands = |_| {
         Ok(wire::CommandPage {
             commands: vec![start("1", "w1")],
             next: cursor(1),
@@ -911,7 +1033,7 @@ fn kinds_outpost(link: Link) -> Outpost<Link, Sqlite, FakeDriver> {
 
 fn granting(read_brief: fn() -> Result<read_brief::Answer, read_brief::Error>) -> Link {
     let mut link = silent();
-    link.read_commands = || {
+    link.read_commands = |_| {
         Ok(wire::CommandPage {
             commands: vec![start("1", "w1")],
             next: cursor(1),
@@ -937,6 +1059,7 @@ fn brief_of(kind: &str) -> wire::Brief {
         effort: None,
         subscription: None,
         read_only: None,
+        verify_head: None,
     }
 }
 
@@ -1510,6 +1633,1221 @@ async fn outpost_advertises_configured_capabilities_and_probed_quotas() {
     outpost.pass().await.unwrap();
     outpost.pass().await.unwrap();
     drop(std::fs::remove_dir_all(&dir));
+}
+
+fn review_brief(root: &std::path::Path) -> wire::Brief {
+    wire::Brief {
+        repository: Some(wire::Repository {
+            url: root.join("forge.git").display().to_string(),
+            branch: "jidoka/1".to_owned(),
+            fresh: None,
+        }),
+        read_only: Some(true),
+        ..brief_of("claude-code")
+    }
+}
+
+fn review_outpost<D: Driver + 'static>(
+    work_dir: PathBuf,
+    driver: &Arc<D>,
+    returning: bool,
+    brief: fn() -> Result<read_brief::Answer, read_brief::Error>,
+) -> Outpost<Link, Sqlite, D> {
+    use jidoka_outpost_cli::sync::Mcp;
+    use jidoka_outpost_cli::worktree::Worktrees;
+
+    let mut link = granting(brief);
+    if returning {
+        link.read_commands = |_| {
+            Ok(wire::CommandPage {
+                commands: vec![start("2", "w2")],
+                next: cursor(2),
+            })
+        };
+        link.claim = || {
+            Ok(wire::ClaimGranted {
+                command: start("2", "w2"),
+            })
+        };
+    }
+    Outpost::new(
+        link,
+        Arc::new(Sqlite::memory().unwrap()),
+        Arc::clone(driver),
+        Settings {
+            agent: vec![],
+            work_dir,
+            mcp: Some(Mcp {
+                tokens: Arc::new(jidoka_outpost_cli::mcp::Tokens::default()),
+                url: "http://127.0.0.1:1/mcp".to_owned(),
+                tools: vec!["done".to_owned()],
+            }),
+            ..settings()
+        },
+    )
+    .with_worktrees(Worktrees::new("git"))
+}
+
+fn move_default_and_remove_issue_branch(root: &std::path::Path) -> String {
+    let seed = root.join("seed");
+    git(&seed, &["commit", "--quiet", "--allow-empty", "-m", "next"]);
+    git(
+        &seed,
+        &[
+            "push",
+            "--quiet",
+            "origin",
+            "HEAD:refs/heads/next-default",
+            "HEAD^:refs/heads/other/jidoka/1",
+            ":refs/heads/jidoka/1",
+        ],
+    );
+    git(
+        &root.join("forge.git"),
+        &["symbolic-ref", "HEAD", "refs/heads/next-default"],
+    );
+    git(&seed, &["rev-parse", "HEAD"])
+}
+
+#[tokio::test]
+async fn a_review_uses_a_registered_worktree_instead_of_a_standalone_checkout_at_the_same_commit() {
+    use jidoka_outpost_cli::sync::terminal_name;
+
+    let root = fresh_root().with_extension("standalone-review-checkout");
+    let url = forge_with_branch(&root);
+    let work_dir = root.join("work");
+    let worktrees = work_dir.join("worktrees");
+    std::fs::create_dir_all(&worktrees).unwrap();
+    let name = terminal_name(&WorkerId("i1-developer".to_owned()));
+    git(
+        &worktrees,
+        &["clone", "--quiet", "--branch", "jidoka/1", &url, &name],
+    );
+
+    let driver = Arc::new(FakeDriver::default());
+    let outpost = review_outpost(work_dir, &driver, false, || {
+        Ok(review_brief(
+            &fresh_root().with_extension("standalone-review-checkout"),
+        ))
+    });
+    assert_eq!(outpost.pass().await.unwrap().started, 1);
+    let review = driver.list().unwrap().remove(0).cwd;
+    let standalone = worktrees.join(name);
+    assert_ne!(review, standalone);
+    assert_eq!(
+        git(&review, &["rev-parse", "HEAD"]),
+        git(&standalone, &["rev-parse", "HEAD"])
+    );
+    assert!(
+        review.join(".git").is_file(),
+        "the review must use a linked Worktree"
+    );
+    drop(std::fs::remove_dir_all(&root));
+}
+
+#[tokio::test]
+async fn a_read_only_agent_starts_at_the_force_pushed_commit_without_touching_the_old_worktree() {
+    use jidoka_outpost_cli::sync::terminal_name;
+    use jidoka_outpost_cli::worktree::Worktrees;
+
+    let root = fresh_root().with_extension("read-only-review");
+    let url = forge_with_branch(&root);
+    let seed = root.join("seed");
+    std::fs::write(seed.join("reviewed.txt"), "published").unwrap();
+    git(&seed, &["add", "reviewed.txt"]);
+    git(&seed, &["commit", "--quiet", "-m", "original"]);
+    git(&seed, &["push", "--quiet", "origin", "HEAD:jidoka/1"]);
+    let old_head = git(&seed, &["rev-parse", "HEAD"]);
+    let content = git(&seed, &["rev-parse", "HEAD^{tree}"]);
+
+    let work_dir = root.join("work");
+    let worktrees = Worktrees::new("git");
+    let old = worktrees
+        .ready(
+            &work_dir
+                .join("repos")
+                .join(terminal_name(&WorkerId(url.clone()))),
+            &work_dir
+                .join("worktrees")
+                .join(terminal_name(&WorkerId("i1-developer".to_owned()))),
+            &url,
+            "jidoka/1",
+            "jidoka/1-developer",
+            None,
+        )
+        .unwrap();
+    std::fs::write(old.join("reviewed.txt"), "local edit").unwrap();
+    Worktrees::started(&old).unwrap();
+
+    git(&seed, &["commit", "--quiet", "--amend", "-m", "rewritten"]);
+    git(
+        &seed,
+        &["push", "--quiet", "--force", "origin", "HEAD:jidoka/1"],
+    );
+    let published = git(&seed, &["rev-parse", "HEAD"]);
+    assert_ne!(published, old_head);
+    assert_eq!(git(&seed, &["rev-parse", "HEAD^{tree}"]), content);
+
+    let brief = || {
+        Ok(review_brief(
+            &fresh_root().with_extension("read-only-review"),
+        ))
+    };
+    let driver = Arc::new(FakeDriver::default());
+    review_outpost(work_dir.clone(), &driver, false, brief)
+        .pass()
+        .await
+        .unwrap();
+
+    let terminal = driver.list().unwrap().remove(0);
+    assert_ne!(terminal.cwd, old);
+    assert_eq!(git(&terminal.cwd, &["rev-parse", "HEAD"]), published);
+    assert_eq!(
+        git(&terminal.cwd, &["rev-parse", "--abbrev-ref", "HEAD"]),
+        "HEAD"
+    );
+    assert_eq!(
+        std::fs::read_to_string(terminal.cwd.join("reviewed.txt")).unwrap(),
+        "published"
+    );
+    let argv = driver.argv(&terminal.id).unwrap();
+    assert!(!argv.iter().any(|arg| arg == "--continue"));
+    let at = argv
+        .iter()
+        .position(|arg| arg == "--append-system-prompt-file")
+        .unwrap();
+    let text = std::fs::read_to_string(&argv[at + 1]).unwrap();
+    assert!(text.contains(&published), "{text}");
+    assert!(!text.contains(&old_head), "{text}");
+    assert!(text.contains("`head_sha`"), "{text}");
+
+    assert_eq!(git(&old, &["rev-parse", "HEAD"]), old_head);
+    assert_eq!(
+        std::fs::read_to_string(old.join("reviewed.txt")).unwrap(),
+        "local edit"
+    );
+    assert!(Worktrees::resumable(&old));
+
+    assert_returned_review_resumes_offline(&root, work_dir, &terminal.cwd, brief).await;
+    drop(std::fs::remove_dir_all(&root));
+}
+
+async fn assert_returned_review_resumes_offline(
+    root: &std::path::Path,
+    work_dir: PathBuf,
+    first_worktree: &std::path::Path,
+    brief: fn() -> Result<read_brief::Answer, read_brief::Error>,
+) {
+    let next_head = move_default_and_remove_issue_branch(root);
+    let next = Arc::new(FakeDriver::default());
+    review_outpost(work_dir.clone(), &next, true, brief)
+        .pass()
+        .await
+        .unwrap();
+    let next_terminal = next.list().unwrap().remove(0);
+    assert_eq!(next_terminal.cwd, first_worktree);
+    assert_eq!(git(&next_terminal.cwd, &["rev-parse", "HEAD"]), next_head);
+    assert!(
+        next.argv(&next_terminal.id)
+            .unwrap()
+            .iter()
+            .any(|arg| arg == "--continue")
+    );
+
+    // A restart keeps that Worktree and Session even without the Forge.
+    std::fs::rename(root.join("forge.git"), root.join("offline.git")).unwrap();
+    let again = Arc::new(FakeDriver::default());
+    review_outpost(work_dir, &again, true, brief)
+        .pass()
+        .await
+        .unwrap();
+    let restarted = again.list().unwrap().remove(0);
+    assert_eq!(restarted.cwd, next_terminal.cwd);
+    assert!(
+        again
+            .argv(&restarted.id)
+            .unwrap()
+            .iter()
+            .any(|arg| arg == "--continue")
+    );
+}
+
+enum FirstReviewOpenFailure {
+    Refused,
+    LostReply,
+    NotStarted,
+}
+
+struct FailFirstReviewOpen {
+    inner: FakeDriver,
+    failure: Mutex<Option<FirstReviewOpenFailure>>,
+    missing_listing: AtomicBool,
+}
+
+impl FailFirstReviewOpen {
+    fn new(failure: FirstReviewOpenFailure) -> Self {
+        Self {
+            inner: FakeDriver::default(),
+            failure: Mutex::new(Some(failure)),
+            missing_listing: AtomicBool::new(false),
+        }
+    }
+}
+
+impl Driver for FailFirstReviewOpen {
+    fn probe(&self) -> Result<Probe, jidoka_outpost_driver::Error> {
+        self.inner.probe()
+    }
+
+    fn open(&self, open: &Open) -> Result<TerminalId, jidoka_outpost_driver::Error> {
+        let failure = self
+            .failure
+            .lock()
+            .map_err(|why| jidoka_outpost_driver::Error::Driver(why.to_string()))?
+            .take();
+        match failure {
+            Some(FirstReviewOpenFailure::Refused) => Err(broken()),
+            Some(FirstReviewOpenFailure::LostReply) => {
+                self.inner.open(open)?;
+                self.missing_listing.store(true, Ordering::Relaxed);
+                Err(broken())
+            }
+            Some(FirstReviewOpenFailure::NotStarted) => {
+                self.missing_listing.store(true, Ordering::Relaxed);
+                Err(jidoka_outpost_driver::Error::OpenNotStarted(
+                    "the driver could not spawn".to_owned(),
+                ))
+            }
+            None => self.inner.open(open),
+        }
+    }
+
+    fn list(&self) -> Result<Vec<Terminal>, jidoka_outpost_driver::Error> {
+        if self.missing_listing.swap(false, Ordering::Relaxed) {
+            return Err(broken());
+        }
+        self.inner.list()
+    }
+
+    fn send(
+        &self,
+        terminal: &TerminalId,
+        input: &jidoka_outpost_driver::Input,
+    ) -> Result<(), jidoka_outpost_driver::Error> {
+        self.inner.send(terminal, input)
+    }
+
+    fn read(
+        &self,
+        terminal: &TerminalId,
+        lines: usize,
+    ) -> Result<String, jidoka_outpost_driver::Error> {
+        self.inner.read(terminal, lines)
+    }
+
+    fn observe(&self, after: u64) -> Result<Vec<Observation>, jidoka_outpost_driver::Error> {
+        self.inner.observe(after)
+    }
+
+    fn close(&self, terminal: &TerminalId) -> Result<(), jidoka_outpost_driver::Error> {
+        self.inner.close(terminal)
+    }
+}
+
+#[tokio::test]
+async fn a_review_whose_first_open_failed_starts_at_the_newly_published_commit() {
+    const NAME: &str = "retry-read-only-review";
+    assert_review_retry(
+        FirstReviewOpenFailure::Refused,
+        NAME,
+        &broken().to_string(),
+        || Ok(review_brief(&fresh_root().with_extension(NAME))),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_review_retries_after_the_driver_could_not_start_or_list_terminals() {
+    const NAME: &str = "retry-review-after-spawn-failure";
+    assert_review_retry(
+        FirstReviewOpenFailure::NotStarted,
+        NAME,
+        "terminal open did not start: the driver could not spawn",
+        || Ok(review_brief(&fresh_root().with_extension(NAME))),
+    )
+    .await;
+}
+
+async fn assert_review_retry(
+    failure: FirstReviewOpenFailure,
+    name: &str,
+    expected: &str,
+    brief: fn() -> Result<read_brief::Answer, read_brief::Error>,
+) {
+    let root = fresh_root().with_extension(name);
+    forge_with_branch(&root);
+    let seed = root.join("seed");
+    std::fs::write(seed.join("reviewed.txt"), "first").unwrap();
+    git(&seed, &["add", "reviewed.txt"]);
+    git(&seed, &["commit", "--quiet", "-m", "original review"]);
+    git(&seed, &["push", "--quiet", "origin", "HEAD:jidoka/1"]);
+
+    let driver = Arc::new(FailFirstReviewOpen::new(failure));
+    let outpost = review_outpost(root.join("work"), &driver, false, brief);
+    let failed = outpost.pass().await.unwrap_err();
+    assert!(
+        matches!(&failed, Error::Driver(why) if why == expected),
+        "{failed}"
+    );
+    driver.missing_listing.store(false, Ordering::Relaxed);
+    assert_eq!(driver.list().unwrap(), Vec::<Terminal>::new());
+
+    git(
+        &seed,
+        &["commit", "--quiet", "--allow-empty", "-m", "moved head"],
+    );
+    git(&seed, &["push", "--quiet", "origin", "HEAD:jidoka/1"]);
+    let published = git(&seed, &["rev-parse", "HEAD"]);
+
+    outpost.pass().await.unwrap();
+    let terminal = driver.list().unwrap().remove(0);
+    assert_eq!(
+        terminal.labels.get("worker").map(String::as_str),
+        Some("w1")
+    );
+    assert_eq!(git(&terminal.cwd, &["rev-parse", "HEAD"]), published);
+    assert!(
+        !driver
+            .inner
+            .argv(&terminal.id)
+            .unwrap()
+            .iter()
+            .any(|arg| arg == "--continue")
+    );
+    drop(std::fs::remove_dir_all(&root));
+}
+
+#[tokio::test]
+async fn an_adopted_review_with_a_lost_open_reply_resumes_offline() {
+    let root = fresh_root().with_extension("adopt-read-only-review");
+    forge_with_branch(&root);
+    let driver = Arc::new(FailFirstReviewOpen::new(FirstReviewOpenFailure::LostReply));
+    let outpost = review_outpost(root.join("work"), &driver, false, || {
+        Ok(review_brief(
+            &fresh_root().with_extension("adopt-read-only-review"),
+        ))
+    });
+    assert!(matches!(outpost.pass().await, Err(Error::Driver(_))));
+    let first = driver.list().unwrap().remove(0);
+
+    // Adopt the terminal whose open reply was lost, then lose the terminal and the Forge.
+    outpost.pass().await.unwrap();
+    driver.close(&first.id).unwrap();
+    let head = git(&first.cwd, &["rev-parse", "HEAD"]);
+    std::fs::rename(root.join("forge.git"), root.join("offline.git")).unwrap();
+
+    outpost.pass().await.unwrap();
+    let resumed = driver.list().unwrap().remove(0);
+    assert_eq!(resumed.cwd, first.cwd);
+    assert_eq!(git(&resumed.cwd, &["rev-parse", "HEAD"]), head);
+    assert!(
+        driver
+            .inner
+            .argv(&resumed.id)
+            .unwrap()
+            .iter()
+            .any(|arg| arg == "--continue")
+    );
+    drop(std::fs::remove_dir_all(&root));
+}
+
+#[derive(Clone, Default)]
+struct OrcaFixture {
+    terminals: Arc<Mutex<Vec<serde_json::Value>>>,
+    creates: Arc<AtomicUsize>,
+    fail_next_list: Arc<AtomicBool>,
+    truncate_create_reply: bool,
+}
+
+impl jidoka_outpost_driver::orca::Cli for OrcaFixture {
+    fn call(
+        &self,
+        arguments: &[&str],
+    ) -> Result<jidoka_outpost_driver::orca::Output, jidoka_outpost_driver::orca::CliError> {
+        use jidoka_outpost_driver::orca::CliError;
+        use serde_json::json;
+
+        let mut terminals = self
+            .terminals
+            .lock()
+            .map_err(|why| CliError::Response(why.to_string()))?;
+        let result = match arguments {
+            ["terminal", "list", ..] => {
+                if self.fail_next_list.swap(false, Ordering::Relaxed) {
+                    return Err(CliError::Response("Orca terminal list failed".to_owned()));
+                }
+                json!({"terminals": *terminals})
+            }
+            [
+                "terminal",
+                "create",
+                "--worktree",
+                selector,
+                "--title",
+                title,
+                ..,
+            ] => {
+                let cwd = selector.strip_prefix("path:").unwrap();
+                let number = self.creates.fetch_add(1, Ordering::Relaxed) + 1;
+                let handle = format!("terminal-{number}");
+                terminals.push(json!({
+                    "worktreePath": cwd, "title": title, "handle": handle, "verdict": "live",
+                }));
+                if self.truncate_create_reply {
+                    return Ok(jidoka_outpost_driver::orca::Output {
+                        success: true,
+                        stdout: r#"{"ok":true,"result":{"terminal":"#.to_owned(),
+                        stderr: String::new(),
+                    });
+                }
+                json!({"terminal": {"handle": handle}})
+            }
+            [
+                "terminal",
+                "read",
+                "--terminal",
+                handle,
+                "--limit",
+                "1",
+                "--json",
+            ] => {
+                let Some(terminal) = terminals
+                    .iter()
+                    .find(|terminal| terminal["handle"].as_str() == Some(*handle))
+                else {
+                    return Ok(jidoka_outpost_driver::orca::Output {
+                        success: false,
+                        stdout: String::new(),
+                        stderr: "terminal_not_found".to_owned(),
+                    });
+                };
+                json!({"status": terminal["verdict"]})
+            }
+            ["terminal", "close", "--terminal", handle, "--tab", "--json"] => {
+                terminals.retain(|terminal| terminal["handle"].as_str() != Some(*handle));
+                json!({})
+            }
+            _ => {
+                return Err(CliError::Response(format!(
+                    "unexpected Orca call: {arguments:?}"
+                )));
+            }
+        };
+        Ok(jidoka_outpost_driver::orca::Output {
+            success: true,
+            stdout: json!({"ok": true, "result": result}).to_string(),
+            stderr: String::new(),
+        })
+    }
+}
+
+#[tokio::test]
+async fn an_unconfirmed_orca_review_keeps_its_resources_without_reopening_across_restart() {
+    use jidoka_outpost_cli::mcp::Tokens;
+    use jidoka_outpost_cli::sync::{Mcp, terminal_name};
+    use jidoka_outpost_cli::worktree::Worktrees;
+    use jidoka_outpost_driver::orca::Orca;
+
+    let root = fresh_root().with_extension("unconfirmed-orca-review");
+    forge_with_branch(&root);
+    let work_dir = root.join("work");
+    let store = Arc::new(Sqlite::memory().unwrap());
+    let orca = OrcaFixture {
+        truncate_create_reply: true,
+        ..OrcaFixture::default()
+    };
+    let runtime = |tokens: &Arc<Tokens>| {
+        Outpost::new(
+            granting(|| {
+                Ok(review_brief(
+                    &fresh_root().with_extension("unconfirmed-orca-review"),
+                ))
+            }),
+            Arc::clone(&store),
+            Arc::new(Orca::with(
+                Box::new(orca.clone()),
+                "outpost-1",
+                Some(work_dir.join("orca-terminals.json")),
+            )),
+            Settings {
+                agent: vec![],
+                work_dir: work_dir.clone(),
+                mcp: Some(Mcp {
+                    tokens: Arc::clone(tokens),
+                    url: "http://127.0.0.1:1/mcp".to_owned(),
+                    tools: vec!["done".to_owned()],
+                }),
+                ..settings()
+            },
+        )
+        .with_worktrees(Worktrees::new("git"))
+    };
+
+    let worker = WorkerId("w1".to_owned());
+    let name = terminal_name(&worker);
+    let brief = work_dir.join(format!("{name}.brief.md"));
+    let bearer = work_dir.join(format!("{name}.bearer"));
+    let tokens = Arc::new(Tokens::default());
+    let error = runtime(&tokens).pass().await.unwrap_err().to_string();
+    assert!(
+        error.contains("unreadable Orca terminal create response"),
+        "{error}"
+    );
+    let tree = PathBuf::from(
+        orca.terminals
+            .lock()
+            .unwrap()
+            .first()
+            .and_then(|terminal| terminal.get("worktreePath"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap(),
+    );
+    let head = git(&tree, &["rev-parse", "HEAD"]);
+    // The Worktree is clean and its tree is already on the default branch. The sweep must still leave it alone.
+    assert_eq!(
+        git(&tree, &["rev-parse", "HEAD^{tree}"]),
+        git(&tree, &["rev-parse", "origin/HEAD^{tree}"])
+    );
+    assert_eq!(git(&tree, &["status", "--porcelain"]), "");
+    let original_brief = std::fs::read_to_string(&brief).unwrap();
+    let original_bearer = std::fs::read_to_string(&bearer).unwrap();
+    assert!(original_brief.contains(&head));
+    assert!(tokens.has(&worker));
+
+    let next_tokens = Arc::new(Tokens::default());
+    let restarted = runtime(&next_tokens);
+    for _ in 0..2 {
+        let error = restarted.pass().await.unwrap_err().to_string();
+        assert!(error.contains("confirm") && error.contains("w1"), "{error}");
+    }
+    assert_eq!(orca.terminals.lock().unwrap().len(), 1);
+    assert_eq!(git(&tree, &["rev-parse", "HEAD"]), head);
+    assert_eq!(std::fs::read_to_string(&brief).unwrap(), original_brief);
+    assert_eq!(std::fs::read_to_string(&bearer).unwrap(), original_bearer);
+    assert!(!next_tokens.has(&worker));
+    drop(std::fs::remove_dir_all(&root));
+}
+
+#[tokio::test]
+async fn an_orca_review_keeps_its_launch_pending_until_the_handle_is_persisted() {
+    use jidoka_outpost_cli::mcp::{Tokens, WorkerGit};
+    use jidoka_outpost_cli::mirror::Mirrors;
+    use jidoka_outpost_cli::sync::{Mcp, terminal_name};
+    use jidoka_outpost_cli::worktree::Worktrees;
+    use jidoka_outpost_driver::orca::Orca;
+
+    let root = fresh_root().with_extension("orca-persistence");
+    forge_with_branch(&root);
+    for restart_before_repair in [false, true] {
+        let work_dir = root.join(if restart_before_repair {
+            "restart"
+        } else {
+            "repair"
+        });
+        let store = Arc::new(Sqlite::memory().unwrap());
+        let orca = OrcaFixture::default();
+        let state = work_dir.join("orca-terminals.json");
+        std::fs::create_dir_all(&state).unwrap();
+        let mirrors = Arc::new(Mirrors::new("git", work_dir.join("mirrors")));
+        let runtime = |tokens: &Arc<Tokens>, git: &Arc<WorkerGit>| {
+            Outpost::new(
+                granting(|| {
+                    Ok(review_brief(
+                        &fresh_root().with_extension("orca-persistence"),
+                    ))
+                }),
+                Arc::clone(&store),
+                Arc::new(Orca::with(
+                    Box::new(orca.clone()),
+                    "outpost-1",
+                    Some(state.clone()),
+                )),
+                Settings {
+                    agent: vec![],
+                    work_dir: work_dir.clone(),
+                    mcp: Some(Mcp {
+                        tokens: Arc::clone(tokens),
+                        url: "http://127.0.0.1:1/mcp".to_owned(),
+                        tools: vec!["done".to_owned()],
+                    }),
+                    ..settings()
+                },
+            )
+            .with_worktrees(Worktrees::new("git"))
+            .with_git(Arc::clone(git))
+        };
+
+        let worker = WorkerId("w1".to_owned());
+        let name = terminal_name(&worker);
+        let pending = work_dir.join("pending-opens").join(format!("{name}.json"));
+        let bearer = work_dir.join(format!("{name}.bearer"));
+        let tokens = Arc::new(Tokens::default());
+        let git = Arc::new(WorkerGit::new(Arc::clone(&mirrors)));
+        let running = runtime(&tokens, &git);
+        for _ in 0..2 {
+            let error = running.pass().await.unwrap_err().to_string();
+            assert!(
+                error.contains("persist Orca terminal identities"),
+                "{error}"
+            );
+            assert!(pending.is_file());
+            assert!(tokens.has(&worker));
+            assert_eq!(orca.terminals.lock().unwrap().len(), 1);
+        }
+        let original_bearer = std::fs::read_to_string(&bearer).unwrap();
+        std::fs::remove_dir(&state).unwrap();
+        if !restart_before_repair {
+            running.pass().await.unwrap();
+            assert!(state.is_file());
+            assert!(!pending.exists());
+            assert_eq!(std::fs::read_to_string(&bearer).unwrap(), original_bearer);
+        }
+        drop(running);
+
+        let next_tokens = Arc::new(Tokens::default());
+        let next_git = Arc::new(WorkerGit::new(mirrors));
+        let restarted = runtime(&next_tokens, &next_git);
+        if restart_before_repair {
+            let error = restarted.pass().await.unwrap_err().to_string();
+            assert!(
+                error.contains("no terminal with a trusted identity"),
+                "{error}"
+            );
+            assert!(pending.is_file());
+            assert!(!next_tokens.has(&worker));
+            assert_eq!(std::fs::read_to_string(&bearer).unwrap(), original_bearer);
+        } else {
+            restarted.pass().await.unwrap();
+        }
+        assert_eq!(orca.terminals.lock().unwrap().len(), 1);
+    }
+    drop(std::fs::remove_dir_all(&root));
+}
+
+#[tokio::test]
+async fn an_exited_orca_launch_is_confirmed_after_a_transient_list_failure() {
+    use jidoka_outpost_cli::sync::terminal_name;
+    use jidoka_outpost_driver::orca::Orca;
+
+    let work_dir = fresh_root().with_extension("orca-exit-after-list-failure");
+    let state = work_dir.join("orca-terminals.json");
+    std::fs::create_dir_all(&state).unwrap();
+    let worker = WorkerId("w1".to_owned());
+    let pending = work_dir
+        .join("pending-opens")
+        .join(format!("{}.json", terminal_name(&worker)));
+    let orca = OrcaFixture::default();
+    let driver = Arc::new(Orca::with(
+        Box::new(orca.clone()),
+        "outpost-1",
+        Some(state.clone()),
+    ));
+    let store = Arc::new(Sqlite::memory().unwrap());
+    let outpost = Outpost::new(
+        granting(|| Ok(brief_of("claude-code"))),
+        Arc::clone(&store),
+        Arc::clone(&driver),
+        Settings {
+            work_dir: work_dir.clone(),
+            ..settings()
+        },
+    );
+
+    let error = outpost.pass().await.unwrap_err().to_string();
+    assert!(
+        error.contains("persist Orca terminal identities"),
+        "{error}"
+    );
+    assert!(pending.is_file());
+
+    std::fs::remove_dir(&state).unwrap();
+    assert_eq!(driver.list().unwrap().len(), 1);
+    assert!(state.is_file());
+    orca.terminals.lock().unwrap()[0]["verdict"] = serde_json::json!("exited");
+    orca.fail_next_list.store(true, Ordering::Relaxed);
+
+    let error = outpost.pass().await.unwrap_err().to_string();
+    assert!(error.contains("Orca terminal list failed"), "{error}");
+    let report = outpost.pass().await.unwrap();
+    assert!(!pending.exists());
+    assert!(store.exited().unwrap().contains(&worker));
+    let events = store.events_after(0, 10).unwrap();
+    let exit = events
+        .iter()
+        .find(|event| event.kind == "worker_exited")
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&exit.body).unwrap(),
+        serde_json::json!({"worker": "w1", "status": 0})
+    );
+    assert_eq!(report.held, exit.seq);
+    assert_eq!(orca.terminals.lock().unwrap().len(), 1);
+    drop(std::fs::remove_dir_all(work_dir));
+}
+
+#[tokio::test]
+async fn a_disappeared_orca_terminal_confirms_its_pending_launch_after_restart() {
+    use jidoka_outpost_cli::sync::terminal_name;
+    use jidoka_outpost_driver::orca::Orca;
+
+    let work_dir = fresh_root().with_extension("orca-disappeared-before-restart");
+    let state = work_dir.join("orca-terminals.json");
+    std::fs::create_dir_all(&state).unwrap();
+    let worker = WorkerId("w1".to_owned());
+    let pending = work_dir
+        .join("pending-opens")
+        .join(format!("{}.json", terminal_name(&worker)));
+    let orca = OrcaFixture::default();
+    let store = Arc::new(Sqlite::memory().unwrap());
+    let driver = || {
+        Arc::new(Orca::with(
+            Box::new(orca.clone()),
+            "outpost-1",
+            Some(state.clone()),
+        ))
+    };
+    let runtime = |driver| {
+        Outpost::new(
+            granting(|| Ok(brief_of("claude-code"))),
+            Arc::clone(&store),
+            driver,
+            Settings {
+                work_dir: work_dir.clone(),
+                ..settings()
+            },
+        )
+    };
+
+    let first = driver();
+    let error = runtime(Arc::clone(&first)).pass().await.unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("persist Orca terminal identities")
+    );
+    // The driver recovered the write, but the Outpost did not clear the pending launch.
+    std::fs::remove_dir(&state).unwrap();
+    assert_eq!(first.list().unwrap().len(), 1);
+    assert!(state.is_file());
+    assert!(pending.is_file());
+    drop(first);
+    orca.terminals.lock().unwrap().clear();
+
+    let restarted = runtime(driver());
+    let report = restarted.pass().await.unwrap();
+    assert!(!pending.exists());
+    assert!(store.exited().unwrap().contains(&worker));
+    assert_eq!(restarted.pass().await.unwrap().held, report.held);
+    let events = store.events_after(0, 10).unwrap();
+    let mut exits = events.iter().filter(|event| event.kind == "worker_exited");
+    let exit = exits.next().unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&exit.body).unwrap(),
+        serde_json::json!({"worker": "w1", "status": 0})
+    );
+    assert_eq!(report.held, exit.seq);
+    assert!(exits.next().is_none());
+    assert!(orca.terminals.lock().unwrap().is_empty());
+    drop(std::fs::remove_dir_all(work_dir));
+}
+
+#[tokio::test]
+async fn an_explicitly_closed_orca_terminal_survives_a_failed_exit_record_and_restart() {
+    use jidoka_outpost_driver::orca::Orca;
+
+    let work_dir = fresh_root().with_extension("orca-exit-store-failure");
+    let store = Arc::new(Sqlite::memory().unwrap());
+    let orca = OrcaFixture::default();
+    let driver = || {
+        Arc::new(Orca::with(
+            Box::new(orca.clone()),
+            "outpost-1",
+            Some(work_dir.join("orca-terminals.json")),
+        ))
+    };
+    let config = || Settings {
+        work_dir: work_dir.clone(),
+        ..settings()
+    };
+    let link = || granting(|| Ok(brief_of("claude-code")));
+
+    let first = driver();
+    let opened = Outpost::new(link(), Arc::clone(&store), Arc::clone(&first), config());
+    assert_eq!(opened.pass().await.unwrap().started, 1);
+    drop(opened);
+    let terminal = first.list().unwrap().remove(0);
+    first.close(&terminal.id).unwrap();
+
+    let failing = Outpost::new(link(), Arc::new(FaultStore), first, config());
+    let error = failing.pass().await.unwrap_err();
+    assert!(
+        matches!(&error, Error::Store(message) if message.contains("could not record Worker exit")),
+        "{error}"
+    );
+    drop(failing);
+
+    let recovered = driver();
+    let restarted = Outpost::new(link(), Arc::clone(&store), Arc::clone(&recovered), config());
+    let report = restarted.pass().await.unwrap();
+    assert_eq!(restarted.pass().await.unwrap().held, report.held);
+    assert!(store.exited().unwrap().contains(&WorkerId("w1".to_owned())));
+    let events = store.events_after(0, 10).unwrap();
+    let mut exits = events.iter().filter(|event| event.kind == "worker_exited");
+    let exit = exits.next().unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&exit.body).unwrap(),
+        serde_json::json!({"worker": "w1", "status": 0})
+    );
+    assert!(exits.next().is_none());
+    assert_eq!(report.held, exit.seq);
+    assert_eq!(orca.creates.load(Ordering::Relaxed), 1);
+    assert_eq!(recovered.list().unwrap(), Vec::<Terminal>::new());
+    assert_eq!(driver().list().unwrap(), Vec::<Terminal>::new());
+    drop(std::fs::remove_dir_all(work_dir));
+}
+
+async fn reject_replaced_checkout(
+    restarted: &Outpost<Link, Sqlite, FakeDriver>,
+    tokens: &jidoka_outpost_cli::mcp::Tokens,
+    worker: &WorkerId,
+    checkout: &std::path::Path,
+) {
+    let sibling = checkout.with_extension("sibling");
+    git(
+        checkout,
+        &[
+            "worktree",
+            "add",
+            "--quiet",
+            "--detach",
+            sibling.to_str().unwrap(),
+        ],
+    );
+    let gitfile = checkout.join(".git");
+    let linked = std::fs::read(&gitfile).unwrap();
+    // The Clone registers both paths, but this checkout now points to the sibling's metadata.
+    std::fs::copy(sibling.join(".git"), &gitfile).unwrap();
+    let error = restarted.pass().await.unwrap_err().to_string();
+    assert!(error.contains("not in a Worktree"), "{error}");
+    assert!(!tokens.has(worker));
+
+    std::fs::remove_file(&gitfile).unwrap();
+    std::os::unix::fs::symlink(sibling.join(".git"), &gitfile).unwrap();
+    let error = restarted.pass().await.unwrap_err().to_string();
+    assert!(error.contains("not in a Worktree"), "{error}");
+    assert!(!tokens.has(worker));
+
+    std::fs::remove_file(&gitfile).unwrap();
+    std::fs::write(&gitfile, &linked).unwrap();
+
+    let moved = checkout.with_extension("moved");
+    std::fs::rename(checkout, &moved).unwrap();
+    std::os::unix::fs::symlink(sibling, checkout).unwrap();
+    let error = restarted.pass().await.unwrap_err().to_string();
+    assert!(error.contains("not in a Worktree"), "{error}");
+    assert!(!tokens.has(worker));
+    std::fs::remove_file(checkout).unwrap();
+    std::fs::rename(moved, checkout).unwrap();
+
+    let backlink =
+        PathBuf::from(git(checkout, &["rev-parse", "--absolute-git-dir"])).join("gitdir");
+    let registered = std::fs::read(&backlink).unwrap();
+    std::fs::remove_file(&backlink).unwrap();
+    let error = restarted.pass().await.unwrap_err().to_string();
+    assert!(error.contains("not in a Worktree"), "{error}");
+    assert!(!tokens.has(worker));
+    std::fs::write(backlink, registered).unwrap();
+}
+
+async fn call_git_tool(
+    url: &str,
+    bearer: &str,
+    name: &str,
+    arguments: serde_json::Value,
+) -> serde_json::Value {
+    let (url, bearer, name) = (url.to_owned(), bearer.to_owned(), name.to_owned());
+    tokio::task::spawn_blocking(move || {
+        ureq::post(&url).header("Authorization", &format!("Bearer {bearer}"))
+            .send_json(serde_json::json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":arguments}}))
+            .unwrap().body_mut().read_json().unwrap()
+    }).await.unwrap()
+}
+
+async fn reject_changed_gitfile(url: &str, bearer: &str, checkout: &std::path::Path) {
+    let sibling = checkout.with_extension("late-sibling");
+    git(
+        checkout,
+        &[
+            "worktree",
+            "add",
+            "--quiet",
+            "--detach",
+            sibling.to_str().unwrap(),
+        ],
+    );
+    let gitfile = checkout.join(".git");
+    let linked = std::fs::read(&gitfile).unwrap();
+    std::fs::copy(sibling.join(".git"), &gitfile).unwrap();
+    for tool in ["done", "push", "sync"] {
+        let reply = call_git_tool(url, bearer, tool, serde_json::json!({"outcome":"done"})).await;
+        assert_eq!(
+            reply
+                .pointer("/result/isError")
+                .and_then(serde_json::Value::as_bool),
+            Some(true),
+            "{reply}"
+        );
+        assert!(
+            reply
+                .pointer("/result/content/0/text")
+                .and_then(serde_json::Value::as_str)
+                .unwrap()
+                .contains("assigned Git registration"),
+            "{reply}"
+        );
+    }
+    std::fs::write(&gitfile, &linked).unwrap();
+}
+
+#[tokio::test]
+async fn a_running_developer_can_push_a_new_commit_with_done_after_outpost_restart() {
+    use jidoka_outpost_cli::mcp::{OverLink, Tokens, WorkerGit, router_with_git};
+    use jidoka_outpost_cli::mirror::Mirrors;
+    use jidoka_outpost_cli::sync::{Mcp, terminal_name};
+    use jidoka_outpost_cli::worktree::Worktrees;
+
+    let root = fresh_root().with_extension("restart-auto-push");
+    forge_with_branch(&root);
+    let work_dir = root.join("work\nhost");
+    let store = Arc::new(Sqlite::memory().unwrap());
+    let driver = Arc::new(FakeDriver::default());
+    let mirrors = Arc::new(Mirrors::new("git", root.join("mirrors")));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    let process = |tokens, git| {
+        Outpost::new(
+            granting(|| {
+                Ok(wire::Brief {
+                    repository: Some(wire::Repository {
+                        url: fresh_root()
+                            .with_extension("restart-auto-push")
+                            .join("forge.git")
+                            .display()
+                            .to_string(),
+                        branch: "jidoka/1".to_owned(),
+                        fresh: None,
+                    }),
+                    tools: vec!["done".to_owned(), "push".to_owned(), "sync".to_owned()],
+                    ..brief_of("claude-code")
+                })
+            }),
+            Arc::clone(&store),
+            Arc::clone(&driver),
+            Settings {
+                agent: vec![],
+                work_dir: work_dir.clone(),
+                mcp: Some(Mcp {
+                    tokens,
+                    url: url.clone(),
+                    tools: vec!["done".to_owned(), "push".to_owned(), "sync".to_owned()],
+                }),
+                ..settings()
+            },
+        )
+        .with_git(git)
+        .with_worktrees(Worktrees::new("git"))
+    };
+
+    let first = process(
+        Arc::new(Tokens::default()),
+        Arc::new(WorkerGit::new(Arc::clone(&mirrors))),
+    );
+    assert_eq!(first.pass().await.unwrap().started, 1);
+    let terminal = driver.list().unwrap().remove(0);
+    git(
+        &terminal.cwd,
+        &["commit", "--quiet", "--allow-empty", "-m", "Unpushed work"],
+    );
+    let head = git(&terminal.cwd, &["rev-parse", "HEAD"]);
+    let worker = WorkerId("w1".to_owned());
+    let bearer =
+        std::fs::read_to_string(work_dir.join(format!("{}.bearer", terminal_name(&worker))))
+            .unwrap();
+    drop(first);
+
+    let tokens = Arc::new(Tokens::default());
+    let git_registry = Arc::new(WorkerGit::new(mirrors));
+    let restarted = process(Arc::clone(&tokens), Arc::clone(&git_registry));
+    reject_replaced_checkout(&restarted, &tokens, &worker, &terminal.cwd).await;
+    assert_eq!(restarted.pass().await.unwrap().started, 0);
+    let router = router_with_git(
+        tokens,
+        Arc::clone(&store),
+        Arc::new(OverLink(silent())),
+        git_registry,
+    );
+    let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    reject_changed_gitfile(&url, &bearer, &terminal.cwd).await;
+    let answer = call_git_tool(&url, &bearer, "done", serde_json::json!({"outcome":"done"})).await;
+    assert_eq!(answer["result"]["isError"], false, "{answer}");
+    assert_eq!(
+        git(
+            &root.join("forge.git"),
+            &["rev-parse", "refs/heads/jidoka/1"]
+        ),
+        head
+    );
+    let event = store
+        .events_after(0, 20)
+        .unwrap()
+        .into_iter()
+        .find(|event| event.kind == "agent_done")
+        .unwrap();
+    let done: serde_json::Value = serde_json::from_str(&event.body).unwrap();
+    assert_eq!(done["pushed_head_sha"], head);
+    assert_eq!(driver.started(), 1);
+    task.abort();
+    drop(std::fs::remove_dir_all(&root));
+}
+
+fn changing_review_brief(verify_head: bool) -> wire::Brief {
+    let root = fresh_root().with_extension("restart-review-mode");
+    wire::Brief {
+        read_only: None,
+        verify_head: Some(verify_head),
+        tools: vec!["done".to_owned(), "push".to_owned(), "sync".to_owned()],
+        ..review_brief(&root)
+    }
+}
+
+async fn assert_review_does_not_publish(url: &str, bearer: &str, reviewed: &str, store: &Sqlite) {
+    use serde_json::{Value, json};
+
+    let push = call_git_tool(url, bearer, "push", json!({})).await;
+    assert!(
+        push.pointer("/error/message")
+            .and_then(Value::as_str)
+            .unwrap()
+            .contains("no tool push"),
+        "{push}"
+    );
+    let done = call_git_tool(
+        url,
+        bearer,
+        "done",
+        json!({"outcome":"approved","head_sha":reviewed}),
+    )
+    .await;
+    assert_eq!(
+        done.pointer("/result/isError").and_then(Value::as_bool),
+        Some(false),
+        "{done}"
+    );
+    let event = store
+        .events_after(0, 20)
+        .unwrap()
+        .into_iter()
+        .find(|event| event.kind == "agent_done")
+        .unwrap();
+    let report: Value = serde_json::from_str(&event.body).unwrap();
+    assert_eq!(
+        report.get("head_sha").and_then(Value::as_str),
+        Some(reviewed)
+    );
+    assert_eq!(report.get("pushed_head_sha"), None);
+}
+
+#[tokio::test]
+async fn a_running_review_keeps_its_publish_restriction_after_the_outpost_settings_change() {
+    use jidoka_outpost_cli::mcp::{OverLink, Tokens, WorkerGit, router_with_git};
+    use jidoka_outpost_cli::mirror::Mirrors;
+    use jidoka_outpost_cli::sync::{Mcp, terminal_name};
+    use jidoka_outpost_cli::worktree::Worktrees;
+    let root = fresh_root().with_extension("restart-review-mode");
+    forge_with_branch(&root);
+    let work_dir = root.join("work");
+    let store = Arc::new(Sqlite::memory().unwrap());
+    let driver = Arc::new(FakeDriver::default());
+    let mirrors = Arc::new(Mirrors::new("git", root.join("mirrors")));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    let process = |link, tokens, git, agent| {
+        Outpost::new(
+            link,
+            Arc::clone(&store),
+            Arc::clone(&driver),
+            Settings {
+                agent,
+                work_dir: work_dir.clone(),
+                mcp: Some(Mcp {
+                    tokens,
+                    url: url.clone(),
+                    tools: vec!["done".to_owned(), "push".to_owned(), "sync".to_owned()],
+                }),
+                ..settings()
+            },
+        )
+        .with_git(git)
+        .with_worktrees(Worktrees::new("git"))
+    };
+    let first = process(
+        granting(|| Ok(changing_review_brief(true))),
+        Arc::new(Tokens::default()),
+        Arc::new(WorkerGit::new(Arc::clone(&mirrors))),
+        vec![],
+    );
+    assert_eq!(first.pass().await.unwrap().started, 1);
+    let terminal = driver.list().unwrap().remove(0);
+    let reviewed = git(&terminal.cwd, &["rev-parse", "HEAD"]);
+    let bearer = std::fs::read_to_string(work_dir.join(format!(
+        "{}.bearer",
+        terminal_name(&WorkerId("w1".to_owned()))
+    )))
+    .unwrap();
+    drop(first);
+
+    let latest = move_default_and_remove_issue_branch(&root);
+    let seed = root.join("seed");
+    git(&seed, &["push", "--quiet", "origin", "HEAD:jidoka/1"]);
+    assert_ne!(reviewed, latest);
+    let tokens = Arc::new(Tokens::default());
+    let git_registry = Arc::new(WorkerGit::new(mirrors));
+    let restarted = process(
+        granting(|| Ok(changing_review_brief(false))),
+        Arc::clone(&tokens),
+        Arc::clone(&git_registry),
+        vec!["custom-agent".to_owned()],
+    );
+    assert_eq!(restarted.pass().await.unwrap().started, 0);
+    let router = router_with_git(
+        tokens,
+        Arc::clone(&store),
+        Arc::new(OverLink(silent())),
+        git_registry,
+    );
+    let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+    assert_review_does_not_publish(&url, &bearer, &reviewed, &store).await;
+    assert_eq!(
+        git(
+            &root.join("forge.git"),
+            &["rev-parse", "refs/heads/jidoka/1"]
+        ),
+        latest
+    );
+
+    task.abort();
+    drop(std::fs::remove_dir_all(&root));
 }
 
 #[tokio::test]

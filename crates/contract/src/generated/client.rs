@@ -535,8 +535,8 @@ pub mod jidoka_api {
         /// The refusals this operation lists, by status, with the body each carries.
         #[derive(Debug)]
         pub enum Refusal {
-            Status401(crate::types::Anon60),
-            Status403(crate::types::Anon61),
+            Status401(crate::types::Anon71),
+            Status403(crate::types::Anon72),
         }
 
         pub type Error = super::super::Error<Refusal>;
@@ -582,13 +582,13 @@ pub mod jidoka_api {
                 }
                 401 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon60>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon71>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status401(value)))
                 }
                 403 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon61>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon72>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status403(value)))
                 }
@@ -628,9 +628,9 @@ pub mod jidoka_api {
         /// The refusals this operation lists, by status, with the body each carries.
         #[derive(Debug)]
         pub enum Refusal {
-            Status401(crate::types::Anon68),
-            Status403(crate::types::Anon69),
-            Status404(crate::types::Anon70),
+            Status401(crate::types::Anon79),
+            Status403(crate::types::Anon80),
+            Status404(crate::types::Anon81),
         }
 
         pub type Error = super::super::Error<Refusal>;
@@ -672,19 +672,19 @@ pub mod jidoka_api {
                 204 => Ok(()),
                 401 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon68>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon79>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status401(value)))
                 }
                 403 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon69>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon80>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status403(value)))
                 }
                 404 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon70>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon81>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status404(value)))
                 }
@@ -724,9 +724,9 @@ pub mod jidoka_api {
         /// The refusals this operation lists, by status, with the body each carries.
         #[derive(Debug)]
         pub enum Refusal {
-            Status401(crate::types::Anon62),
-            Status403(crate::types::Anon63),
-            Status404(crate::types::Anon64),
+            Status401(crate::types::Anon73),
+            Status403(crate::types::Anon74),
+            Status404(crate::types::Anon75),
         }
 
         pub type Error = super::super::Error<Refusal>;
@@ -773,19 +773,19 @@ pub mod jidoka_api {
                 }
                 401 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon62>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon73>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status401(value)))
                 }
                 403 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon63>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon74>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status403(value)))
                 }
                 404 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon64>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon75>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status404(value)))
                 }
@@ -826,9 +826,9 @@ pub mod jidoka_api {
         /// The refusals this operation lists, by status, with the body each carries.
         #[derive(Debug)]
         pub enum Refusal {
-            Status401(crate::types::Anon65),
-            Status403(crate::types::Anon66),
-            Status422(crate::types::Anon67),
+            Status401(crate::types::Anon76),
+            Status403(crate::types::Anon77),
+            Status422(crate::types::Anon78),
         }
 
         pub type Error = super::super::Error<Refusal>;
@@ -879,19 +879,19 @@ pub mod jidoka_api {
                 }
                 401 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon65>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon76>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status401(value)))
                 }
                 403 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon66>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon77>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status403(value)))
                 }
                 422 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon67>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon78>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status422(value)))
                 }
@@ -931,8 +931,8 @@ pub mod jidoka_api {
         /// The refusals this operation lists, by status, with the body each carries.
         #[derive(Debug)]
         pub enum Refusal {
-            Status401(crate::types::Anon55),
-            Status403(crate::types::Anon56),
+            Status401(crate::types::Anon66),
+            Status403(crate::types::Anon67),
         }
 
         pub type Error = super::super::Error<Refusal>;
@@ -979,13 +979,13 @@ pub mod jidoka_api {
                 }
                 401 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon55>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon66>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status401(value)))
                 }
                 403 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon56>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon67>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status403(value)))
                 }
@@ -1026,9 +1026,9 @@ pub mod jidoka_api {
         /// The refusals this operation lists, by status, with the body each carries.
         #[derive(Debug)]
         pub enum Refusal {
-            Status401(crate::types::Anon57),
-            Status403(crate::types::Anon58),
-            Status422(crate::types::Anon59),
+            Status401(crate::types::Anon68),
+            Status403(crate::types::Anon69),
+            Status422(crate::types::Anon70),
         }
 
         pub type Error = super::super::Error<Refusal>;
@@ -1079,19 +1079,19 @@ pub mod jidoka_api {
                 }
                 401 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon57>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon68>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status401(value)))
                 }
                 403 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon58>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon69>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status403(value)))
                 }
                 422 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon59>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon70>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status422(value)))
                 }
@@ -1193,6 +1193,90 @@ pub mod jidoka_api {
         }
     }
 
+    pub mod list_inbox_projects {
+        use super::*;
+
+        /// What the operation is called with: its parameters, as text, and its body.
+        #[derive(Debug)]
+        pub struct Request {}
+
+        pub type Answer = Vec<String>;
+
+        /// The refusals this operation lists, by status, with the body each carries.
+        #[derive(Debug)]
+        pub enum Refusal {
+            Status401(crate::types::Anon8),
+        }
+
+        pub type Error = super::super::Error<Refusal>;
+
+        /// The HTTP request for this operation, to send as it is or to change first (sign it, say).
+        pub fn request(base: &str, input: &Request) -> Result<http::Request<Bytes>, Error> {
+            if base.contains(['?', '#']) {
+                return Err(Error::Request(
+                    "the base address has a query or a fragment: give it as scheme://host[/prefix]"
+                        .to_owned(),
+                ));
+            }
+            let mut uri = String::from(base.trim_end_matches('/'));
+            uri.push_str("/api");
+            uri.push_str("/inbox");
+            uri.push_str("/projects");
+            let mut query = String::new();
+
+            if !query.is_empty() {
+                uri.push('?');
+                uri.push_str(&query);
+            }
+            let mut builder = http::Request::builder()
+                .method(http::Method::GET)
+                .uri(uri)
+                .header(http::header::ACCEPT, "application/json");
+
+            let payload = Bytes::new();
+            builder
+                .body(payload)
+                .map_err(|error| Error::Request(error.to_string()))
+        }
+
+        /// Reads the response to this operation into its answer, or the way it failed.
+        pub async fn response(response: http::Response<ByteStream>) -> Result<Answer, Error> {
+            let (parts, body) = response.into_parts();
+            match parts.status.as_u16() {
+                200 => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    let value = serde_json::from_slice::<Vec<String>>(&bytes)
+                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
+                    Ok(value)
+                }
+                401 => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    let value = serde_json::from_slice::<crate::types::Anon8>(&bytes)
+                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
+                    Err(Error::Refused(Refusal::Status401(value)))
+                }
+                _ => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    Err(Error::Unlisted {
+                        status: parts.status,
+                        body: bytes,
+                    })
+                }
+            }
+        }
+
+        /// Sends the request through the transport and reads the response.
+        pub async fn send<T: Transport>(
+            transport: &T,
+            base: &str,
+            input: &Request,
+        ) -> Result<Answer, Error> {
+            let request = request(base, input)?;
+            let response = transport.send(request).await.map_err(Error::Transport)?;
+            self::response(response).await
+        }
+    }
+
     pub mod list_manager_authorizations {
         use super::*;
 
@@ -1205,7 +1289,7 @@ pub mod jidoka_api {
         /// The refusals this operation lists, by status, with the body each carries.
         #[derive(Debug)]
         pub enum Refusal {
-            Status401(crate::types::Anon111),
+            Status401(crate::types::Anon122),
         }
 
         pub type Error = super::super::Error<Refusal>;
@@ -1253,7 +1337,7 @@ pub mod jidoka_api {
                 }
                 401 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon111>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon122>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status401(value)))
                 }
@@ -1293,8 +1377,8 @@ pub mod jidoka_api {
         /// The refusals this operation lists, by status, with the body each carries.
         #[derive(Debug)]
         pub enum Refusal {
-            Status401(crate::types::Anon112),
-            Status404(crate::types::Anon113),
+            Status401(crate::types::Anon123),
+            Status404(crate::types::Anon124),
         }
 
         pub type Error = super::super::Error<Refusal>;
@@ -1336,13 +1420,13 @@ pub mod jidoka_api {
                 204 => Ok(()),
                 401 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon112>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon123>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status401(value)))
                 }
                 404 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon113>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon124>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status404(value)))
                 }
@@ -1380,7 +1464,7 @@ pub mod jidoka_api {
         /// The refusals this operation lists, by status, with the body each carries.
         #[derive(Debug)]
         pub enum Refusal {
-            Status401(crate::types::Anon101),
+            Status401(crate::types::Anon112),
         }
 
         pub type Error = super::super::Error<Refusal>;
@@ -1426,7 +1510,7 @@ pub mod jidoka_api {
                 }
                 401 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon101>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon112>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status401(value)))
                 }
@@ -1467,9 +1551,9 @@ pub mod jidoka_api {
         /// The refusals this operation lists, by status, with the body each carries.
         #[derive(Debug)]
         pub enum Refusal {
-            Status401(crate::types::Anon106),
-            Status404(crate::types::Anon107),
-            Status403(crate::types::Anon108),
+            Status401(crate::types::Anon117),
+            Status404(crate::types::Anon118),
+            Status403(crate::types::Anon119),
         }
 
         pub type Error = super::super::Error<Refusal>;
@@ -1516,19 +1600,19 @@ pub mod jidoka_api {
                 204 => Ok(()),
                 401 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon106>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon117>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status401(value)))
                 }
                 404 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon107>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon118>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status404(value)))
                 }
                 403 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon108>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon119>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status403(value)))
                 }
@@ -1565,16 +1649,16 @@ pub mod jidoka_api {
 
         #[derive(Debug)]
         pub struct Answer {
-            pub body: crate::types::Anon102,
+            pub body: crate::types::Anon113,
             pub set_cookie: String,
         }
 
         /// The refusals this operation lists, by status, with the body each carries.
         #[derive(Debug)]
         pub enum Refusal {
-            Status401(crate::types::Anon103),
-            Status404(crate::types::Anon104),
-            Status403(crate::types::Anon105),
+            Status401(crate::types::Anon114),
+            Status404(crate::types::Anon115),
+            Status403(crate::types::Anon116),
         }
 
         pub type Error = super::super::Error<Refusal>;
@@ -1616,7 +1700,7 @@ pub mod jidoka_api {
             match parts.status.as_u16() {
                 200 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon102>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon113>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Ok(Answer {
                         body: value,
@@ -1626,19 +1710,19 @@ pub mod jidoka_api {
                 }
                 401 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon103>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon114>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status401(value)))
                 }
                 404 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon104>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon115>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status404(value)))
                 }
                 403 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon105>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon116>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status403(value)))
                 }
@@ -1678,8 +1762,8 @@ pub mod jidoka_api {
         /// The refusals this operation lists, by status, with the body each carries.
         #[derive(Debug)]
         pub enum Refusal {
-            Status401(crate::types::Anon109),
-            Status404(crate::types::Anon110),
+            Status401(crate::types::Anon120),
+            Status404(crate::types::Anon121),
         }
 
         pub type Error = super::super::Error<Refusal>;
@@ -1721,13 +1805,13 @@ pub mod jidoka_api {
                 204 => Ok(()),
                 401 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon109>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon120>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status401(value)))
                 }
                 404 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon110>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon121>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status404(value)))
                 }
@@ -1765,7 +1849,7 @@ pub mod jidoka_api {
         /// The refusals this operation lists, by status, with the body each carries.
         #[derive(Debug)]
         pub enum Refusal {
-            Status401(crate::types::Anon30),
+            Status401(crate::types::Anon41),
         }
 
         pub type Error = super::super::Error<Refusal>;
@@ -1810,7 +1894,7 @@ pub mod jidoka_api {
                 }
                 401 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon30>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon41>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status401(value)))
                 }
@@ -1851,10 +1935,10 @@ pub mod jidoka_api {
         /// The refusals this operation lists, by status, with the body each carries.
         #[derive(Debug)]
         pub enum Refusal {
-            Status401(crate::types::Anon22),
-            Status403(crate::types::Anon23),
-            Status404(crate::types::Anon24),
-            Status409(crate::types::Anon25),
+            Status401(crate::types::Anon25),
+            Status403(crate::types::Anon26),
+            Status404(crate::types::Anon27),
+            Status409(crate::types::Anon28),
         }
 
         pub type Error = super::super::Error<Refusal>;
@@ -1905,25 +1989,25 @@ pub mod jidoka_api {
                 }
                 401 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon22>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon25>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status401(value)))
                 }
                 403 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon23>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon26>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status403(value)))
                 }
                 404 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon24>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon27>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status404(value)))
                 }
                 409 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon25>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon28>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status409(value)))
                 }
@@ -1964,10 +2048,10 @@ pub mod jidoka_api {
         /// The refusals this operation lists, by status, with the body each carries.
         #[derive(Debug)]
         pub enum Refusal {
-            Status401(crate::types::Anon18),
-            Status403(crate::types::Anon19),
-            Status404(crate::types::Anon20),
-            Status409(crate::types::Anon21),
+            Status401(crate::types::Anon21),
+            Status403(crate::types::Anon22),
+            Status404(crate::types::Anon23),
+            Status409(crate::types::Anon24),
         }
 
         pub type Error = super::super::Error<Refusal>;
@@ -2018,25 +2102,138 @@ pub mod jidoka_api {
                 }
                 401 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon18>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon21>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status401(value)))
                 }
                 403 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon19>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon22>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status403(value)))
                 }
                 404 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon20>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon23>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status404(value)))
                 }
                 409 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon21>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon24>(&bytes)
+                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
+                    Err(Error::Refused(Refusal::Status409(value)))
+                }
+                _ => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    Err(Error::Unlisted {
+                        status: parts.status,
+                        body: bytes,
+                    })
+                }
+            }
+        }
+
+        /// Sends the request through the transport and reads the response.
+        pub async fn send<T: Transport>(
+            transport: &T,
+            base: &str,
+            input: &Request,
+        ) -> Result<Answer, Error> {
+            let request = request(base, input)?;
+            let response = transport.send(request).await.map_err(Error::Transport)?;
+            self::response(response).await
+        }
+    }
+
+    pub mod decide_guarded_handoff {
+        use super::*;
+
+        /// What the operation is called with: its parameters, as text, and its body.
+        #[derive(Debug)]
+        pub struct Request {
+            pub id: String,
+            pub body: crate::types::GuardedHandoffDecision,
+        }
+
+        pub type Answer = crate::types::Replied;
+
+        /// The refusals this operation lists, by status, with the body each carries.
+        #[derive(Debug)]
+        pub enum Refusal {
+            Status401(crate::types::Anon29),
+            Status403(crate::types::Anon30),
+            Status404(crate::types::Anon31),
+            Status409(crate::types::Anon32),
+        }
+
+        pub type Error = super::super::Error<Refusal>;
+
+        /// The HTTP request for this operation, to send as it is or to change first (sign it, say).
+        pub fn request(base: &str, input: &Request) -> Result<http::Request<Bytes>, Error> {
+            if base.contains(['?', '#']) {
+                return Err(Error::Request(
+                    "the base address has a query or a fragment: give it as scheme://host[/prefix]"
+                        .to_owned(),
+                ));
+            }
+            let mut uri = String::from(base.trim_end_matches('/'));
+            uri.push_str("/api");
+            uri.push_str("/messages");
+            push_segment(&mut uri, &input.id).map_err(Error::Request)?;
+            uri.push_str("/guarded-handoff-decision");
+            let mut query = String::new();
+
+            if !query.is_empty() {
+                uri.push('?');
+                uri.push_str(&query);
+            }
+            let mut builder = http::Request::builder()
+                .method(http::Method::POST)
+                .uri(uri)
+                .header(http::header::ACCEPT, "application/json");
+
+            let body = &input.body;
+            builder = builder.header(http::header::CONTENT_TYPE, "application/json");
+            let payload = Bytes::from(
+                serde_json::to_vec(body).map_err(|error| Error::Request(error.to_string()))?,
+            );
+            builder
+                .body(payload)
+                .map_err(|error| Error::Request(error.to_string()))
+        }
+
+        /// Reads the response to this operation into its answer, or the way it failed.
+        pub async fn response(response: http::Response<ByteStream>) -> Result<Answer, Error> {
+            let (parts, body) = response.into_parts();
+            match parts.status.as_u16() {
+                200 => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    let value = serde_json::from_slice::<crate::types::Replied>(&bytes)
+                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
+                    Ok(value)
+                }
+                401 => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    let value = serde_json::from_slice::<crate::types::Anon29>(&bytes)
+                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
+                    Err(Error::Refused(Refusal::Status401(value)))
+                }
+                403 => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    let value = serde_json::from_slice::<crate::types::Anon30>(&bytes)
+                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
+                    Err(Error::Refused(Refusal::Status403(value)))
+                }
+                404 => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    let value = serde_json::from_slice::<crate::types::Anon31>(&bytes)
+                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
+                    Err(Error::Refused(Refusal::Status404(value)))
+                }
+                409 => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    let value = serde_json::from_slice::<crate::types::Anon32>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status409(value)))
                 }
@@ -2077,10 +2274,10 @@ pub mod jidoka_api {
         /// The refusals this operation lists, by status, with the body each carries.
         #[derive(Debug)]
         pub enum Refusal {
-            Status401(crate::types::Anon14),
-            Status403(crate::types::Anon15),
-            Status404(crate::types::Anon16),
-            Status409(crate::types::Anon17),
+            Status401(crate::types::Anon17),
+            Status403(crate::types::Anon18),
+            Status404(crate::types::Anon19),
+            Status409(crate::types::Anon20),
         }
 
         pub type Error = super::super::Error<Refusal>;
@@ -2131,25 +2328,128 @@ pub mod jidoka_api {
                 }
                 401 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon14>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon17>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status401(value)))
                 }
                 403 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon15>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon18>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status403(value)))
                 }
                 404 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon16>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon19>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status404(value)))
                 }
                 409 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon17>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon20>(&bytes)
+                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
+                    Err(Error::Refused(Refusal::Status409(value)))
+                }
+                _ => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    Err(Error::Unlisted {
+                        status: parts.status,
+                        body: bytes,
+                    })
+                }
+            }
+        }
+
+        /// Sends the request through the transport and reads the response.
+        pub async fn send<T: Transport>(
+            transport: &T,
+            base: &str,
+            input: &Request,
+        ) -> Result<Answer, Error> {
+            let request = request(base, input)?;
+            let response = transport.send(request).await.map_err(Error::Transport)?;
+            self::response(response).await
+        }
+    }
+
+    pub mod resolve_input {
+        use super::*;
+
+        /// What the operation is called with: its parameters, as text, and its body.
+        #[derive(Debug)]
+        pub struct Request {
+            pub id: String,
+        }
+
+        pub type Answer = ();
+
+        /// The refusals this operation lists, by status, with the body each carries.
+        #[derive(Debug)]
+        pub enum Refusal {
+            Status401(crate::types::Anon33),
+            Status403(crate::types::Anon34),
+            Status404(crate::types::Anon35),
+            Status409(crate::types::Anon36),
+        }
+
+        pub type Error = super::super::Error<Refusal>;
+
+        /// The HTTP request for this operation, to send as it is or to change first (sign it, say).
+        pub fn request(base: &str, input: &Request) -> Result<http::Request<Bytes>, Error> {
+            if base.contains(['?', '#']) {
+                return Err(Error::Request(
+                    "the base address has a query or a fragment: give it as scheme://host[/prefix]"
+                        .to_owned(),
+                ));
+            }
+            let mut uri = String::from(base.trim_end_matches('/'));
+            uri.push_str("/api");
+            uri.push_str("/messages");
+            push_segment(&mut uri, &input.id).map_err(Error::Request)?;
+            uri.push_str("/resolve-input");
+            let mut query = String::new();
+
+            if !query.is_empty() {
+                uri.push('?');
+                uri.push_str(&query);
+            }
+            let mut builder = http::Request::builder()
+                .method(http::Method::POST)
+                .uri(uri)
+                .header(http::header::ACCEPT, "application/json");
+
+            let payload = Bytes::new();
+            builder
+                .body(payload)
+                .map_err(|error| Error::Request(error.to_string()))
+        }
+
+        /// Reads the response to this operation into its answer, or the way it failed.
+        pub async fn response(response: http::Response<ByteStream>) -> Result<Answer, Error> {
+            let (parts, body) = response.into_parts();
+            match parts.status.as_u16() {
+                204 => Ok(()),
+                401 => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    let value = serde_json::from_slice::<crate::types::Anon33>(&bytes)
+                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
+                    Err(Error::Refused(Refusal::Status401(value)))
+                }
+                403 => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    let value = serde_json::from_slice::<crate::types::Anon34>(&bytes)
+                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
+                    Err(Error::Refused(Refusal::Status403(value)))
+                }
+                404 => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    let value = serde_json::from_slice::<crate::types::Anon35>(&bytes)
+                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
+                    Err(Error::Refused(Refusal::Status404(value)))
+                }
+                409 => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    let value = serde_json::from_slice::<crate::types::Anon36>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status409(value)))
                 }
@@ -2187,7 +2487,7 @@ pub mod jidoka_api {
         /// The refusals this operation lists, by status, with the body each carries.
         #[derive(Debug)]
         pub enum Refusal {
-            Status401(crate::types::Anon124),
+            Status401(crate::types::Anon135),
         }
 
         pub type Error = super::super::Error<Refusal>;
@@ -2232,7 +2532,7 @@ pub mod jidoka_api {
                 }
                 401 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon124>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon135>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status401(value)))
                 }
@@ -2265,12 +2565,12 @@ pub mod jidoka_api {
         #[derive(Debug)]
         pub struct Request {}
 
-        pub type Answer = crate::types::Anon122;
+        pub type Answer = crate::types::Anon133;
 
         /// The refusals this operation lists, by status, with the body each carries.
         #[derive(Debug)]
         pub enum Refusal {
-            Status401(crate::types::Anon123),
+            Status401(crate::types::Anon134),
         }
 
         pub type Error = super::super::Error<Refusal>;
@@ -2309,13 +2609,13 @@ pub mod jidoka_api {
             match parts.status.as_u16() {
                 201 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon122>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon133>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Ok(value)
                 }
                 401 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon123>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon134>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status401(value)))
                 }
@@ -2355,8 +2655,8 @@ pub mod jidoka_api {
         /// The refusals this operation lists, by status, with the body each carries.
         #[derive(Debug)]
         pub enum Refusal {
-            Status401(crate::types::Anon125),
-            Status403(crate::types::Anon126),
+            Status401(crate::types::Anon136),
+            Status403(crate::types::Anon137),
             Status404,
         }
 
@@ -2398,13 +2698,13 @@ pub mod jidoka_api {
                 204 => Ok(()),
                 401 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon125>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon136>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status401(value)))
                 }
                 403 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon126>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon137>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status403(value)))
                 }
@@ -2538,9 +2838,9 @@ pub mod jidoka_api {
         /// The refusals this operation lists, by status, with the body each carries.
         #[derive(Debug)]
         pub enum Refusal {
-            Status401(crate::types::Anon116),
-            Status403(crate::types::Anon117),
-            Status404(crate::types::Anon118),
+            Status401(crate::types::Anon127),
+            Status403(crate::types::Anon128),
+            Status404(crate::types::Anon129),
         }
 
         pub type Error = super::super::Error<Refusal>;
@@ -2581,19 +2881,19 @@ pub mod jidoka_api {
                 204 => Ok(()),
                 401 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon116>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon127>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status401(value)))
                 }
                 403 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon117>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon128>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status403(value)))
                 }
                 404 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon118>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon129>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status404(value)))
                 }
@@ -2633,8 +2933,8 @@ pub mod jidoka_api {
         /// The refusals this operation lists, by status, with the body each carries.
         #[derive(Debug)]
         pub enum Refusal {
-            Status401(crate::types::Anon114),
-            Status409(crate::types::Anon115),
+            Status401(crate::types::Anon125),
+            Status409(crate::types::Anon126),
         }
 
         pub type Error = super::super::Error<Refusal>;
@@ -2675,13 +2975,13 @@ pub mod jidoka_api {
                 204 => Ok(()),
                 401 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon114>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon125>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status401(value)))
                 }
                 409 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon115>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon126>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status409(value)))
                 }
@@ -2826,8 +3126,8 @@ pub mod jidoka_api {
         /// The refusals this operation lists, by status, with the body each carries.
         #[derive(Debug)]
         pub enum Refusal {
-            Status401(crate::types::Anon10),
-            Status403(crate::types::Anon11),
+            Status401(crate::types::Anon13),
+            Status403(crate::types::Anon14),
         }
 
         pub type Error = super::super::Error<Refusal>;
@@ -2877,13 +3177,13 @@ pub mod jidoka_api {
                 }
                 401 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon10>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon13>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status401(value)))
                 }
                 403 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon11>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon14>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status403(value)))
                 }
@@ -2923,9 +3223,9 @@ pub mod jidoka_api {
         /// The refusals this operation lists, by status, with the body each carries.
         #[derive(Debug)]
         pub enum Refusal {
-            Status401(crate::types::Anon119),
-            Status403(crate::types::Anon120),
-            Status404(crate::types::Anon121),
+            Status401(crate::types::Anon130),
+            Status403(crate::types::Anon131),
+            Status404(crate::types::Anon132),
         }
 
         pub type Error = super::super::Error<Refusal>;
@@ -2967,19 +3267,19 @@ pub mod jidoka_api {
                 204 => Ok(()),
                 401 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon119>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon130>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status401(value)))
                 }
                 403 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon120>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon131>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status403(value)))
                 }
                 404 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon121>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon132>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status404(value)))
                 }
@@ -3019,8 +3319,8 @@ pub mod jidoka_api {
         /// The refusals this operation lists, by status, with the body each carries.
         #[derive(Debug)]
         pub enum Refusal {
-            Status401(crate::types::Anon34),
-            Status403(crate::types::Anon35),
+            Status401(crate::types::Anon45),
+            Status403(crate::types::Anon46),
         }
 
         pub type Error = super::super::Error<Refusal>;
@@ -3066,13 +3366,13 @@ pub mod jidoka_api {
                 204 => Ok(()),
                 401 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon34>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon45>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status401(value)))
                 }
                 403 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon35>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon46>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status403(value)))
                 }
@@ -3107,15 +3407,15 @@ pub mod jidoka_api {
 
         #[derive(Debug)]
         pub struct Answer {
-            pub body: crate::types::Anon31,
+            pub body: crate::types::Anon42,
             pub set_cookie: String,
         }
 
         /// The refusals this operation lists, by status, with the body each carries.
         #[derive(Debug)]
         pub enum Refusal {
-            Status401(crate::types::Anon32),
-            Status403(crate::types::Anon33),
+            Status401(crate::types::Anon43),
+            Status403(crate::types::Anon44),
         }
 
         pub type Error = super::super::Error<Refusal>;
@@ -3156,7 +3456,7 @@ pub mod jidoka_api {
             match parts.status.as_u16() {
                 200 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon31>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon42>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Ok(Answer {
                         body: value,
@@ -3166,13 +3466,13 @@ pub mod jidoka_api {
                 }
                 401 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon32>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon43>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status401(value)))
                 }
                 403 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon33>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon44>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status403(value)))
                 }
@@ -3215,7 +3515,7 @@ pub mod jidoka_api {
         /// The refusals this operation lists, by status, with the body each carries.
         #[derive(Debug)]
         pub enum Refusal {
-            Status403(crate::types::Anon38),
+            Status403(crate::types::Anon49),
         }
 
         pub type Error = super::super::Error<Refusal>;
@@ -3267,7 +3567,7 @@ pub mod jidoka_api {
                 }
                 403 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon38>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon49>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status403(value)))
                 }
@@ -3304,14 +3604,14 @@ pub mod jidoka_api {
 
         #[derive(Debug)]
         pub struct Answer {
-            pub body: crate::types::Anon36,
+            pub body: crate::types::Anon47,
             pub set_cookie: String,
         }
 
         /// The refusals this operation lists, by status, with the body each carries.
         #[derive(Debug)]
         pub enum Refusal {
-            Status403(crate::types::Anon37),
+            Status403(crate::types::Anon48),
         }
 
         pub type Error = super::super::Error<Refusal>;
@@ -3356,7 +3656,7 @@ pub mod jidoka_api {
             match parts.status.as_u16() {
                 200 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon36>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon47>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Ok(Answer {
                         body: value,
@@ -3366,7 +3666,7 @@ pub mod jidoka_api {
                 }
                 403 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon37>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon48>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status403(value)))
                 }
@@ -3404,8 +3704,8 @@ pub mod jidoka_api {
         /// The refusals this operation lists, by status, with the body each carries.
         #[derive(Debug)]
         pub enum Refusal {
-            Status401(crate::types::Anon71),
-            Status403(crate::types::Anon72),
+            Status401(crate::types::Anon82),
+            Status403(crate::types::Anon83),
         }
 
         pub type Error = super::super::Error<Refusal>;
@@ -3450,13 +3750,13 @@ pub mod jidoka_api {
                 }
                 401 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon71>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon82>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status401(value)))
                 }
                 403 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon72>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon83>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status403(value)))
                 }
@@ -3496,1508 +3796,6 @@ pub mod jidoka_api {
         /// The refusals this operation lists, by status, with the body each carries.
         #[derive(Debug)]
         pub enum Refusal {
-            Status401(crate::types::Anon79),
-            Status403(crate::types::Anon80),
-            Status404(crate::types::Anon81),
-        }
-
-        pub type Error = super::super::Error<Refusal>;
-
-        /// The HTTP request for this operation, to send as it is or to change first (sign it, say).
-        pub fn request(base: &str, input: &Request) -> Result<http::Request<Bytes>, Error> {
-            if base.contains(['?', '#']) {
-                return Err(Error::Request(
-                    "the base address has a query or a fragment: give it as scheme://host[/prefix]"
-                        .to_owned(),
-                ));
-            }
-            let mut uri = String::from(base.trim_end_matches('/'));
-            uri.push_str("/api");
-            uri.push_str("/projects");
-            push_segment(&mut uri, &input.project).map_err(Error::Request)?;
-            let mut query = String::new();
-
-            if !query.is_empty() {
-                uri.push('?');
-                uri.push_str(&query);
-            }
-            let mut builder = http::Request::builder()
-                .method(http::Method::DELETE)
-                .uri(uri)
-                .header(http::header::ACCEPT, "application/json");
-
-            let payload = Bytes::new();
-            builder
-                .body(payload)
-                .map_err(|error| Error::Request(error.to_string()))
-        }
-
-        /// Reads the response to this operation into its answer, or the way it failed.
-        pub async fn response(response: http::Response<ByteStream>) -> Result<Answer, Error> {
-            let (parts, body) = response.into_parts();
-            match parts.status.as_u16() {
-                204 => Ok(()),
-                401 => {
-                    let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon79>(&bytes)
-                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
-                    Err(Error::Refused(Refusal::Status401(value)))
-                }
-                403 => {
-                    let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon80>(&bytes)
-                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
-                    Err(Error::Refused(Refusal::Status403(value)))
-                }
-                404 => {
-                    let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon81>(&bytes)
-                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
-                    Err(Error::Refused(Refusal::Status404(value)))
-                }
-                _ => {
-                    let bytes = collect(body).await.map_err(Error::Transport)?;
-                    Err(Error::Unlisted {
-                        status: parts.status,
-                        body: bytes,
-                    })
-                }
-            }
-        }
-
-        /// Sends the request through the transport and reads the response.
-        pub async fn send<T: Transport>(
-            transport: &T,
-            base: &str,
-            input: &Request,
-        ) -> Result<Answer, Error> {
-            let request = request(base, input)?;
-            let response = transport.send(request).await.map_err(Error::Transport)?;
-            self::response(response).await
-        }
-    }
-
-    pub mod read_project {
-        use super::*;
-
-        /// What the operation is called with: its parameters, as text, and its body.
-        #[derive(Debug)]
-        pub struct Request {
-            pub project: String,
-        }
-
-        pub type Answer = crate::types::ProjectView;
-
-        /// The refusals this operation lists, by status, with the body each carries.
-        #[derive(Debug)]
-        pub enum Refusal {
-            Status401(crate::types::Anon73),
-            Status403(crate::types::Anon74),
-            Status404(crate::types::Anon75),
-        }
-
-        pub type Error = super::super::Error<Refusal>;
-
-        /// The HTTP request for this operation, to send as it is or to change first (sign it, say).
-        pub fn request(base: &str, input: &Request) -> Result<http::Request<Bytes>, Error> {
-            if base.contains(['?', '#']) {
-                return Err(Error::Request(
-                    "the base address has a query or a fragment: give it as scheme://host[/prefix]"
-                        .to_owned(),
-                ));
-            }
-            let mut uri = String::from(base.trim_end_matches('/'));
-            uri.push_str("/api");
-            uri.push_str("/projects");
-            push_segment(&mut uri, &input.project).map_err(Error::Request)?;
-            let mut query = String::new();
-
-            if !query.is_empty() {
-                uri.push('?');
-                uri.push_str(&query);
-            }
-            let mut builder = http::Request::builder()
-                .method(http::Method::GET)
-                .uri(uri)
-                .header(http::header::ACCEPT, "application/json");
-
-            let payload = Bytes::new();
-            builder
-                .body(payload)
-                .map_err(|error| Error::Request(error.to_string()))
-        }
-
-        /// Reads the response to this operation into its answer, or the way it failed.
-        pub async fn response(response: http::Response<ByteStream>) -> Result<Answer, Error> {
-            let (parts, body) = response.into_parts();
-            match parts.status.as_u16() {
-                200 => {
-                    let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::ProjectView>(&bytes)
-                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
-                    Ok(value)
-                }
-                401 => {
-                    let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon73>(&bytes)
-                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
-                    Err(Error::Refused(Refusal::Status401(value)))
-                }
-                403 => {
-                    let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon74>(&bytes)
-                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
-                    Err(Error::Refused(Refusal::Status403(value)))
-                }
-                404 => {
-                    let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon75>(&bytes)
-                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
-                    Err(Error::Refused(Refusal::Status404(value)))
-                }
-                _ => {
-                    let bytes = collect(body).await.map_err(Error::Transport)?;
-                    Err(Error::Unlisted {
-                        status: parts.status,
-                        body: bytes,
-                    })
-                }
-            }
-        }
-
-        /// Sends the request through the transport and reads the response.
-        pub async fn send<T: Transport>(
-            transport: &T,
-            base: &str,
-            input: &Request,
-        ) -> Result<Answer, Error> {
-            let request = request(base, input)?;
-            let response = transport.send(request).await.map_err(Error::Transport)?;
-            self::response(response).await
-        }
-    }
-
-    pub mod set_project {
-        use super::*;
-
-        /// What the operation is called with: its parameters, as text, and its body.
-        #[derive(Debug)]
-        pub struct Request {
-            pub project: String,
-            pub body: crate::types::ProjectSetting,
-        }
-
-        pub type Answer = crate::types::ProjectView;
-
-        /// The refusals this operation lists, by status, with the body each carries.
-        #[derive(Debug)]
-        pub enum Refusal {
-            Status401(crate::types::Anon76),
-            Status403(crate::types::Anon77),
-            Status422(crate::types::Anon78),
-        }
-
-        pub type Error = super::super::Error<Refusal>;
-
-        /// The HTTP request for this operation, to send as it is or to change first (sign it, say).
-        pub fn request(base: &str, input: &Request) -> Result<http::Request<Bytes>, Error> {
-            if base.contains(['?', '#']) {
-                return Err(Error::Request(
-                    "the base address has a query or a fragment: give it as scheme://host[/prefix]"
-                        .to_owned(),
-                ));
-            }
-            let mut uri = String::from(base.trim_end_matches('/'));
-            uri.push_str("/api");
-            uri.push_str("/projects");
-            push_segment(&mut uri, &input.project).map_err(Error::Request)?;
-            let mut query = String::new();
-
-            if !query.is_empty() {
-                uri.push('?');
-                uri.push_str(&query);
-            }
-            let mut builder = http::Request::builder()
-                .method(http::Method::PUT)
-                .uri(uri)
-                .header(http::header::ACCEPT, "application/json");
-
-            let body = &input.body;
-            builder = builder.header(http::header::CONTENT_TYPE, "application/json");
-            let payload = Bytes::from(
-                serde_json::to_vec(body).map_err(|error| Error::Request(error.to_string()))?,
-            );
-            builder
-                .body(payload)
-                .map_err(|error| Error::Request(error.to_string()))
-        }
-
-        /// Reads the response to this operation into its answer, or the way it failed.
-        pub async fn response(response: http::Response<ByteStream>) -> Result<Answer, Error> {
-            let (parts, body) = response.into_parts();
-            match parts.status.as_u16() {
-                200 => {
-                    let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::ProjectView>(&bytes)
-                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
-                    Ok(value)
-                }
-                401 => {
-                    let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon76>(&bytes)
-                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
-                    Err(Error::Refused(Refusal::Status401(value)))
-                }
-                403 => {
-                    let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon77>(&bytes)
-                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
-                    Err(Error::Refused(Refusal::Status403(value)))
-                }
-                422 => {
-                    let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon78>(&bytes)
-                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
-                    Err(Error::Refused(Refusal::Status422(value)))
-                }
-                _ => {
-                    let bytes = collect(body).await.map_err(Error::Transport)?;
-                    Err(Error::Unlisted {
-                        status: parts.status,
-                        body: bytes,
-                    })
-                }
-            }
-        }
-
-        /// Sends the request through the transport and reads the response.
-        pub async fn send<T: Transport>(
-            transport: &T,
-            base: &str,
-            input: &Request,
-        ) -> Result<Answer, Error> {
-            let request = request(base, input)?;
-            let response = transport.send(request).await.map_err(Error::Transport)?;
-            self::response(response).await
-        }
-    }
-
-    pub mod list_failures {
-        use super::*;
-
-        /// What the operation is called with: its parameters, as text, and its body.
-        #[derive(Debug)]
-        pub struct Request {
-            pub project: String,
-            pub after: Option<String>,
-            pub open: Option<String>,
-        }
-
-        pub type Answer = Vec<crate::types::FailureView>;
-
-        /// The refusals this operation lists, by status, with the body each carries.
-        #[derive(Debug)]
-        pub enum Refusal {
-            Status401(crate::types::Anon12),
-            Status403(crate::types::Anon13),
-        }
-
-        pub type Error = super::super::Error<Refusal>;
-
-        /// The HTTP request for this operation, to send as it is or to change first (sign it, say).
-        pub fn request(base: &str, input: &Request) -> Result<http::Request<Bytes>, Error> {
-            if base.contains(['?', '#']) {
-                return Err(Error::Request(
-                    "the base address has a query or a fragment: give it as scheme://host[/prefix]"
-                        .to_owned(),
-                ));
-            }
-            let mut uri = String::from(base.trim_end_matches('/'));
-            uri.push_str("/api");
-            uri.push_str("/projects");
-            push_segment(&mut uri, &input.project).map_err(Error::Request)?;
-            uri.push_str("/failures");
-            let mut query = String::new();
-            if let Some(value) = &input.after {
-                push_pair(&mut query, "after", &encode_query(value));
-            }
-            if let Some(value) = &input.open {
-                push_pair(&mut query, "open", &encode_query(value));
-            }
-            if !query.is_empty() {
-                uri.push('?');
-                uri.push_str(&query);
-            }
-            let mut builder = http::Request::builder()
-                .method(http::Method::GET)
-                .uri(uri)
-                .header(http::header::ACCEPT, "application/json");
-
-            let payload = Bytes::new();
-            builder
-                .body(payload)
-                .map_err(|error| Error::Request(error.to_string()))
-        }
-
-        /// Reads the response to this operation into its answer, or the way it failed.
-        pub async fn response(response: http::Response<ByteStream>) -> Result<Answer, Error> {
-            let (parts, body) = response.into_parts();
-            match parts.status.as_u16() {
-                200 => {
-                    let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<Vec<crate::types::FailureView>>(&bytes)
-                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
-                    Ok(value)
-                }
-                401 => {
-                    let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon12>(&bytes)
-                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
-                    Err(Error::Refused(Refusal::Status401(value)))
-                }
-                403 => {
-                    let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon13>(&bytes)
-                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
-                    Err(Error::Refused(Refusal::Status403(value)))
-                }
-                _ => {
-                    let bytes = collect(body).await.map_err(Error::Transport)?;
-                    Err(Error::Unlisted {
-                        status: parts.status,
-                        body: bytes,
-                    })
-                }
-            }
-        }
-
-        /// Sends the request through the transport and reads the response.
-        pub async fn send<T: Transport>(
-            transport: &T,
-            base: &str,
-            input: &Request,
-        ) -> Result<Answer, Error> {
-            let request = request(base, input)?;
-            let response = transport.send(request).await.map_err(Error::Transport)?;
-            self::response(response).await
-        }
-    }
-
-    pub mod list_inbox {
-        use super::*;
-
-        /// What the operation is called with: its parameters, as text, and its body.
-        #[derive(Debug)]
-        pub struct Request {
-            pub project: String,
-            pub inbox: String,
-            pub after: Option<String>,
-            pub open: Option<String>,
-        }
-
-        pub type Answer = Vec<crate::types::MessageView>;
-
-        /// The refusals this operation lists, by status, with the body each carries.
-        #[derive(Debug)]
-        pub enum Refusal {
-            Status401(crate::types::Anon8),
-            Status403(crate::types::Anon9),
-        }
-
-        pub type Error = super::super::Error<Refusal>;
-
-        /// The HTTP request for this operation, to send as it is or to change first (sign it, say).
-        pub fn request(base: &str, input: &Request) -> Result<http::Request<Bytes>, Error> {
-            if base.contains(['?', '#']) {
-                return Err(Error::Request(
-                    "the base address has a query or a fragment: give it as scheme://host[/prefix]"
-                        .to_owned(),
-                ));
-            }
-            let mut uri = String::from(base.trim_end_matches('/'));
-            uri.push_str("/api");
-            uri.push_str("/projects");
-            push_segment(&mut uri, &input.project).map_err(Error::Request)?;
-            uri.push_str("/inboxes");
-            push_segment(&mut uri, &input.inbox).map_err(Error::Request)?;
-            uri.push_str("/messages");
-            let mut query = String::new();
-            if let Some(value) = &input.after {
-                push_pair(&mut query, "after", &encode_query(value));
-            }
-            if let Some(value) = &input.open {
-                push_pair(&mut query, "open", &encode_query(value));
-            }
-            if !query.is_empty() {
-                uri.push('?');
-                uri.push_str(&query);
-            }
-            let mut builder = http::Request::builder()
-                .method(http::Method::GET)
-                .uri(uri)
-                .header(http::header::ACCEPT, "application/json");
-
-            let payload = Bytes::new();
-            builder
-                .body(payload)
-                .map_err(|error| Error::Request(error.to_string()))
-        }
-
-        /// Reads the response to this operation into its answer, or the way it failed.
-        pub async fn response(response: http::Response<ByteStream>) -> Result<Answer, Error> {
-            let (parts, body) = response.into_parts();
-            match parts.status.as_u16() {
-                200 => {
-                    let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<Vec<crate::types::MessageView>>(&bytes)
-                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
-                    Ok(value)
-                }
-                401 => {
-                    let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon8>(&bytes)
-                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
-                    Err(Error::Refused(Refusal::Status401(value)))
-                }
-                403 => {
-                    let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon9>(&bytes)
-                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
-                    Err(Error::Refused(Refusal::Status403(value)))
-                }
-                _ => {
-                    let bytes = collect(body).await.map_err(Error::Transport)?;
-                    Err(Error::Unlisted {
-                        status: parts.status,
-                        body: bytes,
-                    })
-                }
-            }
-        }
-
-        /// Sends the request through the transport and reads the response.
-        pub async fn send<T: Transport>(
-            transport: &T,
-            base: &str,
-            input: &Request,
-        ) -> Result<Answer, Error> {
-            let request = request(base, input)?;
-            let response = transport.send(request).await.map_err(Error::Transport)?;
-            self::response(response).await
-        }
-    }
-
-    pub mod replace_worker {
-        use super::*;
-
-        /// What the operation is called with: its parameters, as text, and its body.
-        #[derive(Debug)]
-        pub struct Request {
-            pub project: String,
-            pub number: String,
-            pub role: String,
-        }
-
-        pub type Answer = crate::types::WorkerReplaced;
-
-        /// The refusals this operation lists, by status, with the body each carries.
-        #[derive(Debug)]
-        pub enum Refusal {
-            Status401(crate::types::Anon98),
-            Status403(crate::types::Anon99),
-            Status404(crate::types::Anon100),
-        }
-
-        pub type Error = super::super::Error<Refusal>;
-
-        /// The HTTP request for this operation, to send as it is or to change first (sign it, say).
-        pub fn request(base: &str, input: &Request) -> Result<http::Request<Bytes>, Error> {
-            if base.contains(['?', '#']) {
-                return Err(Error::Request(
-                    "the base address has a query or a fragment: give it as scheme://host[/prefix]"
-                        .to_owned(),
-                ));
-            }
-            let mut uri = String::from(base.trim_end_matches('/'));
-            uri.push_str("/api");
-            uri.push_str("/projects");
-            push_segment(&mut uri, &input.project).map_err(Error::Request)?;
-            uri.push_str("/issues");
-            push_segment(&mut uri, &input.number).map_err(Error::Request)?;
-            uri.push_str("/roles");
-            push_segment(&mut uri, &input.role).map_err(Error::Request)?;
-            uri.push_str("/replace");
-            let mut query = String::new();
-
-            if !query.is_empty() {
-                uri.push('?');
-                uri.push_str(&query);
-            }
-            let mut builder = http::Request::builder()
-                .method(http::Method::POST)
-                .uri(uri)
-                .header(http::header::ACCEPT, "application/json");
-
-            let payload = Bytes::new();
-            builder
-                .body(payload)
-                .map_err(|error| Error::Request(error.to_string()))
-        }
-
-        /// Reads the response to this operation into its answer, or the way it failed.
-        pub async fn response(response: http::Response<ByteStream>) -> Result<Answer, Error> {
-            let (parts, body) = response.into_parts();
-            match parts.status.as_u16() {
-                200 => {
-                    let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::WorkerReplaced>(&bytes)
-                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
-                    Ok(value)
-                }
-                401 => {
-                    let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon98>(&bytes)
-                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
-                    Err(Error::Refused(Refusal::Status401(value)))
-                }
-                403 => {
-                    let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon99>(&bytes)
-                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
-                    Err(Error::Refused(Refusal::Status403(value)))
-                }
-                404 => {
-                    let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon100>(&bytes)
-                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
-                    Err(Error::Refused(Refusal::Status404(value)))
-                }
-                _ => {
-                    let bytes = collect(body).await.map_err(Error::Transport)?;
-                    Err(Error::Unlisted {
-                        status: parts.status,
-                        body: bytes,
-                    })
-                }
-            }
-        }
-
-        /// Sends the request through the transport and reads the response.
-        pub async fn send<T: Transport>(
-            transport: &T,
-            base: &str,
-            input: &Request,
-        ) -> Result<Answer, Error> {
-            let request = request(base, input)?;
-            let response = transport.send(request).await.map_err(Error::Transport)?;
-            self::response(response).await
-        }
-    }
-
-    pub mod list_pipelines {
-        use super::*;
-
-        /// What the operation is called with: its parameters, as text, and its body.
-        #[derive(Debug)]
-        pub struct Request {
-            pub project: String,
-        }
-
-        pub type Answer = crate::types::PipelineNames;
-
-        /// The refusals this operation lists, by status, with the body each carries.
-        #[derive(Debug)]
-        pub enum Refusal {
-            Status401(crate::types::Anon44),
-            Status403(crate::types::Anon45),
-        }
-
-        pub type Error = super::super::Error<Refusal>;
-
-        /// The HTTP request for this operation, to send as it is or to change first (sign it, say).
-        pub fn request(base: &str, input: &Request) -> Result<http::Request<Bytes>, Error> {
-            if base.contains(['?', '#']) {
-                return Err(Error::Request(
-                    "the base address has a query or a fragment: give it as scheme://host[/prefix]"
-                        .to_owned(),
-                ));
-            }
-            let mut uri = String::from(base.trim_end_matches('/'));
-            uri.push_str("/api");
-            uri.push_str("/projects");
-            push_segment(&mut uri, &input.project).map_err(Error::Request)?;
-            uri.push_str("/pipelines");
-            let mut query = String::new();
-
-            if !query.is_empty() {
-                uri.push('?');
-                uri.push_str(&query);
-            }
-            let mut builder = http::Request::builder()
-                .method(http::Method::GET)
-                .uri(uri)
-                .header(http::header::ACCEPT, "application/json");
-
-            let payload = Bytes::new();
-            builder
-                .body(payload)
-                .map_err(|error| Error::Request(error.to_string()))
-        }
-
-        /// Reads the response to this operation into its answer, or the way it failed.
-        pub async fn response(response: http::Response<ByteStream>) -> Result<Answer, Error> {
-            let (parts, body) = response.into_parts();
-            match parts.status.as_u16() {
-                200 => {
-                    let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::PipelineNames>(&bytes)
-                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
-                    Ok(value)
-                }
-                401 => {
-                    let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon44>(&bytes)
-                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
-                    Err(Error::Refused(Refusal::Status401(value)))
-                }
-                403 => {
-                    let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon45>(&bytes)
-                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
-                    Err(Error::Refused(Refusal::Status403(value)))
-                }
-                _ => {
-                    let bytes = collect(body).await.map_err(Error::Transport)?;
-                    Err(Error::Unlisted {
-                        status: parts.status,
-                        body: bytes,
-                    })
-                }
-            }
-        }
-
-        /// Sends the request through the transport and reads the response.
-        pub async fn send<T: Transport>(
-            transport: &T,
-            base: &str,
-            input: &Request,
-        ) -> Result<Answer, Error> {
-            let request = request(base, input)?;
-            let response = transport.send(request).await.map_err(Error::Transport)?;
-            self::response(response).await
-        }
-    }
-
-    pub mod clear_pipeline {
-        use super::*;
-
-        /// What the operation is called with: its parameters, as text, and its body.
-        #[derive(Debug)]
-        pub struct Request {
-            pub project: String,
-            pub name: String,
-        }
-
-        pub type Answer = ();
-
-        /// The refusals this operation lists, by status, with the body each carries.
-        #[derive(Debug)]
-        pub enum Refusal {
-            Status401(crate::types::Anon52),
-            Status403(crate::types::Anon53),
-            Status404(crate::types::Anon54),
-        }
-
-        pub type Error = super::super::Error<Refusal>;
-
-        /// The HTTP request for this operation, to send as it is or to change first (sign it, say).
-        pub fn request(base: &str, input: &Request) -> Result<http::Request<Bytes>, Error> {
-            if base.contains(['?', '#']) {
-                return Err(Error::Request(
-                    "the base address has a query or a fragment: give it as scheme://host[/prefix]"
-                        .to_owned(),
-                ));
-            }
-            let mut uri = String::from(base.trim_end_matches('/'));
-            uri.push_str("/api");
-            uri.push_str("/projects");
-            push_segment(&mut uri, &input.project).map_err(Error::Request)?;
-            uri.push_str("/pipelines");
-            push_segment(&mut uri, &input.name).map_err(Error::Request)?;
-            let mut query = String::new();
-
-            if !query.is_empty() {
-                uri.push('?');
-                uri.push_str(&query);
-            }
-            let mut builder = http::Request::builder()
-                .method(http::Method::DELETE)
-                .uri(uri)
-                .header(http::header::ACCEPT, "application/json");
-
-            let payload = Bytes::new();
-            builder
-                .body(payload)
-                .map_err(|error| Error::Request(error.to_string()))
-        }
-
-        /// Reads the response to this operation into its answer, or the way it failed.
-        pub async fn response(response: http::Response<ByteStream>) -> Result<Answer, Error> {
-            let (parts, body) = response.into_parts();
-            match parts.status.as_u16() {
-                204 => Ok(()),
-                401 => {
-                    let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon52>(&bytes)
-                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
-                    Err(Error::Refused(Refusal::Status401(value)))
-                }
-                403 => {
-                    let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon53>(&bytes)
-                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
-                    Err(Error::Refused(Refusal::Status403(value)))
-                }
-                404 => {
-                    let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon54>(&bytes)
-                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
-                    Err(Error::Refused(Refusal::Status404(value)))
-                }
-                _ => {
-                    let bytes = collect(body).await.map_err(Error::Transport)?;
-                    Err(Error::Unlisted {
-                        status: parts.status,
-                        body: bytes,
-                    })
-                }
-            }
-        }
-
-        /// Sends the request through the transport and reads the response.
-        pub async fn send<T: Transport>(
-            transport: &T,
-            base: &str,
-            input: &Request,
-        ) -> Result<Answer, Error> {
-            let request = request(base, input)?;
-            let response = transport.send(request).await.map_err(Error::Transport)?;
-            self::response(response).await
-        }
-    }
-
-    pub mod read_pipeline {
-        use super::*;
-
-        /// What the operation is called with: its parameters, as text, and its body.
-        #[derive(Debug)]
-        pub struct Request {
-            pub project: String,
-            pub name: String,
-        }
-
-        pub type Answer = crate::types::PipelineBody;
-
-        /// The refusals this operation lists, by status, with the body each carries.
-        #[derive(Debug)]
-        pub enum Refusal {
-            Status401(crate::types::Anon46),
-            Status403(crate::types::Anon47),
-            Status404(crate::types::Anon48),
-        }
-
-        pub type Error = super::super::Error<Refusal>;
-
-        /// The HTTP request for this operation, to send as it is or to change first (sign it, say).
-        pub fn request(base: &str, input: &Request) -> Result<http::Request<Bytes>, Error> {
-            if base.contains(['?', '#']) {
-                return Err(Error::Request(
-                    "the base address has a query or a fragment: give it as scheme://host[/prefix]"
-                        .to_owned(),
-                ));
-            }
-            let mut uri = String::from(base.trim_end_matches('/'));
-            uri.push_str("/api");
-            uri.push_str("/projects");
-            push_segment(&mut uri, &input.project).map_err(Error::Request)?;
-            uri.push_str("/pipelines");
-            push_segment(&mut uri, &input.name).map_err(Error::Request)?;
-            let mut query = String::new();
-
-            if !query.is_empty() {
-                uri.push('?');
-                uri.push_str(&query);
-            }
-            let mut builder = http::Request::builder()
-                .method(http::Method::GET)
-                .uri(uri)
-                .header(http::header::ACCEPT, "application/json");
-
-            let payload = Bytes::new();
-            builder
-                .body(payload)
-                .map_err(|error| Error::Request(error.to_string()))
-        }
-
-        /// Reads the response to this operation into its answer, or the way it failed.
-        pub async fn response(response: http::Response<ByteStream>) -> Result<Answer, Error> {
-            let (parts, body) = response.into_parts();
-            match parts.status.as_u16() {
-                200 => {
-                    let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::PipelineBody>(&bytes)
-                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
-                    Ok(value)
-                }
-                401 => {
-                    let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon46>(&bytes)
-                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
-                    Err(Error::Refused(Refusal::Status401(value)))
-                }
-                403 => {
-                    let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon47>(&bytes)
-                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
-                    Err(Error::Refused(Refusal::Status403(value)))
-                }
-                404 => {
-                    let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon48>(&bytes)
-                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
-                    Err(Error::Refused(Refusal::Status404(value)))
-                }
-                _ => {
-                    let bytes = collect(body).await.map_err(Error::Transport)?;
-                    Err(Error::Unlisted {
-                        status: parts.status,
-                        body: bytes,
-                    })
-                }
-            }
-        }
-
-        /// Sends the request through the transport and reads the response.
-        pub async fn send<T: Transport>(
-            transport: &T,
-            base: &str,
-            input: &Request,
-        ) -> Result<Answer, Error> {
-            let request = request(base, input)?;
-            let response = transport.send(request).await.map_err(Error::Transport)?;
-            self::response(response).await
-        }
-    }
-
-    pub mod set_pipeline {
-        use super::*;
-
-        /// What the operation is called with: its parameters, as text, and its body.
-        #[derive(Debug)]
-        pub struct Request {
-            pub project: String,
-            pub name: String,
-            pub body: crate::types::PipelineBody,
-        }
-
-        pub type Answer = crate::types::PipelineBody;
-
-        /// The refusals this operation lists, by status, with the body each carries.
-        #[derive(Debug)]
-        pub enum Refusal {
-            Status401(crate::types::Anon49),
-            Status403(crate::types::Anon50),
-            Status422(crate::types::Anon51),
-        }
-
-        pub type Error = super::super::Error<Refusal>;
-
-        /// The HTTP request for this operation, to send as it is or to change first (sign it, say).
-        pub fn request(base: &str, input: &Request) -> Result<http::Request<Bytes>, Error> {
-            if base.contains(['?', '#']) {
-                return Err(Error::Request(
-                    "the base address has a query or a fragment: give it as scheme://host[/prefix]"
-                        .to_owned(),
-                ));
-            }
-            let mut uri = String::from(base.trim_end_matches('/'));
-            uri.push_str("/api");
-            uri.push_str("/projects");
-            push_segment(&mut uri, &input.project).map_err(Error::Request)?;
-            uri.push_str("/pipelines");
-            push_segment(&mut uri, &input.name).map_err(Error::Request)?;
-            let mut query = String::new();
-
-            if !query.is_empty() {
-                uri.push('?');
-                uri.push_str(&query);
-            }
-            let mut builder = http::Request::builder()
-                .method(http::Method::PUT)
-                .uri(uri)
-                .header(http::header::ACCEPT, "application/json");
-
-            let body = &input.body;
-            builder = builder.header(http::header::CONTENT_TYPE, "application/json");
-            let payload = Bytes::from(
-                serde_json::to_vec(body).map_err(|error| Error::Request(error.to_string()))?,
-            );
-            builder
-                .body(payload)
-                .map_err(|error| Error::Request(error.to_string()))
-        }
-
-        /// Reads the response to this operation into its answer, or the way it failed.
-        pub async fn response(response: http::Response<ByteStream>) -> Result<Answer, Error> {
-            let (parts, body) = response.into_parts();
-            match parts.status.as_u16() {
-                200 => {
-                    let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::PipelineBody>(&bytes)
-                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
-                    Ok(value)
-                }
-                401 => {
-                    let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon49>(&bytes)
-                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
-                    Err(Error::Refused(Refusal::Status401(value)))
-                }
-                403 => {
-                    let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon50>(&bytes)
-                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
-                    Err(Error::Refused(Refusal::Status403(value)))
-                }
-                422 => {
-                    let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon51>(&bytes)
-                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
-                    Err(Error::Refused(Refusal::Status422(value)))
-                }
-                _ => {
-                    let bytes = collect(body).await.map_err(Error::Transport)?;
-                    Err(Error::Unlisted {
-                        status: parts.status,
-                        body: bytes,
-                    })
-                }
-            }
-        }
-
-        /// Sends the request through the transport and reads the response.
-        pub async fn send<T: Transport>(
-            transport: &T,
-            base: &str,
-            input: &Request,
-        ) -> Result<Answer, Error> {
-            let request = request(base, input)?;
-            let response = transport.send(request).await.map_err(Error::Transport)?;
-            self::response(response).await
-        }
-    }
-
-    pub mod read_role {
-        use super::*;
-
-        /// What the operation is called with: its parameters, as text, and its body.
-        #[derive(Debug)]
-        pub struct Request {
-            pub project: String,
-            pub role: String,
-        }
-
-        pub type Answer = crate::types::RoleView;
-
-        /// The refusals this operation lists, by status, with the body each carries.
-        #[derive(Debug)]
-        pub enum Refusal {
-            Status401(crate::types::Anon39),
-            Status403(crate::types::Anon40),
-        }
-
-        pub type Error = super::super::Error<Refusal>;
-
-        /// The HTTP request for this operation, to send as it is or to change first (sign it, say).
-        pub fn request(base: &str, input: &Request) -> Result<http::Request<Bytes>, Error> {
-            if base.contains(['?', '#']) {
-                return Err(Error::Request(
-                    "the base address has a query or a fragment: give it as scheme://host[/prefix]"
-                        .to_owned(),
-                ));
-            }
-            let mut uri = String::from(base.trim_end_matches('/'));
-            uri.push_str("/api");
-            uri.push_str("/projects");
-            push_segment(&mut uri, &input.project).map_err(Error::Request)?;
-            uri.push_str("/roles");
-            push_segment(&mut uri, &input.role).map_err(Error::Request)?;
-            let mut query = String::new();
-
-            if !query.is_empty() {
-                uri.push('?');
-                uri.push_str(&query);
-            }
-            let mut builder = http::Request::builder()
-                .method(http::Method::GET)
-                .uri(uri)
-                .header(http::header::ACCEPT, "application/json");
-
-            let payload = Bytes::new();
-            builder
-                .body(payload)
-                .map_err(|error| Error::Request(error.to_string()))
-        }
-
-        /// Reads the response to this operation into its answer, or the way it failed.
-        pub async fn response(response: http::Response<ByteStream>) -> Result<Answer, Error> {
-            let (parts, body) = response.into_parts();
-            match parts.status.as_u16() {
-                200 => {
-                    let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::RoleView>(&bytes)
-                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
-                    Ok(value)
-                }
-                401 => {
-                    let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon39>(&bytes)
-                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
-                    Err(Error::Refused(Refusal::Status401(value)))
-                }
-                403 => {
-                    let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon40>(&bytes)
-                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
-                    Err(Error::Refused(Refusal::Status403(value)))
-                }
-                _ => {
-                    let bytes = collect(body).await.map_err(Error::Transport)?;
-                    Err(Error::Unlisted {
-                        status: parts.status,
-                        body: bytes,
-                    })
-                }
-            }
-        }
-
-        /// Sends the request through the transport and reads the response.
-        pub async fn send<T: Transport>(
-            transport: &T,
-            base: &str,
-            input: &Request,
-        ) -> Result<Answer, Error> {
-            let request = request(base, input)?;
-            let response = transport.send(request).await.map_err(Error::Transport)?;
-            self::response(response).await
-        }
-    }
-
-    pub mod set_role {
-        use super::*;
-
-        /// What the operation is called with: its parameters, as text, and its body.
-        #[derive(Debug)]
-        pub struct Request {
-            pub project: String,
-            pub role: String,
-            pub body: crate::types::RoleView,
-        }
-
-        pub type Answer = crate::types::RoleView;
-
-        /// The refusals this operation lists, by status, with the body each carries.
-        #[derive(Debug)]
-        pub enum Refusal {
-            Status401(crate::types::Anon41),
-            Status403(crate::types::Anon42),
-            Status422(crate::types::Anon43),
-        }
-
-        pub type Error = super::super::Error<Refusal>;
-
-        /// The HTTP request for this operation, to send as it is or to change first (sign it, say).
-        pub fn request(base: &str, input: &Request) -> Result<http::Request<Bytes>, Error> {
-            if base.contains(['?', '#']) {
-                return Err(Error::Request(
-                    "the base address has a query or a fragment: give it as scheme://host[/prefix]"
-                        .to_owned(),
-                ));
-            }
-            let mut uri = String::from(base.trim_end_matches('/'));
-            uri.push_str("/api");
-            uri.push_str("/projects");
-            push_segment(&mut uri, &input.project).map_err(Error::Request)?;
-            uri.push_str("/roles");
-            push_segment(&mut uri, &input.role).map_err(Error::Request)?;
-            let mut query = String::new();
-
-            if !query.is_empty() {
-                uri.push('?');
-                uri.push_str(&query);
-            }
-            let mut builder = http::Request::builder()
-                .method(http::Method::PUT)
-                .uri(uri)
-                .header(http::header::ACCEPT, "application/json");
-
-            let body = &input.body;
-            builder = builder.header(http::header::CONTENT_TYPE, "application/json");
-            let payload = Bytes::from(
-                serde_json::to_vec(body).map_err(|error| Error::Request(error.to_string()))?,
-            );
-            builder
-                .body(payload)
-                .map_err(|error| Error::Request(error.to_string()))
-        }
-
-        /// Reads the response to this operation into its answer, or the way it failed.
-        pub async fn response(response: http::Response<ByteStream>) -> Result<Answer, Error> {
-            let (parts, body) = response.into_parts();
-            match parts.status.as_u16() {
-                200 => {
-                    let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::RoleView>(&bytes)
-                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
-                    Ok(value)
-                }
-                401 => {
-                    let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon41>(&bytes)
-                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
-                    Err(Error::Refused(Refusal::Status401(value)))
-                }
-                403 => {
-                    let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon42>(&bytes)
-                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
-                    Err(Error::Refused(Refusal::Status403(value)))
-                }
-                422 => {
-                    let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon43>(&bytes)
-                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
-                    Err(Error::Refused(Refusal::Status422(value)))
-                }
-                _ => {
-                    let bytes = collect(body).await.map_err(Error::Transport)?;
-                    Err(Error::Unlisted {
-                        status: parts.status,
-                        body: bytes,
-                    })
-                }
-            }
-        }
-
-        /// Sends the request through the transport and reads the response.
-        pub async fn send<T: Transport>(
-            transport: &T,
-            base: &str,
-            input: &Request,
-        ) -> Result<Answer, Error> {
-            let request = request(base, input)?;
-            let response = transport.send(request).await.map_err(Error::Transport)?;
-            self::response(response).await
-        }
-    }
-
-    pub mod read_settings {
-        use super::*;
-
-        /// What the operation is called with: its parameters, as text, and its body.
-        #[derive(Debug)]
-        pub struct Request {}
-
-        pub type Answer = crate::types::FactorySettings;
-
-        /// The refusals this operation lists, by status, with the body each carries.
-        #[derive(Debug)]
-        pub enum Refusal {
-            Status401(crate::types::Anon93),
-            Status403(crate::types::Anon94),
-        }
-
-        pub type Error = super::super::Error<Refusal>;
-
-        /// The HTTP request for this operation, to send as it is or to change first (sign it, say).
-        pub fn request(base: &str, input: &Request) -> Result<http::Request<Bytes>, Error> {
-            if base.contains(['?', '#']) {
-                return Err(Error::Request(
-                    "the base address has a query or a fragment: give it as scheme://host[/prefix]"
-                        .to_owned(),
-                ));
-            }
-            let mut uri = String::from(base.trim_end_matches('/'));
-            uri.push_str("/api");
-            uri.push_str("/settings");
-            let mut query = String::new();
-
-            if !query.is_empty() {
-                uri.push('?');
-                uri.push_str(&query);
-            }
-            let mut builder = http::Request::builder()
-                .method(http::Method::GET)
-                .uri(uri)
-                .header(http::header::ACCEPT, "application/json");
-
-            let payload = Bytes::new();
-            builder
-                .body(payload)
-                .map_err(|error| Error::Request(error.to_string()))
-        }
-
-        /// Reads the response to this operation into its answer, or the way it failed.
-        pub async fn response(response: http::Response<ByteStream>) -> Result<Answer, Error> {
-            let (parts, body) = response.into_parts();
-            match parts.status.as_u16() {
-                200 => {
-                    let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::FactorySettings>(&bytes)
-                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
-                    Ok(value)
-                }
-                401 => {
-                    let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon93>(&bytes)
-                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
-                    Err(Error::Refused(Refusal::Status401(value)))
-                }
-                403 => {
-                    let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon94>(&bytes)
-                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
-                    Err(Error::Refused(Refusal::Status403(value)))
-                }
-                _ => {
-                    let bytes = collect(body).await.map_err(Error::Transport)?;
-                    Err(Error::Unlisted {
-                        status: parts.status,
-                        body: bytes,
-                    })
-                }
-            }
-        }
-
-        /// Sends the request through the transport and reads the response.
-        pub async fn send<T: Transport>(
-            transport: &T,
-            base: &str,
-            input: &Request,
-        ) -> Result<Answer, Error> {
-            let request = request(base, input)?;
-            let response = transport.send(request).await.map_err(Error::Transport)?;
-            self::response(response).await
-        }
-    }
-
-    pub mod set_settings {
-        use super::*;
-
-        /// What the operation is called with: its parameters, as text, and its body.
-        #[derive(Debug)]
-        pub struct Request {
-            pub body: crate::types::FactorySettings,
-        }
-
-        pub type Answer = crate::types::FactorySettings;
-
-        /// The refusals this operation lists, by status, with the body each carries.
-        #[derive(Debug)]
-        pub enum Refusal {
-            Status401(crate::types::Anon95),
-            Status403(crate::types::Anon96),
-            Status422(crate::types::Anon97),
-        }
-
-        pub type Error = super::super::Error<Refusal>;
-
-        /// The HTTP request for this operation, to send as it is or to change first (sign it, say).
-        pub fn request(base: &str, input: &Request) -> Result<http::Request<Bytes>, Error> {
-            if base.contains(['?', '#']) {
-                return Err(Error::Request(
-                    "the base address has a query or a fragment: give it as scheme://host[/prefix]"
-                        .to_owned(),
-                ));
-            }
-            let mut uri = String::from(base.trim_end_matches('/'));
-            uri.push_str("/api");
-            uri.push_str("/settings");
-            let mut query = String::new();
-
-            if !query.is_empty() {
-                uri.push('?');
-                uri.push_str(&query);
-            }
-            let mut builder = http::Request::builder()
-                .method(http::Method::PUT)
-                .uri(uri)
-                .header(http::header::ACCEPT, "application/json");
-
-            let body = &input.body;
-            builder = builder.header(http::header::CONTENT_TYPE, "application/json");
-            let payload = Bytes::from(
-                serde_json::to_vec(body).map_err(|error| Error::Request(error.to_string()))?,
-            );
-            builder
-                .body(payload)
-                .map_err(|error| Error::Request(error.to_string()))
-        }
-
-        /// Reads the response to this operation into its answer, or the way it failed.
-        pub async fn response(response: http::Response<ByteStream>) -> Result<Answer, Error> {
-            let (parts, body) = response.into_parts();
-            match parts.status.as_u16() {
-                200 => {
-                    let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::FactorySettings>(&bytes)
-                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
-                    Ok(value)
-                }
-                401 => {
-                    let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon95>(&bytes)
-                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
-                    Err(Error::Refused(Refusal::Status401(value)))
-                }
-                403 => {
-                    let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon96>(&bytes)
-                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
-                    Err(Error::Refused(Refusal::Status403(value)))
-                }
-                422 => {
-                    let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon97>(&bytes)
-                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
-                    Err(Error::Refused(Refusal::Status422(value)))
-                }
-                _ => {
-                    let bytes = collect(body).await.map_err(Error::Transport)?;
-                    Err(Error::Unlisted {
-                        status: parts.status,
-                        body: bytes,
-                    })
-                }
-            }
-        }
-
-        /// Sends the request through the transport and reads the response.
-        pub async fn send<T: Transport>(
-            transport: &T,
-            base: &str,
-            input: &Request,
-        ) -> Result<Answer, Error> {
-            let request = request(base, input)?;
-            let response = transport.send(request).await.map_err(Error::Transport)?;
-            self::response(response).await
-        }
-    }
-
-    pub mod list_sign_in_forges {
-        use super::*;
-
-        /// What the operation is called with: its parameters, as text, and its body.
-        #[derive(Debug)]
-        pub struct Request {}
-
-        pub type Answer = crate::types::SignInForgeList;
-
-        /// The refusals this operation lists, by status, with the body each carries.
-        #[derive(Debug)]
-        pub enum Refusal {
-            Status401(crate::types::Anon82),
-            Status403(crate::types::Anon83),
-        }
-
-        pub type Error = super::super::Error<Refusal>;
-
-        /// The HTTP request for this operation, to send as it is or to change first (sign it, say).
-        pub fn request(base: &str, input: &Request) -> Result<http::Request<Bytes>, Error> {
-            if base.contains(['?', '#']) {
-                return Err(Error::Request(
-                    "the base address has a query or a fragment: give it as scheme://host[/prefix]"
-                        .to_owned(),
-                ));
-            }
-            let mut uri = String::from(base.trim_end_matches('/'));
-            uri.push_str("/api");
-            uri.push_str("/sign-in-forges");
-            let mut query = String::new();
-
-            if !query.is_empty() {
-                uri.push('?');
-                uri.push_str(&query);
-            }
-            let mut builder = http::Request::builder()
-                .method(http::Method::GET)
-                .uri(uri)
-                .header(http::header::ACCEPT, "application/json");
-
-            let payload = Bytes::new();
-            builder
-                .body(payload)
-                .map_err(|error| Error::Request(error.to_string()))
-        }
-
-        /// Reads the response to this operation into its answer, or the way it failed.
-        pub async fn response(response: http::Response<ByteStream>) -> Result<Answer, Error> {
-            let (parts, body) = response.into_parts();
-            match parts.status.as_u16() {
-                200 => {
-                    let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::SignInForgeList>(&bytes)
-                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
-                    Ok(value)
-                }
-                401 => {
-                    let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon82>(&bytes)
-                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
-                    Err(Error::Refused(Refusal::Status401(value)))
-                }
-                403 => {
-                    let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon83>(&bytes)
-                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
-                    Err(Error::Refused(Refusal::Status403(value)))
-                }
-                _ => {
-                    let bytes = collect(body).await.map_err(Error::Transport)?;
-                    Err(Error::Unlisted {
-                        status: parts.status,
-                        body: bytes,
-                    })
-                }
-            }
-        }
-
-        /// Sends the request through the transport and reads the response.
-        pub async fn send<T: Transport>(
-            transport: &T,
-            base: &str,
-            input: &Request,
-        ) -> Result<Answer, Error> {
-            let request = request(base, input)?;
-            let response = transport.send(request).await.map_err(Error::Transport)?;
-            self::response(response).await
-        }
-    }
-
-    pub mod remove_sign_in_forge {
-        use super::*;
-
-        /// What the operation is called with: its parameters, as text, and its body.
-        #[derive(Debug)]
-        pub struct Request {
-            pub name: String,
-        }
-
-        pub type Answer = ();
-
-        /// The refusals this operation lists, by status, with the body each carries.
-        #[derive(Debug)]
-        pub enum Refusal {
             Status401(crate::types::Anon90),
             Status403(crate::types::Anon91),
             Status404(crate::types::Anon92),
@@ -5015,8 +3813,8 @@ pub mod jidoka_api {
             }
             let mut uri = String::from(base.trim_end_matches('/'));
             uri.push_str("/api");
-            uri.push_str("/sign-in-forges");
-            push_segment(&mut uri, &input.name).map_err(Error::Request)?;
+            uri.push_str("/projects");
+            push_segment(&mut uri, &input.project).map_err(Error::Request)?;
             let mut query = String::new();
 
             if !query.is_empty() {
@@ -5079,6 +3877,1602 @@ pub mod jidoka_api {
         }
     }
 
+    pub mod read_project {
+        use super::*;
+
+        /// What the operation is called with: its parameters, as text, and its body.
+        #[derive(Debug)]
+        pub struct Request {
+            pub project: String,
+        }
+
+        pub type Answer = crate::types::ProjectView;
+
+        /// The refusals this operation lists, by status, with the body each carries.
+        #[derive(Debug)]
+        pub enum Refusal {
+            Status401(crate::types::Anon84),
+            Status403(crate::types::Anon85),
+            Status404(crate::types::Anon86),
+        }
+
+        pub type Error = super::super::Error<Refusal>;
+
+        /// The HTTP request for this operation, to send as it is or to change first (sign it, say).
+        pub fn request(base: &str, input: &Request) -> Result<http::Request<Bytes>, Error> {
+            if base.contains(['?', '#']) {
+                return Err(Error::Request(
+                    "the base address has a query or a fragment: give it as scheme://host[/prefix]"
+                        .to_owned(),
+                ));
+            }
+            let mut uri = String::from(base.trim_end_matches('/'));
+            uri.push_str("/api");
+            uri.push_str("/projects");
+            push_segment(&mut uri, &input.project).map_err(Error::Request)?;
+            let mut query = String::new();
+
+            if !query.is_empty() {
+                uri.push('?');
+                uri.push_str(&query);
+            }
+            let mut builder = http::Request::builder()
+                .method(http::Method::GET)
+                .uri(uri)
+                .header(http::header::ACCEPT, "application/json");
+
+            let payload = Bytes::new();
+            builder
+                .body(payload)
+                .map_err(|error| Error::Request(error.to_string()))
+        }
+
+        /// Reads the response to this operation into its answer, or the way it failed.
+        pub async fn response(response: http::Response<ByteStream>) -> Result<Answer, Error> {
+            let (parts, body) = response.into_parts();
+            match parts.status.as_u16() {
+                200 => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    let value = serde_json::from_slice::<crate::types::ProjectView>(&bytes)
+                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
+                    Ok(value)
+                }
+                401 => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    let value = serde_json::from_slice::<crate::types::Anon84>(&bytes)
+                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
+                    Err(Error::Refused(Refusal::Status401(value)))
+                }
+                403 => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    let value = serde_json::from_slice::<crate::types::Anon85>(&bytes)
+                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
+                    Err(Error::Refused(Refusal::Status403(value)))
+                }
+                404 => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    let value = serde_json::from_slice::<crate::types::Anon86>(&bytes)
+                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
+                    Err(Error::Refused(Refusal::Status404(value)))
+                }
+                _ => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    Err(Error::Unlisted {
+                        status: parts.status,
+                        body: bytes,
+                    })
+                }
+            }
+        }
+
+        /// Sends the request through the transport and reads the response.
+        pub async fn send<T: Transport>(
+            transport: &T,
+            base: &str,
+            input: &Request,
+        ) -> Result<Answer, Error> {
+            let request = request(base, input)?;
+            let response = transport.send(request).await.map_err(Error::Transport)?;
+            self::response(response).await
+        }
+    }
+
+    pub mod set_project {
+        use super::*;
+
+        /// What the operation is called with: its parameters, as text, and its body.
+        #[derive(Debug)]
+        pub struct Request {
+            pub project: String,
+            pub body: crate::types::ProjectSetting,
+        }
+
+        pub type Answer = crate::types::ProjectView;
+
+        /// The refusals this operation lists, by status, with the body each carries.
+        #[derive(Debug)]
+        pub enum Refusal {
+            Status401(crate::types::Anon87),
+            Status403(crate::types::Anon88),
+            Status422(crate::types::Anon89),
+        }
+
+        pub type Error = super::super::Error<Refusal>;
+
+        /// The HTTP request for this operation, to send as it is or to change first (sign it, say).
+        pub fn request(base: &str, input: &Request) -> Result<http::Request<Bytes>, Error> {
+            if base.contains(['?', '#']) {
+                return Err(Error::Request(
+                    "the base address has a query or a fragment: give it as scheme://host[/prefix]"
+                        .to_owned(),
+                ));
+            }
+            let mut uri = String::from(base.trim_end_matches('/'));
+            uri.push_str("/api");
+            uri.push_str("/projects");
+            push_segment(&mut uri, &input.project).map_err(Error::Request)?;
+            let mut query = String::new();
+
+            if !query.is_empty() {
+                uri.push('?');
+                uri.push_str(&query);
+            }
+            let mut builder = http::Request::builder()
+                .method(http::Method::PUT)
+                .uri(uri)
+                .header(http::header::ACCEPT, "application/json");
+
+            let body = &input.body;
+            builder = builder.header(http::header::CONTENT_TYPE, "application/json");
+            let payload = Bytes::from(
+                serde_json::to_vec(body).map_err(|error| Error::Request(error.to_string()))?,
+            );
+            builder
+                .body(payload)
+                .map_err(|error| Error::Request(error.to_string()))
+        }
+
+        /// Reads the response to this operation into its answer, or the way it failed.
+        pub async fn response(response: http::Response<ByteStream>) -> Result<Answer, Error> {
+            let (parts, body) = response.into_parts();
+            match parts.status.as_u16() {
+                200 => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    let value = serde_json::from_slice::<crate::types::ProjectView>(&bytes)
+                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
+                    Ok(value)
+                }
+                401 => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    let value = serde_json::from_slice::<crate::types::Anon87>(&bytes)
+                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
+                    Err(Error::Refused(Refusal::Status401(value)))
+                }
+                403 => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    let value = serde_json::from_slice::<crate::types::Anon88>(&bytes)
+                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
+                    Err(Error::Refused(Refusal::Status403(value)))
+                }
+                422 => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    let value = serde_json::from_slice::<crate::types::Anon89>(&bytes)
+                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
+                    Err(Error::Refused(Refusal::Status422(value)))
+                }
+                _ => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    Err(Error::Unlisted {
+                        status: parts.status,
+                        body: bytes,
+                    })
+                }
+            }
+        }
+
+        /// Sends the request through the transport and reads the response.
+        pub async fn send<T: Transport>(
+            transport: &T,
+            base: &str,
+            input: &Request,
+        ) -> Result<Answer, Error> {
+            let request = request(base, input)?;
+            let response = transport.send(request).await.map_err(Error::Transport)?;
+            self::response(response).await
+        }
+    }
+
+    pub mod list_failures {
+        use super::*;
+
+        /// What the operation is called with: its parameters, as text, and its body.
+        #[derive(Debug)]
+        pub struct Request {
+            pub project: String,
+            pub after: Option<String>,
+            pub open: Option<String>,
+        }
+
+        pub type Answer = Vec<crate::types::FailureView>;
+
+        /// The refusals this operation lists, by status, with the body each carries.
+        #[derive(Debug)]
+        pub enum Refusal {
+            Status401(crate::types::Anon15),
+            Status403(crate::types::Anon16),
+        }
+
+        pub type Error = super::super::Error<Refusal>;
+
+        /// The HTTP request for this operation, to send as it is or to change first (sign it, say).
+        pub fn request(base: &str, input: &Request) -> Result<http::Request<Bytes>, Error> {
+            if base.contains(['?', '#']) {
+                return Err(Error::Request(
+                    "the base address has a query or a fragment: give it as scheme://host[/prefix]"
+                        .to_owned(),
+                ));
+            }
+            let mut uri = String::from(base.trim_end_matches('/'));
+            uri.push_str("/api");
+            uri.push_str("/projects");
+            push_segment(&mut uri, &input.project).map_err(Error::Request)?;
+            uri.push_str("/failures");
+            let mut query = String::new();
+            if let Some(value) = &input.after {
+                push_pair(&mut query, "after", &encode_query(value));
+            }
+            if let Some(value) = &input.open {
+                push_pair(&mut query, "open", &encode_query(value));
+            }
+            if !query.is_empty() {
+                uri.push('?');
+                uri.push_str(&query);
+            }
+            let mut builder = http::Request::builder()
+                .method(http::Method::GET)
+                .uri(uri)
+                .header(http::header::ACCEPT, "application/json");
+
+            let payload = Bytes::new();
+            builder
+                .body(payload)
+                .map_err(|error| Error::Request(error.to_string()))
+        }
+
+        /// Reads the response to this operation into its answer, or the way it failed.
+        pub async fn response(response: http::Response<ByteStream>) -> Result<Answer, Error> {
+            let (parts, body) = response.into_parts();
+            match parts.status.as_u16() {
+                200 => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    let value = serde_json::from_slice::<Vec<crate::types::FailureView>>(&bytes)
+                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
+                    Ok(value)
+                }
+                401 => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    let value = serde_json::from_slice::<crate::types::Anon15>(&bytes)
+                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
+                    Err(Error::Refused(Refusal::Status401(value)))
+                }
+                403 => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    let value = serde_json::from_slice::<crate::types::Anon16>(&bytes)
+                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
+                    Err(Error::Refused(Refusal::Status403(value)))
+                }
+                _ => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    Err(Error::Unlisted {
+                        status: parts.status,
+                        body: bytes,
+                    })
+                }
+            }
+        }
+
+        /// Sends the request through the transport and reads the response.
+        pub async fn send<T: Transport>(
+            transport: &T,
+            base: &str,
+            input: &Request,
+        ) -> Result<Answer, Error> {
+            let request = request(base, input)?;
+            let response = transport.send(request).await.map_err(Error::Transport)?;
+            self::response(response).await
+        }
+    }
+
+    pub mod list_inbox {
+        use super::*;
+
+        /// What the operation is called with: its parameters, as text, and its body.
+        #[derive(Debug)]
+        pub struct Request {
+            pub project: String,
+            pub inbox: String,
+            pub after: Option<String>,
+            pub open: Option<String>,
+        }
+
+        pub type Answer = Vec<crate::types::MessageView>;
+
+        /// The refusals this operation lists, by status, with the body each carries.
+        #[derive(Debug)]
+        pub enum Refusal {
+            Status401(crate::types::Anon11),
+            Status403(crate::types::Anon12),
+        }
+
+        pub type Error = super::super::Error<Refusal>;
+
+        /// The HTTP request for this operation, to send as it is or to change first (sign it, say).
+        pub fn request(base: &str, input: &Request) -> Result<http::Request<Bytes>, Error> {
+            if base.contains(['?', '#']) {
+                return Err(Error::Request(
+                    "the base address has a query or a fragment: give it as scheme://host[/prefix]"
+                        .to_owned(),
+                ));
+            }
+            let mut uri = String::from(base.trim_end_matches('/'));
+            uri.push_str("/api");
+            uri.push_str("/projects");
+            push_segment(&mut uri, &input.project).map_err(Error::Request)?;
+            uri.push_str("/inboxes");
+            push_segment(&mut uri, &input.inbox).map_err(Error::Request)?;
+            uri.push_str("/messages");
+            let mut query = String::new();
+            if let Some(value) = &input.after {
+                push_pair(&mut query, "after", &encode_query(value));
+            }
+            if let Some(value) = &input.open {
+                push_pair(&mut query, "open", &encode_query(value));
+            }
+            if !query.is_empty() {
+                uri.push('?');
+                uri.push_str(&query);
+            }
+            let mut builder = http::Request::builder()
+                .method(http::Method::GET)
+                .uri(uri)
+                .header(http::header::ACCEPT, "application/json");
+
+            let payload = Bytes::new();
+            builder
+                .body(payload)
+                .map_err(|error| Error::Request(error.to_string()))
+        }
+
+        /// Reads the response to this operation into its answer, or the way it failed.
+        pub async fn response(response: http::Response<ByteStream>) -> Result<Answer, Error> {
+            let (parts, body) = response.into_parts();
+            match parts.status.as_u16() {
+                200 => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    let value = serde_json::from_slice::<Vec<crate::types::MessageView>>(&bytes)
+                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
+                    Ok(value)
+                }
+                401 => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    let value = serde_json::from_slice::<crate::types::Anon11>(&bytes)
+                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
+                    Err(Error::Refused(Refusal::Status401(value)))
+                }
+                403 => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    let value = serde_json::from_slice::<crate::types::Anon12>(&bytes)
+                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
+                    Err(Error::Refused(Refusal::Status403(value)))
+                }
+                _ => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    Err(Error::Unlisted {
+                        status: parts.status,
+                        body: bytes,
+                    })
+                }
+            }
+        }
+
+        /// Sends the request through the transport and reads the response.
+        pub async fn send<T: Transport>(
+            transport: &T,
+            base: &str,
+            input: &Request,
+        ) -> Result<Answer, Error> {
+            let request = request(base, input)?;
+            let response = transport.send(request).await.map_err(Error::Transport)?;
+            self::response(response).await
+        }
+    }
+
+    pub mod replace_worker {
+        use super::*;
+
+        /// What the operation is called with: its parameters, as text, and its body.
+        #[derive(Debug)]
+        pub struct Request {
+            pub project: String,
+            pub number: String,
+            pub role: String,
+        }
+
+        pub type Answer = crate::types::WorkerReplaced;
+
+        /// The refusals this operation lists, by status, with the body each carries.
+        #[derive(Debug)]
+        pub enum Refusal {
+            Status401(crate::types::Anon109),
+            Status403(crate::types::Anon110),
+            Status404(crate::types::Anon111),
+        }
+
+        pub type Error = super::super::Error<Refusal>;
+
+        /// The HTTP request for this operation, to send as it is or to change first (sign it, say).
+        pub fn request(base: &str, input: &Request) -> Result<http::Request<Bytes>, Error> {
+            if base.contains(['?', '#']) {
+                return Err(Error::Request(
+                    "the base address has a query or a fragment: give it as scheme://host[/prefix]"
+                        .to_owned(),
+                ));
+            }
+            let mut uri = String::from(base.trim_end_matches('/'));
+            uri.push_str("/api");
+            uri.push_str("/projects");
+            push_segment(&mut uri, &input.project).map_err(Error::Request)?;
+            uri.push_str("/issues");
+            push_segment(&mut uri, &input.number).map_err(Error::Request)?;
+            uri.push_str("/roles");
+            push_segment(&mut uri, &input.role).map_err(Error::Request)?;
+            uri.push_str("/replace");
+            let mut query = String::new();
+
+            if !query.is_empty() {
+                uri.push('?');
+                uri.push_str(&query);
+            }
+            let mut builder = http::Request::builder()
+                .method(http::Method::POST)
+                .uri(uri)
+                .header(http::header::ACCEPT, "application/json");
+
+            let payload = Bytes::new();
+            builder
+                .body(payload)
+                .map_err(|error| Error::Request(error.to_string()))
+        }
+
+        /// Reads the response to this operation into its answer, or the way it failed.
+        pub async fn response(response: http::Response<ByteStream>) -> Result<Answer, Error> {
+            let (parts, body) = response.into_parts();
+            match parts.status.as_u16() {
+                200 => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    let value = serde_json::from_slice::<crate::types::WorkerReplaced>(&bytes)
+                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
+                    Ok(value)
+                }
+                401 => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    let value = serde_json::from_slice::<crate::types::Anon109>(&bytes)
+                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
+                    Err(Error::Refused(Refusal::Status401(value)))
+                }
+                403 => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    let value = serde_json::from_slice::<crate::types::Anon110>(&bytes)
+                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
+                    Err(Error::Refused(Refusal::Status403(value)))
+                }
+                404 => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    let value = serde_json::from_slice::<crate::types::Anon111>(&bytes)
+                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
+                    Err(Error::Refused(Refusal::Status404(value)))
+                }
+                _ => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    Err(Error::Unlisted {
+                        status: parts.status,
+                        body: bytes,
+                    })
+                }
+            }
+        }
+
+        /// Sends the request through the transport and reads the response.
+        pub async fn send<T: Transport>(
+            transport: &T,
+            base: &str,
+            input: &Request,
+        ) -> Result<Answer, Error> {
+            let request = request(base, input)?;
+            let response = transport.send(request).await.map_err(Error::Transport)?;
+            self::response(response).await
+        }
+    }
+
+    pub mod list_merge_waits {
+        use super::*;
+
+        /// What the operation is called with: its parameters, as text, and its body.
+        #[derive(Debug)]
+        pub struct Request {
+            pub project: String,
+        }
+
+        pub type Answer = Vec<crate::types::MergeWaitView>;
+
+        /// The refusals this operation lists, by status, with the body each carries.
+        #[derive(Debug)]
+        pub enum Refusal {
+            Status401(crate::types::Anon9),
+            Status403(crate::types::Anon10),
+        }
+
+        pub type Error = super::super::Error<Refusal>;
+
+        /// The HTTP request for this operation, to send as it is or to change first (sign it, say).
+        pub fn request(base: &str, input: &Request) -> Result<http::Request<Bytes>, Error> {
+            if base.contains(['?', '#']) {
+                return Err(Error::Request(
+                    "the base address has a query or a fragment: give it as scheme://host[/prefix]"
+                        .to_owned(),
+                ));
+            }
+            let mut uri = String::from(base.trim_end_matches('/'));
+            uri.push_str("/api");
+            uri.push_str("/projects");
+            push_segment(&mut uri, &input.project).map_err(Error::Request)?;
+            uri.push_str("/merge-waits");
+            let mut query = String::new();
+
+            if !query.is_empty() {
+                uri.push('?');
+                uri.push_str(&query);
+            }
+            let mut builder = http::Request::builder()
+                .method(http::Method::GET)
+                .uri(uri)
+                .header(http::header::ACCEPT, "application/json");
+
+            let payload = Bytes::new();
+            builder
+                .body(payload)
+                .map_err(|error| Error::Request(error.to_string()))
+        }
+
+        /// Reads the response to this operation into its answer, or the way it failed.
+        pub async fn response(response: http::Response<ByteStream>) -> Result<Answer, Error> {
+            let (parts, body) = response.into_parts();
+            match parts.status.as_u16() {
+                200 => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    let value = serde_json::from_slice::<Vec<crate::types::MergeWaitView>>(&bytes)
+                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
+                    Ok(value)
+                }
+                401 => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    let value = serde_json::from_slice::<crate::types::Anon9>(&bytes)
+                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
+                    Err(Error::Refused(Refusal::Status401(value)))
+                }
+                403 => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    let value = serde_json::from_slice::<crate::types::Anon10>(&bytes)
+                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
+                    Err(Error::Refused(Refusal::Status403(value)))
+                }
+                _ => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    Err(Error::Unlisted {
+                        status: parts.status,
+                        body: bytes,
+                    })
+                }
+            }
+        }
+
+        /// Sends the request through the transport and reads the response.
+        pub async fn send<T: Transport>(
+            transport: &T,
+            base: &str,
+            input: &Request,
+        ) -> Result<Answer, Error> {
+            let request = request(base, input)?;
+            let response = transport.send(request).await.map_err(Error::Transport)?;
+            self::response(response).await
+        }
+    }
+
+    pub mod list_pipelines {
+        use super::*;
+
+        /// What the operation is called with: its parameters, as text, and its body.
+        #[derive(Debug)]
+        pub struct Request {
+            pub project: String,
+        }
+
+        pub type Answer = crate::types::PipelineNames;
+
+        /// The refusals this operation lists, by status, with the body each carries.
+        #[derive(Debug)]
+        pub enum Refusal {
+            Status401(crate::types::Anon55),
+            Status403(crate::types::Anon56),
+        }
+
+        pub type Error = super::super::Error<Refusal>;
+
+        /// The HTTP request for this operation, to send as it is or to change first (sign it, say).
+        pub fn request(base: &str, input: &Request) -> Result<http::Request<Bytes>, Error> {
+            if base.contains(['?', '#']) {
+                return Err(Error::Request(
+                    "the base address has a query or a fragment: give it as scheme://host[/prefix]"
+                        .to_owned(),
+                ));
+            }
+            let mut uri = String::from(base.trim_end_matches('/'));
+            uri.push_str("/api");
+            uri.push_str("/projects");
+            push_segment(&mut uri, &input.project).map_err(Error::Request)?;
+            uri.push_str("/pipelines");
+            let mut query = String::new();
+
+            if !query.is_empty() {
+                uri.push('?');
+                uri.push_str(&query);
+            }
+            let mut builder = http::Request::builder()
+                .method(http::Method::GET)
+                .uri(uri)
+                .header(http::header::ACCEPT, "application/json");
+
+            let payload = Bytes::new();
+            builder
+                .body(payload)
+                .map_err(|error| Error::Request(error.to_string()))
+        }
+
+        /// Reads the response to this operation into its answer, or the way it failed.
+        pub async fn response(response: http::Response<ByteStream>) -> Result<Answer, Error> {
+            let (parts, body) = response.into_parts();
+            match parts.status.as_u16() {
+                200 => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    let value = serde_json::from_slice::<crate::types::PipelineNames>(&bytes)
+                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
+                    Ok(value)
+                }
+                401 => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    let value = serde_json::from_slice::<crate::types::Anon55>(&bytes)
+                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
+                    Err(Error::Refused(Refusal::Status401(value)))
+                }
+                403 => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    let value = serde_json::from_slice::<crate::types::Anon56>(&bytes)
+                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
+                    Err(Error::Refused(Refusal::Status403(value)))
+                }
+                _ => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    Err(Error::Unlisted {
+                        status: parts.status,
+                        body: bytes,
+                    })
+                }
+            }
+        }
+
+        /// Sends the request through the transport and reads the response.
+        pub async fn send<T: Transport>(
+            transport: &T,
+            base: &str,
+            input: &Request,
+        ) -> Result<Answer, Error> {
+            let request = request(base, input)?;
+            let response = transport.send(request).await.map_err(Error::Transport)?;
+            self::response(response).await
+        }
+    }
+
+    pub mod clear_pipeline {
+        use super::*;
+
+        /// What the operation is called with: its parameters, as text, and its body.
+        #[derive(Debug)]
+        pub struct Request {
+            pub project: String,
+            pub name: String,
+        }
+
+        pub type Answer = ();
+
+        /// The refusals this operation lists, by status, with the body each carries.
+        #[derive(Debug)]
+        pub enum Refusal {
+            Status401(crate::types::Anon63),
+            Status403(crate::types::Anon64),
+            Status404(crate::types::Anon65),
+        }
+
+        pub type Error = super::super::Error<Refusal>;
+
+        /// The HTTP request for this operation, to send as it is or to change first (sign it, say).
+        pub fn request(base: &str, input: &Request) -> Result<http::Request<Bytes>, Error> {
+            if base.contains(['?', '#']) {
+                return Err(Error::Request(
+                    "the base address has a query or a fragment: give it as scheme://host[/prefix]"
+                        .to_owned(),
+                ));
+            }
+            let mut uri = String::from(base.trim_end_matches('/'));
+            uri.push_str("/api");
+            uri.push_str("/projects");
+            push_segment(&mut uri, &input.project).map_err(Error::Request)?;
+            uri.push_str("/pipelines");
+            push_segment(&mut uri, &input.name).map_err(Error::Request)?;
+            let mut query = String::new();
+
+            if !query.is_empty() {
+                uri.push('?');
+                uri.push_str(&query);
+            }
+            let mut builder = http::Request::builder()
+                .method(http::Method::DELETE)
+                .uri(uri)
+                .header(http::header::ACCEPT, "application/json");
+
+            let payload = Bytes::new();
+            builder
+                .body(payload)
+                .map_err(|error| Error::Request(error.to_string()))
+        }
+
+        /// Reads the response to this operation into its answer, or the way it failed.
+        pub async fn response(response: http::Response<ByteStream>) -> Result<Answer, Error> {
+            let (parts, body) = response.into_parts();
+            match parts.status.as_u16() {
+                204 => Ok(()),
+                401 => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    let value = serde_json::from_slice::<crate::types::Anon63>(&bytes)
+                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
+                    Err(Error::Refused(Refusal::Status401(value)))
+                }
+                403 => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    let value = serde_json::from_slice::<crate::types::Anon64>(&bytes)
+                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
+                    Err(Error::Refused(Refusal::Status403(value)))
+                }
+                404 => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    let value = serde_json::from_slice::<crate::types::Anon65>(&bytes)
+                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
+                    Err(Error::Refused(Refusal::Status404(value)))
+                }
+                _ => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    Err(Error::Unlisted {
+                        status: parts.status,
+                        body: bytes,
+                    })
+                }
+            }
+        }
+
+        /// Sends the request through the transport and reads the response.
+        pub async fn send<T: Transport>(
+            transport: &T,
+            base: &str,
+            input: &Request,
+        ) -> Result<Answer, Error> {
+            let request = request(base, input)?;
+            let response = transport.send(request).await.map_err(Error::Transport)?;
+            self::response(response).await
+        }
+    }
+
+    pub mod read_pipeline {
+        use super::*;
+
+        /// What the operation is called with: its parameters, as text, and its body.
+        #[derive(Debug)]
+        pub struct Request {
+            pub project: String,
+            pub name: String,
+        }
+
+        pub type Answer = crate::types::PipelineBody;
+
+        /// The refusals this operation lists, by status, with the body each carries.
+        #[derive(Debug)]
+        pub enum Refusal {
+            Status401(crate::types::Anon57),
+            Status403(crate::types::Anon58),
+            Status404(crate::types::Anon59),
+        }
+
+        pub type Error = super::super::Error<Refusal>;
+
+        /// The HTTP request for this operation, to send as it is or to change first (sign it, say).
+        pub fn request(base: &str, input: &Request) -> Result<http::Request<Bytes>, Error> {
+            if base.contains(['?', '#']) {
+                return Err(Error::Request(
+                    "the base address has a query or a fragment: give it as scheme://host[/prefix]"
+                        .to_owned(),
+                ));
+            }
+            let mut uri = String::from(base.trim_end_matches('/'));
+            uri.push_str("/api");
+            uri.push_str("/projects");
+            push_segment(&mut uri, &input.project).map_err(Error::Request)?;
+            uri.push_str("/pipelines");
+            push_segment(&mut uri, &input.name).map_err(Error::Request)?;
+            let mut query = String::new();
+
+            if !query.is_empty() {
+                uri.push('?');
+                uri.push_str(&query);
+            }
+            let mut builder = http::Request::builder()
+                .method(http::Method::GET)
+                .uri(uri)
+                .header(http::header::ACCEPT, "application/json");
+
+            let payload = Bytes::new();
+            builder
+                .body(payload)
+                .map_err(|error| Error::Request(error.to_string()))
+        }
+
+        /// Reads the response to this operation into its answer, or the way it failed.
+        pub async fn response(response: http::Response<ByteStream>) -> Result<Answer, Error> {
+            let (parts, body) = response.into_parts();
+            match parts.status.as_u16() {
+                200 => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    let value = serde_json::from_slice::<crate::types::PipelineBody>(&bytes)
+                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
+                    Ok(value)
+                }
+                401 => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    let value = serde_json::from_slice::<crate::types::Anon57>(&bytes)
+                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
+                    Err(Error::Refused(Refusal::Status401(value)))
+                }
+                403 => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    let value = serde_json::from_slice::<crate::types::Anon58>(&bytes)
+                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
+                    Err(Error::Refused(Refusal::Status403(value)))
+                }
+                404 => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    let value = serde_json::from_slice::<crate::types::Anon59>(&bytes)
+                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
+                    Err(Error::Refused(Refusal::Status404(value)))
+                }
+                _ => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    Err(Error::Unlisted {
+                        status: parts.status,
+                        body: bytes,
+                    })
+                }
+            }
+        }
+
+        /// Sends the request through the transport and reads the response.
+        pub async fn send<T: Transport>(
+            transport: &T,
+            base: &str,
+            input: &Request,
+        ) -> Result<Answer, Error> {
+            let request = request(base, input)?;
+            let response = transport.send(request).await.map_err(Error::Transport)?;
+            self::response(response).await
+        }
+    }
+
+    pub mod set_pipeline {
+        use super::*;
+
+        /// What the operation is called with: its parameters, as text, and its body.
+        #[derive(Debug)]
+        pub struct Request {
+            pub project: String,
+            pub name: String,
+            pub body: crate::types::PipelineBody,
+        }
+
+        pub type Answer = crate::types::PipelineBody;
+
+        /// The refusals this operation lists, by status, with the body each carries.
+        #[derive(Debug)]
+        pub enum Refusal {
+            Status401(crate::types::Anon60),
+            Status403(crate::types::Anon61),
+            Status422(crate::types::Anon62),
+        }
+
+        pub type Error = super::super::Error<Refusal>;
+
+        /// The HTTP request for this operation, to send as it is or to change first (sign it, say).
+        pub fn request(base: &str, input: &Request) -> Result<http::Request<Bytes>, Error> {
+            if base.contains(['?', '#']) {
+                return Err(Error::Request(
+                    "the base address has a query or a fragment: give it as scheme://host[/prefix]"
+                        .to_owned(),
+                ));
+            }
+            let mut uri = String::from(base.trim_end_matches('/'));
+            uri.push_str("/api");
+            uri.push_str("/projects");
+            push_segment(&mut uri, &input.project).map_err(Error::Request)?;
+            uri.push_str("/pipelines");
+            push_segment(&mut uri, &input.name).map_err(Error::Request)?;
+            let mut query = String::new();
+
+            if !query.is_empty() {
+                uri.push('?');
+                uri.push_str(&query);
+            }
+            let mut builder = http::Request::builder()
+                .method(http::Method::PUT)
+                .uri(uri)
+                .header(http::header::ACCEPT, "application/json");
+
+            let body = &input.body;
+            builder = builder.header(http::header::CONTENT_TYPE, "application/json");
+            let payload = Bytes::from(
+                serde_json::to_vec(body).map_err(|error| Error::Request(error.to_string()))?,
+            );
+            builder
+                .body(payload)
+                .map_err(|error| Error::Request(error.to_string()))
+        }
+
+        /// Reads the response to this operation into its answer, or the way it failed.
+        pub async fn response(response: http::Response<ByteStream>) -> Result<Answer, Error> {
+            let (parts, body) = response.into_parts();
+            match parts.status.as_u16() {
+                200 => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    let value = serde_json::from_slice::<crate::types::PipelineBody>(&bytes)
+                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
+                    Ok(value)
+                }
+                401 => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    let value = serde_json::from_slice::<crate::types::Anon60>(&bytes)
+                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
+                    Err(Error::Refused(Refusal::Status401(value)))
+                }
+                403 => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    let value = serde_json::from_slice::<crate::types::Anon61>(&bytes)
+                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
+                    Err(Error::Refused(Refusal::Status403(value)))
+                }
+                422 => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    let value = serde_json::from_slice::<crate::types::Anon62>(&bytes)
+                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
+                    Err(Error::Refused(Refusal::Status422(value)))
+                }
+                _ => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    Err(Error::Unlisted {
+                        status: parts.status,
+                        body: bytes,
+                    })
+                }
+            }
+        }
+
+        /// Sends the request through the transport and reads the response.
+        pub async fn send<T: Transport>(
+            transport: &T,
+            base: &str,
+            input: &Request,
+        ) -> Result<Answer, Error> {
+            let request = request(base, input)?;
+            let response = transport.send(request).await.map_err(Error::Transport)?;
+            self::response(response).await
+        }
+    }
+
+    pub mod read_role {
+        use super::*;
+
+        /// What the operation is called with: its parameters, as text, and its body.
+        #[derive(Debug)]
+        pub struct Request {
+            pub project: String,
+            pub role: String,
+        }
+
+        pub type Answer = crate::types::RoleView;
+
+        /// The refusals this operation lists, by status, with the body each carries.
+        #[derive(Debug)]
+        pub enum Refusal {
+            Status401(crate::types::Anon50),
+            Status403(crate::types::Anon51),
+        }
+
+        pub type Error = super::super::Error<Refusal>;
+
+        /// The HTTP request for this operation, to send as it is or to change first (sign it, say).
+        pub fn request(base: &str, input: &Request) -> Result<http::Request<Bytes>, Error> {
+            if base.contains(['?', '#']) {
+                return Err(Error::Request(
+                    "the base address has a query or a fragment: give it as scheme://host[/prefix]"
+                        .to_owned(),
+                ));
+            }
+            let mut uri = String::from(base.trim_end_matches('/'));
+            uri.push_str("/api");
+            uri.push_str("/projects");
+            push_segment(&mut uri, &input.project).map_err(Error::Request)?;
+            uri.push_str("/roles");
+            push_segment(&mut uri, &input.role).map_err(Error::Request)?;
+            let mut query = String::new();
+
+            if !query.is_empty() {
+                uri.push('?');
+                uri.push_str(&query);
+            }
+            let mut builder = http::Request::builder()
+                .method(http::Method::GET)
+                .uri(uri)
+                .header(http::header::ACCEPT, "application/json");
+
+            let payload = Bytes::new();
+            builder
+                .body(payload)
+                .map_err(|error| Error::Request(error.to_string()))
+        }
+
+        /// Reads the response to this operation into its answer, or the way it failed.
+        pub async fn response(response: http::Response<ByteStream>) -> Result<Answer, Error> {
+            let (parts, body) = response.into_parts();
+            match parts.status.as_u16() {
+                200 => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    let value = serde_json::from_slice::<crate::types::RoleView>(&bytes)
+                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
+                    Ok(value)
+                }
+                401 => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    let value = serde_json::from_slice::<crate::types::Anon50>(&bytes)
+                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
+                    Err(Error::Refused(Refusal::Status401(value)))
+                }
+                403 => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    let value = serde_json::from_slice::<crate::types::Anon51>(&bytes)
+                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
+                    Err(Error::Refused(Refusal::Status403(value)))
+                }
+                _ => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    Err(Error::Unlisted {
+                        status: parts.status,
+                        body: bytes,
+                    })
+                }
+            }
+        }
+
+        /// Sends the request through the transport and reads the response.
+        pub async fn send<T: Transport>(
+            transport: &T,
+            base: &str,
+            input: &Request,
+        ) -> Result<Answer, Error> {
+            let request = request(base, input)?;
+            let response = transport.send(request).await.map_err(Error::Transport)?;
+            self::response(response).await
+        }
+    }
+
+    pub mod set_role {
+        use super::*;
+
+        /// What the operation is called with: its parameters, as text, and its body.
+        #[derive(Debug)]
+        pub struct Request {
+            pub project: String,
+            pub role: String,
+            pub body: crate::types::RoleView,
+        }
+
+        pub type Answer = crate::types::RoleView;
+
+        /// The refusals this operation lists, by status, with the body each carries.
+        #[derive(Debug)]
+        pub enum Refusal {
+            Status401(crate::types::Anon52),
+            Status403(crate::types::Anon53),
+            Status422(crate::types::Anon54),
+        }
+
+        pub type Error = super::super::Error<Refusal>;
+
+        /// The HTTP request for this operation, to send as it is or to change first (sign it, say).
+        pub fn request(base: &str, input: &Request) -> Result<http::Request<Bytes>, Error> {
+            if base.contains(['?', '#']) {
+                return Err(Error::Request(
+                    "the base address has a query or a fragment: give it as scheme://host[/prefix]"
+                        .to_owned(),
+                ));
+            }
+            let mut uri = String::from(base.trim_end_matches('/'));
+            uri.push_str("/api");
+            uri.push_str("/projects");
+            push_segment(&mut uri, &input.project).map_err(Error::Request)?;
+            uri.push_str("/roles");
+            push_segment(&mut uri, &input.role).map_err(Error::Request)?;
+            let mut query = String::new();
+
+            if !query.is_empty() {
+                uri.push('?');
+                uri.push_str(&query);
+            }
+            let mut builder = http::Request::builder()
+                .method(http::Method::PUT)
+                .uri(uri)
+                .header(http::header::ACCEPT, "application/json");
+
+            let body = &input.body;
+            builder = builder.header(http::header::CONTENT_TYPE, "application/json");
+            let payload = Bytes::from(
+                serde_json::to_vec(body).map_err(|error| Error::Request(error.to_string()))?,
+            );
+            builder
+                .body(payload)
+                .map_err(|error| Error::Request(error.to_string()))
+        }
+
+        /// Reads the response to this operation into its answer, or the way it failed.
+        pub async fn response(response: http::Response<ByteStream>) -> Result<Answer, Error> {
+            let (parts, body) = response.into_parts();
+            match parts.status.as_u16() {
+                200 => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    let value = serde_json::from_slice::<crate::types::RoleView>(&bytes)
+                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
+                    Ok(value)
+                }
+                401 => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    let value = serde_json::from_slice::<crate::types::Anon52>(&bytes)
+                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
+                    Err(Error::Refused(Refusal::Status401(value)))
+                }
+                403 => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    let value = serde_json::from_slice::<crate::types::Anon53>(&bytes)
+                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
+                    Err(Error::Refused(Refusal::Status403(value)))
+                }
+                422 => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    let value = serde_json::from_slice::<crate::types::Anon54>(&bytes)
+                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
+                    Err(Error::Refused(Refusal::Status422(value)))
+                }
+                _ => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    Err(Error::Unlisted {
+                        status: parts.status,
+                        body: bytes,
+                    })
+                }
+            }
+        }
+
+        /// Sends the request through the transport and reads the response.
+        pub async fn send<T: Transport>(
+            transport: &T,
+            base: &str,
+            input: &Request,
+        ) -> Result<Answer, Error> {
+            let request = request(base, input)?;
+            let response = transport.send(request).await.map_err(Error::Transport)?;
+            self::response(response).await
+        }
+    }
+
+    pub mod read_settings {
+        use super::*;
+
+        /// What the operation is called with: its parameters, as text, and its body.
+        #[derive(Debug)]
+        pub struct Request {}
+
+        pub type Answer = crate::types::FactorySettings;
+
+        /// The refusals this operation lists, by status, with the body each carries.
+        #[derive(Debug)]
+        pub enum Refusal {
+            Status401(crate::types::Anon104),
+            Status403(crate::types::Anon105),
+        }
+
+        pub type Error = super::super::Error<Refusal>;
+
+        /// The HTTP request for this operation, to send as it is or to change first (sign it, say).
+        pub fn request(base: &str, input: &Request) -> Result<http::Request<Bytes>, Error> {
+            if base.contains(['?', '#']) {
+                return Err(Error::Request(
+                    "the base address has a query or a fragment: give it as scheme://host[/prefix]"
+                        .to_owned(),
+                ));
+            }
+            let mut uri = String::from(base.trim_end_matches('/'));
+            uri.push_str("/api");
+            uri.push_str("/settings");
+            let mut query = String::new();
+
+            if !query.is_empty() {
+                uri.push('?');
+                uri.push_str(&query);
+            }
+            let mut builder = http::Request::builder()
+                .method(http::Method::GET)
+                .uri(uri)
+                .header(http::header::ACCEPT, "application/json");
+
+            let payload = Bytes::new();
+            builder
+                .body(payload)
+                .map_err(|error| Error::Request(error.to_string()))
+        }
+
+        /// Reads the response to this operation into its answer, or the way it failed.
+        pub async fn response(response: http::Response<ByteStream>) -> Result<Answer, Error> {
+            let (parts, body) = response.into_parts();
+            match parts.status.as_u16() {
+                200 => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    let value = serde_json::from_slice::<crate::types::FactorySettings>(&bytes)
+                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
+                    Ok(value)
+                }
+                401 => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    let value = serde_json::from_slice::<crate::types::Anon104>(&bytes)
+                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
+                    Err(Error::Refused(Refusal::Status401(value)))
+                }
+                403 => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    let value = serde_json::from_slice::<crate::types::Anon105>(&bytes)
+                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
+                    Err(Error::Refused(Refusal::Status403(value)))
+                }
+                _ => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    Err(Error::Unlisted {
+                        status: parts.status,
+                        body: bytes,
+                    })
+                }
+            }
+        }
+
+        /// Sends the request through the transport and reads the response.
+        pub async fn send<T: Transport>(
+            transport: &T,
+            base: &str,
+            input: &Request,
+        ) -> Result<Answer, Error> {
+            let request = request(base, input)?;
+            let response = transport.send(request).await.map_err(Error::Transport)?;
+            self::response(response).await
+        }
+    }
+
+    pub mod set_settings {
+        use super::*;
+
+        /// What the operation is called with: its parameters, as text, and its body.
+        #[derive(Debug)]
+        pub struct Request {
+            pub body: crate::types::FactorySettings,
+        }
+
+        pub type Answer = crate::types::FactorySettings;
+
+        /// The refusals this operation lists, by status, with the body each carries.
+        #[derive(Debug)]
+        pub enum Refusal {
+            Status401(crate::types::Anon106),
+            Status403(crate::types::Anon107),
+            Status422(crate::types::Anon108),
+        }
+
+        pub type Error = super::super::Error<Refusal>;
+
+        /// The HTTP request for this operation, to send as it is or to change first (sign it, say).
+        pub fn request(base: &str, input: &Request) -> Result<http::Request<Bytes>, Error> {
+            if base.contains(['?', '#']) {
+                return Err(Error::Request(
+                    "the base address has a query or a fragment: give it as scheme://host[/prefix]"
+                        .to_owned(),
+                ));
+            }
+            let mut uri = String::from(base.trim_end_matches('/'));
+            uri.push_str("/api");
+            uri.push_str("/settings");
+            let mut query = String::new();
+
+            if !query.is_empty() {
+                uri.push('?');
+                uri.push_str(&query);
+            }
+            let mut builder = http::Request::builder()
+                .method(http::Method::PUT)
+                .uri(uri)
+                .header(http::header::ACCEPT, "application/json");
+
+            let body = &input.body;
+            builder = builder.header(http::header::CONTENT_TYPE, "application/json");
+            let payload = Bytes::from(
+                serde_json::to_vec(body).map_err(|error| Error::Request(error.to_string()))?,
+            );
+            builder
+                .body(payload)
+                .map_err(|error| Error::Request(error.to_string()))
+        }
+
+        /// Reads the response to this operation into its answer, or the way it failed.
+        pub async fn response(response: http::Response<ByteStream>) -> Result<Answer, Error> {
+            let (parts, body) = response.into_parts();
+            match parts.status.as_u16() {
+                200 => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    let value = serde_json::from_slice::<crate::types::FactorySettings>(&bytes)
+                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
+                    Ok(value)
+                }
+                401 => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    let value = serde_json::from_slice::<crate::types::Anon106>(&bytes)
+                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
+                    Err(Error::Refused(Refusal::Status401(value)))
+                }
+                403 => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    let value = serde_json::from_slice::<crate::types::Anon107>(&bytes)
+                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
+                    Err(Error::Refused(Refusal::Status403(value)))
+                }
+                422 => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    let value = serde_json::from_slice::<crate::types::Anon108>(&bytes)
+                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
+                    Err(Error::Refused(Refusal::Status422(value)))
+                }
+                _ => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    Err(Error::Unlisted {
+                        status: parts.status,
+                        body: bytes,
+                    })
+                }
+            }
+        }
+
+        /// Sends the request through the transport and reads the response.
+        pub async fn send<T: Transport>(
+            transport: &T,
+            base: &str,
+            input: &Request,
+        ) -> Result<Answer, Error> {
+            let request = request(base, input)?;
+            let response = transport.send(request).await.map_err(Error::Transport)?;
+            self::response(response).await
+        }
+    }
+
+    pub mod list_sign_in_forges {
+        use super::*;
+
+        /// What the operation is called with: its parameters, as text, and its body.
+        #[derive(Debug)]
+        pub struct Request {}
+
+        pub type Answer = crate::types::SignInForgeList;
+
+        /// The refusals this operation lists, by status, with the body each carries.
+        #[derive(Debug)]
+        pub enum Refusal {
+            Status401(crate::types::Anon93),
+            Status403(crate::types::Anon94),
+        }
+
+        pub type Error = super::super::Error<Refusal>;
+
+        /// The HTTP request for this operation, to send as it is or to change first (sign it, say).
+        pub fn request(base: &str, input: &Request) -> Result<http::Request<Bytes>, Error> {
+            if base.contains(['?', '#']) {
+                return Err(Error::Request(
+                    "the base address has a query or a fragment: give it as scheme://host[/prefix]"
+                        .to_owned(),
+                ));
+            }
+            let mut uri = String::from(base.trim_end_matches('/'));
+            uri.push_str("/api");
+            uri.push_str("/sign-in-forges");
+            let mut query = String::new();
+
+            if !query.is_empty() {
+                uri.push('?');
+                uri.push_str(&query);
+            }
+            let mut builder = http::Request::builder()
+                .method(http::Method::GET)
+                .uri(uri)
+                .header(http::header::ACCEPT, "application/json");
+
+            let payload = Bytes::new();
+            builder
+                .body(payload)
+                .map_err(|error| Error::Request(error.to_string()))
+        }
+
+        /// Reads the response to this operation into its answer, or the way it failed.
+        pub async fn response(response: http::Response<ByteStream>) -> Result<Answer, Error> {
+            let (parts, body) = response.into_parts();
+            match parts.status.as_u16() {
+                200 => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    let value = serde_json::from_slice::<crate::types::SignInForgeList>(&bytes)
+                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
+                    Ok(value)
+                }
+                401 => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    let value = serde_json::from_slice::<crate::types::Anon93>(&bytes)
+                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
+                    Err(Error::Refused(Refusal::Status401(value)))
+                }
+                403 => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    let value = serde_json::from_slice::<crate::types::Anon94>(&bytes)
+                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
+                    Err(Error::Refused(Refusal::Status403(value)))
+                }
+                _ => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    Err(Error::Unlisted {
+                        status: parts.status,
+                        body: bytes,
+                    })
+                }
+            }
+        }
+
+        /// Sends the request through the transport and reads the response.
+        pub async fn send<T: Transport>(
+            transport: &T,
+            base: &str,
+            input: &Request,
+        ) -> Result<Answer, Error> {
+            let request = request(base, input)?;
+            let response = transport.send(request).await.map_err(Error::Transport)?;
+            self::response(response).await
+        }
+    }
+
+    pub mod remove_sign_in_forge {
+        use super::*;
+
+        /// What the operation is called with: its parameters, as text, and its body.
+        #[derive(Debug)]
+        pub struct Request {
+            pub name: String,
+        }
+
+        pub type Answer = ();
+
+        /// The refusals this operation lists, by status, with the body each carries.
+        #[derive(Debug)]
+        pub enum Refusal {
+            Status401(crate::types::Anon101),
+            Status403(crate::types::Anon102),
+            Status404(crate::types::Anon103),
+        }
+
+        pub type Error = super::super::Error<Refusal>;
+
+        /// The HTTP request for this operation, to send as it is or to change first (sign it, say).
+        pub fn request(base: &str, input: &Request) -> Result<http::Request<Bytes>, Error> {
+            if base.contains(['?', '#']) {
+                return Err(Error::Request(
+                    "the base address has a query or a fragment: give it as scheme://host[/prefix]"
+                        .to_owned(),
+                ));
+            }
+            let mut uri = String::from(base.trim_end_matches('/'));
+            uri.push_str("/api");
+            uri.push_str("/sign-in-forges");
+            push_segment(&mut uri, &input.name).map_err(Error::Request)?;
+            let mut query = String::new();
+
+            if !query.is_empty() {
+                uri.push('?');
+                uri.push_str(&query);
+            }
+            let mut builder = http::Request::builder()
+                .method(http::Method::DELETE)
+                .uri(uri)
+                .header(http::header::ACCEPT, "application/json");
+
+            let payload = Bytes::new();
+            builder
+                .body(payload)
+                .map_err(|error| Error::Request(error.to_string()))
+        }
+
+        /// Reads the response to this operation into its answer, or the way it failed.
+        pub async fn response(response: http::Response<ByteStream>) -> Result<Answer, Error> {
+            let (parts, body) = response.into_parts();
+            match parts.status.as_u16() {
+                204 => Ok(()),
+                401 => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    let value = serde_json::from_slice::<crate::types::Anon101>(&bytes)
+                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
+                    Err(Error::Refused(Refusal::Status401(value)))
+                }
+                403 => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    let value = serde_json::from_slice::<crate::types::Anon102>(&bytes)
+                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
+                    Err(Error::Refused(Refusal::Status403(value)))
+                }
+                404 => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    let value = serde_json::from_slice::<crate::types::Anon103>(&bytes)
+                        .map_err(|error| decode_error(parts.status, error, &bytes))?;
+                    Err(Error::Refused(Refusal::Status404(value)))
+                }
+                _ => {
+                    let bytes = collect(body).await.map_err(Error::Transport)?;
+                    Err(Error::Unlisted {
+                        status: parts.status,
+                        body: bytes,
+                    })
+                }
+            }
+        }
+
+        /// Sends the request through the transport and reads the response.
+        pub async fn send<T: Transport>(
+            transport: &T,
+            base: &str,
+            input: &Request,
+        ) -> Result<Answer, Error> {
+            let request = request(base, input)?;
+            let response = transport.send(request).await.map_err(Error::Transport)?;
+            self::response(response).await
+        }
+    }
+
     pub mod read_sign_in_forge {
         use super::*;
 
@@ -5093,9 +5487,9 @@ pub mod jidoka_api {
         /// The refusals this operation lists, by status, with the body each carries.
         #[derive(Debug)]
         pub enum Refusal {
-            Status401(crate::types::Anon84),
-            Status403(crate::types::Anon85),
-            Status404(crate::types::Anon86),
+            Status401(crate::types::Anon95),
+            Status403(crate::types::Anon96),
+            Status404(crate::types::Anon97),
         }
 
         pub type Error = super::super::Error<Refusal>;
@@ -5141,19 +5535,19 @@ pub mod jidoka_api {
                 }
                 401 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon84>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon95>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status401(value)))
                 }
                 403 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon85>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon96>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status403(value)))
                 }
                 404 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon86>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon97>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status404(value)))
                 }
@@ -5194,9 +5588,9 @@ pub mod jidoka_api {
         /// The refusals this operation lists, by status, with the body each carries.
         #[derive(Debug)]
         pub enum Refusal {
-            Status401(crate::types::Anon87),
-            Status403(crate::types::Anon88),
-            Status422(crate::types::Anon89),
+            Status401(crate::types::Anon98),
+            Status403(crate::types::Anon99),
+            Status422(crate::types::Anon100),
         }
 
         pub type Error = super::super::Error<Refusal>;
@@ -5246,19 +5640,19 @@ pub mod jidoka_api {
                 }
                 401 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon87>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon98>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status401(value)))
                 }
                 403 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon88>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon99>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status403(value)))
                 }
                 422 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon89>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon100>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status422(value)))
                 }
@@ -5305,8 +5699,8 @@ pub mod jidoka_api {
         /// The refusals this operation lists, by status, with the body each carries.
         #[derive(Debug)]
         pub enum Refusal {
-            Status403(crate::types::Anon27),
-            Status404(crate::types::Anon28),
+            Status403(crate::types::Anon38),
+            Status404(crate::types::Anon39),
         }
 
         pub type Error = super::super::Error<Refusal>;
@@ -5364,13 +5758,13 @@ pub mod jidoka_api {
                 }
                 403 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon27>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon38>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status403(value)))
                 }
                 404 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon28>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon39>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status404(value)))
                 }
@@ -5414,7 +5808,7 @@ pub mod jidoka_api {
         /// The refusals this operation lists, by status, with the body each carries.
         #[derive(Debug)]
         pub enum Refusal {
-            Status404(crate::types::Anon26),
+            Status404(crate::types::Anon37),
         }
 
         pub type Error = super::super::Error<Refusal>;
@@ -5464,7 +5858,7 @@ pub mod jidoka_api {
                 }
                 404 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon26>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon37>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status404(value)))
                 }
@@ -5505,7 +5899,7 @@ pub mod jidoka_api {
         /// The refusals this operation lists, by status, with the body each carries.
         #[derive(Debug)]
         pub enum Refusal {
-            Status401(crate::types::Anon29),
+            Status401(crate::types::Anon40),
         }
 
         pub type Error = super::super::Error<Refusal>;
@@ -5551,7 +5945,7 @@ pub mod jidoka_api {
                 }
                 401 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon29>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon40>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status401(value)))
                 }
@@ -5589,8 +5983,8 @@ pub mod jidoka_api {
         /// The refusals this operation lists, by status, with the body each carries.
         #[derive(Debug)]
         pub enum Refusal {
-            Status401(crate::types::Anon127),
-            Status403(crate::types::Anon128),
+            Status401(crate::types::Anon138),
+            Status403(crate::types::Anon139),
         }
 
         pub type Error = super::super::Error<Refusal>;
@@ -5635,13 +6029,13 @@ pub mod jidoka_api {
                 }
                 401 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon127>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon138>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status401(value)))
                 }
                 403 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon128>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon139>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status403(value)))
                 }
@@ -5681,9 +6075,9 @@ pub mod jidoka_api {
         /// The refusals this operation lists, by status, with the body each carries.
         #[derive(Debug)]
         pub enum Refusal {
-            Status401(crate::types::Anon129),
-            Status403(crate::types::Anon130),
-            Status409(crate::types::Anon131),
+            Status401(crate::types::Anon140),
+            Status403(crate::types::Anon141),
+            Status409(crate::types::Anon142),
         }
 
         pub type Error = super::super::Error<Refusal>;
@@ -5738,19 +6132,19 @@ pub mod jidoka_api {
                 }
                 401 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon129>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon140>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status401(value)))
                 }
                 403 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon130>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon141>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status403(value)))
                 }
                 409 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon131>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon142>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status409(value)))
                 }
@@ -5791,10 +6185,10 @@ pub mod jidoka_api {
         /// The refusals this operation lists, by status, with the body each carries.
         #[derive(Debug)]
         pub enum Refusal {
-            Status401(crate::types::Anon132),
-            Status403(crate::types::Anon133),
-            Status404(crate::types::Anon134),
-            Status409(crate::types::Anon135),
+            Status401(crate::types::Anon143),
+            Status403(crate::types::Anon144),
+            Status404(crate::types::Anon145),
+            Status409(crate::types::Anon146),
         }
 
         pub type Error = super::super::Error<Refusal>;
@@ -5850,25 +6244,25 @@ pub mod jidoka_api {
                 }
                 401 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon132>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon143>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status401(value)))
                 }
                 403 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon133>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon144>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status403(value)))
                 }
                 404 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon134>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon145>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status404(value)))
                 }
                 409 => {
                     let bytes = collect(body).await.map_err(Error::Transport)?;
-                    let value = serde_json::from_slice::<crate::types::Anon135>(&bytes)
+                    let value = serde_json::from_slice::<crate::types::Anon146>(&bytes)
                         .map_err(|error| decode_error(parts.status, error, &bytes))?;
                     Err(Error::Refused(Refusal::Status409(value)))
                 }
@@ -5936,6 +6330,10 @@ pub mod jidoka_api {
             &self,
             request: health::Request,
         ) -> impl Future<Output = Result<health::Answer, health::Error>> + Send;
+        fn list_inbox_projects(
+            &self,
+            request: list_inbox_projects::Request,
+        ) -> impl Future<Output = Result<list_inbox_projects::Answer, list_inbox_projects::Error>> + Send;
         fn list_manager_authorizations(
             &self,
             request: list_manager_authorizations::Request,
@@ -5985,10 +6383,20 @@ pub mod jidoka_api {
             &self,
             request: follow_up_message::Request,
         ) -> impl Future<Output = Result<follow_up_message::Answer, follow_up_message::Error>> + Send;
+        fn decide_guarded_handoff(
+            &self,
+            request: decide_guarded_handoff::Request,
+        ) -> impl Future<
+            Output = Result<decide_guarded_handoff::Answer, decide_guarded_handoff::Error>,
+        > + Send;
         fn reply_to_message(
             &self,
             request: reply_to_message::Request,
         ) -> impl Future<Output = Result<reply_to_message::Answer, reply_to_message::Error>> + Send;
+        fn resolve_input(
+            &self,
+            request: resolve_input::Request,
+        ) -> impl Future<Output = Result<resolve_input::Answer, resolve_input::Error>> + Send;
         fn list_enrolments(
             &self,
             request: list_enrolments::Request,
@@ -6080,6 +6488,10 @@ pub mod jidoka_api {
             &self,
             request: replace_worker::Request,
         ) -> impl Future<Output = Result<replace_worker::Answer, replace_worker::Error>> + Send;
+        fn list_merge_waits(
+            &self,
+            request: list_merge_waits::Request,
+        ) -> impl Future<Output = Result<list_merge_waits::Answer, list_merge_waits::Error>> + Send;
         fn list_pipelines(
             &self,
             request: list_pipelines::Request,
@@ -6222,6 +6634,13 @@ pub mod jidoka_api {
         ) -> impl Future<Output = Result<health::Answer, health::Error>> + Send {
             async move { health::send(&self.transport, &self.base, &request).await }
         }
+        fn list_inbox_projects(
+            &self,
+            request: list_inbox_projects::Request,
+        ) -> impl Future<Output = Result<list_inbox_projects::Answer, list_inbox_projects::Error>> + Send
+        {
+            async move { list_inbox_projects::send(&self.transport, &self.base, &request).await }
+        }
         fn list_manager_authorizations(
             &self,
             request: list_manager_authorizations::Request,
@@ -6291,12 +6710,27 @@ pub mod jidoka_api {
         {
             async move { follow_up_message::send(&self.transport, &self.base, &request).await }
         }
+        fn decide_guarded_handoff(
+            &self,
+            request: decide_guarded_handoff::Request,
+        ) -> impl Future<
+            Output = Result<decide_guarded_handoff::Answer, decide_guarded_handoff::Error>,
+        > + Send {
+            async move { decide_guarded_handoff::send(&self.transport, &self.base, &request).await }
+        }
         fn reply_to_message(
             &self,
             request: reply_to_message::Request,
         ) -> impl Future<Output = Result<reply_to_message::Answer, reply_to_message::Error>> + Send
         {
             async move { reply_to_message::send(&self.transport, &self.base, &request).await }
+        }
+        fn resolve_input(
+            &self,
+            request: resolve_input::Request,
+        ) -> impl Future<Output = Result<resolve_input::Answer, resolve_input::Error>> + Send
+        {
+            async move { resolve_input::send(&self.transport, &self.base, &request).await }
         }
         fn list_enrolments(
             &self,
@@ -6442,6 +6876,13 @@ pub mod jidoka_api {
         ) -> impl Future<Output = Result<replace_worker::Answer, replace_worker::Error>> + Send
         {
             async move { replace_worker::send(&self.transport, &self.base, &request).await }
+        }
+        fn list_merge_waits(
+            &self,
+            request: list_merge_waits::Request,
+        ) -> impl Future<Output = Result<list_merge_waits::Answer, list_merge_waits::Error>> + Send
+        {
+            async move { list_merge_waits::send(&self.transport, &self.base, &request).await }
         }
         fn list_pipelines(
             &self,
@@ -6655,6 +7096,13 @@ pub mod jidoka_api {
             health::send(&self.transport, &self.base, &request).await
         }
 
+        pub async fn list_inbox_projects(
+            &self,
+            request: list_inbox_projects::Request,
+        ) -> Result<list_inbox_projects::Answer, list_inbox_projects::Error> {
+            list_inbox_projects::send(&self.transport, &self.base, &request).await
+        }
+
         pub async fn list_manager_authorizations(
             &self,
             request: list_manager_authorizations::Request,
@@ -6719,11 +7167,25 @@ pub mod jidoka_api {
             follow_up_message::send(&self.transport, &self.base, &request).await
         }
 
+        pub async fn decide_guarded_handoff(
+            &self,
+            request: decide_guarded_handoff::Request,
+        ) -> Result<decide_guarded_handoff::Answer, decide_guarded_handoff::Error> {
+            decide_guarded_handoff::send(&self.transport, &self.base, &request).await
+        }
+
         pub async fn reply_to_message(
             &self,
             request: reply_to_message::Request,
         ) -> Result<reply_to_message::Answer, reply_to_message::Error> {
             reply_to_message::send(&self.transport, &self.base, &request).await
+        }
+
+        pub async fn resolve_input(
+            &self,
+            request: resolve_input::Request,
+        ) -> Result<resolve_input::Answer, resolve_input::Error> {
+            resolve_input::send(&self.transport, &self.base, &request).await
         }
 
         pub async fn list_enrolments(
@@ -6865,6 +7327,13 @@ pub mod jidoka_api {
             request: replace_worker::Request,
         ) -> Result<replace_worker::Answer, replace_worker::Error> {
             replace_worker::send(&self.transport, &self.base, &request).await
+        }
+
+        pub async fn list_merge_waits(
+            &self,
+            request: list_merge_waits::Request,
+        ) -> Result<list_merge_waits::Answer, list_merge_waits::Error> {
+            list_merge_waits::send(&self.transport, &self.base, &request).await
         }
 
         pub async fn list_pipelines(

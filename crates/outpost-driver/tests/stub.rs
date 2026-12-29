@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use jidoka_outpost_driver::hc::{Cli, Hc, Output};
+use jidoka_outpost_driver::hc::{Cli, CliError, Hc, Output};
 use jidoka_outpost_driver::{Change, Driver, Error, Exit, Input, Key, Open, State, TerminalId};
 use jidoka_testkit::driver_conformance;
 use serde_json::json;
@@ -25,7 +25,7 @@ struct Stub(Arc<Fake>);
 struct Shared(Arc<Fake>);
 
 impl Cli for Shared {
-    fn call(&self, arguments: &[&str]) -> Result<Output, String> {
+    fn call(&self, arguments: &[&str]) -> Result<Output, CliError> {
         self.0.call(arguments)
     }
 }

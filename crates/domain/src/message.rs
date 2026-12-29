@@ -81,7 +81,7 @@ pub enum Replier {
 pub enum State {
     /// It awaits one.
     Open,
-    /// It was replied to, by whom, and with what; or it needs no reply and is never open.
+    /// It was replied to, by whom and with what, or no reply is needed.
     Closed(Option<(Replier, String)>),
 }
 
@@ -294,8 +294,21 @@ impl Book {
             failure: None,
             hidden: false,
             body: body.to_owned(),
-            state: State::Closed(None),
+            state: State::Open,
         })
+    }
+
+    /// Mark a copy of an Input resolved by an explicit User or Manager action.
+    ///
+    /// # Errors
+    /// [`Refusal::NoSuchMessage`] or [`Refusal::NotOpen`] if `id` is not an open Input.
+    pub fn resolve_input(&mut self, id: MessageId) -> Result<(), Refusal> {
+        let message = self.messages.get_mut(&id).ok_or(Refusal::NoSuchMessage)?;
+        if message.kind != Kind::Input || message.state != State::Open {
+            return Err(Refusal::NotOpen);
+        }
+        message.state = State::Closed(Some((Replier::Person, "Resolved in Factory".to_owned())));
+        Ok(())
     }
 
     /// A standalone Reply delivered directly to an Agent's Inbox (e.g. a refused `done` naming missing Evidence).
@@ -376,6 +389,28 @@ impl Book {
             body: body.to_owned(),
             state: State::Open,
         }))
+    }
+
+    /// Close an obsolete Decision request from the Factory and its Escalation without a reply.
+    /// Returns whether an open request was closed.
+    pub fn supersede_machine_request(&mut self, id: MessageId) -> bool {
+        let escalation = self.escalation_of(id);
+        let Some(request) = self.messages.get_mut(&id) else {
+            return false;
+        };
+        if request.kind != Kind::DecisionRequest
+            || request.from != Some(Sender::Machine)
+            || request.state != State::Open
+        {
+            return false;
+        }
+        request.state = State::Closed(None);
+        if let Some(escalation) = escalation.and_then(|id| self.messages.get_mut(&id))
+            && escalation.state == State::Open
+        {
+            escalation.state = State::Closed(None);
+        }
+        true
     }
 
     /// Reply to a Message: closes it when no branch head binding applies.

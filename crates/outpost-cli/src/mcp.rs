@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::future::Future;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -22,6 +22,29 @@ use serde_json::{Value, json};
 
 use crate::clock;
 use crate::mirror::{MirrorError, Mirrors};
+use crate::worktree::{CheckedWorktree, Worktrees};
+
+#[derive(Debug)]
+pub(crate) enum Checkout {
+    Managed(CheckedWorktree),
+    Review(Worktrees, PathBuf),
+}
+
+impl Checkout {
+    pub(crate) fn git_dir(&self) -> Result<Option<&Path>, MirrorError> {
+        match self {
+            Self::Managed(checked) => checked.git_dir().map(Some).map_err(MirrorError::Git),
+            Self::Review(..) => Ok(None),
+        }
+    }
+
+    fn head(&self) -> Result<String, String> {
+        match self {
+            Self::Managed(checked) => checked.head(),
+            Self::Review(trees, path) => trees.head(path),
+        }
+    }
+}
 
 /// What a bearer lets its Agent do.
 #[derive(Debug, Clone)]
@@ -29,6 +52,7 @@ pub(crate) struct Grant {
     pub(crate) worker: WorkerId,
     tools: BTreeSet<String>,
     read_only: bool,
+    checkout: Option<Arc<Checkout>>,
 }
 
 /// The bearers that are good now: minted when an Agent starts, revoked when it is stopped or ends.
@@ -49,32 +73,78 @@ impl Tokens {
         for byte in bytes {
             write!(bearer, "{byte:02x}").map_err(|error| error.to_string())?;
         }
+        self.restore(bearer.clone(), worker, tools.iter().copied(), false, None);
+        Ok(bearer)
+    }
+
+    pub(crate) fn restore<'a>(
+        &self,
+        bearer: String,
+        worker: &WorkerId,
+        tools: impl Iterator<Item = &'a str>,
+        read_only: bool,
+        checkout: Option<CheckedWorktree>,
+    ) {
         self.grants
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(
-                bearer.clone(),
+                bearer,
                 Grant {
                     worker: worker.clone(),
-                    tools: tools.iter().map(|tool| (*tool).to_owned()).collect(),
-                    read_only: false,
+                    tools: tools
+                        .filter(|tool| !read_only || !matches!(*tool, "push" | "sync"))
+                        .map(str::to_owned)
+                        .collect(),
+                    read_only,
+                    checkout: checkout.map(|checked| Arc::new(Checkout::Managed(checked))),
                 },
             );
-        Ok(bearer)
     }
 
-    /// Mark an existing bearer grant as `read_only`, revoking write/push git tools and structurally tainting outputs.
-    pub fn mark_read_only(&self, bearer: &str) {
+    /// Mark a grant as `read_only`, withholding write/push git tools and binding any claimed review to its Worktree.
+    pub fn mark_read_only(&self, bearer: &str, review_worktree: Option<(Worktrees, PathBuf)>) {
+        self.configure_checkout(
+            bearer,
+            true,
+            review_worktree.map(|(trees, path)| Checkout::Review(trees, path)),
+        );
+    }
+
+    pub(crate) fn bind_checkout(
+        &self,
+        bearer: &str,
+        read_only: bool,
+        checkout: Option<CheckedWorktree>,
+    ) {
+        self.configure_checkout(bearer, read_only, checkout.map(Checkout::Managed));
+    }
+
+    fn configure_checkout(&self, bearer: &str, read_only: bool, checkout: Option<Checkout>) {
         if let Some(grant) = self
             .grants
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .get_mut(bearer)
         {
-            grant.read_only = true;
-            grant.tools.remove("push");
-            grant.tools.remove("sync");
+            grant.read_only = read_only;
+            grant.checkout = checkout.map(Arc::new);
+            if read_only {
+                grant.tools.remove("push");
+                grant.tools.remove("sync");
+            }
         }
+    }
+
+    pub(crate) fn checked_checkout(&self, worker: &WorkerId) -> Option<Arc<Checkout>> {
+        self.grants
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+            .filter(|grant| &grant.worker == worker)
+            .filter_map(|grant| grant.checkout.as_ref())
+            .find(|checkout| matches!(checkout.as_ref(), Checkout::Managed(_)))
+            .cloned()
     }
 
     /// Whether a Worker has a bearer that is good now.
@@ -168,7 +238,7 @@ fn no_coordination<'a>() -> Told<'a> {
 }
 
 /// Active Worktree and upstream Forge binding of a running Worker for bundle `push` and `sync`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct WorkerBinding {
     /// Project name (scopes the Outpost's bare Mirror and Forge key).
     pub project: String,
@@ -343,7 +413,7 @@ fn tool_list(granted: &BTreeSet<String>) -> Vec<Value> {
                     "outcome": {"type": "string", "description": "How the Step ended, as its Pipeline names it."},
                     "findings": {"type": "array", "description": "Optional typed review Findings (categories, severity, location, problem, fix)."},
                     "answers": {"type": "object", "description": "Optional answers to open Finding ids (still_present, fixed, withdrawn, disputed, out_of_scope)."},
-                    "head_sha": {"type": "string", "description": "Optional commit SHA reviewed on this visit."},
+                    "head_sha": {"type": "string", "description": "For reviews that require a commit, give the full SHA of the commit you actually reviewed. If your Brief names the Worktree commit and you reviewed it, copy that SHA here."},
                     "base_head": {"type": "string", "description": "Optional base commit SHA for range-diff after rebase."},
                     "post_merge_actions": {"type": "array", "description": "Optional declared post-merge human-only actions ({action, why_only_human})."},
                     "evidence": {"type": "array", "items": {"type": "string"}, "description": "Optional wrq job ids proving required Step checks passed."},
@@ -366,7 +436,7 @@ fn tool_list(granted: &BTreeSet<String>) -> Vec<Value> {
     if granted.contains("requests") {
         tools.push(json!({
             "name": "requests",
-            "description": "Read the Decision requests waiting for you, after the number of the last you read; pass the `next` of the last result as `after`. Each has a number, who asked and what is asked.",
+            "description": "Read Decision requests, Forge Inputs and Failure Alerts. Pass the last result's `next` as `after`. Only Decision requests take `answer`; a User or their Manager can resolve an Input from the human Inbox.",
             "inputSchema": {
                 "type": "object",
                 "properties": {"after": {"type": "integer", "minimum": 0, "description": "The number of the last request you read; 0 for all."}},
@@ -418,7 +488,7 @@ fn tool_list(granted: &BTreeSet<String>) -> Vec<Value> {
     if granted.contains("inbox") {
         tools.push(json!({
             "name": "inbox",
-            "description": "Read the answers to what this Step asked, after the last one you read. Each has a number; pass the `next` of the last result as `after` to read only what is new. An answer that is not here yet has not been given.",
+            "description": "Read Replies and Forge Inputs for this Role. Pass the last result's `next` as `after` to read what's new. Inputs are marked [INPUT]; an Inbox Reply does not resolve a Forge conversation.",
             "inputSchema": {
                 "type": "object",
                 "properties": {"after": {"type": "integer", "minimum": 0, "description": "The number of the last answer you read; 0 for all."}},
@@ -550,21 +620,33 @@ async fn call<S: OutpostStore + 'static>(
         Ok(body) => body,
         Err(err) => return failure(id, -32602, &err),
     };
-    if name == "done"
-        && !grant.read_only
-        && grant.tools.contains("push")
-        && let Some(git) = &shared.git
-        && let Some(binding) = git.binding(&grant.worker)
-        && let Err(message) = run_push(shared, &grant.worker, git, binding).await
-    {
-        return reply(
-            id,
-            json!({"content": [{"type": "text", "text": message}], "isError": true}),
-        );
+    let mut encoded = body.to_string();
+    if name == "done" {
+        if let Err(message) = check_done_size(encoded.len()) {
+            return failure(id, -32602, &message);
+        }
+        let claimed = body.get("head_sha").and_then(Value::as_str);
+        match check_done_head(shared, grant, claimed).await {
+            Ok(Some(pushed)) => {
+                let field = format!(",\"pushed_head_sha\":{}}}", Value::String(pushed));
+                if let Err(message) = check_done_size(encoded.len() - 1 + field.len()) {
+                    return failure(id, -32602, &message);
+                }
+                encoded.replace_range(encoded.len() - 1.., &field);
+            }
+            Ok(None) => {}
+            Err(message) => {
+                return reply(
+                    id,
+                    json!({"content": [{"type": "text", "text": message}], "isError": true}),
+                );
+            }
+        }
     }
     let store = Arc::clone(&shared.store);
     let recorded =
-        tokio::task::spawn_blocking(move || store.record_event(kind, &body, clock::now_ms())).await;
+        tokio::task::spawn_blocking(move || store.record_event(kind, &encoded, clock::now_ms()))
+            .await;
     match recorded {
         Ok(Ok(seq)) => reply(
             id,
@@ -575,6 +657,51 @@ async fn call<S: OutpostStore + 'static>(
             json!({"content": [{"type": "text", "text": "not recorded"}], "isError": true}),
         ),
     }
+}
+
+async fn check_done_head<S: OutpostStore + 'static>(
+    shared: &Shared<S>,
+    grant: &Grant,
+    claimed: Option<&str>,
+) -> Result<Option<String>, String> {
+    if grant.read_only {
+        if let Some(claimed) = claimed {
+            verify_review_head(grant, claimed).await?;
+        }
+        return Ok(None);
+    }
+    if grant.tools.contains("push")
+        && let Some(git) = &shared.git
+        && let Some(binding) = git.binding(&grant.worker)
+    {
+        let pushed = run_push(shared, grant, git, binding).await?;
+        if let Some(claimed) = claimed
+            && claimed != pushed
+        {
+            return Err(format!(
+                "done refused: the named commit {claimed} does not match the pushed commit {pushed}"
+            ));
+        }
+        return Ok(Some(pushed));
+    }
+    Ok(None)
+}
+
+async fn verify_review_head(grant: &Grant, claimed: &str) -> Result<(), String> {
+    let worktree = grant
+        .checkout
+        .clone()
+        .ok_or("done refused: this Agent has no Worktree commit to verify")?;
+    let head = tokio::task::spawn_blocking(move || worktree.head())
+        .await
+        .map_err(|error| error.to_string())?
+        .map_err(|error| format!("done refused: {error}"))?;
+    if claimed != head {
+        return Err(format!(
+            "done refused: the named commit {claimed} does not match your Worktree commit {head}"
+        ));
+    }
+    Ok(())
 }
 
 async fn record_git_refusal<S: OutpostStore + 'static>(
@@ -611,13 +738,13 @@ fn build_event_body(
     field: &str,
     text: &str,
     arguments: Option<&Value>,
-) -> Result<String, String> {
+) -> Result<Value, String> {
     if grant.read_only && name == "ask" {
         let tainted = format!("[tainted: derived from untrusted Forge text]\n{text}");
-        return Ok(json!({"worker": grant.worker.0, field: tainted}).to_string());
+        return Ok(json!({"worker": grant.worker.0, field: tainted}));
     }
     if name != "done" {
-        return Ok(json!({"worker": grant.worker.0, field: text}).to_string());
+        return Ok(json!({"worker": grant.worker.0, field: text}));
     }
     validate_done_extras(arguments)?;
     let mut obj = serde_json::Map::new();
@@ -640,17 +767,19 @@ fn build_event_body(
             }
         }
     }
-    let encoded = Value::Object(obj).to_string();
-    if encoded.len() > MAX_DONE_BODY {
-        return Err(format!(
-            "done payload exceeds {MAX_DONE_BODY}-byte limit ({} bytes)",
-            encoded.len()
-        ));
-    }
-    Ok(encoded)
+    Ok(Value::Object(obj))
 }
 
 const MAX_DONE_BODY: usize = 32 * 1024;
+
+fn check_done_size(size: usize) -> Result<(), String> {
+    if size > MAX_DONE_BODY {
+        return Err(format!(
+            "done payload exceeds {MAX_DONE_BODY}-byte limit ({size} bytes)"
+        ));
+    }
+    Ok(())
+}
 
 fn validate_done_extras(arguments: Option<&Value>) -> Result<(), String> {
     let Some(args) = arguments.and_then(Value::as_object) else {
@@ -832,18 +961,25 @@ fn validate_post_merge_arg(actions: &Value) -> Result<(), String> {
 
 async fn run_push<S: OutpostStore + 'static>(
     shared: &Shared<S>,
-    worker: &WorkerId,
+    grant: &Grant,
     git: &Arc<WorkerGit>,
     binding: WorkerBinding,
 ) -> Result<String, String> {
     let mirrors = Arc::clone(&git.mirrors);
     let project = binding.project.clone();
+    let checkout = grant.checkout.clone();
     let result = tokio::task::spawn_blocking(move || {
-        mirrors.push(
+        let git_dir = checkout
+            .as_deref()
+            .map(Checkout::git_dir)
+            .transpose()?
+            .flatten();
+        mirrors.push_from(
             &binding.project,
             &binding.url,
             &binding.worktree,
             &binding.branch,
+            git_dir,
         )
     })
     .await
@@ -851,7 +987,7 @@ async fn run_push<S: OutpostStore + 'static>(
     match result {
         Ok(head) => Ok(head),
         Err(error) => {
-            record_git_refusal(shared, worker, &project, "push", &error).await;
+            record_git_refusal(shared, &grant.worker, &project, "push", &error).await;
             Err(error.to_string())
         }
     }
@@ -878,7 +1014,7 @@ async fn git_tool<S: OutpostStore + 'static>(
         );
     };
     if name == "push" {
-        return match run_push(shared, &grant.worker, git, binding).await {
+        return match run_push(shared, grant, git, binding).await {
             Ok(head) => reply(
                 id,
                 json!({"content": [{"type": "text", "text": format!("pushed {head}")}], "isError": false}),
@@ -891,8 +1027,14 @@ async fn git_tool<S: OutpostStore + 'static>(
     }
     let mirrors = Arc::clone(&git.mirrors);
     let project = binding.project.clone();
+    let checkout = grant.checkout.clone();
     let result = tokio::task::spawn_blocking(move || {
-        mirrors.sync(&binding.project, &binding.url, &binding.worktree)
+        let git_dir = checkout
+            .as_deref()
+            .map(Checkout::git_dir)
+            .transpose()?
+            .flatten();
+        mirrors.sync_from(&binding.project, &binding.url, &binding.worktree, git_dir)
     })
     .await;
     match result {

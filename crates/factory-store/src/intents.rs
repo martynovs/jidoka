@@ -39,13 +39,13 @@ pub trait Intents: Send + Sync {
     /// [`Error::Storage`] when the database fails.
     fn intent_by_id(&self, id: &str) -> Result<Option<ForgeIntent>, Error>;
 
-    /// All pending (not yet completed) Intents for `project`, ordered by `decided_at`, `id`.
+    /// All Intents for `project` that are neither completed nor retired, ordered by `decided_at`, `id`.
     ///
     /// # Errors
     /// [`Error::Storage`] when the database fails.
     fn pending_intents(&self, project: &str) -> Result<Vec<ForgeIntent>, Error>;
 
-    /// Mark an Intent completed at `completed_at`.
+    /// Mark an Intent completed at `completed_at` unless it was retired.
     ///
     /// # Errors
     /// [`Error::Storage`] when the database fails.

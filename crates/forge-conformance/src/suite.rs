@@ -34,6 +34,8 @@ pub struct ModelMergeRequest {
     pub body: String,
     /// Source branch.
     pub head_branch: String,
+    /// Whether the source branch is in a fork instead of the Project.
+    pub from_fork: bool,
     /// Target branch.
     pub base_branch: String,
     /// Head commit SHA.
@@ -55,8 +57,10 @@ pub struct Model {
     pub next: u64,
     /// The labels the repository has, for a Forge that does not create a label by being given its name.
     pub known_labels: std::collections::BTreeSet<String>,
-    /// The files of the repository by path.
+    /// The files at the current default branch tip, by path.
     pub files: BTreeMap<String, String>,
+    /// The files at an immutable revision, keyed by commit and then path.
+    pub revision_files: BTreeMap<String, BTreeMap<String, String>>,
     /// Whether the token is refused.
     pub reject: bool,
     /// Merge requests by number.
@@ -235,6 +239,7 @@ pub fn conformance(stub: &Stub, forge: &dyn Forge) {
     creates_comments_labels_and_closes(stub, forge, &repo);
     reads_a_file_and_not_a_file_that_is_not_there(stub, forge, &repo);
     merge_request_lifecycle_rules_comments_and_checks(stub, forge, &repo);
+    adopts_only_a_unique_same_repository_request(stub, forge, &repo);
     reports_what_went_wrong(stub, forge, &repo);
 }
 
@@ -309,6 +314,9 @@ fn creates_comments_labels_and_closes(stub: &Stub, forge: &dyn Forge, repo: &Rep
 
     forge.close(repo, created.number).unwrap();
     assert!(!stub.model().issues[&created.number].open);
+    let closed = forge.issue(repo, created.number).unwrap();
+    assert_eq!(closed.number, created.number);
+    assert!(!closed.open);
     assert_eq!(
         forge.open_issues(repo).unwrap(),
         vec![],
@@ -322,7 +330,14 @@ fn merge_request_lifecycle_rules_comments_and_checks(stub: &Stub, forge: &dyn Fo
         None
     );
     let mr = forge
-        .open_merge_request(repo, "ji/feat/1-demo", "main", "Add demo", "Body", true)
+        .open_merge_request(
+            repo,
+            "ji/feat/1-demo",
+            "main",
+            "Add demo",
+            "Body\n\nji:D34F2C",
+            true,
+        )
         .unwrap();
     assert!(mr.draft);
     assert_eq!(mr.state, MergeRequestState::Open);
@@ -335,55 +350,24 @@ fn merge_request_lifecycle_rules_comments_and_checks(stub: &Stub, forge: &dyn Fo
         Some(mr.number)
     );
 
+    assert_eq!(
+        forge
+            .find_merge_request_with_intent(repo, "ji/feat/1-demo", "ji:000001")
+            .unwrap(),
+        None
+    );
+    assert_eq!(forge.merged_source_head(repo, mr.number).unwrap(), None);
+
     forge.mark_ready(repo, mr.number).unwrap();
     let ready = forge.merge_request(repo, mr.number).unwrap();
     assert!(!ready.draft);
 
-    // Comments: post via comment_merge_request, list, update in place.
-    forge
-        .comment_merge_request(repo, mr.number, "status v1")
-        .unwrap();
-    let listed = forge.list_comments(repo, mr.number).unwrap();
-    assert_eq!(listed.len(), 1);
-    let comment_id = listed[0].id;
-    forge
-        .update_comment(repo, mr.number, comment_id, "status v2")
-        .unwrap();
-    assert_eq!(
-        forge.list_comments(repo, mr.number).unwrap()[0].body,
-        "status v2"
-    );
+    updates_merge_request_comment(forge, repo, mr.number);
 
-    // Repo rules and check runs (exercising pass, fail, skipped, and pending conclusions).
-    {
-        let mut m = stub.model();
-        m.required_checks = vec!["ci".to_owned()];
-        m.checks.insert(
-            mr.head_sha.clone(),
-            vec![
-                ("ci".to_owned(), "success".to_owned()),
-                ("lint".to_owned(), "failure".to_owned()),
-                ("opt".to_owned(), "skipped".to_owned()),
-                ("slow".to_owned(), "pending".to_owned()),
-            ],
-        );
-        assert!(!m.update_mr_comment(999_999, "none"));
-        assert!(!m.ready_mr(999_999));
-    }
-    let rules = forge.repo_rules(repo).unwrap();
-    assert_eq!(rules.default_branch, "main");
-    assert_ne!(rules.allowed_merge_methods, []);
-    let checks = forge.check_runs(repo, &mr.head_sha).unwrap();
-    assert_eq!(checks.len(), 4);
-    assert_eq!(checks[0].conclusion, CheckConclusion::Pass);
+    reads_repo_rules_and_check_runs(stub, forge, repo, &mr.head_sha);
 
     // Expected head SHA mismatch is Conflict across all merge methods; matching SHA merges.
-    for method in [
-        MergeMethod::Merge,
-        MergeMethod::Squash,
-        MergeMethod::Rebase,
-        MergeMethod::FastForward,
-    ] {
+    for method in [MergeMethod::Merge, MergeMethod::Squash, MergeMethod::Rebase] {
         assert!(matches!(
             forge.merge(repo, mr.number, "wrong-sha", method),
             Err(Error::Conflict(_))
@@ -395,6 +379,41 @@ fn merge_request_lifecycle_rules_comments_and_checks(stub: &Stub, forge: &dyn Fo
     assert_eq!(
         forge.merge_request(repo, mr.number).unwrap().state,
         MergeRequestState::Merged
+    );
+    assert_eq!(
+        forge
+            .find_branch_merge_request(repo, &mr.head_branch, None)
+            .unwrap()
+            .map(|request| (request.number, request.state)),
+        Some((mr.number, MergeRequestState::Merged))
+    );
+    assert_eq!(
+        forge
+            .find_merge_request_with_intent(repo, &mr.head_branch, "ji:D34F2C")
+            .unwrap()
+            .map(|request| (request.number, request.state)),
+        Some((mr.number, MergeRequestState::Merged))
+    );
+    assert!(matches!(
+        forge.merged_source_head(repo, mr.number),
+        Ok(None)
+    ));
+    {
+        let mut model = stub.model();
+        model.merge_requests.get_mut(&mr.number).unwrap().state = MergeRequestState::Closed;
+    }
+    assert_eq!(
+        forge
+            .find_merge_request_with_intent(repo, "ji/feat/1-demo", "ji:D34F2C")
+            .unwrap()
+            .map(|request| (request.number, request.state)),
+        Some((mr.number, MergeRequestState::Closed))
+    );
+    assert_eq!(
+        forge
+            .find_merge_request_with_intent(repo, "ji/feat/1-demo", "ji:D34F00")
+            .unwrap(),
+        None
     );
     // Missing MR and rejected token paths for MR/check endpoints.
     assert!(matches!(
@@ -411,6 +430,202 @@ fn merge_request_lifecycle_rules_comments_and_checks(stub: &Stub, forge: &dyn Fo
         Err(Error::Denied(_))
     ));
     stub.model().reject = false;
+}
+
+fn updates_merge_request_comment(forge: &dyn Forge, repo: &Repo, number: u64) {
+    forge
+        .comment_merge_request(repo, number, "status v1")
+        .unwrap();
+    let listed = forge.list_comments(repo, number).unwrap();
+    assert_eq!(listed.len(), 1);
+    forge
+        .update_comment(repo, number, listed[0].id, "status v2")
+        .unwrap();
+    assert_eq!(
+        forge.list_comments(repo, number).unwrap()[0].body,
+        "status v2"
+    );
+}
+
+fn reads_repo_rules_and_check_runs(stub: &Stub, forge: &dyn Forge, repo: &Repo, head_sha: &str) {
+    {
+        let mut m = stub.model();
+        m.required_checks = vec!["ci".to_owned()];
+        m.checks.insert(
+            head_sha.to_owned(),
+            vec![
+                ("ci".to_owned(), "success".to_owned()),
+                ("lint".to_owned(), "failure".to_owned()),
+                ("opt".to_owned(), "skipped".to_owned()),
+                ("slow".to_owned(), "pending".to_owned()),
+            ],
+        );
+        assert!(!m.update_mr_comment(999_999, "none"));
+        assert!(!m.ready_mr(999_999));
+    }
+    let rules = forge.repo_rules(repo).unwrap();
+    assert_eq!(rules.default_branch, "main");
+    assert_ne!(rules.allowed_merge_methods, []);
+    let checks = forge.check_runs(repo, head_sha).unwrap();
+    assert_eq!(checks.len(), 4);
+    assert_eq!(checks[0].conclusion, CheckConclusion::Pass);
+}
+
+fn adopts_only_a_unique_same_repository_request(stub: &Stub, forge: &dyn Forge, repo: &Repo) {
+    let branch = "ji/feat/another";
+    let visible_id = "ji:C9876D";
+    let fork = ModelMergeRequest {
+        number: 0,
+        title: "Proposed".to_owned(),
+        body: visible_id.to_owned(),
+        head_branch: branch.to_owned(),
+        from_fork: true,
+        base_branch: "main".to_owned(),
+        head_sha: "a".repeat(40),
+        draft: true,
+        state: MergeRequestState::Open,
+        comments: Vec::new(),
+    };
+    let mut local = fork.clone();
+    local.from_fork = false;
+    local.body = format!("unrelated_{visible_id}");
+    local.state = MergeRequestState::Closed;
+    let number = {
+        let mut model = stub.model();
+        for _ in 0..100 {
+            model.add_mr(fork.clone());
+        }
+        model.add_mr(local)
+    };
+    assert_eq!(
+        forge
+            .find_branch_merge_request(repo, branch, None)
+            .unwrap()
+            .map(|mr| (mr.number, mr.state)),
+        Some((number, MergeRequestState::Closed)),
+        "initial lookup finds a closed same-repository request past a full page of forks"
+    );
+    assert_eq!(forge.find_merge_request(repo, branch).unwrap(), None);
+    assert_eq!(
+        forge
+            .find_branch_merge_request(repo, branch, Some("main"))
+            .unwrap(),
+        None
+    );
+
+    let mut local = stub.model().merge_requests[&number].clone();
+    local.body.clear();
+    local.state = MergeRequestState::Open;
+    "release/current".clone_into(&mut local.base_branch);
+    let competing = stub.model().add_mr(local);
+    assert_eq!(
+        forge
+            .find_branch_merge_request(repo, branch, None)
+            .unwrap()
+            .map(|mr| mr.number),
+        Some(competing),
+        "an open request takes priority over history"
+    );
+    assert_eq!(
+        forge
+            .find_merge_request(repo, branch)
+            .unwrap()
+            .map(|mr| mr.number),
+        Some(competing)
+    );
+    stub.model().merge_requests.get_mut(&number).unwrap().state = MergeRequestState::Open;
+    assert!(matches!(
+        forge.find_branch_merge_request(repo, branch, None),
+        Err(Error::Conflict(_))
+    ));
+    only_open_requests_at_the_requested_base_compete(stub, forge, repo, branch, number, competing);
+    assert!(matches!(
+        forge.find_merge_request(repo, branch),
+        Err(Error::Conflict(_))
+    ));
+    only_the_exact_intent_can_match(stub, forge, repo, branch, visible_id, number, competing);
+}
+
+fn only_the_exact_intent_can_match(
+    stub: &Stub,
+    forge: &dyn Forge,
+    repo: &Repo,
+    branch: &str,
+    visible_id: &str,
+    number: u64,
+    competing: u64,
+) {
+    assert_eq!(
+        forge
+            .find_merge_request_with_intent(repo, branch, visible_id)
+            .unwrap(),
+        None,
+        "unmarked open requests do not compete in an Intent lookup"
+    );
+    {
+        let mut model = stub.model();
+        model.merge_requests.get_mut(&number).unwrap().state = MergeRequestState::Closed;
+        model.merge_requests.get_mut(&competing).unwrap().state = MergeRequestState::Merged;
+    }
+    assert!(matches!(
+        forge.find_branch_merge_request(repo, branch, None),
+        Err(Error::Conflict(_))
+    ));
+    assert_eq!(
+        forge
+            .find_merge_request_with_intent(repo, branch, visible_id)
+            .unwrap(),
+        None
+    );
+    stub.model().merge_requests.get_mut(&number).unwrap().body =
+        format!("Intent [{visible_id}]: See issue.");
+    assert_eq!(
+        forge
+            .find_merge_request_with_intent(repo, branch, "ji:c9876d")
+            .unwrap()
+            .map(|mr| mr.number),
+        Some(number)
+    );
+    {
+        let mut model = stub.model();
+        let other = model.merge_requests.get_mut(&competing).unwrap();
+        other.state = MergeRequestState::Open;
+        visible_id.clone_into(&mut other.title);
+    }
+    assert!(matches!(
+        forge.find_merge_request_with_intent(repo, branch, visible_id),
+        Err(Error::Conflict(_))
+    ));
+}
+
+fn only_open_requests_at_the_requested_base_compete(
+    stub: &Stub,
+    forge: &dyn Forge,
+    repo: &Repo,
+    branch: &str,
+    previous: u64,
+    current: u64,
+) {
+    let base = "release/current";
+    assert_eq!(
+        forge
+            .find_branch_merge_request(repo, branch, Some(base))
+            .unwrap()
+            .map(|mr| mr.number),
+        Some(current)
+    );
+    base.clone_into(
+        &mut stub
+            .model()
+            .merge_requests
+            .get_mut(&previous)
+            .unwrap()
+            .base_branch,
+    );
+    assert!(matches!(
+        forge.find_branch_merge_request(repo, branch, Some(base)),
+        Err(Error::Conflict(_))
+    ));
 }
 
 fn reports_what_went_wrong(stub: &Stub, forge: &dyn Forge, repo: &Repo) {
@@ -473,6 +688,33 @@ fn reads_a_file_and_not_a_file_that_is_not_there(stub: &Stub, forge: &dyn Forge,
         "a path with a space"
     );
     assert_eq!(forge.read_file(repo, "other.json").unwrap(), None);
+
+    let commit = "a".repeat(40);
+    stub.model().revision_files.insert(
+        commit.clone(),
+        BTreeMap::from([(
+            "dir with space/file name.md".to_owned(),
+            "pinned".to_owned(),
+        )]),
+    );
+    assert_eq!(
+        forge
+            .read_file_at(repo, &commit, "dir with space/file name.md")
+            .unwrap()
+            .as_deref(),
+        Some("pinned"),
+        "the file does not come from the current default branch"
+    );
+    assert_eq!(
+        forge
+            .read_file_at(repo, &commit, ".jidoka/roles.json")
+            .unwrap(),
+        None
+    );
+    assert!(matches!(
+        forge.read_file_at(repo, "main", ".jidoka/roles.json"),
+        Err(Error::Bad(_))
+    ));
     stub.model().files.clear();
 }
 
@@ -503,14 +745,31 @@ pub fn percent_decode(text: &str) -> String {
 /// What a stand-in Forge answers to a request for the file at `path`: its content, or not found.
 #[must_use]
 pub fn file_reply(model: &Model, path: &str) -> Reply {
-    model.files.get(&percent_decode(path)).map_or_else(
+    file_content_reply(model.files.get(&percent_decode(path)), None)
+}
+
+/// The contents response at an immutable revision, not at the current default branch tip.
+#[must_use]
+pub fn file_at_reply(model: &Model, path: &str, commit: &str) -> Reply {
+    let text = model
+        .revision_files
+        .get(commit)
+        .and_then(|files| files.get(&percent_decode(path)));
+    file_content_reply(text, Some(commit))
+}
+
+fn file_content_reply(text: Option<&String>, commit: Option<&str>) -> Reply {
+    text.map_or_else(
         || Reply {
             status: 404,
             body: serde_json::json!({"message": "not found"}),
         },
-        |text| Reply {
-            status: 200,
-            body: content_answer(text),
+        |text| {
+            let mut body = content_answer(text);
+            if let Some(sha) = commit {
+                body["commit_id"] = serde_json::json!(sha);
+            }
+            Reply { status: 200, body }
         },
     )
 }

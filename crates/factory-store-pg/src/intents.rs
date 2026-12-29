@@ -2,6 +2,7 @@
 
 use jidoka_domain::intent::{IntentKind, VisibleId};
 use jidoka_factory_store::{Error, ForgeIntent, Intents};
+use postgres::Transaction;
 
 use crate::engine::{Postgres, storage};
 
@@ -24,29 +25,39 @@ fn intent_of(row: &postgres::Row) -> Result<ForgeIntent, Error> {
     })
 }
 
+pub(crate) fn insert(tx: &mut Transaction<'_>, intent: &ForgeIntent) -> Result<bool, Error> {
+    tx.execute(
+        "INSERT INTO forge_intents (id, project, kind, target, visible_id, body, decided_at, completed_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+         ON CONFLICT (id) DO NOTHING",
+        &[
+            &intent.id,
+            &intent.project,
+            &intent.kind.as_str(),
+            &intent.target,
+            &intent.visible_id.as_str(),
+            &intent.body,
+            &intent.decided_at,
+            &intent.completed_at,
+        ],
+    )
+    .map(|changed| changed != 0)
+    .map_err(storage)
+}
+
+pub(crate) fn complete(tx: &mut Transaction<'_>, id: &str, at: i64) -> Result<bool, Error> {
+    tx.execute(
+        "UPDATE forge_intents SET completed_at = COALESCE(completed_at, $2)
+         WHERE id = $1 AND retired_at IS NULL",
+        &[&id, &at],
+    )
+    .map(|changed| changed != 0)
+    .map_err(storage)
+}
+
 impl Intents for Postgres {
     fn record_intent(&self, intent: &ForgeIntent) -> Result<(), Error> {
-        let mut client = self.lock()?;
-        let kind = intent.kind.as_str();
-        let vis = intent.visible_id.as_str();
-        client
-            .execute(
-                "INSERT INTO forge_intents (id, project, kind, target, visible_id, body, decided_at, completed_at)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-                 ON CONFLICT (id) DO NOTHING",
-                &[
-                    &intent.id,
-                    &intent.project,
-                    &kind,
-                    &intent.target,
-                    &vis,
-                    &intent.body,
-                    &intent.decided_at,
-                    &intent.completed_at,
-                ],
-            )
-            .map_err(storage)?;
-        Ok(())
+        self.transact(|tx| insert(tx, intent).map(|_| ()))
     }
 
     fn intent_by_id(&self, id: &str) -> Result<Option<ForgeIntent>, Error> {
@@ -69,7 +80,7 @@ impl Intents for Postgres {
             .query(
                 "SELECT id, project, kind, target, visible_id, body, decided_at, completed_at
                  FROM forge_intents
-                 WHERE project = $1 AND completed_at IS NULL
+                 WHERE project = $1 AND completed_at IS NULL AND retired_at IS NULL
                  ORDER BY decided_at, id",
                 &[&project],
             )
@@ -78,13 +89,6 @@ impl Intents for Postgres {
     }
 
     fn complete_intent(&self, id: &str, completed_at: i64) -> Result<(), Error> {
-        let mut client = self.lock()?;
-        client
-            .execute(
-                "UPDATE forge_intents SET completed_at = COALESCE(completed_at, $2) WHERE id = $1",
-                &[&id, &completed_at],
-            )
-            .map_err(storage)?;
-        Ok(())
+        self.transact(|tx| complete(tx, id, completed_at).map(|_| ()))
     }
 }

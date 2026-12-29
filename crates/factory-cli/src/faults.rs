@@ -24,6 +24,39 @@ pub const STRANDED_COURSE: &str = "stranded_course";
 /// The kind of a Failure when `wrq` cannot be reached or refuses to answer an Evidence check.
 pub const WRQ_UNAVAILABLE: &str = "wrq_unavailable";
 
+const MERGE_RULES: &str = "merge_rules_mismatch";
+
+pub(crate) fn forge_rules_mismatch<S: Failures>(
+    store: &S,
+    forge: &str,
+    project: &str,
+    why: &str,
+    at: i64,
+) -> Result<(), Error> {
+    let subject = Subject {
+        thing: Thing::Forge,
+        name: forge.to_owned(),
+        outpost: None,
+        seen_by: Some(project.to_owned()),
+    };
+    store.report_failure(MERGE_RULES, &subject, &[project.to_owned()], why, at)?;
+    Ok(())
+}
+
+pub(crate) fn forge_rules_fit<S: Failures>(
+    store: &S,
+    forge: &str,
+    project: &str,
+    at: i64,
+) -> Result<(), Error> {
+    for (id, failure) in open_of(store, MERGE_RULES)? {
+        if failure.subject.name == forge && failure.subject.seen_by.as_deref() == Some(project) {
+            store.resolve_failure(id, Resolution::Cleared, at)?;
+        }
+    }
+    Ok(())
+}
+
 /// The open Failures of a kind, with their numbers.
 pub(crate) fn open_of<S: Failures>(
     store: &S,

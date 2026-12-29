@@ -34,6 +34,8 @@ pub struct Brief {
     pub subscription: Option<String>,
     /// Whether this Role runs under driver-enforced read-only restrictions.
     pub read_only: bool,
+    /// Whether this Worker reviews a published commit without publishing itself.
+    pub verify_head: bool,
 }
 
 /// Wrap untrusted fetched Forge text in a keyed fence delimiter that cannot be forged by the payload.
@@ -135,14 +137,23 @@ fn push_issue_sections<S: Store + Registry + Fleet>(
         where_work_is_kept(&branch, read_only),
     ));
     if drive::replaces(&key.issue, &key.role, worker) {
-        let worktree = if fresh(store, key, worker)? {
-            "Its Host had a fault, and you were placed on another: your Worktree is made anew from that branch, with a conversation of its own, so its Leftovers (what it did not commit and push) are not in it."
+        let role = &key.role;
+        let replacement = if read_only {
+            format!(
+                "You take the place of an earlier {role} Worker on this issue. Review the commit named under **Worktree commit**; do not rely on the earlier review."
+            )
         } else {
-            "It was replaced by hand: you may work in the Worktree it used, with its conversation and its Leftovers (what it did not commit and push), or, on another Host, in one without them."
+            let worktree = if fresh(store, key, worker, false)? {
+                "Its Host had a fault, and you were placed on another: your Worktree is made anew from that branch, with a conversation of its own, so its Leftovers (what it did not commit and push) are not in it."
+            } else {
+                "It was replaced by hand: you may work in the Worktree it used, with its conversation and its Leftovers (what it did not commit and push), or, on another Host, in one without them."
+            };
+            format!(
+                "You take the place of an earlier {role} Worker on this issue. Only what it pushed to `{branch}` is sure to reach you. {worktree} Start from the branch as pushed (call `sync`, then inspect `git log refs/forge/{branch}`) and from the issue."
+            )
         };
         sections.push(format!(
-            "## You replace an earlier Worker\n\nYou take the place of an earlier {role} Worker on this issue. Only what it pushed to `{branch}` is sure to reach you. {worktree} Start from the branch as pushed (call `sync`, then inspect `git log refs/forge/{branch}`) and from the issue.\n",
-            role = key.role,
+            "## You replace an earlier Worker\n\n{replacement}\n"
         ));
     }
     Ok(())
@@ -150,7 +161,9 @@ fn push_issue_sections<S: Store + Registry + Fleet>(
 
 fn where_work_is_kept(branch: &str, read_only: bool) -> String {
     if read_only {
-        format!("Your Worktree is read-only on branch `{branch}` with no push or write access.")
+        format!(
+            "Review the commit named in **Worktree commit** below. It comes from `{branch}` when published, or the Forge's default branch otherwise. Do not edit the change or publish from this checkout."
+        )
     } else {
         format!(
             "Your Worktree is on a branch of its own with no git remote. The branch of this issue on the Forge is `{branch}`: call the `sync` tool to fetch upstream commits into `refs/forge/{branch}`, and call the `push` tool to publish your branch to the Forge."
@@ -171,7 +184,12 @@ pub fn build<S: Store + Registry + Fleet + Quotas + Findings>(
         return Ok(None);
     };
     let resolved = resolve(store, files, &key.issue, &key.role)?;
-    let read_only = resolved.read_only;
+    let verify_head = store.course(&key.issue)?.is_some_and(|course| {
+        matches!(&course.state, State::At(step)
+            if course.definition.worker_role_of(step) == Some(key.role.as_str())
+                && drive::merge_head_use(&course, &step.0, false).0)
+    });
+    let read_only = resolved.read_only || verify_head;
     let mut tools = coordinator::tools_of(&key);
     if read_only {
         tools.retain(|tool| tool != "push" && tool != "sync");
@@ -206,7 +224,7 @@ pub fn build<S: Store + Registry + Fleet + Quotas + Findings>(
             what = resolved.section,
         )
     }];
-    push_discipline_sections(&mut sections, &key, read_only);
+    push_discipline_sections(&mut sections, &key, resolved.read_only);
     // Where the issue is: include the fenced body when the Factory can read it so Workers on private repositories need no Forge token.
     if coordinator_project.is_none() {
         push_issue_sections(
@@ -219,7 +237,7 @@ pub fn build<S: Store + Registry + Fleet + Quotas + Findings>(
             read_only,
         )?;
     }
-    push_review_delta(&mut sections, store, files, &key, worker)?;
+    push_review_delta(&mut sections, store, files, &key, worker, read_only)?;
     // The answer to an `ask` is not in its result, and nothing wakes an Agent that ended its turn: it is told to read for it.
     if coordinator::project_of_key(&key).is_none() && tools.iter().any(|tool| tool == "inbox") {
         sections.push(
@@ -236,6 +254,7 @@ pub fn build<S: Store + Registry + Fleet + Quotas + Findings>(
     if !outcomes.is_empty() {
         sections.push(format!("## Reporting\n\n{}\n", outcomes_section(&outcomes)));
     }
+    let read_only = resolved.read_only;
     let target = select_target(store, worker, &key.issue, &key.role, resolved)?;
     Ok(Some(Brief {
         kind: target.kind,
@@ -245,6 +264,7 @@ pub fn build<S: Store + Registry + Fleet + Quotas + Findings>(
         effort: target.effort,
         subscription: target.subscription,
         read_only,
+        verify_head,
     }))
 }
 
@@ -266,11 +286,14 @@ fn select_target<S: Fleet + Quotas>(
         let all_caps = store.capabilities()?;
         if !all_caps.is_empty() {
             let bound = store.bound()?.into_iter().find(|b| &b.worker == worker);
-            let scoped: Vec<_> = match &bound {
-                Some(b) => {
+            let host = bound
+                .as_ref()
+                .and_then(|b| b.host.as_deref().map(|host| (&b.outpost, host)));
+            let scoped: Vec<_> = match host {
+                Some((outpost, host)) => {
                     let matching: Vec<_> = all_caps
                         .iter()
-                        .filter(|c| c.outpost == b.outpost && c.host == b.host)
+                        .filter(|c| c.outpost == *outpost && c.host == host)
                         .cloned()
                         .collect();
                     if matching.is_empty() {
@@ -336,7 +359,7 @@ pub struct Repository {
     pub url: String,
     /// The branch of the issue, which its Workers' commits go on.
     pub branch: String,
-    /// Whether the Worker replaces one on another Host, and so starts in a Worktree made anew from the branch.
+    /// Whether a replacement Worker starts in a Worktree made anew from the branch.
     pub fresh: bool,
 }
 
@@ -464,6 +487,7 @@ fn issue_place<S: Store + Registry>(
 pub fn repository<S: Store + Registry + Fleet>(
     store: &S,
     worker: &WorkerId,
+    read_only: bool,
 ) -> Result<Option<Repository>, Error> {
     let Some((key, _)) = store.worker_standing(worker)? else {
         return Ok(None);
@@ -484,7 +508,7 @@ pub fn repository<S: Store + Registry + Fleet>(
     Ok(Some(Repository {
         url: clone_url(&row),
         branch: branch_of(number, &title),
-        fresh: fresh(store, &key, worker)?,
+        fresh: fresh(store, &key, worker, read_only)?,
     }))
 }
 
@@ -494,11 +518,12 @@ fn push_review_delta<S: Store + Fleet + Findings>(
     files: &dyn Files,
     key: &Key,
     worker: &WorkerId,
+    read_only: bool,
 ) -> Result<(), Error> {
     if coordinator::project_of_key(key).is_some() {
         return Ok(());
     }
-    let is_fresh = fresh(store, key, worker)?;
+    let is_fresh = fresh(store, key, worker, read_only)?;
     let review_head = if is_fresh {
         None
     } else {
@@ -568,9 +593,16 @@ fn push_review_delta<S: Store + Fleet + Findings>(
     Ok(())
 }
 
-/// Whether a Worker replaces one on another Host, and so starts in a Worktree made anew from the branch. Only a Host's sweep binds a
-/// replacement, and always to another Host than the one of the Worker it replaces; a person's is bound to none.
-fn fresh<S: Fleet>(store: &S, key: &Key, worker: &WorkerId) -> Result<bool, Error> {
+fn fresh<S: Fleet>(
+    store: &S,
+    key: &Key,
+    worker: &WorkerId,
+    read_only: bool,
+) -> Result<bool, Error> {
     Ok(drive::replaces(&key.issue, &key.role, worker)
-        && store.bound()?.iter().any(|bound| bound.worker == *worker))
+        && (read_only
+            || store
+                .bound()?
+                .iter()
+                .any(|bound| bound.worker == *worker && bound.host.is_some())))
 }

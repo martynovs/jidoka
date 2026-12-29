@@ -120,8 +120,8 @@ pub struct Serve {
     /// A Factory admin the deployment names, `forge:username` (repeatable): the first of them to sign in as that name is one.
     #[arg(long, env = "JIDOKA_ADMIN", value_delimiter = ',')]
     pub admin: Vec<String>,
-    /// The address of the Forge of the first sign-in, `https://host` (or `http://localhost:port`): used only while the Factory has no sign-in
-    /// Forge, with `--initial-user`, `--initial-client-id` and `--initial-client-secret`, which register the Factory on it.
+    /// The address of the Forge of the first sign-in, `https://host` (or `http://localhost:port`): used only before any sign-in Forge has
+    /// been configured, with `--initial-user`, `--initial-client-id` and `--initial-client-secret`, which register the Factory on it.
     #[arg(long, env = "JIDOKA_INITIAL_FORGE")]
     pub initial_forge: Option<String>,
     /// The username on that Forge of the first Factory admin, who signs in with it and sets the rest through the UI API.
@@ -327,14 +327,15 @@ async fn serve(
     })
     .await?;
     say_where(out, &endpoint)?;
+    let wrq_client = build_wrq_client(&store, vault.as_ref(), args.wrq_url, args.wrq_token).await;
     let poller = Arc::new(
         poll::Poller::from_store(Arc::clone(&store), vault.clone())
-            .registered_by(registered.clone()),
+            .registered_by(registered.clone())
+            .with_wrq(Arc::clone(&wrq_client)),
     );
-    let wrq_client = build_wrq_client(&store, vault.as_ref(), args.wrq_url, args.wrq_token).await;
-    // The repositories of the Projects, which the configuration of a Role may be read from.
-    let files = poller.projects() as Arc<dyn Files>;
-    let branches = poller.projects() as Arc<dyn crate::wrq::BranchTrees>;
+    let projects = poller.projects();
+    let files = projects.clone() as Arc<dyn Files>;
+    let branches = projects.clone() as Arc<dyn crate::wrq::BranchTrees>;
     let polling = async {
         loop {
             poll_once(&poller).await;
@@ -367,6 +368,7 @@ async fn serve(
                 vault,
                 enrolment_ttl_ms,
                 Arc::clone(&updater),
+                Arc::clone(&projects),
                 out,
             )
             .await?,
@@ -380,7 +382,7 @@ async fn serve(
         }
     };
     tokio::select! {
-        () = service::serve_as(endpoint.clone(), Arc::clone(&store), registered.clone(), Arc::clone(&files), Arc::new(admins.clone())) => {}
+        () = service::serve_as(endpoint.clone(), Arc::clone(&store), registered.clone(), Arc::clone(&files), Arc::new(admins.clone()), Some(projects)) => {}
         () = http_serving => {}
         () = polling => {}
         () = sweeping(Arc::clone(&store)) => {}
@@ -507,6 +509,7 @@ async fn http(
     vault: Option<Arc<Vault>>,
     enrolment_ttl_ms: i64,
     updater: Arc<crate::update::FactoryUpdater>,
+    projects: Arc<poll::Projects>,
     out: &mut (dyn Write + Send),
 ) -> Result<(tokio::net::TcpListener, axum::Router)> {
     let listener = tokio::net::TcpListener::bind(address)
@@ -517,6 +520,7 @@ async fn http(
         .registered_by(outposts.clone())
         .with_enrolment_ttl(enrolment_ttl_ms)
         .with_updater(updater)
+        .with_merge_projects(projects)
         .signed_in_by(
             Arc::new(cookie::CookieCallers::new(Arc::clone(store))),
             signing.admins,
@@ -576,7 +580,7 @@ pub async fn rotate_secrets(store: &Arc<Dynamic>, vault: &Arc<Vault>) {
     }
 }
 
-/// Keep the Forge of the first sign-in when the Factory has none, on a thread of its own, saying so.
+/// Keep the Forge of the first sign-in when the Factory has never had one, on a thread of its own.
 async fn keep_initial(
     store: &Arc<Dynamic>,
     vault: Option<&Arc<Vault>>,

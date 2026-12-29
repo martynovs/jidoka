@@ -2,7 +2,46 @@
 //! with the checking of its answer (the state, the issuer, the nonce, the code exchange) on the other side of it. This crate decides what the
 //! account it is told of may do; whether the Forge said it is the adapter's.
 
+use url::Url;
+
 use crate::Account;
+
+/// The canonical address of a Forge instance or API. A path is part of the address.
+#[must_use]
+pub fn forge_endpoint(raw: &str) -> Option<Url> {
+    let url = Url::parse(raw.trim_end_matches('/')).ok()?;
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.has_host()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return None;
+    }
+    // A dot segment at the end can introduce a trailing slash during parsing.
+    if url.path().len() > 1 && url.path().ends_with('/') {
+        Url::parse(url.as_str().trim_end_matches('/')).ok()
+    } else {
+        Some(url)
+    }
+}
+
+/// Where a GitHub access token is exchanged for the account it identifies.
+#[must_use]
+pub fn github_api(api: Option<&str>) -> &str {
+    api.unwrap_or("https://api.github.com")
+}
+
+/// The endpoint whose accounts a sign-in Forge identifies, not necessarily its browser address.
+#[must_use]
+pub fn forge_identity_endpoint(kind: &str, url: &str, api: Option<&str>) -> Option<Url> {
+    forge_endpoint(match kind {
+        "github" => github_api(api),
+        "forgejo" | "gitea" | "gitlab" => url,
+        _ => return None,
+    })
+}
 
 /// What one attempt to sign in keeps between the redirect to the Forge and the redirect back: random, one browser's, used once.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,7 +73,7 @@ pub trait ForgeLogin: Send + Sync {
     /// Where the browser goes to sign in at `forge`, which sends it back to `redirect_uri`; `None` for a Forge there is none of.
     fn authorize_url(&self, forge: &str, redirect_uri: &str, attempt: &Attempt) -> Option<String>;
 
-    /// The account that the Forge says `code` stands for, for this attempt.
+    /// The account that the Forge says `code` stands for, for this attempt sent to `authorized_at`.
     ///
     /// # Errors
     /// [`LoginFailure`] when the Forge does not say.
@@ -44,5 +83,6 @@ pub trait ForgeLogin: Send + Sync {
         redirect_uri: &str,
         code: &str,
         attempt: &Attempt,
+        authorized_at: &str,
     ) -> Result<Account, LoginFailure>;
 }

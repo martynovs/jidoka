@@ -8,7 +8,7 @@ use jidoka_domain::evidence::WrqJobRecord;
 use jidoka_domain::failure::Thing;
 use jidoka_domain::pipeline::{Course, Next, Outcome, Pipeline, State, Step, StepName};
 use jidoka_factory_cli::drive::Driver;
-use jidoka_factory_cli::layers::Files;
+use jidoka_factory_cli::layers::{Files, NoFiles};
 use jidoka_factory_cli::wrq::{
     BranchTrees, HttpWrqClient, NoBranchTrees, NoWrq, WrqClient, WrqError,
 };
@@ -58,6 +58,55 @@ source = "wrq"
 jobs = ["gate"]
 "#;
 
+#[test]
+fn worker_evidence_lookup_does_not_require_valid_evidence_on_other_steps() {
+    use jidoka_factory_cli::pipelines::step_evidence;
+
+    for malformed in [
+        "dev = false",
+        "[dev]",
+        "[dev]\nsteps = {}",
+        "[dev]\nsteps = []",
+        "[dev]\nsteps = ['develop']",
+        "[[dev.steps]]\nname = 1\nevidence = { jobs = ['gate'] }",
+        "[[dev.steps]]\nname = 'develop'\n[[dev.steps]]\nname = 'develop'\nevidence = { jobs = ['gate'] }",
+        "[[dev.steps]]\nname = 'develop'\nevidence = false",
+    ] {
+        assert!(
+            step_evidence(&EvidenceFiles(malformed), "p#1", "dev", "develop").is_err(),
+            "{malformed}"
+        );
+    }
+
+    assert!(matches!(
+        step_evidence(&NoFiles, "p#1", "dev", "develop"),
+        Ok(None)
+    ));
+    for absent in [
+        "other = false",
+        "other = false\n[[dev.steps]]\nname = 'develop'",
+        "[[dev.steps]]\nname = 'review'\nevidence = false\n[[dev.steps]]\nname = 'develop'",
+    ] {
+        assert!(
+            matches!(
+                step_evidence(&EvidenceFiles(absent), "p#1", "dev", "develop"),
+                Ok(None)
+            ),
+            "{absent}"
+        );
+    }
+    assert!(matches!(
+        step_evidence(
+            &EvidenceFiles(concat!(
+                "[[dev.steps]]\nname = 'review'\nevidence = false\n",
+                "[[dev.steps]]\nname = 'develop'\nevidence = { jobs = ['gate'] }"
+            )),
+            "p#1", "dev", "develop"
+        ),
+        Ok(Some(requirement)) if requirement.jobs == ["gate"]
+    ));
+}
+
 fn seed_course(
     store: &Sqlite,
     issue: &str,
@@ -69,6 +118,7 @@ fn seed_course(
         name: StepName("develop".to_owned()),
         role: "developer".to_owned(),
         optional: false,
+        factory_merge: false,
         routes: BTreeMap::from([(Outcome("done".to_owned()), Next::End)]),
     }])
     .map_err(|e| jidoka_factory_store::Error::Storage(format!("{e:?}")))?;
@@ -83,7 +133,8 @@ fn seed_course(
             decision: None,
         }),
         10,
-    )
+    )?;
+    store.bind(worker, "o1", "h1")
 }
 
 #[test]
@@ -507,6 +558,7 @@ async fn build_wrq_client_seals_and_unseals_token_and_projects_branch_trees() {
         Arc::new(Sqlite::memory().unwrap()),
         vec![Project::new(
             "p",
+            "forgejo",
             jidoka_forge::Repo {
                 owner: "o".to_owned(),
                 name: "r".to_owned(),

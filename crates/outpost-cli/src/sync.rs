@@ -2,27 +2,28 @@
 //! supersessions, watch the Agents and report the Events by cursor. The Factory has no call of its own to the Outpost, so every pass is the
 //! Outpost's ([ADR 0009](../../../docs/adr/0009-commands-are-recorded-and-claimed-before-any-effect.md)).
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use jidoka_domain::agent::AgentKind;
 use jidoka_domain::command::{Claim, CommandId, Outcome, WorkerId};
-use jidoka_outpost_driver::{Change, Driver, Exit, Open, Terminal, TerminalId};
+use jidoka_outpost_driver::{
+    Change, Driver, Error as DriverError, Exit, Open, Terminal, TerminalId,
+};
 use jidoka_outpost_store::{Known, OutpostStore, Sessions};
 use jidoka_protocol::client::Error as LinkError;
 use jidoka_protocol::client::jidoka_link::{
     Api, advertise, ask_for_manager, claim, manager_reply, read_brief, read_commands, read_held,
-    read_pending_update, read_replies, read_superseded, report_events, report_update_status,
-    take_manager_token,
+    read_pending_update, read_superseded, report_events, report_update_status, take_manager_token,
 };
 use jidoka_protocol::types as wire;
 
 use crate::agent::{self, ADVERTISED, Launch};
 use crate::hosts::{Host, Probe};
-use crate::mcp::{Tokens, WorkerBinding, WorkerGit};
+use crate::mcp::{Checkout, Tokens, WorkerBinding, WorkerGit};
 use crate::quota::{CapabilitySpec, QuotaProbeSpec, run_probe};
-use crate::worktree::Worktrees;
+use crate::worktree::{CheckedWorktree, Worktrees};
 use crate::{clock, events};
 
 /// The Outpost's MCP endpoint as an Agent is told of it: where it is, and the tools every Agent started is granted.
@@ -73,7 +74,7 @@ fn link<R: std::fmt::Debug>(error: &LinkError<R>) -> Error {
 /// What one pass did.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Report {
-    /// Commands read for the first time.
+    /// Commands received, including reoffered starts.
     pub read: usize,
     /// Agents started.
     pub started: usize,
@@ -100,7 +101,7 @@ pub enum Token {
     Gone,
 }
 
-/// How long after it said its Step is done the Agent of a Worker is closed, in milliseconds: it may be finishing what it says of its work.
+/// How long to give an Agent to finish speaking after reporting a done the Factory accepts, in milliseconds from the report.
 const CLOSE_AFTER: i64 = 15_000;
 
 /// The Worker that an Event names, when its details say one.
@@ -146,6 +147,10 @@ fn check_mcp_clash(kind: AgentKind, directory: &std::path::Path) -> Result<(), E
     Ok(())
 }
 
+fn verify_checkout(brief: &wire::Brief) -> bool {
+    brief.read_only == Some(true) || brief.verify_head == Some(true)
+}
+
 fn worker_binding(
     brief: &wire::Brief,
     known: Option<&Known>,
@@ -177,8 +182,8 @@ struct Launched {
     worktree: bool,
     /// Upstream Forge binding for MCP `push` / `sync`, when the Brief named a repository.
     binding: Option<WorkerBinding>,
-    /// Whether the Worker's Role runs under `read_only` restrictions.
-    read_only: bool,
+    /// Whether MCP may verify the checkout but not publish from it.
+    verify_checkout: bool,
 }
 
 /// Per-Worker Outpost watchdog state kept in memory for the current Run.
@@ -210,16 +215,24 @@ impl Default for WatchdogEntry {
     }
 }
 
-/// What lives only as long as the process: claims already refused are not asked for again, and the driver's changes are read once.
+#[derive(Default)]
+struct Done {
+    /// Undecided Events in ledger order, with their report timestamps.
+    pending: VecDeque<(u64, i64)>,
+    /// Refusals cannot undo an acceptance; keep only the latest accepted report's timestamp.
+    accepted_at: Option<i64>,
+}
+
+/// What lives only as long as the process: claims already refused wait for a new offer, and the driver's changes are read once.
 #[derive(Default)]
 struct Local {
     refused: BTreeSet<CommandId>,
     observed: u64,
     /// Why the start of each Worker's Agent last failed, as the Factory was told: the same reason is not told again.
     start_failed: BTreeMap<WorkerId, String>,
-    /// The Workers whose Agent said its Step is done, and when the Outpost saw it said: the Agent is closed a little after, so that it may
-    /// finish what it was saying.
-    finished: BTreeMap<WorkerId, i64>,
+    done: BTreeMap<WorkerId, Done>,
+    /// The last `agent_done` read from the local Event ledger; rebuilt after restart.
+    done_scanned: u64,
     /// Whether each Host had a fault when it was last looked at, as the Factory was told: a Host is told of when it is first looked at and
     /// when that changes.
     faulty: BTreeMap<String, bool>,
@@ -231,9 +244,6 @@ struct Local {
     cached_quotas: Vec<wire::QuotaReport>,
     /// Per-Worker Run watchdog state (spin-loop detector, session offset, startup dialog flag).
     watchdogs: BTreeMap<WorkerId, WatchdogEntry>,
-    /// Highest Inbox Reply id already observed for each Worker so historical `"done refused:"`
-    /// Replies from earlier visits or fixed refusals never prevent terminal teardown.
-    reply_watermark: BTreeMap<WorkerId, u64>,
 }
 
 /// The Hosts of the Outpost and what looks at them.
@@ -290,6 +300,57 @@ fn fnv1a(bytes: &[u8]) -> u64 {
 /// The Worker whose Agent a terminal holds, from its `worker` label.
 fn worker_of(terminal: &Terminal) -> Option<WorkerId> {
     terminal.labels.get("worker").cloned().map(WorkerId)
+}
+
+fn same_directory(left: &Path, right: &Path) -> bool {
+    left == right
+        || std::fs::canonicalize(left)
+            .ok()
+            .zip(std::fs::canonicalize(right).ok())
+            .is_some_and(|(left, right)| left == right)
+}
+
+fn open_review(driver: &impl Driver, open: &Open) -> Result<TerminalId, DriverError> {
+    let new_pin = Worktrees::pin_review(&open.cwd, &open.name).map_err(DriverError::Driver)?;
+    let opened = driver.open(open);
+    let (Err(error), Some(pin)) = (&opened, new_pin) else {
+        return opened;
+    };
+    match error {
+        DriverError::OpenNotStarted(_) => {}
+        DriverError::UnconfirmedOpen(_) => return opened,
+        DriverError::Driver(_) | DriverError::NoTerminal(_) => {
+            // Ordinary errors can still lose the reply. Only an authoritative listing can release this pin.
+            let terminals = driver.list().map_err(|listing| {
+                DriverError::UnconfirmedOpen(format!(
+                    "{error}; could not list terminals: {listing}"
+                ))
+            })?;
+            if let Some(terminal) = terminals.into_iter().find(|terminal| {
+                terminal.name == open.name
+                    && terminal.labels.get("worker") == open.labels.get("worker")
+                    && same_directory(&terminal.cwd, &open.cwd)
+            }) {
+                return Ok(terminal.id);
+            }
+        }
+    }
+    if let Err(error) = std::fs::remove_file(&pin) {
+        tracing::warn!(pin = %pin.display(), %error, "could not unpin the review Worktree");
+    }
+    opened
+}
+
+/// Holds a launch until the driver's listing can establish a trusted terminal identity.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct PendingOpen {
+    worker: String,
+    cwd: PathBuf,
+    worktree: bool,
+}
+
+fn launch_file_error(path: &Path, error: impl std::fmt::Display) -> Error {
+    Error::Driver(format!("{}: {error}", path.display()))
 }
 
 impl<A: Api, S: OutpostStore + Sessions + 'static, D: Driver + 'static> Outpost<A, S, D> {
@@ -371,8 +432,7 @@ impl<A: Api, S: OutpostStore + Sessions + 'static, D: Driver + 'static> Outpost<
         self
     }
 
-    /// The Agent of a Worker that said its Step is done is closed `milliseconds` after the Outpost saw it say so, and not after the usual
-    /// while.
+    /// Give an Agent `milliseconds` to finish speaking after its done report, leaving it open until the Factory accepts the Event.
     #[must_use]
     pub fn closing_after(mut self, milliseconds: i64) -> Self {
         self.close_after = milliseconds;
@@ -439,9 +499,12 @@ impl<A: Api, S: OutpostStore + Sessions + 'static, D: Driver + 'static> Outpost<
         // A terminal that will not open is the driver's trouble, and does not stop the Commands, the Events and the other Agents.
         let mut late = None;
         let outcome = self.steps(&mut report, &mut late).await;
-        if !self.manager_only && matches!(outcome, Err(Error::Link(_))) {
+        if !self.manager_only
+            && matches!(outcome, Err(Error::Link(_)))
+            && let Ok(mut pending) = self.pending_opens()
+        {
             // An Agent that ended while the link was down is recorded when it is seen, so that its Event carries the time it ended.
-            drop(self.watch().await);
+            drop(self.watch(&mut pending, &mut late).await);
         }
         outcome?;
         late.map_or(Ok(report), Err)
@@ -456,20 +519,22 @@ impl<A: Api, S: OutpostStore + Sessions + 'static, D: Driver + 'static> Outpost<
             return Ok(());
         }
         keep(late, self.check_hosts().await)?;
+        let mut pending = self.pending_opens()?;
         // Before the supersessions are learned and any terminal is closed: an Agent that ended and was superseded since the last pass is
         // recorded as ended, and not stopped as well.
-        keep(late, self.watch().await)?;
+        let watched = self.watch(&mut pending, late).await;
+        keep(late, watched)?;
         self.reconcile().await?;
-        report.stopped = keep(late, self.stop_superseded().await)?.unwrap_or(0);
-        keep(late, self.adopt().await)?;
-        keep(late, self.refresh_bearers().await)?;
+        report.stopped = keep(late, self.stop_superseded(&pending).await)?.unwrap_or(0);
+        keep(late, self.adopt(&pending).await)?;
+        keep(late, self.refresh_bearers(&pending).await)?;
         report.read = self.read_commands().await?;
         let (started, refused) = self.apply(late).await?;
         report.started = started;
         report.refused = refused;
         keep(late, self.run_watchdogs_pass().await)?;
         report.held = self.report().await?;
-        keep(late, self.close_finished().await)?;
+        keep(late, self.close_finished(report.held).await)?;
         self.sweep_stale_worktrees().await;
         if late.is_none() {
             report.restart_requested = self.check_self_update().await?;
@@ -744,108 +809,159 @@ impl<A: Api, S: OutpostStore + Sessions + 'static, D: Driver + 'static> Outpost<
         }
     }
 
-    /// Close the Agent of each Worker that said its Step is done, a while after it did: its slot is free, and nothing more is expected of it.
-    async fn close_finished(&self) -> Result<(), Error> {
-        let due: BTreeSet<WorkerId> = {
-            let now = clock::now_ms();
-            self.local()
-                .finished
-                .iter()
-                .filter(|(_, saw)| now - **saw >= self.close_after)
-                .map(|(worker, _)| worker.clone())
-                .collect()
-        };
-        if due.is_empty() {
-            return Ok(());
+    /// Read new attempts from the local ledger, including Events the Factory already held before a restart.
+    async fn track_done(&self) -> Result<(), Error> {
+        let mut after = self.local().done_scanned;
+        let page = self.settings.page;
+        let mut agents = None;
+        loop {
+            let events = self
+                .store(move |store| store.done_events_after(after, page))
+                .await?;
+            let Some(last) = events.last() else {
+                return Ok(());
+            };
+            after = last.seq;
+            let agents = match &mut agents {
+                Some(agents) => agents,
+                slot @ None => slot.insert(self.store(S::agents).await?),
+            };
+            let mut local = self.local();
+            for event in events {
+                if let Some(worker) =
+                    worker_named(&event.body).filter(|worker| agents.contains(worker))
+                {
+                    local
+                        .done
+                        .entry(worker)
+                        .or_default()
+                        .pending
+                        .push_back((event.seq, event.at));
+                }
+            }
+            local.done_scanned = after;
         }
-        // Keep any Worker open whose latest `done` was refused by the Factory via a new refusal
-        // Reply after its watermark (ADR 0018). On RPC error, keep it in `finished` to retry next pass.
-        let mut closing = BTreeSet::new();
-        let mut clear_finished = Vec::new();
-        for worker in &due {
-            let wm = self
+    }
+
+    async fn resolve_done(&self, worker: &WorkerId, held: u64) -> Result<(), Error> {
+        loop {
+            let next = self
                 .local()
-                .reply_watermark
+                .done
                 .get(worker)
-                .copied()
-                .unwrap_or(0);
-            match self.scan_refusal_replies(worker, wm).await {
-                Some((next, true)) => {
-                    self.local().reply_watermark.insert(worker.clone(), next);
-                    clear_finished.push(worker.clone());
+                .and_then(|done| done.pending.front().copied());
+            let Some((seq, at)) = next.filter(|(seq, _)| *seq <= held) else {
+                return Ok(());
+            };
+            let decision = self
+                .link
+                .read_held(read_held::Request {
+                    done: Some(seq.to_string()),
+                })
+                .await
+                .map_err(|error| link(&error))?;
+            let Some(accepted) = decision
+                .done_accepted
+                .filter(|_| u64::try_from(decision.held.0).is_ok_and(|held| held >= seq))
+            else {
+                // The Factory decides Events in sequence, so newer attempts cannot be decided yet.
+                return Ok(());
+            };
+            if let Some(done) = self.local().done.get_mut(worker) {
+                done.pending.pop_front();
+                if accepted {
+                    done.accepted_at = Some(at);
                 }
-                Some((next, false)) => {
-                    self.local().reply_watermark.insert(worker.clone(), next);
-                    closing.insert(worker.clone());
-                    clear_finished.push(worker.clone());
-                }
-                None => {}
             }
         }
-        let closed = if closing.is_empty() {
-            Vec::new()
-        } else {
-            let closing_set = closing.clone();
-            self.driver(move |driver| {
+    }
+
+    async fn accepted_done(&self, held: u64) -> Result<BTreeSet<WorkerId>, Error> {
+        let workers: Vec<_> = self
+            .local()
+            .done
+            .iter()
+            .filter(|(_, done)| !done.pending.is_empty())
+            .map(|(worker, _)| worker.clone())
+            .collect();
+        for worker in workers {
+            self.resolve_done(&worker, held).await?;
+        }
+        let now = clock::now_ms();
+        let mut closing = BTreeSet::new();
+        self.local().done.retain(|worker, done| {
+            if !done.pending.is_empty() {
+                return true;
+            }
+            let Some(at) = done.accepted_at else {
+                return false;
+            };
+            if now.saturating_sub(at) >= self.close_after {
+                closing.insert(worker.clone());
+            }
+            true
+        });
+        Ok(closing)
+    }
+
+    /// Close an accepted Agent only when all its attempts have been decided.
+    async fn close_finished(&self, held: u64) -> Result<(), Error> {
+        self.track_done().await?;
+        let mut closing = self.accepted_done(held).await?;
+        if closing.is_empty() {
+            return Ok(());
+        }
+        // The Agent could have submitted a new attempt while the link was in flight.
+        self.track_done().await?;
+        {
+            let local = self.local();
+            closing.retain(|worker| {
+                local
+                    .done
+                    .get(worker)
+                    .is_some_and(|done| done.pending.is_empty())
+            });
+        }
+        if closing.is_empty() {
+            return Ok(());
+        }
+        let (closed, failure) = self
+            .driver(move |driver| {
                 let mut closed = Vec::new();
+                let mut failure = None;
                 for terminal in driver.list()? {
                     if let Some(worker) =
-                        worker_of(&terminal).filter(|worker| closing_set.contains(worker))
+                        worker_of(&terminal).filter(|worker| closing.contains(worker))
                     {
-                        driver.close(&terminal.id)?;
-                        closed.push((terminal.id.0.clone(), worker, terminal.cwd.clone()));
+                        match driver.close(&terminal.id) {
+                            Ok(()) => closed.push((terminal.id, worker, terminal.cwd)),
+                            Err(error) => {
+                                failure.get_or_insert(error);
+                            }
+                        }
                     }
                 }
-                Ok(closed)
+                Ok((closed, failure))
             })
-            .await?
-        };
+            .await?;
         // Its Agent has ended, which the Outpost records as it records any end: or it would open the terminal of a Worker whose start it holds
         // and whose terminal is not there.
         for (terminal, worker, cwd) in closed {
             self.flush_session(&worker, &cwd).await;
             let body = serde_json::json!({"worker": worker.0, "status": 0}).to_string();
             let at = clock::now_ms();
+            let (terminal, worker) = self
+                .store(move |store| {
+                    store.record_exit(&terminal.0, &worker, &body, at)?;
+                    Ok((terminal, worker))
+                })
+                .await?;
             self.revoke(&worker);
-            self.store(move |store| store.record_exit(&terminal, &worker, &body, at))
+            self.local().done.remove(&worker);
+            self.driver(move |driver| driver.acknowledge_exit(&terminal))
                 .await?;
         }
-        let mut local = self.local();
-        for worker in &clear_finished {
-            local.finished.remove(worker);
-        }
-        Ok(())
-    }
-
-    async fn scan_refusal_replies(&self, worker: &WorkerId, after: u64) -> Option<(u64, bool)> {
-        let mut cursor = after;
-        let mut refused = false;
-        for _ in 0..100 {
-            let resp = match self
-                .link
-                .read_replies(read_replies::Request {
-                    id: worker.0.clone(),
-                    after: Some(cursor.to_string()),
-                    limit: Some("100".to_owned()),
-                })
-                .await
-            {
-                Ok(resp) => resp,
-                Err(LinkError::Refused(_)) => return Some((cursor, false)),
-                Err(_) => return None,
-            };
-            for reply in &resp.replies {
-                if reply.body.starts_with("done refused:") {
-                    refused = true;
-                }
-            }
-            let next = u64::try_from(resp.next.0).unwrap_or(cursor);
-            if resp.replies.is_empty() || next <= cursor {
-                return Some((next.max(cursor), refused));
-            }
-            cursor = next;
-        }
-        Some((cursor, refused))
+        failure.map_or(Ok(()), |error| Err(Error::Driver(error.to_string())))
     }
 
     async fn session_offset_for(&self, worker: &WorkerId, session_path: &std::path::Path) -> u64 {
@@ -913,45 +1029,145 @@ impl<A: Api, S: OutpostStore + Sessions + 'static, D: Driver + 'static> Outpost<
         }
     }
 
-    /// Open the terminal of every Worker whose start is recorded, whose Agent has not ended and whose terminal is not there: a crash between the record and the open
-    /// leaves that, and opening under the same name starts no second Agent.
-    async fn adopt(&self) -> Result<(), Error> {
+    fn pending_open_dir(&self) -> PathBuf {
+        self.settings.work_dir.join("pending-opens")
+    }
+
+    fn pending_open_path(&self, worker: &WorkerId) -> PathBuf {
+        self.pending_open_dir()
+            .join(format!("{}.json", terminal_name(worker)))
+    }
+
+    fn pending_opens(&self) -> Result<BTreeMap<WorkerId, PendingOpen>, Error> {
+        let dir = self.pending_open_dir();
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(BTreeMap::new());
+            }
+            Err(error) => return Err(launch_file_error(&dir, error)),
+        };
+        let mut pending = BTreeMap::new();
+        for entry in entries {
+            let path = entry
+                .map_err(|error| launch_file_error(&dir, error))?
+                .path();
+            if path.extension().is_none_or(|ext| ext != "json") {
+                continue;
+            }
+            let bytes = std::fs::read(&path).map_err(|error| launch_file_error(&path, error))?;
+            let entry: PendingOpen =
+                serde_json::from_slice(&bytes).map_err(|error| launch_file_error(&path, error))?;
+            pending.insert(WorkerId(entry.worker.clone()), entry);
+        }
+        Ok(pending)
+    }
+
+    fn record_pending_open(&self, worker: &WorkerId, pending: &PendingOpen) -> Result<(), Error> {
+        let dir = self.pending_open_dir();
+        std::fs::create_dir_all(&dir).map_err(|error| launch_file_error(&dir, error))?;
+        let path = self.pending_open_path(worker);
+        let text =
+            serde_json::to_string(pending).map_err(|error| launch_file_error(&path, error))?;
+        let tmp = path.with_extension("tmp");
+        write_private(&tmp, &text).map_err(|error| launch_file_error(&tmp, error))?;
+        std::fs::rename(&tmp, &path).map_err(|error| launch_file_error(&path, error))
+    }
+
+    fn forget_pending_open(&self, worker: &WorkerId) -> Result<(), Error> {
+        let path = self.pending_open_path(worker);
+        std::fs::remove_file(&path).map_err(|error| launch_file_error(&path, error))
+    }
+
+    fn open_held(&self, worker: &WorkerId, why: &str) -> Error {
+        Error::Driver(format!(
+            "opening Worker {} could not be confirmed ({why}); inspect its terminal on this Host. \
+             Remove {} only after verifying the terminal did not start or has been closed",
+            worker.0,
+            self.pending_open_path(worker).display()
+        ))
+    }
+
+    async fn list_confirming_opens(
+        &self,
+        pending: &mut BTreeMap<WorkerId, PendingOpen>,
+        late: &mut Option<Error>,
+    ) -> Result<Vec<Terminal>, Error> {
+        let terminals = self.driver(D::list).await.map_err(|error| {
+            if let Some(worker) = pending.keys().next() {
+                self.open_held(worker, &error.to_string())
+            } else {
+                error
+            }
+        })?;
+        if pending.is_empty() {
+            return Ok(terminals);
+        }
+        // Discover exits even offline; only refresh_bearers restores authority after reconciling with the Factory.
+        for terminal in &terminals {
+            let Some(worker) = worker_of(terminal) else {
+                continue;
+            };
+            let Some(entry) = pending.get(&worker) else {
+                continue;
+            };
+            if terminal.name != terminal_name(&worker) || !same_directory(&terminal.cwd, &entry.cwd)
+            {
+                continue;
+            }
+            if entry.worktree {
+                Worktrees::started(&entry.cwd)
+                    .map_err(|error| launch_file_error(&entry.cwd, error))?;
+            }
+            self.forget_pending_open(&worker)?;
+            pending.remove(&worker);
+        }
+        if let Some(worker) = pending.keys().next() {
+            late.get_or_insert_with(|| {
+                self.open_held(worker, "no terminal with a trusted identity")
+            });
+        }
+        Ok(terminals)
+    }
+
+    /// Open Workers whose start was recorded but whose terminal is absent, unless a launch remains unconfirmed.
+    async fn adopt(&self, pending: &BTreeMap<WorkerId, PendingOpen>) -> Result<(), Error> {
         let running = self.store(S::running).await?;
         if running.is_empty() {
             return Ok(());
         }
         let exited = self.store(S::exited).await?;
         let present: BTreeSet<WorkerId> = self
-            .driver(D::list)
-            .await?
-            .iter()
-            .filter_map(worker_of)
-            .collect();
+            .driver(|driver| {
+                Ok(driver
+                    .list()?
+                    .iter()
+                    .filter_map(|terminal| {
+                        let worker = worker_of(terminal)?;
+                        if !Worktrees::resumable(&terminal.cwd)
+                            && Worktrees::review_pinned(&terminal.cwd, &terminal.name) == Ok(true)
+                        {
+                            drop(Worktrees::started(&terminal.cwd));
+                        }
+                        Some(worker)
+                    })
+                    .collect())
+            })
+            .await?;
         let mut first = None;
         for known in running {
-            if exited.contains(&known.worker) {
-                continue;
-            }
-            if present.contains(&known.worker) {
-                let needs_seed = {
-                    let local = self.local();
-                    !local.reply_watermark.contains_key(&known.worker)
-                        && !local.finished.contains_key(&known.worker)
-                };
-                if needs_seed
-                    && let Some((wm, _)) = self.scan_refusal_replies(&known.worker, 0).await
-                {
-                    self.local().reply_watermark.insert(known.worker, wm);
-                }
-            } else if let Err(error) = self.start(&known.worker.clone(), Some(&known)).await {
+            if !pending.contains_key(&known.worker)
+                && !exited.contains(&known.worker)
+                && !present.contains(&known.worker)
+                && let Err(error) = self.start(&known.worker, Some(&known)).await
+            {
                 first.get_or_insert(error);
             }
         }
         first.map_or(Ok(()), Err)
     }
 
-    /// Open the Agent of a Worker. A start that fails because of what this Outpost can do, such as a configuration it refuses to start an
-    /// Agent with, is an Event, once for each reason, so that the Factory knows the Worker is not running; the next pass tries again.
+    /// Report a failure to confirm the Worker's launch once per reason. An ordinary failure can be retried; an unconfirmed open is held.
     async fn start(&self, worker: &WorkerId, known: Option<&Known>) -> Result<TerminalId, Error> {
         let opened = self.open(worker, known).await;
         let told = self.local().start_failed.get(worker).cloned();
@@ -974,6 +1190,13 @@ impl<A: Api, S: OutpostStore + Sessions + 'static, D: Driver + 'static> Outpost<
     }
 
     async fn open(&self, worker: &WorkerId, known: Option<&Known>) -> Result<TerminalId, Error> {
+        let path = self.pending_open_path(worker);
+        if path
+            .try_exists()
+            .map_err(|error| launch_file_error(&path, error))?
+        {
+            return Err(self.open_held(worker, "no terminal with a trusted identity"));
+        }
         let mut env = BTreeMap::from([("JIDOKA_WORKER".to_owned(), worker.0.clone())]);
         let mut labels = BTreeMap::from([("worker".to_owned(), worker.0.clone())]);
         if let Some(known) = known {
@@ -984,8 +1207,19 @@ impl<A: Api, S: OutpostStore + Sessions + 'static, D: Driver + 'static> Outpost<
         let launched = self.launch(worker, known).await?;
         let argv = launched.argv;
         env.extend(launched.env);
-        let worktree = launched.worktree.then(|| launched.directory.clone());
-        let binding = launched.binding;
+        let review = launched.verify_checkout && launched.worktree;
+        if launched.kind.is_none() {
+            labels.insert("custom-program".to_owned(), "true".to_owned());
+        }
+        labels.insert(
+            "mcp-read-only".to_owned(),
+            launched.verify_checkout.to_string(),
+        );
+        let pending = PendingOpen {
+            worker: worker.0.clone(),
+            cwd: launched.directory.clone(),
+            worktree: launched.worktree,
+        };
         let open = Open {
             name: terminal_name(worker),
             argv,
@@ -1003,7 +1237,16 @@ impl<A: Api, S: OutpostStore + Sessions + 'static, D: Driver + 'static> Outpost<
                 Some(said) => served(said, mcp),
                 None => by_role(known, mcp),
             };
-            let file = self.give_bearer(worker, mcp, &tools, launched.read_only)?;
+            let checkout = if let Some(binding) = &launched.binding
+                && pending.worktree
+                && (launched.verify_checkout || self.git.is_some())
+            {
+                self.checked_worktree(worker, &open.cwd, &binding.url)
+                    .await?
+            } else {
+                None
+            };
+            let file = self.give_bearer(worker, mcp, &tools, launched.verify_checkout, checkout)?;
             if matches!(launched.kind, Some(AgentKind::Agy | AgentKind::Freehand)) {
                 let bearer = std::fs::read_to_string(&file)
                     .map_err(|error| Error::Driver(format!("{}: {error}", file.display())))?;
@@ -1034,23 +1277,55 @@ impl<A: Api, S: OutpostStore + Sessions + 'static, D: Driver + 'static> Outpost<
                 .insert("JIDOKA_BEARER_FILE".to_owned(), file.display().to_string());
             self.attach_wrq_env(&mut open, worker, &mcp.url, &file);
         }
+        let binding = launched.binding.filter(|_| pending.worktree);
+        self.open_prepared(worker, open, &pending, binding, review)
+            .await
+    }
+
+    async fn open_prepared(
+        &self,
+        worker: &WorkerId,
+        open: Open,
+        pending: &PendingOpen,
+        binding: Option<WorkerBinding>,
+        review: bool,
+    ) -> Result<TerminalId, Error> {
+        // The Agent can start before its terminal identity is recoverable after a restart.
+        if let Err(error) = self.record_pending_open(worker, pending) {
+            self.revoke(worker);
+            return Err(error);
+        }
         if let (Some(git), Some(binding)) = (&self.git, binding) {
             git.bind(worker.clone(), binding);
         }
-        let opened = self.driver(move |driver| driver.open(&open)).await;
-        if opened.is_err() {
-            self.revoke(worker);
+        let driver = Arc::clone(&self.driver);
+        let opened = tokio::task::spawn_blocking(move || {
+            if review {
+                open_review(driver.as_ref(), &open)
+            } else {
+                driver.open(&open)
+            }
+        })
+        .await
+        .unwrap_or_else(|error| Err(DriverError::UnconfirmedOpen(error.to_string())));
+        match opened {
+            Ok(terminal) => {
+                if pending.worktree {
+                    Worktrees::started(&pending.cwd)
+                        .map_err(|error| launch_file_error(&pending.cwd, error))?;
+                }
+                self.forget_pending_open(worker)?;
+                Ok(terminal)
+            }
+            Err(error @ DriverError::UnconfirmedOpen(_)) => {
+                Err(self.open_held(worker, &error.to_string()))
+            }
+            Err(error) => {
+                self.forget_pending_open(worker)?;
+                self.revoke(worker);
+                Err(Error::Driver(error.to_string()))
+            }
         }
-        if opened.is_ok()
-            && let Some((wm, _)) = self.scan_refusal_replies(worker, 0).await
-        {
-            self.local().reply_watermark.insert(worker.clone(), wm);
-        }
-        // From now on the Worktree holds the conversation of an Agent, which the next one goes on with.
-        if let (Ok(_), Some(dir)) = (&opened, &worktree) {
-            drop(Worktrees::started(dir));
-        }
-        opened
     }
 
     fn attach_wrq_env(
@@ -1074,22 +1349,62 @@ impl<A: Api, S: OutpostStore + Sessions + 'static, D: Driver + 'static> Outpost<
         }
     }
 
+    async fn write_launch_brief(
+        &self,
+        worker: &WorkerId,
+        mut text: String,
+        review_worktree: Option<&std::path::Path>,
+    ) -> Result<PathBuf, Error> {
+        if let (Some(directory), Some(worktrees)) = (review_worktree, self.worktrees.as_ref()) {
+            let directory = directory.to_owned();
+            let worktrees = worktrees.clone();
+            let head = tokio::task::spawn_blocking(move || worktrees.head(&directory))
+                .await
+                .map_err(|error| Error::Driver(error.to_string()))?
+                .map_err(Error::Driver)?;
+            text.push_str("\n\n## Worktree commit\n\nThe Outpost opened this Worktree at `");
+            text.push_str(&head);
+            text.push_str("`. If you report a review of this commit with `done`, copy the full SHA into `head_sha`.\n");
+        }
+        let file = self.brief_file(worker);
+        std::fs::create_dir_all(&self.settings.work_dir).map_err(|error| {
+            Error::Driver(format!("{}: {error}", self.settings.work_dir.display()))
+        })?;
+        write_private(&file, &text)
+            .map_err(|error| Error::Driver(format!("{}: {error}", file.display())))?;
+        Ok(file)
+    }
+
+    async fn launch_program(
+        &self,
+        worker: &WorkerId,
+        known: Option<&Known>,
+    ) -> Result<Launched, Error> {
+        let brief = self.program_brief(worker).await?;
+        if brief.as_ref().is_some_and(verify_checkout) {
+            return Err(Error::Driver(
+                "a program after `--` cannot enforce a read_only Role or review checkout"
+                    .to_owned(),
+            ));
+        }
+        let (directory, worktree) = self.directory(worker, known, brief.as_ref()).await?;
+        Ok(Launched {
+            argv: self.settings.agent.clone(),
+            env: BTreeMap::new(),
+            tools: None,
+            kind: None,
+            directory,
+            worktree,
+            binding: None,
+            verify_checkout: false,
+        })
+    }
+
     /// The program of the Agent of a Worker, with its arguments and environment: the program the Outpost was given, or, when it was given
     /// none, the Agent of the kind the Factory says the Worker is, started with its Brief and the Outpost's MCP endpoint.
     async fn launch(&self, worker: &WorkerId, known: Option<&Known>) -> Result<Launched, Error> {
         if !self.settings.agent.is_empty() {
-            let brief = self.program_brief(worker).await?;
-            let (directory, worktree) = self.directory(worker, known, brief.as_ref()).await?;
-            return Ok(Launched {
-                argv: self.settings.agent.clone(),
-                env: BTreeMap::new(),
-                tools: None,
-                kind: None,
-                directory,
-                worktree,
-                binding: None,
-                read_only: false,
-            });
+            return self.launch_program(worker, known).await;
         }
         let Some(mcp) = &self.settings.mcp else {
             return Err(Error::Driver(
@@ -1105,14 +1420,18 @@ impl<A: Api, S: OutpostStore + Sessions + 'static, D: Driver + 'static> Outpost<
             .map_err(|error| link(&error))?;
         let kind = AgentKind::from_name(&brief.kind.0)
             .ok_or_else(|| Error::Driver(format!("this Outpost cannot run {}", brief.kind.0)))?;
+        let read_only = brief.read_only.unwrap_or(false);
+        if read_only {
+            agent::verify_read_only_support(kind).map_err(Error::Driver)?;
+        }
         let (directory, worktree) = self.directory(worker, known, Some(&brief)).await?;
         check_mcp_clash(kind, &directory)?;
-        let file = self.brief_file(worker);
-        std::fs::create_dir_all(&self.settings.work_dir).map_err(|error| {
-            Error::Driver(format!("{}: {error}", self.settings.work_dir.display()))
-        })?;
-        write_private(&file, &brief.text)
-            .map_err(|error| Error::Driver(format!("{}: {error}", file.display())))?;
+        let binding = worker_binding(&brief, known, &directory);
+        let verify_checkout = verify_checkout(&brief);
+        let review_worktree = (verify_checkout && worktree).then_some(directory.as_path());
+        let file = self
+            .write_launch_brief(worker, brief.text, review_worktree)
+            .await?;
         let program = std::env::current_exe()
             .map_err(|error| Error::Driver(format!("the Outpost's own program: {error}")))?;
         let helper = format!(
@@ -1137,10 +1456,6 @@ impl<A: Api, S: OutpostStore + Sessions + 'static, D: Driver + 'static> Outpost<
             |known| terminal_name(&WorkerId(format!("{}-{}", known.issue, known.role))),
         );
         let (bearer_file, freehand_home) = (self.bearer_file(worker), self.freehand_home(worker));
-        let read_only = brief.read_only.unwrap_or(false);
-        if read_only {
-            agent::verify_read_only_support(kind).map_err(Error::Driver)?;
-        }
         let hooks_dir = self.trailer_hooks_dir(brief.repository.as_ref(), known);
         let hooks_dir = hooks_dir.await;
         let (argv, env) = agent::command(
@@ -1164,7 +1479,6 @@ impl<A: Api, S: OutpostStore + Sessions + 'static, D: Driver + 'static> Outpost<
                 git_hooks_dir: hooks_dir.as_deref(),
             },
         );
-        let binding = worker_binding(&brief, known, &directory);
         Ok(Launched {
             argv,
             env,
@@ -1173,7 +1487,7 @@ impl<A: Api, S: OutpostStore + Sessions + 'static, D: Driver + 'static> Outpost<
             directory,
             worktree,
             binding,
-            read_only,
+            verify_checkout,
         })
     }
 
@@ -1208,7 +1522,19 @@ impl<A: Api, S: OutpostStore + Sessions + 'static, D: Driver + 'static> Outpost<
         .flatten()
     }
 
-    async fn retire_binding(git: Arc<WorkerGit>, binding: WorkerBinding) {
+    fn retiring(&self, worker: &WorkerId) -> Option<(WorkerBinding, Option<Arc<Checkout>>)> {
+        let binding = self.git.as_ref()?.binding(worker)?;
+        let checkout = match &self.settings.mcp {
+            Some(mcp) => Some(mcp.tokens.checked_checkout(worker)?),
+            None => None,
+        };
+        Some((binding, checkout))
+    }
+
+    async fn retire_binding(
+        git: Arc<WorkerGit>,
+        (binding, checkout): (WorkerBinding, Option<Arc<Checkout>>),
+    ) {
         drop(
             tokio::task::spawn_blocking(move || {
                 let config = git
@@ -1222,17 +1548,32 @@ impl<A: Api, S: OutpostStore + Sessions + 'static, D: Driver + 'static> Outpost<
                     .flatten()
                     .map(|raw| crate::teardown::parse_config(&raw))
                     .unwrap_or_default();
+                let checked = || checkout.as_deref().map(Checkout::git_dir).transpose();
+                let Ok(git_dir) = checked().map(Option::flatten) else {
+                    tracing::warn!(worktree = %binding.worktree.display(), "skipping teardown of an unregistered Worktree");
+                    return;
+                };
+                let registered = || checked().is_ok();
                 let git_program = git.mirrors().git_program();
                 let agent_user = git.mirrors().agent_user();
-                crate::teardown::fetch_origin(git_program, &binding.worktree, agent_user);
+                let clone = git_dir.and_then(|path| path.ancestors().nth(3));
+                if let Some(clone) = clone {
+                    crate::teardown::fetch_repo(git_program, clone, agent_user);
+                } else {
+                    crate::teardown::fetch_origin(git_program, &binding.worktree, agent_user);
+                }
+                if !registered() {
+                    return;
+                }
                 let default_ref =
-                    crate::teardown::default_ref_of(git_program, &binding.worktree, agent_user);
-                let report = crate::teardown::retire_worktree(
+                    crate::teardown::default_ref_in(git_program, &binding.worktree, agent_user, git_dir);
+                let report = crate::teardown::retire_in(
                     git_program,
                     &binding.worktree,
                     &config,
                     agent_user,
                     &default_ref,
+                    git_dir,
                 );
                 if report.has_warnings() {
                     tracing::warn!(
@@ -1243,12 +1584,15 @@ impl<A: Api, S: OutpostStore + Sessions + 'static, D: Driver + 'static> Outpost<
                         "worktree teardown completed with warnings"
                     );
                 } else if !git.is_worktree_bound(&binding.worktree)
-                    && let Err(error) = crate::teardown::remove_clean_worktree(
-                        git_program,
-                        &binding.worktree,
-                        &default_ref,
-                        agent_user,
-                    )
+                    && registered()
+                    && let Err(error) = match clone {
+                        Some(clone) => crate::teardown::remove_from_repo(
+                            git_program, clone, &binding.worktree, &default_ref, agent_user, git_dir
+                        ),
+                        None => crate::teardown::remove_clean_worktree(
+                            git_program, &binding.worktree, &default_ref, agent_user
+                        ),
+                    }
                 {
                     tracing::warn!(
                         worktree = %binding.worktree.display(),
@@ -1291,19 +1635,43 @@ impl<A: Api, S: OutpostStore + Sessions + 'static, D: Driver + 'static> Outpost<
             let base =
                 std::path::absolute(base).map_err(|error| Error::Driver(error.to_string()))?;
             let name = terminal_name(&WorkerId(format!("{}-{}", known.issue, known.role)));
-            let dir = base.join("worktrees").join(name);
+            let worktrees_dir = base.join("worktrees");
+            let dir = worktrees_dir.join(&name);
+            for (owner, pending) in self.pending_opens()? {
+                if pending.worktree
+                    && pending
+                        .cwd
+                        .parent()
+                        .is_some_and(|parent| same_directory(parent, &worktrees_dir))
+                    && pending
+                        .cwd
+                        .file_name()
+                        .and_then(std::ffi::OsStr::to_str)
+                        .is_some_and(|file| file.split('.').next() == Some(name.as_str()))
+                {
+                    return Err(self.open_held(&owner, "its Worktree may still be in use"));
+                }
+            }
             // One clone of the repository for the Host, whatever issue and Role; each Worktree is off it, on a branch of its own: git does
             // not let two Worktrees hold one branch.
             let clone = base
                 .join("repos")
                 .join(terminal_name(&WorkerId(repository.url.clone())));
-            let local = format!("{}-{}", repository.branch, known.role);
             let worktrees = worktrees.clone();
             let (url, branch) = (repository.url.clone(), repository.branch.clone());
-            let fresh = (repository.fresh == Some(true)).then(|| terminal_name(worker));
-            let tree = tokio::task::spawn_blocking(move || {
-                worktrees.ready(&clone, &dir, &url, &branch, &local, fresh.as_deref())
-            })
+            let fresh = repository.fresh == Some(true);
+            let tree = if brief.is_some_and(verify_checkout) {
+                let worker = terminal_name(worker);
+                tokio::task::spawn_blocking(move || {
+                    worktrees.ready_read_only(&clone, &dir, &url, &branch, &worker, fresh)
+                })
+            } else {
+                let local = format!("{branch}-{}", known.role);
+                let fresh = fresh.then(|| terminal_name(worker));
+                tokio::task::spawn_blocking(move || {
+                    worktrees.ready(&clone, &dir, &url, &branch, &local, fresh.as_deref())
+                })
+            }
             .await
             .map_err(|error| Error::Driver(error.to_string()))?
             .map_err(Error::Driver)?;
@@ -1572,12 +1940,20 @@ impl<A: Api, S: OutpostStore + Sessions + 'static, D: Driver + 'static> Outpost<
                 .collect::<Result<Vec<_>, _>>()?;
             let next = u64::try_from(page.next.0)
                 .map_err(|error| Error::Contract(format!("next {}: {error}", page.next.0)))?;
-            if known.is_empty() || next <= after {
-                return Ok(read);
+            let empty = known.is_empty();
+            // Below or at `after`, the Factory only reoffers still-pending unbound starts.
+            // Access may have changed since a refused claim.
+            for command in known.iter().take_while(|command| command.id.0 <= after) {
+                self.local().refused.remove(&command.id);
             }
             read += known.len();
-            self.store(move |store| store.record_commands(&known))
-                .await?;
+            if !empty || next > after {
+                self.store(move |store| store.record_commands(&known, next))
+                    .await?;
+            }
+            if empty || next <= after {
+                return Ok(read);
+            }
             after = next;
         }
     }
@@ -1661,14 +2037,27 @@ impl<A: Api, S: OutpostStore + Sessions + 'static, D: Driver + 'static> Outpost<
 
     /// Stop the Agent of every Worker whose supersession is recorded and whose terminal is still there. It is a state to reach, not a step
     /// after the record: a stop that failed, or a process that died after the record, is made good by the next pass.
-    async fn stop_superseded(&self) -> Result<usize, Error> {
-        let seen = self.store(S::seen).await?;
+    async fn stop_superseded(
+        &self,
+        pending: &BTreeMap<WorkerId, PendingOpen>,
+    ) -> Result<usize, Error> {
+        let mut seen = self.store(S::seen).await?;
+        seen.retain(|worker| {
+            if !pending.contains_key(worker) {
+                return true;
+            }
+            if let Some(mcp) = &self.settings.mcp {
+                mcp.tokens.revoke(worker);
+            }
+            false
+        });
         let mut to_retire = Vec::new();
         for worker in &seen {
-            if let Some(binding) = self.git.as_ref().and_then(|git| git.binding(worker)) {
+            if let Some(binding) = self.retiring(worker) {
                 to_retire.push(binding);
             }
             self.revoke(worker);
+            self.local().done.remove(worker);
         }
         if seen.is_empty() {
             return Ok(0);
@@ -1682,7 +2071,10 @@ impl<A: Api, S: OutpostStore + Sessions + 'static, D: Driver + 'static> Outpost<
                         worker_of(&terminal).filter(|worker| seen_for_driver.contains(worker))
                     {
                         // One terminal that will not close does not keep the others open.
-                        match driver.close(&terminal.id) {
+                        match driver
+                            .close(&terminal.id)
+                            .and_then(|()| driver.acknowledge_exit(&terminal.id))
+                        {
                             Ok(()) => closed.push((worker, terminal.cwd.clone())),
                             Err(error) => failure = failure.or(Some(error)),
                         }
@@ -1759,6 +2151,16 @@ impl<A: Api, S: OutpostStore + Sessions + 'static, D: Driver + 'static> Outpost<
         else {
             return;
         };
+        // A terminal created without a handle will not appear in the driver's owned listing.
+        let Ok(pending) = self.pending_opens() else {
+            return;
+        };
+        for entry in pending.into_values() {
+            if let Ok(canon) = std::fs::canonicalize(&entry.cwd) {
+                active_cwds.insert(canon);
+            }
+            active_cwds.insert(entry.cwd);
+        }
         if let Some(git) = &self.git {
             for wt in git.bound_worktrees() {
                 if let Ok(canon) = std::fs::canonicalize(&wt) {
@@ -1800,45 +2202,51 @@ impl<A: Api, S: OutpostStore + Sessions + 'static, D: Driver + 'static> Outpost<
     }
 
     /// Record how the Agents ended as Events, each ending once: what was recorded before a restart is not recorded again.
-    async fn watch(&self) -> Result<(), Error> {
-        let after = self.local().observed;
-        let (observations, workers) = self
-            .driver(move |driver| {
-                let workers: BTreeMap<TerminalId, (WorkerId, PathBuf)> = driver
-                    .list()?
-                    .into_iter()
-                    .filter_map(|terminal| {
-                        Some((terminal.id.clone(), (worker_of(&terminal)?, terminal.cwd)))
-                    })
-                    .collect();
-                Ok((driver.observe(after)?, workers))
+    async fn watch(
+        &self,
+        pending: &mut BTreeMap<WorkerId, PendingOpen>,
+        late: &mut Option<Error>,
+    ) -> Result<(), Error> {
+        let terminals = self.list_confirming_opens(pending, late).await?;
+        let workers: BTreeMap<TerminalId, (WorkerId, PathBuf)> = terminals
+            .into_iter()
+            .filter_map(|terminal| {
+                let worker = worker_of(&terminal)?;
+                Some((terminal.id, (worker, terminal.cwd)))
             })
-            .await?;
+            .collect();
+        let after = self.local().observed;
+        let observations = self.driver(move |driver| driver.observe(after)).await?;
         for observation in observations {
-            if let (Change::Exited(exit), Some((worker, cwd))) =
-                (&observation.change, workers.get(&observation.terminal))
-            {
-                self.flush_session(worker, cwd).await;
-                let status = match exit {
-                    Exit::Code(code) => serde_json::json!(code),
-                    Exit::Signal(signal) => serde_json::json!(signal),
-                };
-                let body = serde_json::json!({"worker": worker.0, "status": status}).to_string();
-                let binding = self.git.as_ref().and_then(|git| git.binding(worker));
-                self.revoke(worker);
-                if let (Some(git), Some(binding)) = (&self.git, binding) {
-                    Self::retire_binding(Arc::clone(git), binding).await;
+            let terminal = observation.terminal;
+            if let Some((worker, cwd)) = workers.get(&terminal) {
+                match observation.change {
+                    Change::Exited(exit) => {
+                        self.flush_session(worker, cwd).await;
+                        let status = match exit {
+                            Exit::Code(code) => serde_json::json!(code),
+                            Exit::Signal(signal) => serde_json::json!(signal),
+                        };
+                        let body =
+                            serde_json::json!({"worker": worker.0, "status": status}).to_string();
+                        let binding = self.retiring(worker);
+                        self.revoke(worker);
+                        self.local().done.remove(worker);
+                        if let (Some(git), Some(binding)) = (&self.git, binding) {
+                            Self::retire_binding(Arc::clone(git), binding).await;
+                        }
+                        let handle = terminal.0.clone();
+                        let worker = worker.clone();
+                        let at = clock::now_ms();
+                        self.store(move |store| store.record_exit(&handle, &worker, &body, at))
+                            .await?;
+                        self.driver(move |driver| driver.acknowledge_exit(&terminal))
+                            .await?;
+                    }
+                    Change::Status { state, message } => {
+                        self.report_status(worker, &state, &message).await?;
+                    }
                 }
-                let terminal = observation.terminal.0.clone();
-                let worker = worker.clone();
-                let at = clock::now_ms();
-                self.store(move |store| store.record_exit(&terminal, &worker, &body, at))
-                    .await?;
-            }
-            if let (Change::Status { state, message }, Some((worker, _))) =
-                (&observation.change, workers.get(&observation.terminal))
-            {
-                self.report_status(worker, state, message).await?;
             }
             self.local().observed = observation.seq;
         }
@@ -1906,7 +2314,7 @@ impl<A: Api, S: OutpostStore + Sessions + 'static, D: Driver + 'static> Outpost<
     async fn link_holds(&self) -> Result<u64, Error> {
         let held = self
             .link
-            .read_held(read_held::Request {})
+            .read_held(read_held::Request { done: None })
             .await
             .map_err(|error| link(&error))?
             .held
@@ -1916,32 +2324,14 @@ impl<A: Api, S: OutpostStore + Sessions + 'static, D: Driver + 'static> Outpost<
 
     /// Send the Events the Factory does not hold, from what it says it holds.
     async fn report(&self) -> Result<u64, Error> {
-        let mut held = self
-            .link
-            .read_held(read_held::Request {})
-            .await
-            .map_err(|error| link(&error))?
-            .held
-            .0;
+        let mut held = self.link_holds().await?;
         loop {
-            let after = u64::try_from(held)
-                .map_err(|error| Error::Contract(format!("held {held}: {error}")))?;
             let page = self.settings.page;
             let recorded = self
-                .store(move |store| store.events_after(after, page))
+                .store(move |store| store.events_after(held, page))
                 .await?;
             if recorded.is_empty() {
-                return Ok(after);
-            }
-            {
-                let (now, mut local) = (clock::now_ms(), self.local());
-                for worker in recorded
-                    .iter()
-                    .filter(|event| event.kind == "agent_done")
-                    .filter_map(|event| worker_named(&event.body))
-                {
-                    local.finished.entry(worker).or_insert(now);
-                }
+                return Ok(held);
             }
             let batch = recorded
                 .iter()
@@ -1955,10 +2345,10 @@ impl<A: Api, S: OutpostStore + Sessions + 'static, D: Driver + 'static> Outpost<
                 })
                 .await
                 .map_err(|error| link(&error))?;
-            if answer.held.0 <= held {
-                return Ok(after);
+            match u64::try_from(answer.held.0) {
+                Ok(next) if next > held => held = next,
+                _ => return Ok(held),
             }
-            held = answer.held.0;
         }
     }
 
@@ -1967,8 +2357,6 @@ impl<A: Api, S: OutpostStore + Sessions + 'static, D: Driver + 'static> Outpost<
         {
             let mut local = self.local();
             local.watchdogs.remove(worker);
-            local.reply_watermark.remove(worker);
-            local.finished.remove(worker);
         }
         self.wrq_activity.clear(worker);
         if let Some(git) = &self.git {
@@ -2023,27 +2411,94 @@ impl<A: Api, S: OutpostStore + Sessions + 'static, D: Driver + 'static> Outpost<
             .join(format!("{}.freehand", terminal_name(worker)))
     }
 
-    /// The tools of a running Agent whose bearer is lost: those its Role has, according to the Factory, that this endpoint serves, or, for a
-    /// program the Outpost was given, those of the Role as the Outpost knows it. `None` when the Factory could not be asked.
-    async fn tools_for(&self, known: &Known, mcp: &Mcp) -> Option<(Vec<String>, bool)> {
-        if !self.settings.agent.is_empty() {
-            return Some((by_role(Some(known), mcp), false));
+    async fn checked_worktree(
+        &self,
+        worker: &WorkerId,
+        cwd: &std::path::Path,
+        url: &str,
+    ) -> Result<Option<CheckedWorktree>, Error> {
+        let Some(worktrees) = self.worktrees.clone() else {
+            return Ok(None);
+        };
+        let invalid = || {
+            Error::Driver(format!(
+                "Worker {} is not in a Worktree of the repository assigned by the Factory",
+                worker.0
+            ))
+        };
+        let base = cwd
+            .parent()
+            .filter(|parent| parent.ends_with("worktrees"))
+            .and_then(std::path::Path::parent)
+            .ok_or_else(invalid)?;
+        let clone = base
+            .join("repos")
+            .join(terminal_name(&WorkerId(url.to_owned())));
+        let path = cwd.to_path_buf();
+        let checked = tokio::task::spawn_blocking(move || worktrees.check_checkout(clone, path))
+            .await
+            .map_err(|why| Error::Driver(why.to_string()))?
+            .map_err(Error::Driver)?;
+        checked.map(Some).ok_or_else(invalid)
+    }
+
+    async fn restore_running_bearer(
+        &self,
+        known: &Known,
+        mcp: &Mcp,
+        cwd: &std::path::Path,
+        launch_read_only: bool,
+        custom_program: bool,
+    ) -> Result<(), Error> {
+        if custom_program && !launch_read_only {
+            self.give_bearer(&known.worker, mcp, &by_role(Some(known), mcp), false, None)?;
+            return Ok(());
         }
-        match self
+        let brief = match self
             .link
             .read_brief(read_brief::Request {
                 id: known.worker.0.clone(),
             })
             .await
         {
-            Ok(brief) => Some((served(brief.tools, mcp), brief.read_only.unwrap_or(false))),
-            // The Factory has no current Worker of that id: a Worker that was replaced runs on until the Outpost stops it, with no tools.
-            Err(LinkError::Refused(_)) => Some((Vec::new(), false)),
-            Err(error) => {
-                tracing::warn!(worker = %known.worker.0, %error, "the tools of a running Agent could not be read: it has no bearer until they can");
-                None
+            Ok(brief) => brief,
+            Err(LinkError::Refused(_)) => {
+                self.give_bearer(&known.worker, mcp, &[], false, None)?;
+                return Ok(());
             }
+            Err(error) => {
+                tracing::warn!(worker = %known.worker.0, %error, "the Brief of a running Agent could not be read: it has no bearer until it can");
+                return Ok(());
+            }
+        };
+        let read_only = launch_read_only || verify_checkout(&brief);
+        let checkout = if let Some(repository) = &brief.repository
+            && (read_only || self.git.is_some())
+        {
+            self.checked_worktree(&known.worker, cwd, &repository.url)
+                .await?
+        } else {
+            None
+        };
+        if checkout.is_some()
+            && let (Some(git), Some(binding)) =
+                (&self.git, worker_binding(&brief, Some(known), cwd))
+        {
+            git.bind(known.worker.clone(), binding);
         }
+        let tools = served(brief.tools, mcp);
+        // Some clients embed the launch bearer; the current Brief may select a different Agent kind.
+        let file = self.bearer_file(&known.worker);
+        let bearer =
+            std::fs::read_to_string(&file).map_err(|error| launch_file_error(&file, error))?;
+        mcp.tokens.restore(
+            bearer,
+            &known.worker,
+            tools.iter().map(String::as_str),
+            read_only,
+            checkout,
+        );
+        Ok(())
     }
 
     /// Mint a bearer for the Agent of `worker` and put it in a file only its user reads, outside the directory it works in: the file a
@@ -2054,33 +2509,65 @@ impl<A: Api, S: OutpostStore + Sessions + 'static, D: Driver + 'static> Outpost<
         mcp: &Mcp,
         tools: &[String],
         read_only: bool,
+        checkout: Option<CheckedWorktree>,
     ) -> Result<PathBuf, Error> {
         let tools: Vec<&str> = tools.iter().map(String::as_str).collect();
         let bearer = mcp.tokens.mint(worker, &tools).map_err(Error::Driver)?;
-        if read_only {
-            mcp.tokens.mark_read_only(&bearer);
-        }
+        mcp.tokens.bind_checkout(&bearer, read_only, checkout);
         let file = self.bearer_file(worker);
         write_private(&file, &bearer)
             .map_err(|error| Error::Driver(format!("{}: {error}", file.display())))?;
         Ok(file)
     }
 
-    /// A running Agent whose bearer this process does not know (the Outpost restarted) gets a new one in the same file.
-    async fn refresh_bearers(&self) -> Result<(), Error> {
+    /// Reauthorize confirmed running Agents whose bearer this process does not know.
+    async fn refresh_bearers(
+        &self,
+        pending: &BTreeMap<WorkerId, PendingOpen>,
+    ) -> Result<(), Error> {
         let Some(mcp) = &self.settings.mcp else {
             return Ok(());
         };
         let exited = self.store(S::exited).await?;
-        for known in self.store(S::running).await? {
-            if !exited.contains(&known.worker) && !mcp.tokens.has(&known.worker) {
-                // The next pass tries again for an Agent whose tools could not be read.
-                if let Some((tools, read_only)) = self.tools_for(&known, mcp).await {
-                    self.give_bearer(&known.worker, mcp, &tools, read_only)?;
-                }
+        let mut running = self.store(S::running).await?;
+        running.retain(|known| {
+            !pending.contains_key(&known.worker)
+                && !exited.contains(&known.worker)
+                && !mcp.tokens.has(&known.worker)
+        });
+        if running.is_empty() {
+            return Ok(());
+        }
+        let terminals: BTreeMap<_, _> = self
+            .driver(Driver::list)
+            .await?
+            .into_iter()
+            .filter(|terminal| terminal.state == jidoka_outpost_driver::State::Running)
+            .map(|terminal| (terminal.name, (terminal.labels, terminal.cwd)))
+            .collect();
+        let mut first_error = None;
+        for known in running {
+            if let Some((labels, cwd)) = terminals.get(&terminal_name(&known.worker))
+                && labels.get("worker") == Some(&known.worker.0)
+                && labels.get("command").and_then(|id| id.parse::<u64>().ok()) == Some(known.id.0)
+                && let Err(error) = self
+                    .restore_running_bearer(
+                        &known,
+                        mcp,
+                        cwd,
+                        labels
+                            .get("mcp-read-only")
+                            .is_none_or(|value| value != "false"),
+                        labels
+                            .get("custom-program")
+                            .is_some_and(|value| value == "true"),
+                    )
+                    .await
+            {
+                first_error.get_or_insert(error);
             }
         }
-        Ok(())
+        first_error.map_or(Ok(()), Err)
     }
 
     fn local(&self) -> std::sync::MutexGuard<'_, Local> {
@@ -2148,16 +2635,17 @@ fn served(named: Vec<String>, mcp: &Mcp) -> Vec<String> {
 /// The tools of a Role that the Outpost works out itself, for a program it was given: the Coordinator's of the Project's reserved issue, and
 /// the common ones of every other.
 fn by_role(known: Option<&Known>, mcp: &Mcp) -> Vec<String> {
-    let coordinator = known.is_some_and(|known| {
-        known.role == jidoka_domain::agent::COORDINATOR && known.issue.ends_with("#0")
-    });
     served(
-        jidoka_domain::agent::tools_of(coordinator)
+        jidoka_domain::agent::tools_of(known.is_some_and(is_coordinator))
             .iter()
             .map(|tool| (*tool).to_owned())
             .collect(),
         mcp,
     )
+}
+
+fn is_coordinator(known: &Known) -> bool {
+    known.role == jidoka_domain::agent::COORDINATOR && known.issue.ends_with("#0")
 }
 
 fn apply_session_events(

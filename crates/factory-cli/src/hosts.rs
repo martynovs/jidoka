@@ -13,51 +13,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use jidoka_auth::ProjectId;
 use jidoka_domain::hosts::{Hosts, Move, Placed};
-use jidoka_factory_store::{Directory, Error, Fleet, HostVitals, Key, People, Store, WorkerId};
-
-/// Default minimum available RAM in MiB before a Host is considered pressured.
-pub const DEFAULT_MIN_AVAIL_RAM_MB: u64 = 1024;
-
-/// Default minimum free disk space in MiB before a Host is considered pressured.
-pub const DEFAULT_MIN_FREE_DISK_MB: u64 = 2048;
-
-/// Default maximum normalized CPU load percentage before a Host is considered pressured.
-pub const DEFAULT_MAX_CPU_LOAD_PCT: u32 = 90;
-
-/// Thresholds that determine whether a Host's live vitals mark it pressured for new placements.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PressureThresholds {
-    /// Minimum available RAM (MiB).
-    pub min_avail_ram_mb: u64,
-    /// Minimum free disk space on the Worktree volume (MiB).
-    pub min_free_disk_mb: u64,
-    /// Maximum normalized 1-minute CPU load percentage.
-    pub max_cpu_load_pct: u32,
-}
-
-impl Default for PressureThresholds {
-    fn default() -> Self {
-        Self {
-            min_avail_ram_mb: DEFAULT_MIN_AVAIL_RAM_MB,
-            min_free_disk_mb: DEFAULT_MIN_FREE_DISK_MB,
-            max_cpu_load_pct: DEFAULT_MAX_CPU_LOAD_PCT,
-        }
-    }
-}
-
-/// Whether a Host's live vitals breach any pressure threshold.
-#[must_use]
-pub fn is_pressured(vitals: &HostVitals, thresholds: &PressureThresholds) -> bool {
-    vitals
-        .avail_ram_mb
-        .is_some_and(|ram| ram < thresholds.min_avail_ram_mb)
-        || vitals
-            .free_disk_mb
-            .is_some_and(|disk| disk < thresholds.min_free_disk_mb)
-        || vitals
-            .cpu_load_pct
-            .is_some_and(|cpu| cpu >= thresholds.max_cpu_load_pct)
-}
+use jidoka_factory_store::{
+    Directory, Error, Fleet, HostPlacement, Key, People, PressureThresholds, Store, WorkerId,
+    is_pressured,
+};
 
 /// Names of pressured Hosts across `outposts` under default thresholds.
 ///
@@ -100,7 +59,7 @@ pub fn restore<S: Store + Fleet>(
     files: &dyn Files,
     outpost: &str,
 ) -> Result<Option<Hosts>, Error> {
-    Ok(gather(store, files, &[outpost.to_owned()], own)?.map(|(hosts, _)| hosts))
+    Ok(gather(store, files, &[outpost.to_owned()], own, None)?.map(|(hosts, _)| hosts))
 }
 
 /// A Host among those of one Outpost: its own name.
@@ -123,6 +82,7 @@ fn gather<S: Store + Fleet>(
     files: &dyn Files,
     outposts: &[String],
     name: fn(&str, &str) -> String,
+    pending: Option<&BTreeSet<String>>,
 ) -> Result<Option<(Hosts, Names)>, Error> {
     let mine: Vec<_> = store
         .hosts()?
@@ -157,7 +117,7 @@ fn gather<S: Store + Fleet>(
         .into_iter()
         .map(|host| (name(&host.outpost, &host.name), (host.outpost, host.name)))
         .collect();
-    // A Worker that said its Step is done has its Agent closed and its slot released: it holds none, and there is nothing to replace.
+    // Only accepted done releases a slot. A pending done still holds its slot but is not replaced while the Driver waits.
     let current: BTreeMap<String, _> = store
         .current_workers()?
         .into_iter()
@@ -170,16 +130,21 @@ fn gather<S: Store + Fleet>(
         .into_iter()
         .filter(|bound| outposts.contains(&bound.outpost))
     {
-        let Some(key) = current.get(&bound.worker.0) else {
+        let (Some(key), Some(host)) = (current.get(&bound.worker.0), bound.host.as_deref()) else {
             continue;
         };
         let limits = resolved(store, files, key)?;
+        let slow = if pending.is_some_and(|pending| pending.contains(&bound.worker.0)) {
+            i64::MAX
+        } else {
+            limits.slow_after
+        };
         workers.insert(
             bound.worker.0,
             Placed {
-                host: name(&bound.outpost, &bound.host),
+                host: name(&bound.outpost, host),
                 fast: limits.fast_after,
-                slow: limits.slow_after,
+                slow,
             },
         );
     }
@@ -199,13 +164,22 @@ pub fn replace<S: Store + Fleet + People>(
     store: &S,
     files: &dyn Files,
     outposts: &[String],
+    pending: &BTreeSet<String>,
     now: i64,
 ) -> Result<usize, Error> {
     let mut replaced = 0;
     for outpost in outposts {
-        replaced += replace_among(store, files, std::slice::from_ref(outpost), own, now, None)?;
+        replaced += replace_among(
+            store,
+            files,
+            std::slice::from_ref(outpost),
+            own,
+            pending,
+            now,
+            None,
+        )?;
     }
-    Ok(replaced + elsewhere(store, files, outposts, now)?)
+    Ok(replaced + elsewhere(store, files, outposts, pending, now)?)
 }
 
 /// Replace, at `now`, each Worker still due on a Host of `outposts`, which had no room on its own Outpost, on a Host of another of them that
@@ -214,9 +188,10 @@ fn elsewhere<S: Store + Fleet + People>(
     store: &S,
     files: &dyn Files,
     outposts: &[String],
+    pending: &BTreeSet<String>,
     now: i64,
 ) -> Result<usize, Error> {
-    let Some((hosts, _)) = gather(store, files, outposts, across)? else {
+    let Some((hosts, _)) = gather(store, files, outposts, across, Some(pending))? else {
         return Ok(0);
     };
     let overdue = hosts.overdue(now);
@@ -243,14 +218,14 @@ fn elsewhere<S: Store + Fleet + People>(
                 to.push(outpost.clone());
             }
         }
-        replaced += replace_among(store, files, &to, across, now, Some(&worker))?;
+        replaced += replace_among(store, files, &to, across, pending, now, Some(&worker))?;
     }
     Ok(replaced)
 }
 
 /// Whether an Outpost may take the work of a Role on an issue at `now`: its link is not quiet, it advertises the kind of Agent of the Role,
 /// and its owner is one the Project's work is routed to.
-fn takes<S: Store>(
+pub(crate) fn takes<S: Store>(
     store: &S,
     files: &dyn Files,
     directory: &Directory,
@@ -277,10 +252,11 @@ fn replace_among<S: Store + Fleet>(
     files: &dyn Files,
     outposts: &[String],
     name: fn(&str, &str) -> String,
+    pending: &BTreeSet<String>,
     now: i64,
     worker: Option<&str>,
 ) -> Result<usize, Error> {
-    let Some((hosts, names)) = gather(store, files, outposts, name)? else {
+    let Some((hosts, names)) = gather(store, files, outposts, name, Some(pending))? else {
         return Ok(0);
     };
     // A Worker looked at alone takes a slot only for itself: the others that are due keep theirs, and reserve none.
@@ -297,16 +273,23 @@ fn replace_among<S: Store + Fleet>(
     };
     let mut replaced = 0;
     for step in moves {
-        let (Some((key, true)), Some((outpost, host))) = (
-            store.worker_standing(&WorkerId(step.worker))?,
-            names.get(&step.to),
-        ) else {
+        let current = WorkerId(step.worker);
+        let (Some((key, true)), Some((outpost, host))) =
+            (store.worker_standing(&current)?, names.get(&step.to))
+        else {
             continue;
         };
         let worker = replacement_for(&key.issue, &key.role, now);
-        store.bind(&worker, outpost, host)?;
-        store.supersede(&key, worker, now)?;
-        replaced += 1;
+        let placement = HostPlacement {
+            outpost,
+            host,
+            fast_after: -1,
+        };
+        match store.replace_on_host(&key, &current, &worker, placement, now) {
+            Ok(true) => replaced += 1,
+            Ok(false) | Err(Error::NoHost) => {}
+            Err(error) => return Err(error),
+        }
     }
     Ok(replaced)
 }

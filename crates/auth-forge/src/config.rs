@@ -1,5 +1,7 @@
 //! The Forges a person may sign in with, as the Factory is told them.
 
+use jidoka_auth::forge_endpoint;
+
 /// The kind of a Forge: what its endpoints are called, and whether it answers with an ID token.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -55,8 +57,8 @@ pub struct Config {
     pub client_id: String,
     /// Its secret: a token that the Factory keeps as secrets are kept, and never shows.
     pub client_secret: String,
-    /// What the Forge says its ID tokens are issued by: its address unless the Forge says another.
-    pub issuer: String,
+    /// What the Forge says its ID tokens are issued by, when it is not its address.
+    pub issuer: Option<String>,
     /// Whether the Forge takes a PKCE challenge: all do but an Enterprise Server of GitHub.
     pub pkce: bool,
 }
@@ -145,23 +147,28 @@ pub fn config_of(draft: &Draft, client_secret: &str) -> Result<Config, ConfigErr
     let kind = Kind::from_name(&draft.kind)
         .ok_or_else(|| ConfigError(format!("{name}: {:?} is not a kind of Forge", draft.kind)))?;
     let url = draft.url.trim_end_matches('/').to_owned();
-    if !secure(&url) {
-        return Err(ConfigError(format!("{name}: {url} is not https")));
-    }
+    let unfit = |field: &str| {
+        ConfigError(format!(
+            "{name}: {field} is not https or local http with a host and no credentials, query, or fragment"
+        ))
+    };
+    let address = forge_endpoint(&url)
+        .filter(|address| secure(address.as_str()))
+        .ok_or_else(|| unfit("Forge URL"))?;
     let api = draft
         .api
         .as_ref()
         .map(|api| api.trim_end_matches('/').to_owned());
     // GitHub's API is not at its address: the one of github.com is known, and an Enterprise Server's is said.
-    if kind == Kind::Github && api.is_none() && url != "https://github.com" {
+    if kind == Kind::Github && api.is_none() && address.as_str() != "https://github.com/" {
         return Err(ConfigError(format!(
             "{name}: a GitHub that is not github.com says where its API is"
         )));
     }
     if let Some(api) = &api
-        && !secure(api)
+        && !forge_endpoint(api).is_some_and(|address| secure(address.as_str()))
     {
-        return Err(ConfigError(format!("{name}: {api} is not https")));
+        return Err(unfit("API URL"));
     }
     if draft.client_id.trim().is_empty() || client_secret.trim().is_empty() {
         return Err(ConfigError(format!(
@@ -171,10 +178,10 @@ pub fn config_of(draft: &Draft, client_secret: &str) -> Result<Config, ConfigErr
     Ok(Config {
         name: draft.name.clone(),
         kind,
-        issuer: draft.issuer.as_ref().map_or_else(
-            || url.clone(),
-            |issuer| issuer.trim_end_matches('/').to_owned(),
-        ),
+        issuer: draft
+            .issuer
+            .as_ref()
+            .map(|issuer| issuer.trim_end_matches('/').to_owned()),
         url,
         api,
         client_id: draft.client_id.clone(),

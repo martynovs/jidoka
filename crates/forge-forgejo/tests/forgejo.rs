@@ -8,7 +8,8 @@
 
 use jidoka_forge::{Error, Forge, MergeRequestState, Repo};
 use jidoka_forge_conformance::{
-    Model, ModelIssue, ModelMergeRequest, Reply, Request, Stub, conformance, file_reply,
+    Model, ModelIssue, ModelMergeRequest, Reply, Request, Stub, conformance, file_at_reply,
+    file_reply, percent_decode,
 };
 use jidoka_forge_forgejo::Forgejo;
 use serde_json::{Value, json};
@@ -48,14 +49,18 @@ fn mr_json(mr: &ModelMergeRequest) -> Value {
         "draft": mr.draft,
         "merged": mr.state == MergeRequestState::Merged,
         "state": if mr.state == MergeRequestState::Open { "open" } else { "closed" },
-        "head": {"ref": mr.head_branch, "sha": mr.head_sha},
-        "base": {"ref": mr.base_branch},
+        "head": {"ref": if mr.state == MergeRequestState::Open { mr.head_branch.clone() } else { format!("refs/pull/{}/head", mr.number) },
+            "label": mr.head_branch, "sha": mr.head_sha, "repo_id": if mr.from_fork { 2 } else { 1 }},
+        "base": {"ref": mr.base_branch, "repo_id": 1},
     })
 }
 
 fn handle_extra(model: &mut Model, request: &Request, path: &str, query: &str) -> Option<Reply> {
     if let Some(file) = path.strip_prefix("/api/v1/repos/acme/widgets/contents/") {
-        return Some(file_reply(model, file));
+        return Some(match query.strip_prefix("ref=") {
+            Some(commit) => file_at_reply(model, file, commit),
+            None => file_reply(model, file),
+        });
     }
     if path == "/api/v1/repos/acme/widgets/labels" {
         return Some(labels(model, request, query));
@@ -72,12 +77,16 @@ fn handle_extra(model: &mut Model, request: &Request, path: &str, query: &str) -
             }),
         });
     }
-    if request.method == "GET" && path.starts_with("/api/v1/repos/acme/widgets/branch_protections/")
-    {
+    if request.method == "GET" && path == "/api/v1/repos/acme/widgets/branches/main" {
         return Some(Reply {
             status: 200,
-            body: json!({"status_check_contexts": model.required_checks, "require_signed_commits": false}),
+            body: json!({
+                "protected": true, "effective_branch_protection_name": "ma*"
+            }),
         });
+    }
+    if request.method == "GET" && path == "/api/v1/repos/acme/widgets/branch_protections/ma%2A" {
+        return Some(protection_reply(model));
     }
     if let Some(rest) = path.strip_prefix("/api/v1/repos/acme/widgets/commits/")
         && let Some(sha) = rest.strip_suffix("/statuses")
@@ -85,6 +94,7 @@ fn handle_extra(model: &mut Model, request: &Request, path: &str, query: &str) -
         let list: Vec<Value> = model
             .checks
             .get(sha)
+            .filter(|_| query.contains("page=1"))
             .into_iter()
             .flatten()
             .enumerate()
@@ -106,41 +116,58 @@ fn handle_extra(model: &mut Model, request: &Request, path: &str, query: &str) -
         });
     }
     if let Some(rest) = path.strip_prefix("/api/v1/repos/acme/widgets/pulls") {
-        return Some(handle_pulls(model, request, rest));
+        return Some(handle_pulls(model, request, rest, query));
     }
-    if request.method == "GET"
-        && let Some(rest) = path.strip_prefix(REPO)
-        && let Some(number) = number_of(rest)
-        && rest.trim_start_matches(&format!("/{number}")) == "/comments"
-        && let Some(mr) = model.merge_requests.get(&number)
-    {
-        let list: Vec<Value> = mr
-            .comments
-            .iter()
-            .map(|(id, author, body)| json!({"id": id, "user": {"login": author}, "body": body}))
-            .collect();
-        return Some(Reply {
-            status: 200,
-            body: Value::Array(list),
-        });
+    let rest = path.strip_prefix(REPO)?;
+    let number = number_of(rest)?;
+    if rest.trim_start_matches(&format!("/{number}")) != "/comments" {
+        return None;
     }
-    if request.method == "POST"
-        && let Some(rest) = path.strip_prefix(REPO)
-        && let Some(number) = number_of(rest)
-        && rest.trim_start_matches(&format!("/{number}")) == "/comments"
-        && model.merge_requests.contains_key(&number)
-    {
-        let body = request.body["body"].as_str().unwrap_or_default();
-        let id = model.add_mr_comment(number, "jidoka-bot", body)?;
-        return Some(Reply {
-            status: 201,
-            body: json!({"id": id}),
-        });
+    match request.method.as_str() {
+        "GET" => {
+            let mr = model.merge_requests.get(&number)?;
+            let list = mr
+                .comments
+                .iter()
+                .map(
+                    |(id, author, body)| json!({"id": id, "user": {"login": author}, "body": body}),
+                )
+                .collect();
+            Some(Reply {
+                status: 200,
+                body: Value::Array(list),
+            })
+        }
+        "POST" => {
+            let body = request.body["body"].as_str().unwrap_or_default();
+            let id = model.add_mr_comment(number, "jidoka-bot", body)?;
+            Some(Reply {
+                status: 201,
+                body: json!({"id": id}),
+            })
+        }
+        _ => None,
     }
-    None
 }
 
-fn handle_pulls(model: &mut Model, request: &Request, rest: &str) -> Reply {
+fn protection_reply(model: &Model) -> Reply {
+    Reply {
+        status: 200,
+        body: json!({
+            "enable_status_check": !model.required_checks.is_empty(),
+            "status_check_contexts": model.required_checks,
+            "block_on_outdated_branch": true,
+            "require_signed_commits": false,
+            "required_approvals": 0,
+            "block_on_rejected_reviews": false,
+            "block_on_official_review_requests": false,
+            "enable_merge_whitelist": false,
+            "protected_file_patterns": "",
+        }),
+    }
+}
+
+fn handle_pulls(model: &mut Model, request: &Request, rest: &str, query: &str) -> Reply {
     match (request.method.as_str(), rest) {
         ("POST", "") => {
             let title = request.body["title"].as_str().unwrap().to_owned();
@@ -150,6 +177,7 @@ fn handle_pulls(model: &mut Model, request: &Request, rest: &str) -> Reply {
                 title,
                 body: request.body["body"].as_str().unwrap_or_default().to_owned(),
                 head_branch: request.body["head"].as_str().unwrap().to_owned(),
+                from_fork: false,
                 base_branch: request.body["base"].as_str().unwrap().to_owned(),
                 head_sha: "abc1234".to_owned(),
                 draft,
@@ -162,10 +190,32 @@ fn handle_pulls(model: &mut Model, request: &Request, rest: &str) -> Reply {
             }
         }
         ("GET", "") => {
+            let head = query
+                .split('&')
+                .find_map(|p| p.strip_prefix("head="))
+                .map(percent_decode)
+                .unwrap();
+            let limit = query
+                .split('&')
+                .find_map(|p| p.strip_prefix("limit="))
+                .unwrap()
+                .parse::<usize>()
+                .unwrap();
+            let page = query
+                .split('&')
+                .find_map(|p| p.strip_prefix("page="))
+                .unwrap()
+                .parse::<usize>()
+                .unwrap();
             let list: Vec<Value> = model
                 .merge_requests
                 .values()
-                .filter(|m| m.state == MergeRequestState::Open)
+                .filter(|m| {
+                    (query.contains("state=all") || m.state == MergeRequestState::Open)
+                        && m.head_branch == head
+                })
+                .skip((page - 1) * limit)
+                .take(limit)
                 .map(mr_json)
                 .collect();
             Reply {
@@ -241,28 +291,7 @@ fn api(model: &mut Model, request: &Request) -> Reply {
             .map(str::to_owned)
     };
     match (request.method.as_str(), rest) {
-        ("GET", "") => {
-            assert_eq!(param("state").as_deref(), Some("open"));
-            assert_eq!(param("type").as_deref(), Some("issues"));
-            // As Forgejo does, a page is never longer than 50, whatever limit was asked.
-            let limit = param("limit").unwrap().parse::<usize>().unwrap().min(50);
-            let page: usize = param("page").unwrap().parse().unwrap();
-            let open: Vec<Value> = model
-                .issues
-                .iter()
-                .filter(|(_, issue)| issue.open)
-                .map(|(number, issue)| issue_json(*number, issue))
-                .collect();
-            Reply {
-                status: 200,
-                body: Value::Array(
-                    open.into_iter()
-                        .skip((page - 1) * limit)
-                        .take(limit)
-                        .collect(),
-                ),
-            }
-        }
+        ("GET", "") => open_issues_reply(model, param),
         ("POST", "") => {
             let number = model.add(ModelIssue {
                 title: request.body["title"].as_str().unwrap().to_owned(),
@@ -283,6 +312,10 @@ fn api(model: &mut Model, request: &Request) -> Reply {
                 return missing();
             };
             match (method, rest.trim_start_matches(&format!("/{number}"))) {
+                ("GET", "") => Reply {
+                    status: 200,
+                    body: issue_json(number, issue),
+                },
                 ("POST", "/comments") => {
                     issue
                         .comments
@@ -320,10 +353,72 @@ fn api(model: &mut Model, request: &Request) -> Reply {
     }
 }
 
+fn open_issues_reply(model: &Model, param: impl Fn(&str) -> Option<String>) -> Reply {
+    assert_eq!(param("state").as_deref(), Some("open"));
+    assert_eq!(param("type").as_deref(), Some("issues"));
+    let limit = param("limit").unwrap().parse::<usize>().unwrap().min(50);
+    let page: usize = param("page").unwrap().parse().unwrap();
+    let open = model
+        .issues
+        .iter()
+        .filter(|(_, issue)| issue.open)
+        .skip((page - 1) * limit)
+        .take(limit)
+        .map(|(number, issue)| issue_json(*number, issue))
+        .collect();
+    Reply {
+        status: 200,
+        body: Value::Array(open),
+    }
+}
+
 #[test]
 fn forgejo_conforms_to_the_port() {
     let stub = Stub::start(api);
     conformance(&stub, &Forgejo::new(stub.url(), "secret"));
+}
+
+#[test]
+fn forgejo_finds_closed_requests_from_deleted_branches_even_with_short_pages() {
+    let stub = Stub::start(|model, request| {
+        let Some(page) = request.path.strip_prefix(
+            "/api/v1/repos/acme/widgets/pulls?state=all&head=ji%2Ffeat%2Fclosed&limit=50&page=",
+        ) else {
+            return missing();
+        };
+        let request_for_page = |number| {
+            json!([{
+                "number": number, "title": "Closed", "state": "closed", "merged": false,
+                "head": {"ref": format!("refs/pull/{number}/head"), "label": "ji/feat/closed",
+                    "sha": "checked", "repo_id": 1},
+                "base": {"ref": "main", "repo_id": 1},
+            }])
+        };
+        let body = match page {
+            "1" => request_for_page(7),
+            "2" if model.reject => request_for_page(8),
+            "2" | "3" => json!([]),
+            _ => return missing(),
+        };
+        Reply { status: 200, body }
+    });
+    let forge = Forgejo::new(stub.url(), "secret");
+    let repo = Repo {
+        owner: "acme".into(),
+        name: "widgets".into(),
+    };
+    assert_eq!(
+        forge
+            .find_branch_merge_request(&repo, "ji/feat/closed", None)
+            .unwrap()
+            .map(|mr| (mr.number, mr.state)),
+        Some((7, MergeRequestState::Closed))
+    );
+    stub.model().reject = true;
+    assert!(matches!(
+        forge.find_branch_merge_request(&repo, "ji/feat/closed", None),
+        Err(Error::Conflict(_))
+    ));
 }
 
 #[test]
@@ -577,22 +672,291 @@ fn forgejo_merge_request_files_lists_changed_filenames() {
                 status: 404,
                 body: json!({"message": "not found"}),
             }
-        } else if req.path.contains("/git/commits/") {
+        } else if req.path.contains("/git/trees/") {
+            assert!(percent_decode(&req.path).contains("^{tree}"));
             Reply {
                 status: 200,
-                body: json!({"tree": {"sha": "tree-fj-1"}}),
+                body: json!({"sha": "b".repeat(40)}),
             }
         } else {
             Reply {
                 status: 200,
-                body: json!({"commit": {"id": "c123"}}),
+                body: json!({"commit": {"id": "a".repeat(40)}}),
             }
         }
     });
     let fj = Forgejo::new(tree_stub.url(), "secret");
     assert_eq!(
         fj.branch_head_tree(&repo, "ji/feat/15").unwrap().as_deref(),
-        Some("tree-fj-1")
+        Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
     );
     assert_eq!(fj.branch_head_tree(&repo, "missing").unwrap(), None);
+}
+
+#[test]
+fn forgejo_checks_rename_sides_from_complete_trees_not_per_commit_files() {
+    let stub = Stub::start(|model, req| {
+        let base = "a".repeat(40);
+        let head = "b".repeat(40);
+        let path = percent_decode(&req.path);
+        let body = if path.contains("/compare/") {
+            assert!(path.contains(&format!("{base}^{{commit}}...{head}^{{commit}}")));
+            json!({"total_commits": 1, "commits": [{"sha": head, "parents": [{"sha": base}]}]})
+        } else {
+            let at_base = path.contains(&format!("{base}^{{tree}}"));
+            let missing = model.reject && !at_base;
+            let files = if path.contains("page=2&") {
+                vec![]
+            } else {
+                vec![
+                    json!({"path": if at_base {"old"} else {"new"}, "sha": "e".repeat(40), "mode": "100644"}),
+                ]
+            };
+            json!({"sha": if at_base {"c".repeat(40)} else {"d".repeat(40)},
+                "page": if path.contains("page=2&") {2} else {1},
+                "total_count": if missing {2} else {1}, "tree": files})
+        };
+        Reply { status: 200, body }
+    });
+    let forge = Forgejo::new(stub.url(), "secret");
+    let repo = Repo {
+        owner: "acme".into(),
+        name: "widgets".into(),
+    };
+    let files = forge
+        .compare_for_merge(&repo, &"a".repeat(40), &"b".repeat(40))
+        .unwrap();
+    assert!(files.up_to_date);
+    let paths = files.paths.unwrap();
+    assert!(paths.contains(&"old".to_owned()));
+    assert!(paths.contains(&"new".to_owned()));
+    stub.model().reject = true;
+    let incomplete = forge
+        .compare_for_merge(&repo, &"a".repeat(40), &"b".repeat(40))
+        .unwrap();
+    assert!(incomplete.up_to_date);
+    assert_eq!(incomplete.paths, None);
+}
+
+#[test]
+fn forgejo_uses_effective_protection_and_never_ignores_outdated_branch_rules() {
+    let stub = Stub::start(|model, req| {
+        let body = match req.path.as_str() {
+            "/api/v1/repos/acme/widgets" => {
+                json!({"default_branch": "release/main", "allow_merge_commits": true})
+            }
+            "/api/v1/repos/acme/widgets/branches/release/main" => {
+                if model.next == 3 {
+                    json!({"protected": true})
+                } else {
+                    json!({"protected": true, "effective_branch_protection_name": "release/**"})
+                }
+            }
+            "/api/v1/repos/acme/widgets/branch_protections/release%2F%2A%2A" => {
+                let mut protection = json!({
+                    "enable_status_check": model.next == 2,
+                    "status_check_contexts": [if model.next == 2 { "ci/*" } else { "stale-setting" }],
+                    "block_on_outdated_branch": true,
+                    "require_signed_commits": model.next == 1,
+                    "required_approvals": 0,
+                    "block_on_rejected_reviews": false,
+                    "block_on_official_review_requests": false,
+                    "enable_merge_whitelist": false,
+                    "protected_file_patterns": "",
+                });
+                match model.next {
+                    4 => protection["required_approvals"] = json!(1),
+                    5 => protection["block_on_rejected_reviews"] = json!(true),
+                    6 => protection["block_on_official_review_requests"] = json!(true),
+                    7 => protection["enable_merge_whitelist"] = json!(true),
+                    8 => protection["protected_file_patterns"] = json!("deploy/**"),
+                    9 => protection["required_approvals"] = Value::Null,
+                    _ => {}
+                }
+                protection
+            }
+            _ => return missing(),
+        };
+        Reply { status: 200, body }
+    });
+    let forge = Forgejo::new(stub.url(), "secret");
+    let repo = Repo {
+        owner: "acme".to_owned(),
+        name: "widgets".to_owned(),
+    };
+    let rules = forge.repo_rules(&repo).unwrap();
+    assert!(rules.require_up_to_date);
+    assert!(!rules.require_signed_commits);
+    assert_eq!(rules.required_checks, [] as [String; 0]);
+    stub.model().next = 1;
+    let signed = forge.repo_rules(&repo).unwrap();
+    assert!(signed.require_signed_commits);
+    assert_eq!(signed.allowed_merge_methods, []);
+    for (state, reason) in [
+        (2, "status check globs"),
+        (3, "effective_branch_protection_name"),
+        (4, "required_approvals"),
+        (5, "block_on_rejected_reviews"),
+        (6, "block_on_official_review_requests"),
+        (7, "enable_merge_whitelist"),
+        (8, "protected_file_patterns"),
+        (9, "required_approvals"),
+    ] {
+        stub.model().next = state;
+        assert!(matches!(
+            forge.repo_rules(&repo),
+            Err(Error::Bad(message)) if message.contains(reason)
+        ));
+    }
+    assert_eq!(forge.default_branch(&repo).unwrap(), "release/main");
+}
+
+#[test]
+fn forgejo_distinguishes_pending_mergeability_from_a_native_refusal() {
+    let stub = Stub::start(|model, request| {
+        assert_eq!(request.method, "POST");
+        assert!(request.path.ends_with("/pulls/7/merge"));
+        let message = if model.reject {
+            "User not allowed to merge PR"
+        } else {
+            "Please try again later"
+        };
+        Reply {
+            status: 405,
+            body: json!({"message": message}),
+        }
+    });
+    let forge = Forgejo::new(stub.url(), "secret");
+    let repo = Repo {
+        owner: "acme".to_owned(),
+        name: "widgets".to_owned(),
+    };
+    let merge = || forge.merge(&repo, 7, "checked", jidoka_forge::MergeMethod::Merge);
+    assert!(matches!(merge(), Err(Error::Pending(_))));
+    stub.model().reject = true;
+    assert!(matches!(merge(), Err(Error::Conflict(_))));
+}
+
+#[test]
+fn forgejo_requires_published_rest_review_states() {
+    let stub = Stub::start(|model, req| {
+        let body = if req.path.contains("/pulls/11/reviews?") && req.path.ends_with("page=1") {
+            match model.next {
+                0 => json!([
+                    {"id": 1, "state": "APPROVED", "body": "approval", "user": {"id": 17}},
+                    {"id": 2, "state": "REQUEST_CHANGES", "body": "changes", "user": {"id": 17}},
+                    {"id": 3, "state": "COMMENT", "body": "comment", "user": {"id": 17}},
+                    {"id": 4, "state": "PENDING", "body": {"private": "draft"}},
+                    {"id": 5, "state": "REQUEST_REVIEW"}
+                ]),
+                1 => json!([{"id": 6, "body": "private draft"}]),
+                2 => json!([{"id": 6, "body": "private draft", "state": null}]),
+                3 => json!([{"id": 6, "body": "private draft", "state": ""}]),
+                _ => json!([{"id": 6, "body": "private draft", "state": "CHANGES_REQUESTED"}]),
+            }
+        } else {
+            model.reject |= req.path.contains("/reviews/")
+                && !["/reviews/1/", "/reviews/2/", "/reviews/3/"]
+                    .into_iter()
+                    .any(|path| req.path.contains(path));
+            json!([])
+        };
+        Reply { status: 200, body }
+    });
+    let forge = Forgejo::new(stub.url(), "secret");
+    let repo = Repo {
+        owner: "acme".into(),
+        name: "widgets".into(),
+    };
+    let threads = forge.input_threads(&repo, 10, Some(11)).unwrap();
+    let bodies: Vec<_> = threads
+        .iter()
+        .map(|thread| thread.comments[0].body.as_str())
+        .collect();
+    assert_eq!(bodies, ["approval", "changes", "comment"]);
+    assert!(
+        !stub.model().reject,
+        "queried inline comments for an unpublished review"
+    );
+    for case in 1..=4 {
+        stub.model().next = case;
+        assert!(matches!(
+            forge.input_threads(&repo, 10, Some(11)),
+            Err(Error::Bad(why)) if why == "Forgejo review publication unavailable"
+        ));
+        assert!(
+            !stub.model().reject,
+            "queried inline comments after unknown review state"
+        );
+    }
+}
+
+#[test]
+fn forgejo_groups_review_replies_and_distinguishes_scheduled_merge() {
+    let stub = Stub::start(|model, req| {
+        if req.method == "POST" {
+            assert_eq!(req.body["head_commit_id"], "checked");
+            assert_eq!(req.body["merge_when_checks_succeed"], false);
+            return Reply {
+                status: 201,
+                body: json!(null),
+            };
+        }
+        let body = if req.path.contains("/reviews/4/comments") {
+            let mut first = json!({"id": 4, "path": "src/lib.rs", "position": 10, "original_position": 0,
+                "user": {"id": 22, "login": "owner"}, "body": "question", "resolver": {"id": 22}});
+            if model.reject {
+                first.as_object_mut().unwrap().remove("resolver");
+            }
+            let body = if model.next == 1 {
+                json!({"private": "malformed reply"})
+            } else {
+                json!("reply")
+            };
+            json!([first, {"id": 5, "path": "src/lib.rs", "position": 10, "original_position": 0,
+               "user": {"id": 26, "login": "author"}, "body": body, "resolver": null}])
+        } else if req.path.contains("/reviews?") && req.path.ends_with("page=1") {
+            let body = if model.next == 2 {
+                Value::Null
+            } else {
+                json!("")
+            };
+            json!([{"id": 4, "state": "COMMENT", "body": body}, {"state": "PENDING"}])
+        } else if model.next == 3 && req.path.contains("/issues/10/comments?") {
+            json!([{"id": 6, "user": {"id": 22, "login": "owner"}}])
+        } else {
+            json!([])
+        };
+        Reply { status: 200, body }
+    });
+    let forge = Forgejo::new(stub.url(), "secret");
+    let repo = Repo {
+        owner: "acme".into(),
+        name: "widgets".into(),
+    };
+    let observed = forge.input_threads(&repo, 10, Some(11)).unwrap();
+    assert_eq!(observed[0].id, 4);
+    assert_eq!(observed[0].comments[1].body, "reply");
+    assert!(observed[0].resolved);
+    assert_eq!(observed[0].resolver_id.as_deref(), Some("22"));
+    assert_eq!(observed[0].resolved_through, None);
+    assert_eq!(observed[0].author_ids[&5], "26");
+    assert!(matches!(
+        forge.merge(&repo, 11, "checked", jidoka_forge::MergeMethod::Merge),
+        Err(Error::Bad(_))
+    ));
+    for failure in 1..=3 {
+        stub.model().next = failure;
+        assert!(matches!(
+            forge.input_threads(&repo, 10, Some(11)),
+            Err(Error::Bad(why)) if why == "Forgejo Input body unavailable"
+        ));
+    }
+    stub.model().next = 0;
+    stub.model().reject = true;
+    assert_eq!(forge.input_threads(&repo, 10, None).unwrap(), []);
+    assert!(matches!(
+        forge.input_threads(&repo, 10, Some(11)),
+        Err(Error::Bad(_))
+    ));
 }

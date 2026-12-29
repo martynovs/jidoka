@@ -2,11 +2,32 @@
 
 use jidoka_auth::UserId;
 use jidoka_factory_store::{Consent, Error, Manager, ManagerRequest, Managers};
-use postgres::{GenericClient, Row};
+use postgres::{GenericClient, Row, Transaction};
 
 use crate::engine::{Postgres, storage};
 
 const MINUTE: i64 = 60_000;
+
+pub(crate) fn authorized_for(
+    tx: &mut Transaction<'_>,
+    id: &str,
+    outpost: &str,
+    user: UserId,
+    project: &str,
+    at: i64,
+) -> Result<bool, Error> {
+    // end_request can update this row directly without the store's advisory write lock.
+    Ok(tx
+        .query_opt(
+            "SELECT 1 FROM manager_requests AS m JOIN manager_projects AS p ON p.request = m.id
+             WHERE m.id = $1 AND m.outpost = $2 AND m.decided_by = $3 AND p.project = $4
+               AND m.state = 'approved' AND m.token_hash IS NOT NULL AND m.decided_at + m.minutes::BIGINT * $6::BIGINT > $5
+             FOR SHARE OF m",
+            &[&id, &outpost, &crate::engine::signed(user.0)?, &project, &at, &MINUTE],
+        )
+        .map_err(storage)?
+        .is_some())
+}
 
 const COLUMNS: &str =
     "id, outpost, minutes, created, state, decided_by, decided_at, token_hash IS NOT NULL";

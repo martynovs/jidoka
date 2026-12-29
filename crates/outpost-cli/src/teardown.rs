@@ -279,11 +279,13 @@ pub fn sweep_worktree(worktree: &Path) -> SweepReport {
 }
 
 /// Resolve the Worktree's upstream default branch ref (e.g. `origin/main`), falling back to `"HEAD"`.
-#[must_use]
-pub fn default_ref_of(git: &Path, worktree: &Path, agent_user: Option<&str>) -> String {
-    git_cmd(git, agent_user)
-        .arg("-C")
-        .arg(worktree)
+pub(crate) fn default_ref_in(
+    git: &Path,
+    worktree: &Path,
+    agent_user: Option<&str>,
+    git_dir: Option<&Path>,
+) -> String {
+    git_at(git, worktree, agent_user, git_dir)
         .args([
             "symbolic-ref",
             "--quiet",
@@ -308,9 +310,20 @@ pub fn retire_worktree(
     agent_user: Option<&str>,
     default_ref: &str,
 ) -> TeardownReport {
+    retire_in(git, worktree, config, agent_user, default_ref, None)
+}
+
+pub(crate) fn retire_in(
+    git: &Path,
+    worktree: &Path,
+    config: &TeardownConfig,
+    agent_user: Option<&str>,
+    default_ref: &str,
+    git_dir: Option<&Path>,
+) -> TeardownReport {
     let cleanup_failures = run_cleanup_commands(worktree, &config.cleanup, agent_user);
     let sweep = sweep_worktree(worktree);
-    let leftovers = inspect_leftovers_as(git, worktree, default_ref, agent_user);
+    let leftovers = inspect_leftovers_as(git, worktree, default_ref, agent_user, git_dir);
     TeardownReport {
         cleanup_failures,
         sweep,
@@ -339,7 +352,7 @@ pub fn inspect_leftovers(
     worktree: &Path,
     default_ref: &str,
 ) -> Result<Leftovers, String> {
-    inspect_leftovers_as(git, worktree, default_ref, None)
+    inspect_leftovers_as(git, worktree, default_ref, None, None)
 }
 
 fn inspect_leftovers_as(
@@ -347,10 +360,9 @@ fn inspect_leftovers_as(
     worktree: &Path,
     default_ref: &str,
     agent_user: Option<&str>,
+    git_dir: Option<&Path>,
 ) -> Result<Leftovers, String> {
-    let status = git_cmd(git, agent_user)
-        .arg("-C")
-        .arg(worktree)
+    let status = git_at(git, worktree, agent_user, git_dir)
         .args(["status", "--porcelain", "--untracked-files=all"])
         .output()
         .map_err(|e| format!("git status failed: {e}"))?;
@@ -365,9 +377,7 @@ fn inspect_leftovers_as(
     if !porcelain.is_empty() {
         return Ok(Leftovers::Dirty(porcelain));
     }
-    let rev_list = git_cmd(git, agent_user)
-        .arg("-C")
-        .arg(worktree)
+    let rev_list = git_at(git, worktree, agent_user, git_dir)
         .args(["rev-list", "--count", &format!("{default_ref}..HEAD")])
         .output()
         .map_err(|e| format!("git rev-list failed: {e}"))?;
@@ -385,7 +395,7 @@ fn inspect_leftovers_as(
     if ahead == 0 {
         return Ok(Leftovers::Clean);
     }
-    if is_squash_merged_as(git, worktree, default_ref, agent_user)? {
+    if is_squash_merged_as(git, worktree, default_ref, agent_user, git_dir)? {
         Ok(Leftovers::Clean)
     } else {
         Ok(Leftovers::UnpushedCommits)
@@ -398,7 +408,7 @@ fn inspect_leftovers_as(
 /// # Errors
 /// Returns an error if `git rev-parse` or `git merge-tree` fails to spawn or `default_ref` is invalid.
 pub fn is_squash_merged(git: &Path, worktree: &Path, default_ref: &str) -> Result<bool, String> {
-    is_squash_merged_as(git, worktree, default_ref, None)
+    is_squash_merged_as(git, worktree, default_ref, None, None)
 }
 
 fn is_squash_merged_as(
@@ -406,10 +416,9 @@ fn is_squash_merged_as(
     worktree: &Path,
     default_ref: &str,
     agent_user: Option<&str>,
+    git_dir: Option<&Path>,
 ) -> Result<bool, String> {
-    let base_tree = git_cmd(git, agent_user)
-        .arg("-C")
-        .arg(worktree)
+    let base_tree = git_at(git, worktree, agent_user, git_dir)
         .args(["rev-parse", &format!("{default_ref}^{{tree}}")])
         .output()
         .map_err(|e| format!("git rev-parse failed: {e}"))?;
@@ -420,9 +429,7 @@ fn is_squash_merged_as(
             String::from_utf8_lossy(&base_tree.stderr).trim()
         ));
     }
-    let merged = git_cmd(git, agent_user)
-        .arg("-C")
-        .arg(worktree)
+    let merged = git_at(git, worktree, agent_user, git_dir)
         .args(["merge-tree", "--write-tree", default_ref, "HEAD"])
         .output()
         .map_err(|e| format!("git merge-tree failed: {e}"))?;
@@ -476,7 +483,24 @@ fn git_cmd(git: &Path, agent_user: Option<&str>) -> Command {
     cmd
 }
 
-fn fetch_repo(git: &Path, repo: &Path, agent_user: Option<&str>) {
+fn git_at(
+    git: &Path,
+    worktree: &Path,
+    agent_user: Option<&str>,
+    git_dir: Option<&Path>,
+) -> Command {
+    let mut command = git_cmd(git, agent_user);
+    command.arg("-C").arg(worktree);
+    if let Some(git_dir) = git_dir {
+        command
+            .env_remove("GIT_COMMON_DIR")
+            .arg("--git-dir")
+            .arg(git_dir);
+    }
+    command
+}
+
+pub(crate) fn fetch_repo(git: &Path, repo: &Path, agent_user: Option<&str>) {
     drop(
         git_cmd(git, agent_user)
             .arg("-C")
@@ -494,7 +518,8 @@ fn parent_git_repo(worktree: &Path) -> Option<PathBuf> {
         return None;
     }
     let text = std::fs::read_to_string(&dot_git).ok()?;
-    let raw = text.lines().next()?.trim().strip_prefix("gitdir:")?.trim();
+    let raw = text.strip_prefix("gitdir: ")?;
+    let raw = raw.strip_suffix('\n').unwrap_or(raw);
     let gitdir = if Path::new(raw).is_absolute() {
         PathBuf::from(raw)
     } else {
@@ -532,15 +557,24 @@ pub fn remove_clean_worktree(
     default_ref: &str,
     agent_user: Option<&str>,
 ) -> Result<bool, String> {
-    if default_ref.is_empty() || default_ref == "HEAD" {
-        return Ok(false);
-    }
     let Some(repo) = parent_git_repo(worktree) else {
         return Ok(false);
     };
-    let branch = git_cmd(git, agent_user)
-        .arg("-C")
-        .arg(worktree)
+    remove_from_repo(git, &repo, worktree, default_ref, agent_user, None)
+}
+
+pub(crate) fn remove_from_repo(
+    git: &Path,
+    repo: &Path,
+    worktree: &Path,
+    default_ref: &str,
+    agent_user: Option<&str>,
+    git_dir: Option<&Path>,
+) -> Result<bool, String> {
+    if default_ref.is_empty() || default_ref == "HEAD" {
+        return Ok(false);
+    }
+    let branch = git_at(git, worktree, agent_user, git_dir)
         .args(["symbolic-ref", "--short", "HEAD"])
         .output()
         .ok()
@@ -552,7 +586,7 @@ pub fn remove_clean_worktree(
     // Omit `--force` so concurrent modifications in the TOCTOU window fail safely instead of wiping dirty files.
     let removed = git_cmd(git, agent_user)
         .arg("-C")
-        .arg(&repo)
+        .arg(repo)
         .args(["worktree", "remove"])
         .arg(worktree)
         .output()
@@ -567,7 +601,7 @@ pub fn remove_clean_worktree(
     drop(
         git_cmd(git, agent_user)
             .arg("-C")
-            .arg(&repo)
+            .arg(repo)
             .args(["worktree", "prune"])
             .output(),
     );
@@ -580,7 +614,7 @@ pub fn remove_clean_worktree(
         drop(
             git_cmd(git, agent_user)
                 .arg("-C")
-                .arg(&repo)
+                .arg(repo)
                 .args(["branch", "-D", &branch])
                 .output(),
         );
@@ -588,6 +622,9 @@ pub fn remove_clean_worktree(
     if let Some(name) = worktree.file_name().and_then(std::ffi::OsStr::to_str) {
         drop(std::fs::remove_file(
             worktree.with_file_name(format!("{name}.session")),
+        ));
+        drop(std::fs::remove_file(
+            crate::worktree::Worktrees::review_note(worktree),
         ));
         if let Some((base, worker_suffix)) = name.split_once('.') {
             let current_path = worktree.with_file_name(format!("{base}.current"));
@@ -614,8 +651,12 @@ pub fn sweep_clean_worktrees(
 ) -> usize {
     let mut fetched_repos = BTreeSet::new();
     let mut removed = 0;
+    let trees = crate::worktree::Worktrees::new(git).with_agent_user(agent_user.map(str::to_owned));
     for base in bases {
-        let Ok(entries) = std::fs::read_dir(base.join("worktrees")) else {
+        let (Ok(entries), Ok(repos)) = (
+            std::fs::read_dir(base.join("worktrees")),
+            std::fs::canonicalize(base.join("repos")),
+        ) else {
             continue;
         };
         for entry in entries.flatten() {
@@ -627,20 +668,29 @@ pub fn sweep_clean_worktrees(
             if active_cwds.contains(&wt) || active_cwds.contains(&canon) {
                 continue;
             }
-            let Some(repo) = parent_git_repo(&wt) else {
+            let Some(repo) =
+                parent_git_repo(&wt).filter(|repo| repo.parent() == Some(repos.as_path()))
+            else {
+                continue;
+            };
+            let Ok(Some(git_dir)) = trees.checkout_metadata(&repo, &wt) else {
                 continue;
             };
             if fetched_repos.insert(repo.clone()) {
                 fetch_repo(git, &repo, agent_user);
             }
-            let default_ref = default_ref_of(git, &wt, agent_user);
+            let default_ref = default_ref_in(git, &wt, agent_user, Some(&git_dir));
             if default_ref.is_empty() || default_ref == "HEAD" {
                 continue;
             }
             if matches!(
-                inspect_leftovers_as(git, &wt, &default_ref, agent_user),
+                inspect_leftovers_as(git, &wt, &default_ref, agent_user, Some(&git_dir)),
                 Ok(Leftovers::Clean)
-            ) && remove_clean_worktree(git, &wt, &default_ref, agent_user).unwrap_or(false)
+            ) && trees
+                .checkout_metadata(&repo, &wt)
+                .is_ok_and(|current| current.as_ref() == Some(&git_dir))
+                && remove_from_repo(git, &repo, &wt, &default_ref, agent_user, Some(&git_dir))
+                    .unwrap_or(false)
             {
                 removed += 1;
             }

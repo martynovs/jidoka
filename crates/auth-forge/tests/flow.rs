@@ -83,7 +83,7 @@ fn config(kind: Kind, url: &str) -> Config {
         api: (kind == Kind::Github).then(|| url.to_owned()),
         client_id: "client".to_owned(),
         client_secret: "secret".to_owned(),
-        issuer: url.to_owned(),
+        issuer: None,
         pkce: true,
     }
 }
@@ -135,8 +135,15 @@ fn says(kind: Kind, change: impl Fn(&mut Value) + Send + 'static) -> StandIn {
     })
 }
 
+fn exchange(forges: &Forges, code: &str) -> Result<Account, LoginFailure> {
+    let attempt = attempt();
+    let location = forges.authorize_url("forge", REDIRECT, &attempt).unwrap();
+    let (authorized_at, _) = location.split_once('?').unwrap();
+    forges.identify("forge", REDIRECT, code, &attempt, authorized_at)
+}
+
 fn identify(kind: Kind, served: &StandIn) -> Result<Account, LoginFailure> {
-    Forges::new(vec![config(kind, &served.url)]).identify("forge", REDIRECT, "the-code", &attempt())
+    exchange(&Forges::new(vec![config(kind, &served.url)]), "the-code")
 }
 
 #[test]
@@ -245,12 +252,17 @@ fn an_openid_forge_says_who_a_code_is_by_its_id_token_and_is_asked_for_nothing_i
         claims["iss"] = json!(format!("{}/", claims["iss"].as_str().unwrap()));
     });
     assert_eq!(identify(Kind::Gitlab, &served).unwrap().id, "42");
+    let forges = Forges::new(vec![Config {
+        url: format!("{}/.", served.url),
+        ..config(Kind::Gitlab, &served.url)
+    }]);
+    assert_eq!(exchange(&forges, "c").unwrap().id, "42");
     let served = says(Kind::Gitlab, |_| {});
     let forges = Forges::new(vec![Config {
         pkce: false,
         ..config(Kind::Gitlab, &served.url)
     }]);
-    forges.identify("forge", REDIRECT, "c", &attempt()).unwrap();
+    exchange(&forges, "c").unwrap();
     assert!(
         !served.asked.lock().unwrap()[0]
             .form
@@ -484,11 +496,11 @@ fn a_forge_that_does_not_answer_well_is_no_account_and_says_how() {
     // A Forge nobody is at, and a name that is no Forge's.
     let nowhere = Forges::new(vec![config(Kind::Gitlab, "http://127.0.0.1:1")]);
     assert!(matches!(
-        nowhere.identify("forge", REDIRECT, "c", &attempt()),
+        exchange(&nowhere, "c"),
         Err(LoginFailure::Unreachable(_))
     ));
     assert!(matches!(
-        nowhere.identify("other", REDIRECT, "c", &attempt()),
+        nowhere.identify("other", REDIRECT, "c", &attempt(), ""),
         Err(LoginFailure::Refused(_))
     ));
 }

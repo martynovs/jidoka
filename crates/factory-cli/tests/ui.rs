@@ -219,6 +219,7 @@ impl jidoka_auth::ForgeLogin for OneForge {
         _: &str,
         _: &str,
         _: &jidoka_auth::Attempt,
+        _: &str,
     ) -> Result<jidoka_auth::Account, jidoka_auth::LoginFailure> {
         Err(jidoka_auth::LoginFailure::Refused("none".to_owned()))
     }
@@ -236,6 +237,9 @@ impl jidoka_factory_cli::ui::Callers for Anyone {
 fn sick() -> jidoka_factory_store::Error {
     jidoka_factory_store::Error::Storage("the disk is gone".to_owned())
 }
+
+include!("support/merge_failure.rs");
+failing_merges!(Unwell, sick);
 
 impl Store for Unwell {
     fn place(
@@ -256,6 +260,7 @@ impl Store for Unwell {
     }
     fn claim(
         &self,
+        _: &str,
         _: jidoka_factory_store::CommandId,
         _: i64,
     ) -> Result<Option<jidoka_factory_store::Answer>, jidoka_factory_store::Error> {
@@ -309,6 +314,9 @@ impl Store for Unwell {
     ) -> Result<Vec<Event>, jidoka_factory_store::Error> {
         Err(sick())
     }
+    fn done_decision(&self, _: &str, _: u64) -> Result<Option<bool>, jidoka_factory_store::Error> {
+        Err(sick())
+    }
 
     fn course(
         &self,
@@ -325,6 +333,9 @@ impl Store for Unwell {
         &self,
         _: &WorkerId,
     ) -> Result<Option<(Key, bool)>, jidoka_factory_store::Error> {
+        Err(sick())
+    }
+    fn worker_outpost(&self, _: &WorkerId) -> Result<Option<String>, jidoka_factory_store::Error> {
         Err(sick())
     }
     fn driven(&self, _: &str) -> Result<u64, jidoka_factory_store::Error> {
@@ -893,8 +904,9 @@ impl jidoka_factory_store::Findings for Unwell {
         _: u64,
         _: Option<&jidoka_factory_store::Advance>,
         _: Option<&jidoka_factory_store::FindingsCommit>,
+        _: Option<i64>,
         _: i64,
-    ) -> Result<(), jidoka_factory_store::Error> {
+    ) -> Result<bool, jidoka_factory_store::Error> {
         Err(sick())
     }
 }
@@ -1039,6 +1051,14 @@ impl jidoka_factory_store::Registry for Unwell {
     fn sign_in_forges(
         &self,
     ) -> Result<Vec<jidoka_factory_store::ForgeRow>, jidoka_factory_store::Error> {
+        Err(sick())
+    }
+    fn forge_identities(
+        &self,
+    ) -> Result<Vec<jidoka_factory_store::ForgeIdentity>, jidoka_factory_store::Error> {
+        Err(sick())
+    }
+    fn has_sign_in_forge_history(&self) -> Result<bool, jidoka_factory_store::Error> {
         Err(sick())
     }
     fn set_sign_in_forge(
@@ -1196,6 +1216,37 @@ impl jidoka_factory_store::Fleet for Unwell {
     ) -> Result<(), jidoka_factory_store::Error> {
         Err(sick())
     }
+    fn adopt_placed_issue(
+        &self,
+        _: &jidoka_factory_store::Issue,
+        _: &str,
+        _: &jidoka_factory_store::WorkerId,
+        _: jidoka_factory_store::HostPlacement<'_>,
+        _: i64,
+    ) -> Result<Option<jidoka_factory_store::CommandId>, jidoka_factory_store::Error> {
+        Err(sick())
+    }
+    fn replace_on_host(
+        &self,
+        _: &jidoka_factory_store::Key,
+        _: &jidoka_factory_store::WorkerId,
+        _: &jidoka_factory_store::WorkerId,
+        _: jidoka_factory_store::HostPlacement<'_>,
+        _: i64,
+    ) -> Result<bool, jidoka_factory_store::Error> {
+        Err(sick())
+    }
+    fn refresh_worker(
+        &self,
+        _: &jidoka_factory_store::Key,
+        _: &jidoka_factory_store::WorkerId,
+        _: &jidoka_factory_store::WorkerId,
+        _: &jidoka_factory_store::CourseRow,
+        _: jidoka_factory_store::OutpostPlacement<'_>,
+        _: i64,
+    ) -> Result<bool, jidoka_factory_store::Error> {
+        Err(sick())
+    }
     fn bound(&self) -> Result<Vec<jidoka_factory_store::Bound>, jidoka_factory_store::Error> {
         Err(sick())
     }
@@ -1204,6 +1255,12 @@ impl jidoka_factory_store::Fleet for Unwell {
         _: &str,
         _: u64,
         _: u32,
+    ) -> Result<Vec<jidoka_factory_store::Stored>, jidoka_factory_store::Error> {
+        Err(sick())
+    }
+    fn pending_project_commands_through(
+        &self,
+        _: u64,
     ) -> Result<Vec<jidoka_factory_store::Stored>, jidoka_factory_store::Error> {
         Err(sick())
     }

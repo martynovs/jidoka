@@ -46,6 +46,7 @@ impl ForgeLogin for StandIn {
         redirect_uri: &str,
         code: &str,
         attempt: &Attempt,
+        _: &str,
     ) -> Result<Account, LoginFailure> {
         self.seen
             .lock()

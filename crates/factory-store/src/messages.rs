@@ -123,6 +123,7 @@ pub trait Messages: Send + Sync {
     ) -> Result<Replied, Error>;
 
     /// Reply to and close a Message, enforcing head-commit binding when the Message is bound to a head SHA.
+    /// Guarded-path Handoffs require [`crate::Merges::decide_guarded_handoff_as`] instead.
     ///
     /// # Errors
     /// [`Error::Message`] when the rules refuse (including `StaleHead`), [`Error::Storage`] when the database fails.

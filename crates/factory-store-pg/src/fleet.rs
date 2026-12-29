@@ -1,13 +1,148 @@
 //! The Hosts of the Outposts and the Workers on them, in Postgres.
 
+use jidoka_auth::ProjectId;
+use jidoka_domain::pipeline::State;
 use jidoka_factory_store::{
-    Bound, CommandId, Error, Fleet, HostRow, HostVitals, Key, Stored, WorkerId,
+    Bound, CommandId, CourseRow, Error, Fleet, HostPlacement, HostRow, HostVitals, Issue, Key,
+    MergeWorkerBinding, OutpostPlacement, PressureThresholds, Stored, WorkerId, is_pressured,
 };
+use postgres::{Row, Transaction};
 
-use crate::engine::{Postgres, signed, storage, unsigned};
+use crate::directory::{directory_of, load};
+use crate::engine::{Postgres, adopt_issue_in, signed, storage, supersede_in, unsigned};
+
+fn bind_worker(
+    tx: &mut Transaction<'_>,
+    worker: &WorkerId,
+    outpost: &str,
+    host: Option<&str>,
+) -> Result<bool, Error> {
+    let changed = tx
+        .execute(
+            "INSERT INTO worker_hosts (worker, outpost, host)
+             SELECT $1, $2, $3::TEXT
+             WHERE ($3 IS NULL AND NOT EXISTS (SELECT 1 FROM hosts WHERE outpost = $2))
+                OR EXISTS (SELECT 1 FROM hosts WHERE outpost = $2 AND name = $3)
+             ON CONFLICT (worker) DO UPDATE SET outpost = excluded.outpost, host = excluded.host",
+            &[&worker.0, &outpost, &host],
+        )
+        .map_err(storage)?;
+    Ok(changed != 0)
+}
+
+pub(crate) fn bind_merge_worker(
+    tx: &mut Transaction<'_>,
+    binding: &MergeWorkerBinding,
+    at: i64,
+) -> Result<bool, Error> {
+    match binding.host.as_deref() {
+        Some(host) => bind_available_worker(
+            tx,
+            &binding.worker,
+            HostPlacement {
+                outpost: &binding.outpost,
+                host,
+                fast_after: binding.fast_after,
+            },
+            at,
+        ),
+        None => bind_worker(tx, &binding.worker, &binding.outpost, None),
+    }
+}
+
+fn bind_available_worker(
+    tx: &mut Transaction<'_>,
+    worker: &WorkerId,
+    placement: HostPlacement<'_>,
+    at: i64,
+) -> Result<bool, Error> {
+    let HostPlacement {
+        outpost,
+        host,
+        fast_after,
+    } = placement;
+    let eligible = tx
+        .query_opt(
+            "SELECT h.faulty_since, h.avail_ram_mb, h.free_disk_mb, h.cpu_load_pct
+             FROM hosts h WHERE h.outpost = $1 AND h.name = $2 AND h.slots > (
+                SELECT COUNT(*) FROM worker_hosts b
+                LEFT JOIN worker_heard heard ON heard.worker = b.worker
+                WHERE b.outpost = h.outpost AND b.host = h.name AND b.worker <> $4
+                  AND heard.waiting_until IS DISTINCT FROM $3
+                  AND EXISTS (SELECT 1 FROM ledgers WHERE current = b.worker)
+             ) FOR NO KEY UPDATE OF h",
+            &[&outpost, &host, &i64::MAX, &worker.0],
+        )
+        .map_err(storage)?;
+    let Some(row) = eligible else {
+        return Ok(false);
+    };
+    let faulty_since: Option<i64> = row.get(0);
+    let vitals = HostVitals {
+        avail_ram_mb: row.get::<_, Option<i64>>(1).map(unsigned).transpose()?,
+        free_disk_mb: row.get::<_, Option<i64>>(2).map(unsigned).transpose()?,
+        cpu_load_pct: row
+            .get::<_, Option<i32>>(3)
+            .map(u32::try_from)
+            .transpose()
+            .map_err(|why| Error::Storage(why.to_string()))?,
+    };
+    if faulty_since.is_some_and(|since| at.saturating_sub(since).max(0) > fast_after)
+        || is_pressured(&vitals, &PressureThresholds::default())
+    {
+        return Ok(false);
+    }
+    bind_worker(tx, worker, outpost, Some(host))
+}
+
+/// Place the Worker on an eligible Host; false if the Outpost has not advertised any Hosts.
+pub(crate) fn place_next_worker(
+    tx: &mut Transaction<'_>,
+    worker: &WorkerId,
+    outpost: &str,
+    fast_after: i64,
+    at: i64,
+) -> Result<bool, Error> {
+    let names = tx
+        .query(
+            "SELECT name FROM hosts WHERE outpost = $1 ORDER BY name COLLATE \"C\"",
+            &[&outpost],
+        )
+        .map_err(storage)?;
+    for name in &names {
+        if bind_available_worker(
+            tx,
+            worker,
+            HostPlacement {
+                outpost,
+                host: name.get(0),
+                fast_after,
+            },
+            at,
+        )? {
+            return Ok(true);
+        }
+    }
+    if names.is_empty() {
+        Ok(false)
+    } else {
+        Err(Error::NoHost)
+    }
+}
 
 fn slots_of(slots: u32) -> Result<i32, Error> {
     i32::try_from(slots).map_err(|error| Error::Storage(error.to_string()))
+}
+
+fn stored_command(row: &Row) -> Result<Stored, Error> {
+    Ok(Stored {
+        id: CommandId(unsigned(row.get(0))?),
+        key: Key {
+            issue: row.get(1),
+            role: row.get(2),
+        },
+        worker: WorkerId(row.get(3)),
+    })
 }
 
 impl Fleet for Postgres {
@@ -168,24 +303,139 @@ impl Fleet for Postgres {
     }
 
     fn bind(&self, worker: &WorkerId, outpost: &str, host: &str) -> Result<(), Error> {
-        self.transact(|transaction| {
-            let there = transaction
-                .query_opt(
-                    "SELECT 1 FROM hosts WHERE outpost = $1 AND name = $2",
-                    &[&outpost, &host],
-                )
-                .map_err(storage)?;
-            if there.is_none() {
-                return Err(Error::Storage(format!("{outpost} has no Host {host}")));
+        self.transact(|tx| {
+            if bind_worker(tx, worker, outpost, Some(host))? {
+                Ok(())
+            } else {
+                Err(Error::Storage(format!("{outpost} has no Host {host}")))
             }
-            transaction
-                .execute(
-                    "INSERT INTO worker_hosts (worker, outpost, host) VALUES ($1, $2, $3)
-                     ON CONFLICT (worker) DO UPDATE SET outpost = excluded.outpost, host = excluded.host",
-                    &[&worker.0, &outpost, &host],
+        })
+    }
+
+    fn adopt_placed_issue(
+        &self,
+        issue: &Issue,
+        role: &str,
+        worker: &WorkerId,
+        placement: HostPlacement<'_>,
+        at: i64,
+    ) -> Result<Option<CommandId>, Error> {
+        self.transact(|tx| {
+            let command = adopt_issue_in(tx, issue, role, worker, at)?;
+            if command.is_some() && !bind_available_worker(tx, worker, placement, at)? {
+                return Err(Error::NoHost);
+            }
+            Ok(command)
+        })
+    }
+
+    fn replace_on_host(
+        &self,
+        key: &Key,
+        current: &WorkerId,
+        worker: &WorkerId,
+        placement: HostPlacement<'_>,
+        at: i64,
+    ) -> Result<bool, Error> {
+        self.transact(|tx| {
+            let still_current: bool = tx
+                .query_one(
+                    "SELECT EXISTS (SELECT 1 FROM ledgers l
+                     LEFT JOIN worker_heard heard ON heard.worker = l.current
+                     WHERE l.issue = $1 AND l.role = $2 AND l.current = $3
+                       AND heard.waiting_until IS DISTINCT FROM $4)",
+                    &[&key.issue, &key.role, &current.0, &i64::MAX],
+                )
+                .map_err(storage)?
+                .get(0);
+            if !still_current {
+                return Ok(false);
+            }
+            if !bind_available_worker(tx, worker, placement, at)? {
+                return Err(Error::NoHost);
+            }
+            supersede_in(tx, key, worker, at)?;
+            Ok(true)
+        })
+    }
+
+    fn refresh_worker(
+        &self,
+        key: &Key,
+        current: &WorkerId,
+        worker: &WorkerId,
+        course: &CourseRow,
+        placement: OutpostPlacement<'_>,
+        at: i64,
+    ) -> Result<bool, Error> {
+        let State::At(step) = &course.state else {
+            return Ok(false);
+        };
+        let OutpostPlacement {
+            outpost,
+            kind,
+            fast_after,
+        } = placement;
+        self.transact(|tx| {
+            if !crate::findings::course_at(
+                tx,
+                &key.issue,
+                &course.pipeline,
+                &step.0,
+                course.visits.len(),
+            )? {
+                return Ok(false);
+            }
+            let current_host = tx
+                .query_opt(
+                    "SELECT b.host FROM ledgers l
+                     LEFT JOIN worker_hosts b ON b.worker = l.current AND b.outpost = $1
+                     WHERE l.issue = $2 AND l.role = $3 AND l.current = $4",
+                    &[&outpost, &key.issue, &key.role, &current.0],
                 )
                 .map_err(storage)?;
-            Ok(())
+            let Some(current_host) = current_host else {
+                return Ok(false);
+            };
+            let directory = directory_of(load(tx)?, &[])?;
+            if !key.issue.rsplit_once('#').is_some_and(|(project, _)| {
+                directory.routes(outpost, &ProjectId(project.to_owned()))
+            }) {
+                return Err(Error::NoHost);
+            }
+            let kinds = tx
+                .query_opt(
+                    "SELECT names FROM kinds WHERE outpost = $1 FOR SHARE",
+                    &[&outpost],
+                )
+                .map_err(storage)?;
+            if !kinds.is_some_and(|row| {
+                row.get::<_, &str>(0)
+                    .lines()
+                    .any(|name| name == kind.name())
+            }) {
+                return Err(Error::NoHost);
+            }
+            // Release the old slot before looking for room; a failed placement rolls this back.
+            supersede_in(tx, key, worker, at)?;
+            if let Some(host) = current_host.get::<_, Option<&str>>(0)
+                && bind_available_worker(
+                    tx,
+                    worker,
+                    HostPlacement {
+                        outpost,
+                        host,
+                        fast_after,
+                    },
+                    at,
+                )?
+            {
+                return Ok(true);
+            }
+            if !place_next_worker(tx, worker, outpost, fast_after, at)? {
+                bind_worker(tx, worker, outpost, None)?;
+            }
+            Ok(true)
         })
     }
 
@@ -212,25 +462,34 @@ impl Fleet for Postgres {
         let mut client = self.lock()?;
         client
             .query(
-                "SELECT commands.id, commands.issue, commands.role, commands.worker
-                 FROM commands LEFT JOIN worker_hosts ON worker_hosts.worker = commands.worker
-                 WHERE commands.id > $1 AND (worker_hosts.outpost IS NULL OR worker_hosts.outpost = $2)
-                 ORDER BY commands.id LIMIT $3",
+                "SELECT c.id, c.issue, c.role, c.worker
+                 FROM commands c LEFT JOIN worker_hosts b ON b.worker = c.worker
+                 WHERE c.id > $1 AND COALESCE(b.outpost, c.claimed_outpost, $2) = $2
+                 ORDER BY c.id LIMIT $3",
                 &[&after, &outpost, &limit],
             )
             .map_err(storage)?
             .iter()
-            .map(|row| {
-                let id: i64 = row.get(0);
-                Ok(Stored {
-                    id: CommandId(unsigned(id)?),
-                    key: Key {
-                        issue: row.get(1),
-                        role: row.get(2),
-                    },
-                    worker: WorkerId(row.get(3)),
-                })
-            })
+            .map(stored_command)
+            .collect()
+    }
+
+    fn pending_project_commands_through(&self, through: u64) -> Result<Vec<Stored>, Error> {
+        let through = i64::try_from(through).unwrap_or(i64::MAX);
+        self.lock()?
+            .query(
+                "SELECT c.id, c.issue, c.role, c.worker
+                 FROM ledgers AS l
+                 JOIN commands AS c ON c.issue = l.issue AND c.role = l.role AND c.worker = l.current
+                 LEFT JOIN worker_hosts AS b ON b.worker = c.worker
+                 WHERE c.id <= $1 AND c.status = 'offered' AND b.worker IS NULL
+                   AND strpos(c.issue, '#') > 0
+                 ORDER BY c.id",
+                &[&through],
+            )
+            .map_err(storage)?
+            .iter()
+            .map(stored_command)
             .collect()
     }
 
@@ -239,11 +498,11 @@ impl Fleet for Postgres {
         let mut client = self.lock()?;
         Ok(client
             .query_opt(
-                "SELECT worker_hosts.outpost FROM commands JOIN worker_hosts ON worker_hosts.worker = commands.worker
-                 WHERE commands.id = $1",
+                "SELECT COALESCE(b.outpost, c.claimed_outpost)
+                 FROM commands c LEFT JOIN worker_hosts b ON b.worker = c.worker WHERE c.id = $1",
                 &[&id],
             )
             .map_err(storage)?
-            .map(|row| row.get(0)))
+            .and_then(|row| row.get(0)))
     }
 }

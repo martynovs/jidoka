@@ -129,6 +129,34 @@ async fn enrol_reason(svc: &Service<Dynamic>, code: String) -> wire::EnrolRefusa
     .unwrap()
 }
 
+async fn assert_enrolment_refusals(service: &Service<Dynamic>, store: &Dynamic, cancelled: String) {
+    service
+        .read_held(read_held::Request { done: None })
+        .await
+        .unwrap_err();
+    let secret_garbage = "not-a-valid-enrol-secret-12345";
+    assert_eq!(
+        enrol_reason(service, secret_garbage.to_owned()).await,
+        wire::EnrolRefusal::Invalid
+    );
+    assert!(
+        store
+            .events(0, 100)
+            .unwrap()
+            .iter()
+            .all(|ev| !ev.body.contains(secret_garbage))
+    );
+    assert_eq!(
+        enrol_reason(service, cancelled).await,
+        wire::EnrolRefusal::Cancelled
+    );
+    let (_, unknown, _) = generate_code().unwrap();
+    assert_eq!(
+        enrol_reason(service, unknown).await,
+        wire::EnrolRefusal::Invalid
+    );
+}
+
 #[tokio::test]
 async fn enrolment_ui_and_redemption_lifecycle() {
     let store = Arc::new(Dynamic::new(Sqlite::memory().unwrap()));
@@ -178,29 +206,7 @@ async fn enrolment_ui_and_redemption_lifecycle() {
     let svc_a = Service::new(Arc::clone(&store), out_a.clone())
         .with_admins(admins())
         .with_enrolment(registered.clone(), Arc::clone(&limiter));
-    svc_a.read_held(read_held::Request {}).await.unwrap_err();
-
-    let secret_garbage = "not-a-valid-enrol-secret-12345";
-    assert_eq!(
-        enrol_reason(&svc_a, secret_garbage.to_owned()).await,
-        wire::EnrolRefusal::Invalid
-    );
-    assert!(
-        store
-            .events(0, 100)
-            .unwrap()
-            .iter()
-            .all(|ev| !ev.body.contains(secret_garbage))
-    );
-    assert_eq!(
-        enrol_reason(&svc_a, alice_code).await,
-        wire::EnrolRefusal::Cancelled
-    );
-    let (_, unknown_code, _) = generate_code().unwrap();
-    assert_eq!(
-        enrol_reason(&svc_a, unknown_code).await,
-        wire::EnrolRefusal::Invalid
-    );
+    assert_enrolment_refusals(&svc_a, &store, alice_code).await;
 
     // Valid Bob code enrols Outpost A and admits it immediately on the same service.
     let answer = svc_a
@@ -214,7 +220,12 @@ async fn enrolment_ui_and_redemption_lifecycle() {
     assert_eq!(answer.outpost, out_a);
     assert!(registered.contains(&out_a));
     assert_eq!(
-        svc_a.read_held(read_held::Request {}).await.unwrap().held.0,
+        svc_a
+            .read_held(read_held::Request { done: None })
+            .await
+            .unwrap()
+            .held
+            .0,
         0
     );
 
@@ -327,7 +338,7 @@ async fn read_replies_enforces_outpost_ownership_and_reregister_resets_stream() 
     store.set_hosts(&out_a, &[("h1".to_owned(), 2)]).unwrap();
     store.place(&key, worker.clone(), 10).unwrap();
     store.bind(&worker, &out_a, "h1").unwrap();
-    let _ = store.claim(CommandId(1), 11).unwrap();
+    let _ = store.claim(&out_a, CommandId(1), 11).unwrap();
 
     // Outpost A can read its Worker's replies; Outpost B gets 404.
     let svc_a = Service::new(Arc::clone(&store), out_a.clone());

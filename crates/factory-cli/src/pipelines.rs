@@ -1,15 +1,16 @@
 //! The Pipelines of an issue, by the layers of the configuration ([work](../../../docs/work.md#configuration-and-briefs)): from the lowest
 //! layer, the default in the code, the global default in the database, the Project's file in its repository (`.jidoka/pipelines.toml`) and
 //! the Project's override in the database. A Pipeline is taken whole from the highest layer that has one of its name and that is one.
-//! A Project's file is TOML, a table by Pipeline name, each a list of `[[<name>.steps]]` with a `name`, a `role`, whether it is `optional`, its
-//! `routes` from an outcome to the Step it goes on to, and the outcomes it `ends` the Pipeline with.
+//! A Project's file is TOML, a table by Pipeline name, each a list of `[[<name>.steps]]` with a `name`, a `role`, and `routes` from outcomes to
+//! Steps or `ends`. A Step can be `optional` or opt into `factory_merge`.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use jidoka_domain::pipeline::{Next, Outcome, Pipeline, Step, StepName};
+use jidoka_domain::evidence::EvidenceRequirement;
+use jidoka_domain::pipeline::{MergeOutcome, Next, Outcome, Pipeline, Step, StepName};
 use jidoka_factory_store::{Error, GLOBAL, Store, project_scope};
 
-use crate::layers::{Files, LayerError, project_of, read_file};
+use crate::layers::{Files, LayerError, parse_table, project_of, read_file};
 
 /// Where a Project's repository says which Pipelines it has: a table by name, each a Pipeline as above.
 pub const PIPELINES_FILE: &str = ".jidoka/pipelines.toml";
@@ -46,8 +47,6 @@ fn from_table(table: &toml::Table) -> Result<Pipeline, String> {
     Pipeline::new(steps).map_err(|invalid| format!("not a Pipeline: {invalid:?}"))
 }
 
-/// A Step as a repository's file says it: its `name` and `role`, whether it is `optional`, the `routes` from an outcome to a Step, and the
-/// outcomes it `ends` the Pipeline with.
 fn toml_step(value: &toml::Value) -> Result<Step, String> {
     let text = |key: &str| {
         value
@@ -87,6 +86,11 @@ fn toml_step(value: &toml::Value) -> Result<Step, String> {
         optional: value
             .get("optional")
             .and_then(toml::Value::as_bool)
+            .unwrap_or(false),
+        factory_merge: value
+            .get("factory_merge")
+            .map(|flag| flag.as_bool().ok_or("factory_merge must be a boolean"))
+            .transpose()?
             .unwrap_or(false),
         routes,
     })
@@ -185,8 +189,7 @@ pub fn step_gate(
     let Some(text) = read_file(files, project, PIPELINES_FILE)? else {
         return Ok(None);
     };
-    let root = toml::from_str::<toml::Table>(&text)
-        .map_err(|e| LayerError::Files(format!("{PIPELINES_FILE}: {e}")))?;
+    let root = parse_table(&text, PIPELINES_FILE).map_err(LayerError::Files)?;
     let Some(steps) = root
         .get(pipeline)
         .and_then(toml::Value::as_table)
@@ -253,81 +256,207 @@ pub fn step_evidence(
     let Some(project) = project_of(issue) else {
         return Ok(None);
     };
-    let Some(text) = read_file(files, project, PIPELINES_FILE)? else {
-        return Ok(None);
-    };
-    let root = toml::from_str::<toml::Table>(&text)
-        .map_err(|e| LayerError::Files(format!("{PIPELINES_FILE}: {e}")))?;
-    let Some(steps) = root
-        .get(pipeline)
-        .and_then(toml::Value::as_table)
-        .and_then(|t| t.get("steps"))
-        .and_then(toml::Value::as_array)
-    else {
-        return Ok(None);
-    };
-    let Some(entry) = steps
-        .iter()
-        .find(|entry| entry.get("name").and_then(toml::Value::as_str) == Some(step))
-    else {
-        return Ok(None);
-    };
-    let Some(ev_val) = entry.get("evidence") else {
-        return Ok(None);
-    };
-    let tbl = ev_val.as_table().ok_or_else(|| {
-        LayerError::Files(format!(
-            "{PIPELINES_FILE}: evidence for step {step:?} must be a table"
-        ))
+    let mut requirement = None;
+    visit_evidence(files, project, pipeline, Some(step), |_, evidence| {
+        requirement = Some(evidence);
+    })
+    .map_err(|error| match error {
+        EvidencePolicyError::Read(error) => error,
+        EvidencePolicyError::Invalid(why) => LayerError::Files(why),
     })?;
-    parse_evidence_table(tbl, step).map(Some)
+    Ok(requirement)
 }
 
-fn parse_evidence_table(
-    table: &toml::Table,
-    step: &str,
-) -> Result<jidoka_domain::evidence::EvidenceRequirement, LayerError> {
+pub(crate) type MergeEvidence<'a> = BTreeMap<&'a StepName, (EvidenceRequirement, MergeOutcome)>;
+
+pub(crate) enum EvidencePolicyError {
+    Read(LayerError),
+    Invalid(String),
+}
+
+/// Required Evidence and the mechanical return that can refresh it, for the actual Course definition.
+pub(crate) fn merge_evidence<'a>(
+    definition: &'a Pipeline,
+    files: &dyn Files,
+    project: &str,
+    pipeline: &str,
+) -> Result<MergeEvidence<'a>, EvidencePolicyError> {
+    let mut steps = BTreeMap::new();
+    visit_evidence(files, project, pipeline, None, |name, requirement| {
+        steps.insert(name.to_owned(), requirement);
+    })?;
+    let mut policy = BTreeMap::new();
+    let Some(merge) = definition.steps().find(|step| step.factory_merge) else {
+        return Ok(policy);
+    };
+    let mut returns = None;
+    for step in definition.steps() {
+        let Some(requirement) = steps.remove(&step.name.0) else {
+            continue;
+        };
+        if step.factory_merge {
+            return Err(EvidencePolicyError::Invalid(format!(
+                "{PIPELINES_FILE}: the Factory-owned merge Step {:?} cannot run Evidence jobs",
+                step.name.0
+            )));
+        }
+        let recover = returns.get_or_insert_with(|| merge_recovery(definition, &merge.name));
+        let Some(&outcome) = recover.get(&step.name) else {
+            return Err(EvidencePolicyError::Invalid(format!(
+                "{PIPELINES_FILE}: Evidence on Step {:?} cannot be refreshed by either return from merge Step {:?}",
+                step.name.0, merge.name.0
+            )));
+        };
+        policy.insert(&step.name, (requirement, outcome));
+    }
+    Ok(policy)
+}
+
+/// The preferred configured merge return that can reach each worker Step again.
+pub(crate) fn merge_recovery<'a>(
+    definition: &'a Pipeline,
+    merge: &StepName,
+) -> BTreeMap<&'a StepName, MergeOutcome> {
+    use std::collections::btree_map::Entry;
+
+    let index: BTreeMap<_, _> = definition.steps().map(|step| (&step.name, step)).collect();
+    // A clean review approves directly into merge. Its rework routes cannot repair
+    // stale Evidence or a Finding that belongs to a different Step.
+    let mut returns: BTreeMap<_, _> = definition
+        .merge_source(merge, MergeOutcome::ReturnToReview)
+        .into_iter()
+        .map(|step| (step, MergeOutcome::ReturnToReview))
+        .collect();
+    let mut frontier: Vec<_> = definition
+        .merge_source(merge, MergeOutcome::ReturnToDevelopment)
+        .into_iter()
+        .collect();
+    while let Some(step) = frontier.pop() {
+        if step == merge {
+            continue;
+        }
+        if let Entry::Vacant(slot) = returns.entry(step)
+            && let Some(step) = index.get(step)
+        {
+            slot.insert(MergeOutcome::ReturnToDevelopment);
+            frontier.extend(step.routes.values().filter_map(|next| match next {
+                Next::Step(target) => Some(target),
+                Next::End => None,
+            }));
+        }
+    }
+    returns
+}
+
+fn visit_evidence(
+    files: &dyn Files,
+    project: &str,
+    pipeline: &str,
+    only_step: Option<&str>,
+    visit: impl FnMut(&str, EvidenceRequirement),
+) -> Result<(), EvidencePolicyError> {
+    let Some(text) =
+        read_file(files, project, PIPELINES_FILE).map_err(EvidencePolicyError::Read)?
+    else {
+        return Ok(());
+    };
+    parse_evidence_policy(&text, pipeline, only_step, visit).map_err(EvidencePolicyError::Invalid)
+}
+
+fn parse_evidence_policy(
+    text: &str,
+    pipeline: &str,
+    only_step: Option<&str>,
+    mut visit: impl FnMut(&str, EvidenceRequirement),
+) -> Result<(), String> {
+    let root = parse_table(text, PIPELINES_FILE)?;
+    let Some(definition) = root.get(pipeline) else {
+        return Ok(());
+    };
+    let definition = definition
+        .as_table()
+        .ok_or_else(|| format!("{PIPELINES_FILE}: Pipeline {pipeline:?} must be a table"))?;
+    let steps = definition
+        .get("steps")
+        .and_then(toml::Value::as_array)
+        .filter(|steps| !steps.is_empty())
+        .ok_or_else(|| {
+            format!("{PIPELINES_FILE}: Pipeline {pipeline:?} must have a non-empty list of steps")
+        })?;
+    let mut names = BTreeSet::new();
+    let mut found = false;
+    for (index, step) in steps.iter().enumerate() {
+        let position = index + 1;
+        let step = step.as_table().ok_or_else(|| {
+            format!("{PIPELINES_FILE}: Step {position} of Pipeline {pipeline:?} must be a table")
+        })?;
+        let name = step
+            .get("name")
+            .and_then(toml::Value::as_str)
+            .filter(|name| !name.trim().is_empty())
+            .ok_or_else(|| {
+                format!(
+                    "{PIPELINES_FILE}: Step {position} of Pipeline {pipeline:?} must have a non-blank string name"
+                )
+            })?;
+        let duplicate = match only_step {
+            Some(wanted) if name != wanted => continue,
+            Some(_) => std::mem::replace(&mut found, true),
+            None => !names.insert(name),
+        };
+        if duplicate {
+            return Err(format!(
+                "{PIPELINES_FILE}: duplicate name on Step {position} of Pipeline {pipeline:?}"
+            ));
+        }
+        if let Some(value) = step.get("evidence") {
+            let evidence = value.as_table().ok_or_else(|| {
+                format!("{PIPELINES_FILE}: evidence on Step {position} must be a table")
+            })?;
+            visit(name, parse_evidence_table(evidence, position)?);
+        }
+    }
+    Ok(())
+}
+
+fn parse_evidence_table(table: &toml::Table, step: usize) -> Result<EvidenceRequirement, String> {
     let source = match table.get("source") {
         None => "wrq",
         Some(val) => val.as_str().ok_or_else(|| {
-            LayerError::Files(format!(
-                "{PIPELINES_FILE}: evidence.source on step {step:?} must be a string"
-            ))
+            format!("{PIPELINES_FILE}: evidence.source on Step {step} must be a string")
         })?,
     };
     if source != "wrq" {
-        return Err(LayerError::Files(format!(
-            "{PIPELINES_FILE}: unsupported evidence source {source:?} on step {step:?} (only \"wrq\" is supported)"
-        )));
+        return Err(format!(
+            "{PIPELINES_FILE}: evidence.source on Step {step} must be \"wrq\""
+        ));
     }
     let arr = table
         .get("jobs")
         .and_then(toml::Value::as_array)
         .ok_or_else(|| {
-            LayerError::Files(format!(
-                "{PIPELINES_FILE}: evidence.jobs on step {step:?} must be a non-empty array of strings"
-            ))
+            format!(
+                "{PIPELINES_FILE}: evidence.jobs on Step {step} must be a non-empty array of strings"
+            )
         })?;
     let mut jobs = Vec::with_capacity(arr.len());
     for item in arr {
         let s = item.as_str().map(str::trim).ok_or_else(|| {
-            LayerError::Files(format!(
-                "{PIPELINES_FILE}: evidence.jobs on step {step:?} must contain only strings"
-            ))
+            format!("{PIPELINES_FILE}: evidence.jobs on Step {step} must contain only strings")
         })?;
         if s.is_empty() {
-            return Err(LayerError::Files(format!(
-                "{PIPELINES_FILE}: evidence.jobs on step {step:?} cannot contain blank names"
-            )));
+            return Err(format!(
+                "{PIPELINES_FILE}: evidence.jobs on Step {step} cannot contain blank names"
+            ));
         }
         jobs.push(s.to_owned());
     }
     if jobs.is_empty() {
-        return Err(LayerError::Files(format!(
-            "{PIPELINES_FILE}: evidence.jobs on step {step:?} must not be empty"
-        )));
+        return Err(format!(
+            "{PIPELINES_FILE}: evidence.jobs on Step {step} must not be empty"
+        ));
     }
-    Ok(jidoka_domain::evidence::EvidenceRequirement {
+    Ok(EvidenceRequirement {
         source: source.to_owned(),
         jobs,
     })

@@ -301,11 +301,19 @@ impl RefusalReason {
 pub struct Held {
     #[serde(rename = "held")]
     pub held: Cursor,
+    /// Decision on the requested `agent_done` sequence: true if it advanced a Course, false if gone past without acceptance, absent if undecided or not requested.
+    #[serde(
+        rename = "done_accepted",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub done_accepted: Option<bool>,
 }
 
 impl Held {
     pub const DESCRIPTION: &'static str =
         r#"How far the Factory holds this Outpost's Event stream without a gap."#;
+    pub const DONE_ACCEPTED_DESCRIPTION: &'static str = r#"Decision on the requested `agent_done` sequence: true if it advanced a Course, false if gone past without acceptance, absent if undecided or not requested."#;
 }
 
 /// Events the Outpost sends, in order and each with its own `seq`, which is all the Factory needs to place the batch.
@@ -487,8 +495,16 @@ pub struct AgentDone {
     pub worker: WorkerId,
     #[serde(rename = "outcome")]
     pub outcome: String,
+    /// The commit explicitly named by the Agent.
     #[serde(rename = "head_sha", default, skip_serializing_if = "Option::is_none")]
     pub head_sha: Option<String>,
+    /// The commit confirmed by the Outpost's push.
+    #[serde(
+        rename = "pushed_head_sha",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub pushed_head_sha: Option<String>,
     #[serde(rename = "base_head", default, skip_serializing_if = "Option::is_none")]
     pub base_head: Option<String>,
     #[serde(
@@ -519,6 +535,9 @@ pub struct AgentDone {
 
 impl AgentDone {
     pub const DESCRIPTION: &'static str = r#"An Agent said, through the Outpost's MCP endpoint, that the work of its Step is done, with the outcome it named."#;
+    pub const HEAD_SHA_DESCRIPTION: &'static str = r#"The commit explicitly named by the Agent."#;
+    pub const PUSHED_HEAD_SHA_DESCRIPTION: &'static str =
+        r#"The commit confirmed by the Outpost's push."#;
 }
 
 fn literal_agentdone_kind<'de, D: serde::Deserializer<'de>>(
@@ -885,6 +904,13 @@ pub struct Brief {
     /// Whether the Worker's Role runs under driver-enforced read-only restrictions (no shell, no writes).
     #[serde(rename = "readOnly", default, skip_serializing_if = "Option::is_none")]
     pub read_only: Option<bool>,
+    /// Review the published commit without push or sync, and verify any reported head against the review checkout.
+    #[serde(
+        rename = "verifyHead",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub verify_head: Option<bool>,
 }
 
 impl Brief {
@@ -898,6 +924,7 @@ impl Brief {
     pub const EFFORT_DESCRIPTION: &'static str = r#"The chosen reasoning or thinking effort level for the Worker's Agent, when configured or selected by Strategy."#;
     pub const SUBSCRIPTION_DESCRIPTION: &'static str = r#"The chosen Subscription backing the Worker's model, when configured or selected by Strategy."#;
     pub const READ_ONLY_DESCRIPTION: &'static str = r#"Whether the Worker's Role runs under driver-enforced read-only restrictions (no shell, no writes)."#;
+    pub const VERIFY_HEAD_DESCRIPTION: &'static str = r#"Review the published commit without push or sync, and verify any reported head against the review checkout."#;
 }
 
 /// Where the work of an issue is kept on the Forge: the address to clone the Project's repository from, and the branch of the issue.
@@ -1158,6 +1185,13 @@ pub struct ManagerInboxMessage {
     pub answered: bool,
     #[serde(rename = "headSha", default, skip_serializing_if = "Option::is_none")]
     pub head_sha: Option<String>,
+    /// The merge request number when this is a Guarded-path Handoff.
+    #[serde(
+        rename = "guardedMergeRequest",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub guarded_merge_request: Option<i64>,
     #[serde(rename = "followUps", default, skip_serializing_if = "Option::is_none")]
     pub follow_ups: Option<Vec<String>>,
 }
@@ -1165,6 +1199,8 @@ pub struct ManagerInboxMessage {
 impl ManagerInboxMessage {
     pub const DESCRIPTION: &'static str =
         r#"One Message in a Project's human Inbox, as shown to an authorized Manager."#;
+    pub const GUARDED_MERGE_REQUEST_DESCRIPTION: &'static str =
+        r#"The merge request number when this is a Guarded-path Handoff."#;
 }
 
 /// What the Manager asks to read from a Project's human Inbox, with its authorizing token.
@@ -1317,4 +1353,30 @@ pub struct UpdateStatusReport {
 impl UpdateStatusReport {
     pub const DESCRIPTION: &'static str =
         r#"Progress or terminal status reported by an Outpost for a self-update request."#;
+}
+
+/// An explicit Guarded-path decision for the head shown in the Handoff, with the Manager's authorizing token.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ManagerGuardedHandoffDecision {
+    #[serde(rename = "token")]
+    pub token: String,
+    #[serde(rename = "headSha")]
+    pub head_sha: String,
+    #[serde(rename = "approve")]
+    pub approve: bool,
+}
+
+impl ManagerGuardedHandoffDecision {
+    pub const DESCRIPTION: &'static str = r#"An explicit Guarded-path decision for the head shown in the Handoff, with the Manager's authorizing token."#;
+}
+
+/// The authorization of the Manager resolving an Input.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ManagerInputResolution {
+    #[serde(rename = "token")]
+    pub token: String,
+}
+
+impl ManagerInputResolution {
+    pub const DESCRIPTION: &'static str = r#"The authorization of the Manager resolving an Input."#;
 }

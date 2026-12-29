@@ -1,9 +1,13 @@
 //! Factory-side `wrq` API client and Forge branch-head-tree lookup for verifying Step Evidence
 //! ([ADR 0018](../../../docs/adr/0018-a-done-carries-evidence-of-the-wrq-jobs-the-project-requires.md)).
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
-use jidoka_domain::evidence::WrqJobRecord;
+use jidoka_domain::evidence::{
+    EvidenceRequirement, ExpectedContext, WrqJobRecord, format_refusal, verify_evidence,
+};
+use jidoka_factory_store::{Error, Failures};
 use serde_json::Value;
 
 /// Why the Factory could not read a `wrq` job record.
@@ -35,6 +39,48 @@ pub trait WrqClient: Send + Sync {
     /// # Errors
     /// [`WrqError`] on transport failure, 404, or unexpected response.
     fn get_job(&self, job_id: &str) -> Result<WrqJobRecord, WrqError>;
+}
+
+pub(crate) enum EvidenceError {
+    Store(Error),
+    Unavailable(String),
+    Refused(String),
+}
+
+pub(crate) fn verify<S: Failures>(
+    store: &S,
+    wrq: &dyn WrqClient,
+    req: &EvidenceRequirement,
+    context: &ExpectedContext,
+    submitted: &[String],
+    now: i64,
+) -> Result<(), EvidenceError> {
+    let ids: BTreeSet<_> = submitted.iter().map(String::as_str).collect();
+    let mut records = BTreeMap::new();
+    let mut answered = false;
+    for id in ids.into_iter().filter(|id| valid_job_id(id)) {
+        match wrq.get_job(id) {
+            Ok(record) => {
+                records.insert(id.to_owned(), record);
+            }
+            Err(WrqError::NotFound(_)) => {}
+            Err(error) => {
+                let why = error.to_string();
+                crate::faults::wrq_down(store, wrq.name(), &context.project, &why, now)
+                    .map_err(EvidenceError::Store)?;
+                return Err(EvidenceError::Unavailable(format!(
+                    "wrq_unavailable: {why}"
+                )));
+            }
+        }
+        answered = true;
+    }
+    if answered {
+        crate::faults::wrq_cleared(store, wrq.name(), now).map_err(EvidenceError::Store)?;
+    }
+    verify_evidence(req, context, submitted, &records)
+        .map(drop)
+        .map_err(|why| EvidenceError::Refused(format_refusal(&why)))
 }
 
 /// Default [`WrqClient`] used when `--wrq-url` is not configured.
@@ -157,6 +203,18 @@ pub trait BranchTrees: Send + Sync {
     /// # Errors
     /// Description when the Forge cannot be reached or returns an error.
     fn head_tree(&self, project: &str, branch: &str) -> Result<Option<String>, String>;
+
+    /// Return the commit and tree from the same observation of an issue branch.
+    ///
+    /// # Errors
+    /// The branch revision could not be established.
+    fn revision(
+        &self,
+        _project: &str,
+        _branch: &str,
+    ) -> Result<Option<jidoka_forge::Revision>, String> {
+        Err("no Forge branch revision reader configured".to_owned())
+    }
 }
 
 /// Default [`BranchTrees`] when no Forge lookup is wired.

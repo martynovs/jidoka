@@ -171,7 +171,17 @@ impl People for Postgres {
         what: &str,
         change: &mut dyn FnMut(&mut Directory) -> Result<(), AccessRefusal>,
     ) -> Result<(), Error> {
-        self.transact(|transaction| apply(transaction, admins, at, what, change, None))
+        self.transact(|transaction| {
+            apply(transaction, admins, at, what, change, None)?;
+            // An in-flight Input observation cannot outlive the Project Access it was based on.
+            transaction
+                .execute(
+                    "UPDATE forge_input_epochs SET epoch = epoch + 1 WHERE issue = ''",
+                    &[],
+                )
+                .map_err(storage)?;
+            Ok(())
+        })
     }
 
     fn register_passkey(

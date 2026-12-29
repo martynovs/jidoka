@@ -6,12 +6,18 @@
 )]
 
 use std::collections::BTreeSet;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
+use axum::extract::Path;
+use axum::http::StatusCode;
 use jidoka_auth::{Access, Account, ProjectId, UserId};
+use jidoka_factory_cli::poll::{Poller, Project};
 use jidoka_factory_cli::ui::{Callers, Ui};
 use jidoka_factory_store::Store as _;
-use jidoka_factory_store::{Failures, Messages, People, Resolution, Sender, Subject, Thing};
+use jidoka_factory_store::{
+    Failures, MergeEffect, MergeProgress, Merges, MessageId, Messages, People, ProjectRow,
+    Registry as _, Resolution, Sender, Subject, Thing,
+};
 use jidoka_factory_store_sqlite::Sqlite;
 use serde_json::{Value, json};
 
@@ -51,7 +57,25 @@ fn admins() -> Vec<(String, String)> {
 /// Five Users: `root` a Factory admin; `bob` the admin of `widgets`, which he adopted and where he is the owner of the Outpost `o1`; `eve` who
 /// reads it; `dan` who writes in it; `mallory` who has no Access.
 async fn serve() -> Served {
+    serve_with_projects(Vec::new()).await
+}
+
+fn registry_project(id: &str) -> ProjectRow {
+    ProjectRow {
+        id: id.to_owned(),
+        forge: "gitlab".to_owned(),
+        url: "https://gitlab.example".to_owned(),
+        repo: format!("org/{id}"),
+        close_on_completion: true,
+        token_last_four: String::new(),
+    }
+}
+
+async fn serve_with_projects(projects: Vec<Project>) -> Served {
     let store = Arc::new(Sqlite::memory().unwrap());
+    store
+        .set_project(&registry_project("widgets"), None)
+        .unwrap();
     let account = |id: &str, name: &str| Account {
         forge: "gitlab".to_owned(),
         id: id.to_owned(),
@@ -75,7 +99,8 @@ async fn serve() -> Served {
         })
         .unwrap();
     let ui = Ui::new(Arc::clone(&store), BTreeSet::from(["o1".to_owned()]))
-        .signed_in_by(Arc::new(ByHeader), admins());
+        .signed_in_by(Arc::new(ByHeader), admins())
+        .with_merge_projects(Poller::new(Arc::clone(&store), projects).projects());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let router = ui.router();
@@ -141,6 +166,8 @@ async fn nothing_that_needs_access_is_answered_to_a_request_from_no_one() {
     let served = serve().await;
     for (method, path) in [
         ("GET", "/api/projects/widgets/inboxes/human/messages"),
+        ("GET", "/api/inbox/projects"),
+        ("GET", "/api/projects/widgets/merge-waits"),
         ("GET", "/api/outposts/o1/inbox/messages"),
         ("GET", "/api/projects/widgets/failures"),
         ("POST", "/api/messages/1/reply"),
@@ -168,6 +195,71 @@ async fn nothing_that_needs_access_is_answered_to_a_request_from_no_one() {
     .await
     .unwrap();
     assert_eq!(status, 401);
+}
+
+#[tokio::test]
+async fn the_inbox_selector_only_lists_projects_the_user_can_read() {
+    let served = serve().await;
+    served
+        .store
+        .set_project(&registry_project("gadgets"), None)
+        .unwrap();
+    let projects = "/api/inbox/projects";
+    assert_eq!(
+        get(&served, projects, Some(EVE)).await,
+        (200, json!(["widgets"]))
+    );
+    assert_eq!(
+        get(&served, projects, Some(MALLORY)).await,
+        (200, json!([]))
+    );
+}
+
+#[tokio::test]
+async fn current_merge_waits_are_visible_to_project_readers_until_cleared() {
+    let served = serve().await;
+    let pending = "waiting for required Forge checks on head-a: lint, tests";
+    for (issue, wait, finalized) in [
+        ("widgets#2", Some(pending), false),
+        ("widgets#3", Some("historical Wait"), true),
+        ("widgets#4", None, false),
+        ("gadgets#2", Some("waiting for open Input threads"), false),
+    ] {
+        let progress = MergeProgress {
+            wait: wait.map(str::to_owned),
+            finalized,
+            ..MergeProgress::default()
+        };
+        assert!(
+            served
+                .store
+                .save_merge(issue, &progress, MergeEffect::default(), 10)
+                .unwrap()
+        );
+    }
+
+    let waits = "/api/projects/widgets/merge-waits";
+    assert_eq!(get(&served, waits, Some(MALLORY)).await.0, 403);
+    assert_eq!(
+        get(&served, "/api/projects/gadgets/merge-waits", Some(EVE))
+            .await
+            .0,
+        403
+    );
+    assert_eq!(
+        get(&served, waits, Some(EVE)).await,
+        (200, json!([{"issue": "widgets#2", "reason": pending}]))
+    );
+
+    let mut progress = served.store.merge_progress("widgets#2").unwrap();
+    progress.wait = None;
+    assert!(
+        served
+            .store
+            .save_merge("widgets#2", &progress, MergeEffect::default(), 11)
+            .unwrap()
+    );
+    assert_eq!(get(&served, waits, Some(EVE)).await, (200, json!([])));
 }
 
 #[tokio::test]
@@ -569,7 +661,7 @@ async fn an_outposts_alert_is_not_replied_to() {
 
 /// The Course of `widgets#1` is at the optional Step `look` of the Pipeline `ui`, which asks the Coordinator whether it runs.
 fn deciding(served: &Served) -> jidoka_factory_store::MessageId {
-    use jidoka_factory_store::{Event, Inbox, Issue, MessageId, WorkerId};
+    use jidoka_factory_store::{Event, Fleet as _, Inbox, Issue, MessageId, WorkerId};
 
     served
         .store
@@ -587,6 +679,14 @@ fn deciding(served: &Served) -> jidoka_factory_store::MessageId {
     served
         .store
         .set_kinds("o1", &["claude-code".to_owned()])
+        .unwrap();
+    served
+        .store
+        .set_hosts("o1", &[("host".to_owned(), 1)])
+        .unwrap();
+    served
+        .store
+        .bind(&WorkerId("triage-widgets-1".to_owned()), "o1", "host")
         .unwrap();
     served
         .store
@@ -916,7 +1016,15 @@ const GLOBAL_PIPELINES: &str = "/api/global/pipelines";
 const GLOBAL_PIPELINE: &str = "/api/global/pipelines/ui";
 
 fn a_pipeline() -> Value {
-    json!({"steps": [{"name": "write", "optional": false, "role": "writer", "routes": [{"outcome": "written"}]}]})
+    json!({"steps": [
+        {"name": "write", "optional": false, "role": "writer", "routes": [{"outcome": "written", "next": "review"}]},
+        {"name": "review", "optional": false, "role": "reviewer", "routes": [{"outcome": "approved", "next": "merge"}]},
+        {"name": "merge", "optional": false, "role": "merger", "factoryMerge": true, "routes": [
+            {"outcome": "merged"},
+            {"outcome": "return_to_development", "next": "write"},
+            {"outcome": "return_to_review", "next": "review"}
+        ]}
+    ]})
 }
 
 #[tokio::test]
@@ -1088,6 +1196,456 @@ async fn the_thresholds_after_the_fault_of_a_host_are_set_with_a_role_and_never_
         get(&served, path, Some(EVE)).await,
         (200, json!({"fastAfter": 3, "slowAfter": 9}))
     );
+}
+
+const HEAD_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const HEAD_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+struct MergeHeads {
+    request: &'static str,
+    branch: Result<&'static str, StatusCode>,
+}
+
+async fn merge_forge(
+    on_lookup: impl Fn() + Clone + Send + Sync + 'static,
+) -> (String, Arc<Mutex<MergeHeads>>) {
+    let heads = Arc::new(Mutex::new(MergeHeads {
+        request: HEAD_A,
+        branch: Ok(HEAD_A),
+    }));
+    let request = Arc::clone(&heads);
+    let branch = Arc::clone(&heads);
+    let forge = axum::Router::new()
+        .route(
+            "/repos/owner/widgets/pulls/42",
+            axum::routing::get(move || {
+                on_lookup();
+                let head = request.lock().unwrap().request;
+                async move {
+                    axum::Json(json!({
+                        "number": 42, "title": "Update guarded config", "state": "open",
+                        "head": {"ref": "ji/widgets-1", "sha": head},
+                        "base": {"ref": "main"}
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/repos/owner/widgets/branches/{name}",
+            axum::routing::get(move |Path(name): Path<String>| {
+                assert_eq!(name, "ji/widgets-1");
+                let head = branch.lock().unwrap().branch;
+                async move {
+                    head.map(|sha| {
+                        axum::Json(
+                            json!({"commit": {"sha": sha, "commit": {"tree": {"sha": HEAD_A}}}}),
+                        )
+                    })
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        axum::serve(listener, forge).await.unwrap();
+    });
+    (endpoint, heads)
+}
+
+fn forge_project(endpoint: &str) -> Project {
+    Project::new(
+        "widgets",
+        "github",
+        jidoka_forge::Repo {
+            owner: "owner".to_owned(),
+            name: "widgets".to_owned(),
+        },
+        Box::new(jidoka_forge_github::Github::new(endpoint, "test")),
+    )
+    .at(endpoint)
+}
+
+#[tokio::test]
+async fn the_human_inbox_resolves_only_the_input_an_authorized_user_saw() {
+    use jidoka_factory_store::{ForgeInputComment, Inbox};
+    let served = serve().await;
+    let issue = "widgets#1";
+    let source = "code:42";
+    let first = ForgeInputComment {
+        id: 42,
+        revision: "review".to_owned(),
+    };
+    let second = ForgeInputComment {
+        id: 43,
+        revision: "logs".to_owned(),
+    };
+    served
+        .store
+        .deliver_forge_input(
+            "widgets",
+            issue,
+            source,
+            &first,
+            &[],
+            &[Inbox::Human],
+            "Revisit the test",
+            10,
+            0,
+        )
+        .unwrap();
+    let inbox = "/api/projects/widgets/inboxes/human/messages?open=true";
+    let (_, listed) = get(&served, inbox, Some(DAN)).await;
+    assert_eq!(listed[0]["kind"], "input");
+    let path = format!("/api/messages/{}/resolve-input", listed[0]["id"]);
+    for (user, status) in [(None, 401), (Some(EVE), 403), (Some(MALLORY), 404)] {
+        assert_eq!(
+            call(&served.base, "POST", &path, user, None).await.0,
+            status
+        );
+    }
+    served
+        .store
+        .deliver_forge_input(
+            "widgets",
+            issue,
+            source,
+            &second,
+            std::slice::from_ref(&first),
+            &[Inbox::Human],
+            "widgets#1 · Forge Input thread:\n\n@writer: Revisit the test\n\n@writer: Also check the logs",
+            11,
+            0,
+        )
+        .unwrap();
+    assert_eq!(
+        call(&served.base, "POST", &path, Some(DAN), None).await.0,
+        204
+    );
+    let (_, listed) = get(&served, inbox, Some(DAN)).await;
+    assert_eq!(listed.as_array().unwrap().len(), 1);
+    assert_eq!(
+        listed[0]["body"],
+        "widgets#1 · Forge Input thread:\n\n@writer: Revisit the test\n\n@writer: Also check the logs"
+    );
+    assert!(
+        served
+            .store
+            .forge_input_resolved(issue, source, &first)
+            .unwrap()
+    );
+    assert!(
+        !served
+            .store
+            .forge_input_resolved(issue, source, &second)
+            .unwrap()
+    );
+}
+
+#[tokio::test]
+async fn guarded_inbox_handoff_requires_write_access_and_an_explicit_decision_for_the_live_head() {
+    let (endpoint, heads) = merge_forge(|| {}).await;
+    let served = serve_with_projects(vec![forge_project(&endpoint)]).await;
+    let make = |head| {
+        served
+            .store
+            .ensure_guarded_handoff(
+                "widgets",
+                "widgets#1",
+                42,
+                head,
+                &[".wrq.toml".to_owned()],
+                "Review changes to Guarded paths",
+                10,
+            )
+            .unwrap()
+            .message
+    };
+    let a = make(HEAD_A);
+    let path = format!("/api/messages/{}", a.0);
+    let inbox = "/api/projects/widgets/inboxes/human/messages?open=true";
+    let (_, listed) = get(&served, inbox, Some(DAN)).await;
+    assert_eq!(listed[0]["guardedMergeRequest"], 42);
+    assert_eq!(listed[0]["headSha"], HEAD_A);
+    assert_eq!(listed[0]["canAct"], true);
+    let (status, listed) = get(&served, inbox, Some(EVE)).await;
+    assert_eq!(status, 200);
+    assert_eq!(listed[0]["guardedMergeRequest"], 42);
+    assert_eq!(listed[0]["canAct"], false);
+
+    for (suffix, body, expected) in [
+        ("reply", json!({"body": "approve", "headSha": HEAD_A}), 409),
+        (
+            "follow-up",
+            json!({"body": "Check the migration first."}),
+            200,
+        ),
+    ] {
+        let (status, _) = call(
+            &served.base,
+            "POST",
+            &format!("{path}/{suffix}"),
+            Some(DAN),
+            Some(body),
+        )
+        .await;
+        assert_eq!(status, expected, "{suffix}");
+    }
+    let (_, open) = get(&served, inbox, Some(DAN)).await;
+    assert_eq!(open[0]["followUps"], json!(["Check the migration first."]));
+    assert!(!served.store.guarded_handoff(a).unwrap().unwrap().approved);
+
+    let decide_a = format!("{path}/guarded-handoff-decision");
+    // The merge request still reports A while its branch is missing, unavailable or already at B.
+    for branch in [
+        Err(StatusCode::NOT_FOUND),
+        Err(StatusCode::BAD_GATEWAY),
+        Ok(HEAD_B),
+    ] {
+        heads.lock().unwrap().branch = branch;
+        let (status, result) = call(
+            &served.base,
+            "POST",
+            &decide_a,
+            Some(DAN),
+            Some(json!({"headSha": HEAD_A, "approve": true})),
+        )
+        .await;
+        assert_eq!(status, 409, "{branch:?}: {result}");
+    }
+    assert!(!served.store.guarded_handoff(a).unwrap().unwrap().approved);
+
+    heads.lock().unwrap().request = HEAD_B;
+    for (user, expected) in [
+        (None, 401),
+        (Some(MALLORY), 404),
+        (Some(EVE), 403),
+        (Some(DAN), 409),
+    ] {
+        let (status, _) = call(
+            &served.base,
+            "POST",
+            &decide_a,
+            user,
+            Some(json!({"headSha": HEAD_A, "approve": true})),
+        )
+        .await;
+        assert_eq!(status, expected, "{user:?}");
+    }
+    let (_, open) = get(&served, inbox, Some(DAN)).await;
+    assert_eq!(open[0]["id"], a.0);
+
+    let b = make(HEAD_B);
+    let decide_b = format!("/api/messages/{}/guarded-handoff-decision", b.0);
+    let (status, result) = call(
+        &served.base,
+        "POST",
+        &decide_b,
+        Some(DAN),
+        Some(json!({"headSha": HEAD_B, "approve": true})),
+    )
+    .await;
+    assert_eq!(status, 200, "{result}");
+    assert_eq!(result["closed"], json!([b.0]));
+    assert!(!served.store.guarded_handoff(a).unwrap().unwrap().approved);
+    assert!(served.store.guarded_handoff(b).unwrap().unwrap().approved);
+}
+
+async fn manager_token(
+    service: &jidoka_factory_cli::service::Service<Sqlite>,
+    store: &Sqlite,
+) -> (String, String) {
+    use jidoka_factory_store::Managers as _;
+    use jidoka_protocol::client::jidoka_link::{Api, ask_for_manager, take_manager_token};
+    use jidoka_protocol::types as wire;
+
+    let request = service
+        .ask_for_manager(ask_for_manager::Request {
+            body: wire::ManagerAsk {
+                projects: vec!["widgets".to_owned()],
+                minutes: 30,
+            },
+        })
+        .await
+        .unwrap();
+    store
+        .answer_request(
+            &request.id,
+            Some(UserId(BOB)),
+            jidoka_factory_cli::clock::now_ms(),
+        )
+        .unwrap();
+    let token = service
+        .take_manager_token(take_manager_token::Request {
+            id: request.id.clone(),
+        })
+        .await
+        .unwrap()
+        .token;
+    (request.id, token)
+}
+
+async fn assert_manager_handoff_is_actionable(
+    service: &jidoka_factory_cli::service::Service<Sqlite>,
+    token: &str,
+    handoff: MessageId,
+) {
+    use jidoka_protocol::client::Error;
+    use jidoka_protocol::client::jidoka_link::{Api, manager_inbox, manager_reply};
+    use jidoka_protocol::types as wire;
+
+    let listed = service
+        .manager_inbox(manager_inbox::Request {
+            body: wire::ManagerInboxAsk {
+                token: token.to_owned(),
+                project: "widgets".to_owned(),
+                after: None,
+                open: Some(true),
+            },
+        })
+        .await
+        .unwrap()
+        .messages;
+    let listed = listed.first().unwrap();
+    assert_eq!(listed.guarded_merge_request, Some(42));
+    assert_eq!(listed.head_sha.as_deref(), Some(HEAD_A));
+    assert!(matches!(
+        service
+            .manager_reply(manager_reply::Request {
+                message: handoff.0.to_string(),
+                body: wire::ManagerSays {
+                    token: token.to_owned(),
+                    body: "approve".to_owned(),
+                    head_sha: Some(HEAD_A.to_owned()),
+                },
+            })
+            .await,
+        Err(Error::Refused(manager_reply::Refusal::Status409)),
+    ));
+}
+
+fn assert_guarded_decline_audit(store: &Sqlite, request: &str, handoff: MessageId) {
+    let acted: Vec<Value> = store
+        .events(0, 100)
+        .unwrap()
+        .into_iter()
+        .filter(|event| event.kind == "manager_acted")
+        .map(|event| serde_json::from_str(&event.body).unwrap())
+        .collect();
+    assert_eq!(
+        acted,
+        vec![json!({
+            "request": request, "outpost": "o1", "user": BOB,
+            "action": "decide_guarded_handoff", "message": handoff.0,
+            "approve": false, "head": HEAD_A,
+        })]
+    );
+}
+
+#[tokio::test]
+async fn manager_guarded_decisions_are_audited_and_refused_if_revoked_during_head_verification() {
+    use jidoka_factory_cli::service::Service;
+    use jidoka_factory_store::Managers as _;
+    use jidoka_protocol::client::Error;
+    use jidoka_protocol::client::jidoka_link::{Api, write_guarded_handoff_decision as decision};
+    use jidoka_protocol::types as wire;
+
+    let revoke = Arc::new(Mutex::new(None::<(Arc<Sqlite>, String)>));
+    let on_lookup = Arc::clone(&revoke);
+    let (endpoint, heads) = merge_forge(move || {
+        if let Some((store, authorization)) = on_lookup.lock().unwrap().take() {
+            assert!(store.end_request(&authorization).unwrap());
+        }
+    })
+    .await;
+    let served = serve().await;
+    let store = &served.store;
+    let projects = Poller::new(Arc::clone(store), vec![forge_project(&endpoint)]).projects();
+    let service =
+        Service::new(Arc::clone(store), "o1".to_owned()).with_merge_projects(Some(projects));
+    let handoff = store
+        .ensure_guarded_handoff(
+            "widgets",
+            "widgets#1",
+            42,
+            HEAD_A,
+            &[".wrq.toml".to_owned()],
+            "Review changes to Guarded paths",
+            10,
+        )
+        .unwrap()
+        .message;
+    let (request, token) = manager_token(&service, store).await;
+    assert_manager_handoff_is_actionable(&service, &token, handoff).await;
+
+    let decide = |token, head_sha: &str, approve| decision::Request {
+        message: handoff.0.to_string(),
+        body: wire::ManagerGuardedHandoffDecision {
+            token,
+            head_sha: head_sha.to_owned(),
+            approve,
+        },
+    };
+    assert!(matches!(
+        service
+            .write_guarded_handoff_decision(decide(token.clone(), HEAD_B, false))
+            .await,
+        Err(Error::Refused(decision::Refusal::Status409)),
+    ));
+    heads.lock().unwrap().branch = Ok(HEAD_B);
+    assert!(matches!(
+        service
+            .write_guarded_handoff_decision(decide(token.clone(), HEAD_A, true))
+            .await,
+        Err(Error::Refused(decision::Refusal::Status409)),
+    ));
+    heads.lock().unwrap().branch = Ok(HEAD_A);
+    let declined = service
+        .write_guarded_handoff_decision(decide(token.clone(), HEAD_A, false))
+        .await
+        .unwrap();
+    assert_eq!(
+        declined.closed,
+        vec![wire::Cursor(i64::try_from(handoff.0).unwrap())]
+    );
+    assert!(!store.guarded_handoff(handoff).unwrap().unwrap().approved);
+
+    *heads.lock().unwrap() = MergeHeads {
+        request: HEAD_B,
+        branch: Ok(HEAD_B),
+    };
+    let fresh = store
+        .ensure_guarded_handoff(
+            "widgets",
+            "widgets#1",
+            42,
+            HEAD_B,
+            &[".wrq.toml".to_owned()],
+            "Review changes to Guarded paths",
+            11,
+        )
+        .unwrap()
+        .message;
+    // The Manager starts the decision with a valid token. Revoke it during the live head lookup.
+    *revoke.lock().unwrap() = Some((Arc::clone(store), request.clone()));
+    assert!(matches!(
+        service
+            .write_guarded_handoff_decision(decision::Request {
+                message: fresh.0.to_string(),
+                body: wire::ManagerGuardedHandoffDecision {
+                    token,
+                    head_sha: HEAD_B.to_owned(),
+                    approve: true,
+                },
+            })
+            .await,
+        Err(Error::Refused(decision::Refusal::Status403)),
+    ));
+    assert!(!store.guarded_handoff(fresh).unwrap().unwrap().approved);
+    assert!(matches!(
+        store.message(fresh).unwrap().unwrap().state,
+        jidoka_factory_store::State::Open
+    ));
+    assert_guarded_decline_audit(store, &request, handoff);
 }
 
 #[tokio::test]
@@ -1279,10 +1837,11 @@ async fn completed_course_escalation_is_flagged_stale() {
         .store
         .advance(
             "o1",
-            1,
+            0,
             Some(&jidoka_factory_store::Advance {
                 issue: "widgets#77".into(),
                 course: jidoka_factory_store::CourseRow {
+                    legacy: false,
                     pipeline: "dev".into(),
                     definition: jidoka_factory_cli::pipelines::parse(
                         "[[steps]]\nname = \"work\"\nrole = \"developer\"\nends = [\"done\"]\n",

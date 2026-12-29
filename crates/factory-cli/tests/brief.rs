@@ -9,12 +9,49 @@ use jidoka_domain::agent::AgentKind;
 use jidoka_factory_cli::brief::{branch_of, build};
 use jidoka_factory_cli::drive::{Driver, worker_for};
 use jidoka_factory_cli::layers::NoFiles;
-use jidoka_factory_store::{Event, Issue, Store, WorkerId};
+use jidoka_factory_cli::wrq::BranchTrees;
+use jidoka_factory_store::{Event, Issue, ProjectRow, Registry as _, Store, WorkerId};
 use jidoka_factory_store_sqlite::Sqlite;
+use jidoka_forge::Revision;
 use std::sync::Arc;
 
+const HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+struct StableBranch;
+
+impl BranchTrees for StableBranch {
+    fn head_tree(&self, _: &str, _: &str) -> Result<Option<String>, String> {
+        Ok(Some("b".repeat(40)))
+    }
+
+    fn revision(&self, project: &str, branch: &str) -> Result<Option<Revision>, String> {
+        Ok(self.head_tree(project, branch)?.map(|tree| Revision {
+            sha: HEAD.to_owned(),
+            tree,
+        }))
+    }
+}
+
 fn store() -> Arc<Sqlite> {
+    store_with_project(None)
+}
+
+fn widgets_project(forge: &str, url: &str) -> ProjectRow {
+    ProjectRow {
+        id: "widgets".to_owned(),
+        forge: forge.to_owned(),
+        url: url.to_owned(),
+        repo: "acme/widgets".to_owned(),
+        close_on_completion: true,
+        token_last_four: String::new(),
+    }
+}
+
+fn store_with_project(project: Option<&ProjectRow>) -> Arc<Sqlite> {
     let store = Arc::new(Sqlite::memory().unwrap());
+    if let Some(project) = project {
+        store.set_project(project, None).unwrap();
+    }
     store
         .adopt_issue(
             &Issue {
@@ -70,8 +107,14 @@ fn triage_is_told_the_issue_and_to_name_the_pipeline() {
 
 #[test]
 fn a_worker_of_a_step_is_told_the_outcomes_of_that_step_only() {
+    use jidoka_factory_store::Fleet as _;
     let store = store();
-    let driver = Driver::new(Arc::clone(&store), vec!["o1".to_owned()]);
+    store.set_hosts("o1", &[("host".to_owned(), 1)]).unwrap();
+    store
+        .bind(&WorkerId("triage-widgets-12".into()), "o1", "host")
+        .unwrap();
+    let driver = Driver::new(Arc::clone(&store), vec!["o1".to_owned()])
+        .with_branches(Arc::new(StableBranch));
     let done = |seq: u64, worker: &str, outcome: &str| {
         store
             .accept_events(
@@ -80,7 +123,9 @@ fn a_worker_of_a_step_is_told_the_outcomes_of_that_step_only() {
                     seq,
                     at: 1,
                     kind: "agent_done".to_owned(),
-                    body: serde_json::json!({"worker": worker, "outcome": outcome}).to_string(),
+                    body:
+                        serde_json::json!({"worker": worker, "outcome": outcome, "head_sha": HEAD})
+                            .to_string(),
                 }],
             )
             .unwrap();
@@ -134,7 +179,6 @@ fn a_role_the_factory_has_no_words_for_is_told_to_do_its_role() {
         ("planner", "Plan the work"),
         ("developer", "Do the work in your Worktree"),
         ("reviewer", "Review the work"),
-        ("merger", "Merge the approved change"),
     ] {
         let id = format!("{role}-x");
         store
@@ -175,10 +219,11 @@ fn a_course_that_stands_nowhere_a_done_could_move_it_says_nothing_to_report() {
         store
             .advance(
                 "o1",
-                1,
+                0,
                 Some(&jidoka_factory_store::Advance {
                     issue: "widgets#12".to_owned(),
                     course: jidoka_factory_store::CourseRow {
+                        legacy: false,
                         pipeline: "dev".to_owned(),
                         definition: dev(),
                         state: state.clone(),
@@ -299,7 +344,12 @@ fn a_name_that_could_end_its_quotation_is_a_json_string_in_the_brief() {
 
 #[test]
 fn a_triage_step_of_a_course_is_done_by_its_outcomes_and_names_no_pipeline() {
+    use jidoka_factory_store::Fleet as _;
     let store = store();
+    store.set_hosts("o1", &[("host".to_owned(), 1)]).unwrap();
+    store
+        .bind(&WorkerId("triage-widgets-12".into()), "o1", "host")
+        .unwrap();
     store
         .set_pipeline(
             &jidoka_factory_store::project_scope("widgets"),
@@ -362,15 +412,7 @@ fn a_repository_is_cloned_from_the_forge_of_its_project_and_github_from_its_site
 fn the_brief_of_a_worker_says_where_its_issue_is_on_the_forge_that_the_agent_reads_with_its_own_access()
  {
     use jidoka_factory_cli::brief::issue_link;
-    use jidoka_factory_store::{ProjectRow, Registry as _};
-    let row = |forge: &str, url: &str| ProjectRow {
-        id: "widgets".to_owned(),
-        forge: forge.to_owned(),
-        url: url.to_owned(),
-        repo: "acme/widgets".to_owned(),
-        close_on_completion: true,
-        token_last_four: String::new(),
-    };
+    let row = widgets_project;
     assert_eq!(
         issue_link(&row("forgejo", "https://forge.example/"), "12"),
         "https://forge.example/acme/widgets/issues/12"
@@ -385,13 +427,13 @@ fn the_brief_of_a_worker_says_where_its_issue_is_on_the_forge_that_the_agent_rea
     );
 
     // A Project the Factory tracks has its issue linked in the Brief of each Worker of it; one it does not, and a Coordinator, have none.
-    let store = store();
+    let project = row("forgejo", "https://forge.example");
+    let store = store_with_project(Some(&project));
+    store.remove_project("widgets").unwrap();
     let triage = WorkerId("triage-widgets-12".into());
     let text = |store: &Sqlite| build(store, &NoFiles, &triage).unwrap().unwrap().text;
     assert!(!text(&store).contains("## The issue"));
-    store
-        .set_project(&row("forgejo", "https://forge.example"), None)
-        .unwrap();
+    store.set_project(&project, None).unwrap();
     let brief = text(&store);
     assert!(
         brief.contains(
@@ -414,9 +456,11 @@ fn a_replacement_is_told_it_replaces_an_earlier_worker_and_that_only_what_it_pus
  {
     use jidoka_factory_cli::brief::{branch_of, repository};
     use jidoka_factory_cli::drive::{replacement_for, replaces};
-    use jidoka_factory_store::{Fleet as _, Key, ProjectRow, Registry as _};
+    use jidoka_factory_store::{Fleet as _, Key};
     const LEFT: &str = "## You replace an earlier Worker";
-    let store = store();
+    let project = widgets_project("forgejo", "https://forge.example");
+    let store = store_with_project(Some(&project));
+    store.remove_project("widgets").unwrap();
     let triage = WorkerId("triage-widgets-12".into());
     let (key, _) = store.worker_standing(&triage).unwrap().unwrap();
     let replacement = replacement_for("widgets#12", "triage", 5);
@@ -425,19 +469,7 @@ fn a_replacement_is_told_it_replaces_an_earlier_worker_and_that_only_what_it_pus
 
     // Of a Project the Factory does not track there is no branch to start from, and no such section.
     assert!(!text(&replacement).contains(LEFT));
-    store
-        .set_project(
-            &ProjectRow {
-                id: "widgets".to_owned(),
-                forge: "forgejo".to_owned(),
-                url: "https://forge.example".to_owned(),
-                repo: "acme/widgets".to_owned(),
-                close_on_completion: true,
-                token_last_four: String::new(),
-            },
-            None,
-        )
-        .unwrap();
+    store.set_project(&project, None).unwrap();
     let brief = text(&replacement);
     assert!(brief.contains(LEFT), "{brief}");
     assert!(
@@ -450,9 +482,15 @@ fn a_replacement_is_told_it_replaces_an_earlier_worker_and_that_only_what_it_pus
     // A person may replace a Worker that was done, or working: the Brief does not say why the earlier one went.
     assert!(!brief.contains("before its Step was done"), "{brief}");
 
-    // Only a replacement that a Host's sweep bound to another Host starts in a Worktree made anew.
-    let fresh = |worker: &WorkerId| repository(&*store, worker).unwrap().unwrap().fresh;
+    // A writable replacement starts fresh only when bound to another Host. A read-only replacement always does.
+    let fresh = |worker: &WorkerId| repository(&*store, worker, false).unwrap().unwrap().fresh;
     assert!(!fresh(&replacement));
+    assert!(
+        repository(&*store, &replacement, true)
+            .unwrap()
+            .unwrap()
+            .fresh
+    );
     assert!(brief.contains("It was replaced by hand"), "{brief}");
     assert!(!brief.contains("made anew"), "{brief}");
     store
@@ -540,22 +578,7 @@ fn read_only_role_fences_forge_text_and_fixed_sections_enforce_brief_discipline(
         }
     }
 
-    use jidoka_factory_store::{ProjectRow, Registry as _};
-
-    let store = store();
-    store
-        .set_project(
-            &ProjectRow {
-                id: "widgets".into(),
-                forge: "github".into(),
-                url: "https://api.github.com".into(),
-                repo: "acme/widgets".into(),
-                close_on_completion: true,
-                token_last_four: String::new(),
-            },
-            None,
-        )
-        .unwrap();
+    let store = store_with_project(Some(&widgets_project("github", "https://api.github.com")));
     let files = StaticRoles("[triage]\nread_only = true\n");
     let triage = build(&*store, &files, &WorkerId("triage-widgets-12".into()))
         .unwrap()
@@ -626,7 +649,6 @@ fn read_only_role_fences_forge_text_and_fixed_sections_enforce_brief_discipline(
 #[test]
 fn worker_brief_embeds_fenced_issue_body_and_truncates_oversized_bodies() {
     use jidoka_factory_cli::layers::{Files, Remembered};
-    use jidoka_factory_store::{ProjectRow, Registry as _};
     use std::time::Duration;
 
     struct BodyFiles(String);
@@ -640,20 +662,7 @@ fn worker_brief_embeds_fenced_issue_body_and_truncates_oversized_bodies() {
         }
     }
 
-    let store = store();
-    store
-        .set_project(
-            &ProjectRow {
-                id: "widgets".into(),
-                forge: "github".into(),
-                url: "https://api.github.com".into(),
-                repo: "acme/widgets".into(),
-                close_on_completion: true,
-                token_last_four: String::new(),
-            },
-            None,
-        )
-        .unwrap();
+    let store = store_with_project(Some(&widgets_project("github", "https://api.github.com")));
 
     let remembered = Remembered::new(
         Arc::new(BodyFiles("Detailed acceptance criteria.".to_owned())),

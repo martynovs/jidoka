@@ -7,22 +7,14 @@ use std::sync::Arc;
 use jidoka_domain::finding::{
     FindingAnswer, FindingGate, FindingReport, PostMergeAction, Severity,
 };
-use jidoka_domain::merge::{
-    CheckConclusion, CheckRun, CiMode, MergeConfig, MergeDecision, MergeMethod, RepoRules,
-};
 use jidoka_factory_cli::brief;
 use jidoka_factory_cli::findings::{
     DISPUTE_LIMIT, DoneFindingsPayload, FindingsError, plan_done_findings,
 };
 use jidoka_factory_cli::layers::{Files, NoFiles};
-use jidoka_factory_cli::merge::{
-    MergePoll, check_guarded_merge, read_extra_guarded_paths, record_post_merge_handoffs,
-};
+use jidoka_factory_cli::merge::{read_extra_guarded_paths, record_post_merge_handoffs};
 use jidoka_factory_store::{Findings, Fleet, Inbox, Key, MessageId, Messages, Store, WorkerId};
 use jidoka_factory_store_sqlite::Sqlite;
-use jidoka_forge::{
-    Comment, Error as ForgeError, Forge, Issue, MergeRequest, MergeRequestState, Repo,
-};
 
 #[derive(Debug)]
 struct AppliedTest {
@@ -380,90 +372,6 @@ impl Files for StubFiles {
     }
 }
 
-struct GuardedForge {
-    files: Vec<String>,
-}
-impl Forge for GuardedForge {
-    fn open_issues(&self, _: &Repo) -> Result<Vec<Issue>, ForgeError> {
-        Ok(vec![])
-    }
-    fn create_issue(&self, _: &Repo, _: &str, _: &str) -> Result<Issue, ForgeError> {
-        Err(ForgeError::Bad("unused".into()))
-    }
-    fn comment(&self, _: &Repo, _: u64, _: &str) -> Result<(), ForgeError> {
-        Ok(())
-    }
-    fn set_labels(&self, _: &Repo, _: u64, _: &[String]) -> Result<(), ForgeError> {
-        Ok(())
-    }
-    fn close(&self, _: &Repo, _: u64) -> Result<(), ForgeError> {
-        Ok(())
-    }
-    fn read_file(&self, _: &Repo, _: &str) -> Result<Option<String>, ForgeError> {
-        Ok(None)
-    }
-    fn open_merge_request(
-        &self,
-        _: &Repo,
-        _: &str,
-        _: &str,
-        _: &str,
-        _: &str,
-        _: bool,
-    ) -> Result<MergeRequest, ForgeError> {
-        Err(ForgeError::Bad("unused".into()))
-    }
-    fn merge_request(&self, _: &Repo, number: u64) -> Result<MergeRequest, ForgeError> {
-        Ok(MergeRequest {
-            number,
-            title: "t".into(),
-            body: String::new(),
-            head_branch: "b".into(),
-            base_branch: "main".into(),
-            head_sha: "head123".into(),
-            draft: false,
-            state: MergeRequestState::Open,
-        })
-    }
-    fn find_merge_request(&self, _: &Repo, _: &str) -> Result<Option<MergeRequest>, ForgeError> {
-        Ok(None)
-    }
-    fn mark_ready(&self, _: &Repo, _: u64) -> Result<(), ForgeError> {
-        Ok(())
-    }
-    fn merge(&self, _: &Repo, _: u64, _: &str, _: MergeMethod) -> Result<(), ForgeError> {
-        Ok(())
-    }
-    fn list_comments(&self, _: &Repo, _: u64) -> Result<Vec<Comment>, ForgeError> {
-        Ok(vec![])
-    }
-    fn update_comment(&self, _: &Repo, _: u64, _: u64, _: &str) -> Result<(), ForgeError> {
-        Ok(())
-    }
-    fn repo_rules(&self, _: &Repo) -> Result<RepoRules, ForgeError> {
-        Ok(RepoRules {
-            default_branch: "main".into(),
-            allowed_merge_methods: vec![MergeMethod::Squash],
-            required_checks: vec!["ci".into()],
-            require_up_to_date: true,
-            require_signed_commits: false,
-        })
-    }
-    fn check_runs(&self, _: &Repo, _: &str) -> Result<Vec<CheckRun>, ForgeError> {
-        Ok(vec![CheckRun {
-            name: "ci".into(),
-            conclusion: CheckConclusion::Pass,
-            completed_at_ms: 100,
-        }])
-    }
-    fn merge_request_files(&self, _: &Repo, _: u64) -> Result<Vec<String>, ForgeError> {
-        Ok(self.files.clone())
-    }
-    fn branch_head_tree(&self, _: &Repo, _: &str) -> Result<Option<String>, ForgeError> {
-        Ok(None)
-    }
-}
-
 #[test]
 fn guarded_paths_and_post_merge_handoffs() {
     let store = Sqlite::memory().unwrap();
@@ -501,75 +409,6 @@ fn guarded_paths_and_post_merge_handoffs() {
         ..DoneFindingsPayload::default()
     };
     let _ = apply_done_findings(&store, "p#9", "r", "r", None, &invalid_pm, 3, 1).unwrap_err();
-
-    let forge = GuardedForge {
-        files: vec!["src/lib.rs".into(), "deploy/prod.yaml".into()],
-    };
-    let repo = Repo {
-        owner: "o".into(),
-        name: "r".into(),
-    };
-    let cfg = MergeConfig {
-        ci_mode: CiMode::Forge,
-        repair_mode: None,
-        merge_method: Some(MergeMethod::Squash),
-    };
-    let poll = MergePoll {
-        project: "p",
-        number: 5,
-        config: &cfg,
-        up_to_date: true,
-        open_inputs: 0,
-        now_ms: 50,
-    };
-
-    // Pre-existing unrelated human Handoff does not suppress Guarded-path Handoff.
-    let _ = store.send_handoff("p", "Unrelated handoff", 49).unwrap();
-
-    // Unapproved Guarded path -> opens head-bound human Inbox Handoff and returns checked head_sha.
-    let chk = check_guarded_merge(&store, &forge, &repo, &poll, &extra, None).unwrap();
-    assert_eq!(chk.head_sha, "head123");
-    assert_eq!(
-        chk.decision,
-        MergeDecision::GuardedPathsApproval {
-            paths: vec!["deploy/prod.yaml".into()]
-        }
-    );
-    let hid = chk.handoff_id.unwrap();
-    assert_eq!(
-        store.message_extras(hid).unwrap().head.as_deref(),
-        Some("head123")
-    );
-
-    // Polling again on the same head deduplicates the Handoff (no duplicate created).
-    let chk_dup =
-        check_guarded_merge(&store, &forge, &repo, &poll, &extra, Some("stale_head")).unwrap();
-    assert_eq!(chk_dup.decision, chk.decision);
-    assert_eq!(chk_dup.handoff_id, None);
-
-    // Approved for matching head -> Ready!
-    let chk2 = check_guarded_merge(&store, &forge, &repo, &poll, &extra, Some("head123")).unwrap();
-    assert_eq!(chk2.head_sha, "head123");
-    assert_eq!(
-        chk2.decision,
-        MergeDecision::Ready {
-            method: MergeMethod::Squash
-        }
-    );
-    assert_eq!(chk2.handoff_id, None);
-
-    // Clean MR with no Guarded paths -> Ready with no Handoff.
-    let clean_forge = GuardedForge {
-        files: vec!["src/lib.rs".into()],
-    };
-    let chk_clean = check_guarded_merge(&store, &clean_forge, &repo, &poll, &extra, None).unwrap();
-    assert_eq!(
-        chk_clean.decision,
-        MergeDecision::Ready {
-            method: MergeMethod::Squash
-        }
-    );
-    assert_eq!(chk_clean.handoff_id, None);
 
     // Post-merge Handoffs require non-empty why_only_human and persist as open Handoffs.
     let _ = record_post_merge_handoffs(
@@ -654,6 +493,7 @@ fn driver_records_done_findings_and_review_head_from_agent_done_event() {
         name: StepName("review".to_owned()),
         role: "reviewer".to_owned(),
         optional: false,
+        factory_merge: false,
         routes: BTreeMap::from([(Outcome("approved".to_owned()), Next::End)]),
     }])
     .unwrap();
@@ -673,6 +513,7 @@ fn driver_records_done_findings_and_review_head_from_agent_done_event() {
             10,
         )
         .unwrap();
+    store.bind(&worker, "o1", "h1").unwrap();
     let done_body = serde_json::json!({
         "worker": worker.0,
         "outcome": "approved",
@@ -737,6 +578,7 @@ fn driver_skips_unanswered_or_malformed_done_findings() {
         name: StepName("review".to_owned()),
         role: "reviewer".to_owned(),
         optional: false,
+        factory_merge: false,
         routes: BTreeMap::from([(Outcome("approved".to_owned()), Next::End)]),
     }])
     .unwrap();
@@ -756,6 +598,7 @@ fn driver_skips_unanswered_or_malformed_done_findings() {
             10,
         )
         .unwrap();
+    store.bind(&w, "o1", "h1").unwrap();
     let _ = store
         .record_finding(
             &jidoka_factory_store::NewFinding {
@@ -804,27 +647,9 @@ fn driver_enforces_step_gate_from_pipelines_toml() {
     use jidoka_factory_cli::drive::Driver;
     use jidoka_factory_store::{Advance, CourseRow, Event};
 
-    struct GateFiles;
-    impl Files for GateFiles {
-        fn read(&self, _: &str, path: &str) -> Result<Option<String>, String> {
-            if path == ".jidoka/pipelines.toml" {
-                Ok(Some(
-                    r#"
-[[dev.steps]]
-name = "review"
-role = "reviewer"
-[dev.steps.gate]
-default = "major"
-security = "minor"
-style = "none"
-"#
-                    .to_owned(),
-                ))
-            } else {
-                Ok(None)
-            }
-        }
-    }
+    let gate_files = Arc::new(PipelineGateFiles(
+        "[[dev.steps]]\nname = 'review'\nrole = 'reviewer'\n[dev.steps.gate]\ndefault = 'major'\nsecurity = 'minor'\nstyle = 'none'\n",
+    ));
 
     let store = Arc::new(Sqlite::memory().unwrap());
     store.set_kinds("o1", &["claude-code".to_owned()]).unwrap();
@@ -834,6 +659,7 @@ style = "none"
             name: StepName("review".to_owned()),
             role: "reviewer".to_owned(),
             optional: false,
+            factory_merge: false,
             routes: BTreeMap::from([
                 (Outcome("approved".to_owned()), Next::End),
                 (
@@ -846,6 +672,7 @@ style = "none"
             name: StepName("develop".to_owned()),
             role: "developer".to_owned(),
             optional: false,
+            factory_merge: false,
             routes: BTreeMap::from([(
                 Outcome("done".to_owned()),
                 Next::Step(StepName("review".to_owned())),
@@ -869,6 +696,7 @@ style = "none"
             10,
         )
         .unwrap();
+    store.bind(&w, "o1", "h1").unwrap();
     // Agent tries to say "approved" while reporting a Minor security Finding -> gate forces changes_requested!
     store
         .accept_events(
@@ -887,7 +715,7 @@ style = "none"
         )
         .unwrap();
     let (skipped, err) = Driver::new(Arc::clone(&store), vec!["o1".to_owned()])
-        .with_files(Arc::new(GateFiles))
+        .with_files(gate_files.clone())
         .pass();
     assert_eq!(skipped.len(), 0);
     assert!(err.is_none(), "{err:?}");
@@ -899,13 +727,11 @@ style = "none"
 
     // Developer Brief for the next Step surfaces the reviewer's open blocking Finding ID and fix.
     let dev_worker = jidoka_factory_cli::drive::worker_for("p#9", "developer", 1);
-    let dev_brief = brief::build(&*store, &GateFiles, &dev_worker)
+    let dev_brief = brief::build(&*store, &*gate_files, &dev_worker)
         .unwrap()
         .unwrap();
     assert!(dev_brief.text.contains(&format!("Finding #{}", open[0].id)));
     assert!(dev_brief.text.contains("Fix: escape"));
-    // Invalid gate config causes brief::build to fail closed.
-    let _ = brief::build(&*store, &StubFiles(None), &dev_worker).unwrap();
 }
 
 struct PipelineGateFiles(&'static str);
@@ -1041,6 +867,7 @@ fn driver_wakes_coordinator_on_dispute_limit() {
         name: StepName("review".to_owned()),
         role: "reviewer".to_owned(),
         optional: false,
+        factory_merge: false,
         routes: BTreeMap::from([
             (Outcome("approved".to_owned()), Next::End),
             (
@@ -1065,6 +892,7 @@ fn driver_wakes_coordinator_on_dispute_limit() {
             12,
         )
         .unwrap();
+    store.bind(&w, "o1", "h1").unwrap();
     store
         .accept_events(
             "o1",

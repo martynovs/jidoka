@@ -11,7 +11,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use jidoka_outpost_driver::hc::{Cli, Output};
+use jidoka_outpost_driver::hc::{Cli, CliError, Output};
 use serde_json::{Value, json};
 
 #[derive(Default)]
@@ -27,7 +27,7 @@ struct Inner {
 #[derive(Default)]
 pub struct Fake(Mutex<Inner>);
 
-fn answer(stdout: &str) -> Result<Output, String> {
+fn answer(stdout: &str) -> Result<Output, CliError> {
     Ok(Output {
         success: true,
         stdout: stdout.to_owned(),
@@ -35,7 +35,7 @@ fn answer(stdout: &str) -> Result<Output, String> {
     })
 }
 
-fn fail(code_stdout: &str, stderr: &str) -> Result<Output, String> {
+fn fail(code_stdout: &str, stderr: &str) -> Result<Output, CliError> {
     Ok(Output {
         success: false,
         stdout: code_stdout.to_owned(),
@@ -43,7 +43,7 @@ fn fail(code_stdout: &str, stderr: &str) -> Result<Output, String> {
     })
 }
 
-fn missing(address: &str) -> Result<Output, String> {
+fn missing(address: &str) -> Result<Output, CliError> {
     fail(
         &format!(
             "{}\n",
@@ -105,7 +105,7 @@ impl Fake {
 }
 
 impl Cli for Fake {
-    fn call(&self, arguments: &[&str]) -> Result<Output, String> {
+    fn call(&self, arguments: &[&str]) -> Result<Output, CliError> {
         let mut inner = self.guard();
         match inner.mode.as_str() {
             "garbled" => return answer("not json\n"),
@@ -181,8 +181,8 @@ impl Cli for Fake {
 fn with_terminal(
     inner: &Inner,
     rest: &[&str],
-    then: impl FnOnce(&Value) -> Result<Output, String>,
-) -> Result<Output, String> {
+    then: impl FnOnce(&Value) -> Result<Output, CliError>,
+) -> Result<Output, CliError> {
     let address = rest.first().copied().unwrap_or_default();
     inner
         .terminals
@@ -190,7 +190,7 @@ fn with_terminal(
         .map_or_else(|| missing(address), then)
 }
 
-fn list(inner: &Inner, rest: &[&str]) -> Result<Output, String> {
+fn list(inner: &Inner, rest: &[&str]) -> Result<Output, CliError> {
     let wanted = rest
         .windows(2)
         .find(|pair| pair[0] == "--label")
@@ -211,7 +211,7 @@ fn list(inner: &Inner, rest: &[&str]) -> Result<Output, String> {
     ))
 }
 
-fn start(inner: &mut Inner, rest: &[&str]) -> Result<Output, String> {
+fn start(inner: &mut Inner, rest: &[&str]) -> Result<Output, CliError> {
     let (mut name, mut cwd) = (String::new(), String::new());
     let mut labels = serde_json::Map::new();
     let (mut background, mut no_parent, mut outlive) = (false, false, false);
@@ -282,7 +282,7 @@ fn start(inner: &mut Inner, rest: &[&str]) -> Result<Output, String> {
 
 /// Why real `hc` would not type into a terminal: it is not there, its program has ended, or it is blocked on a question and `--force`
 /// was not given.
-fn refuse_input(inner: &Inner, address: &str, force: bool) -> Option<Result<Output, String>> {
+fn refuse_input(inner: &Inner, address: &str, force: bool) -> Option<Result<Output, CliError>> {
     let Some(record) = inner.terminals.get(address) else {
         return Some(missing(address));
     };
@@ -302,7 +302,7 @@ fn refuse_input(inner: &Inner, address: &str, force: bool) -> Option<Result<Outp
     ))
 }
 
-fn send(inner: &mut Inner, rest: &[&str]) -> Result<Output, String> {
+fn send(inner: &mut Inner, rest: &[&str]) -> Result<Output, CliError> {
     let address = rest.first().copied().unwrap_or_default();
     let (mut force, mut text) = (false, None);
     let mut tail = rest[1.min(rest.len())..].iter().copied();

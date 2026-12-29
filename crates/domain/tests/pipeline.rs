@@ -8,7 +8,7 @@
 use std::collections::BTreeMap;
 
 use jidoka_domain::pipeline::{
-    Course, Invalid, Next, Outcome, Pipeline, Refusal, State, Step, StepName,
+    Course, Invalid, MergeOutcome, Next, Outcome, Pipeline, Refusal, State, Step, StepName,
 };
 
 fn name(text: &str) -> StepName {
@@ -24,6 +24,7 @@ fn step(step_name: &str, role: &str, optional: bool, routes: &[(&str, Option<&st
         name: name(step_name),
         role: role.to_owned(),
         optional,
+        factory_merge: false,
         routes: routes
             .iter()
             .map(|(o, next)| {
@@ -288,6 +289,102 @@ fn a_course_that_was_stored_goes_on_where_it_stood() {
 }
 
 #[test]
+fn factory_merge_routes_must_end_or_return_to_the_steps_they_name() {
+    let source = step("assemble", "maker", false, &[("ready", Some("verify"))]);
+    let review = step("verify", "checker", false, &[("accepted", Some("land"))]);
+    let merge = Step {
+        factory_merge: true,
+        ..step(
+            "land",
+            "release",
+            false,
+            &[
+                ("merged", None),
+                ("return_to_development", Some("assemble")),
+                ("return_to_review", Some("verify")),
+            ],
+        )
+    };
+    let pipeline = |m| Pipeline::new(vec![source.clone(), review.clone(), m]);
+    let accepted = pipeline(merge.clone()).unwrap();
+    let optional = step(
+        "assemble",
+        "maker",
+        true,
+        &[("ready", Some("verify")), ("not_run", Some("verify"))],
+    );
+    assert_eq!(
+        Pipeline::new(vec![optional, review.clone(), merge.clone()]),
+        Err(Invalid::MergeWithoutDevelopment(name("land"))),
+    );
+    let mut ends = source.clone();
+    ends.routes.insert(outcome("only_plan"), Next::End);
+    assert_eq!(
+        Pipeline::new(vec![ends, review.clone(), merge.clone()]),
+        Err(Invalid::EndsWithoutMerge(name("assemble"))),
+    );
+    assert!(accepted.approves_merge(&name("land"), &outcome("accepted")));
+    assert!(!accepted.approves_merge(&name("land"), &outcome("not_run")));
+    assert_eq!(
+        accepted.merge_source(&name("land"), MergeOutcome::ReturnToReview),
+        Some(&name("verify"))
+    );
+    assert_eq!(
+        accepted.merge_source(&name("land"), MergeOutcome::ReturnToDevelopment),
+        Some(&name("assemble"))
+    );
+    assert_eq!(
+        accepted.merge_source(&name("land"), MergeOutcome::Merged),
+        None
+    );
+    assert_eq!(
+        accepted.merge_source(&name("verify"), MergeOutcome::ReturnToReview),
+        None
+    );
+
+    assert_eq!(
+        pipeline(Step {
+            optional: true,
+            ..merge.clone()
+        }),
+        Err(Invalid::OptionalFactoryMerge(name("land")))
+    );
+    assert_eq!(
+        Pipeline::new(vec![
+            source,
+            Step {
+                factory_merge: true,
+                ..review
+            },
+            merge.clone(),
+        ]),
+        Err(Invalid::MultipleFactoryMerges)
+    );
+
+    for (key, next) in [
+        ("extra_outcome", Next::End),
+        ("merged", Next::Step(name("assemble"))),
+        ("return_to_development", Next::End),
+        ("return_to_review", Next::Step(name("land"))),
+        ("return_to_review", Next::Step(name("assemble"))),
+    ] {
+        let mut malformed = merge.clone();
+        malformed.routes.insert(outcome(key), next);
+        assert_eq!(
+            Pipeline::new(vec![malformed]),
+            Err(Invalid::InvalidFactoryMergeRoutes(name("land"))),
+            "{key}"
+        );
+    }
+    let mut missing = merge;
+    missing.routes.remove("return_to_review");
+    assert_eq!(
+        Pipeline::new(vec![missing]),
+        Err(Invalid::InvalidFactoryMergeRoutes(name("land")))
+    );
+}
+
+#[test]
 fn the_default_pipeline_is_a_pipeline_and_goes_plan_then_development_and_review_then_merge() {
     let pipeline = jidoka_domain::pipeline::dev();
     // What it is built of is what `Pipeline::new` accepts: the same Steps, checked.
@@ -304,12 +401,37 @@ fn the_default_pipeline_is_a_pipeline_and_goes_plan_then_development_and_review_
                     ("changes_requested", Some("develop")),
                 ],
             ),
-            step("merge", "merger", false, &[("merged", None)]),
+            Step {
+                factory_merge: true,
+                ..step(
+                    "merge",
+                    "merger",
+                    false,
+                    &[
+                        ("merged", None),
+                        ("return_to_development", Some("develop")),
+                        ("return_to_review", Some("review")),
+                    ],
+                )
+            },
         ])
         .unwrap(),
         pipeline
     );
+    assert!(pipeline.has_factory_merge());
+    assert!(
+        !dev().has_factory_merge(),
+        "a Step named merge can still use a Worker"
+    );
+    assert!(pipeline.is_factory_merge(&name("merge")));
+    assert!(!pipeline.is_factory_merge(&name("review")));
+    assert_eq!(pipeline.worker_role_of(&name("review")), Some("reviewer"));
+    assert_eq!(pipeline.worker_role_of(&name("merge")), None);
     let mut course = Course::begin(&pipeline);
+    assert_eq!(
+        course.merge_done(&pipeline, MergeOutcome::Merged),
+        Err(Refusal::NotAwaitingDone)
+    );
     for (said, now) in [
         ("planned", "develop"),
         ("done", "review"),
@@ -320,8 +442,38 @@ fn the_default_pipeline_is_a_pipeline_and_goes_plan_then_development_and_review_
         course.done(&pipeline, &outcome(said)).unwrap();
         assert_eq!(course.state(), &State::At(name(now)));
     }
-    course.done(&pipeline, &outcome("merged")).unwrap();
+    let at_merge = course.clone();
+    for said in ["merged", "return_to_development", "return_to_review"] {
+        assert_eq!(
+            course.done(&pipeline, &outcome(said)),
+            Err(Refusal::NotAwaitingDone)
+        );
+    }
+    assert_eq!(course, at_merge);
+
+    for (result, key, target) in [
+        (
+            MergeOutcome::ReturnToDevelopment,
+            "return_to_development",
+            "develop",
+        ),
+        (MergeOutcome::ReturnToReview, "return_to_review", "review"),
+    ] {
+        let mut course = at_merge.clone();
+        course.merge_done(&pipeline, result).unwrap();
+        assert_eq!(course.state(), &State::At(name(target)));
+        assert_eq!(course.visits().last(), Some(&(name("merge"), outcome(key))));
+    }
+    course.merge_done(&pipeline, MergeOutcome::Merged).unwrap();
     assert_eq!(course.state(), &State::Completed);
+    assert_eq!(
+        course.visits().last(),
+        Some(&(name("merge"), outcome("merged")))
+    );
+    assert_eq!(
+        course.merge_done(&pipeline, MergeOutcome::Merged),
+        Err(Refusal::NotAwaitingDone)
+    );
 }
 
 #[test]

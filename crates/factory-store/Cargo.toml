@@ -12,6 +12,7 @@ layer = "services"
 jidoka-auth = { path = "../auth" }
 jidoka-domain = { path = "../domain" }
 jidoka-secrets = { path = "../secrets" }
+serde = { version = "1", features = ["derive"] }
 thiserror = "2"
 
 [lints]

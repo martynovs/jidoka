@@ -40,13 +40,14 @@ pub enum Error {
 
 /// The Outpost's store.
 pub trait OutpostStore: Send + Sync {
-    /// Record the Commands read from the Factory, and move the cursor of the Commands read to the last of them.
+    /// Record the Commands and advance the cursor through the place the Factory scanned, in one transaction.
+    /// The cursor never moves backwards, even when the Factory reoffers older Commands.
     ///
     /// # Errors
     /// [`Error::Storage`] when the database fails.
-    fn record_commands(&self, commands: &[Known]) -> Result<(), Error>;
+    fn record_commands(&self, commands: &[Known], scanned_through: u64) -> Result<(), Error>;
 
-    /// The id of the last Command read: where to read on from.
+    /// The place the Factory scanned through: where to read on from.
     ///
     /// # Errors
     /// [`Error::Storage`] when the database fails.
@@ -129,6 +130,12 @@ pub trait OutpostStore: Send + Sync {
     /// # Errors
     /// [`Error::Storage`] when the database fails.
     fn events_after(&self, after: u64, limit: u32) -> Result<Vec<Event>, Error>;
+
+    /// The `agent_done` Events after a cursor, in order, up to `limit`.
+    ///
+    /// # Errors
+    /// [`Error::Storage`] when the database fails.
+    fn done_events_after(&self, after: u64, limit: u32) -> Result<Vec<Event>, Error>;
 }
 
 /// A store of any engine, chosen when the Outpost starts: it passes every call to the engine it holds.
@@ -194,8 +201,8 @@ impl Secrets for Dynamic {
 }
 
 impl OutpostStore for Dynamic {
-    fn record_commands(&self, commands: &[Known]) -> Result<(), Error> {
-        self.0.record_commands(commands)
+    fn record_commands(&self, commands: &[Known], scanned_through: u64) -> Result<(), Error> {
+        self.0.record_commands(commands, scanned_through)
     }
 
     fn commands_cursor(&self) -> Result<u64, Error> {
@@ -254,5 +261,9 @@ impl OutpostStore for Dynamic {
 
     fn events_after(&self, after: u64, limit: u32) -> Result<Vec<Event>, Error> {
         self.0.events_after(after, limit)
+    }
+
+    fn done_events_after(&self, after: u64, limit: u32) -> Result<Vec<Event>, Error> {
+        self.0.done_events_after(after, limit)
     }
 }

@@ -6,8 +6,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use jidoka_factory_store::{
-    Failures, Fleet, ForgeIntent, Intents, Issue, ProjectRow, Registry, Store, WorkerId,
-    project_token,
+    CommandId, Error as StoreError, Failures, Findings, Fleet, HostPlacement, Intents, Issue,
+    Merges, Messages, People, ProjectRow, Registry, Store, WorkerId, project_token,
 };
 use jidoka_forge::{Forge, Repo};
 use jidoka_forge_forgejo::Forgejo;
@@ -19,7 +19,8 @@ use crate::clock;
 use crate::faults;
 use crate::layers::{Files, resolve};
 use crate::outposts::Outposts;
-use jidoka_domain::pipeline::State;
+mod inputs;
+mod landing;
 
 /// The Role whose Job chooses the Pipeline of an issue the Factory has no record of.
 pub const TRIAGE: &str = "triage";
@@ -30,6 +31,7 @@ pub const COMPLETED: &str = "completed";
 /// A Project the Factory tracks.
 pub struct Project {
     id: String,
+    kind: String,
     repo: Repo,
     forge: Box<dyn Forge>,
     close_on_completion: bool,
@@ -38,11 +40,12 @@ pub struct Project {
 }
 
 impl Project {
-    /// A Project tracked through `forge`, whatever it is.
+    /// A Project tracked through `forge` of the configured kind.
     #[must_use]
-    pub fn new(id: &str, repo: Repo, forge: Box<dyn Forge>) -> Self {
+    pub fn new(id: &str, kind: &str, repo: Repo, forge: Box<dyn Forge>) -> Self {
         Self {
             id: id.to_owned(),
+            kind: kind.to_owned(),
             repo,
             forge,
             close_on_completion: true,
@@ -82,16 +85,18 @@ pub fn connect(row: &ProjectRow, token: &str) -> Result<Project, String> {
         .repo
         .rsplit_once('/')
         .ok_or_else(|| format!("a repository is owner/name: {}", row.repo))?;
-    Ok(Project {
-        id: row.id.clone(),
-        repo: Repo {
+    let mut project = Project::new(
+        &row.id,
+        &row.forge,
+        Repo {
             owner: owner.to_owned(),
             name: name.to_owned(),
         },
         forge,
-        close_on_completion: row.close_on_completion,
-        address: row.url.trim_end_matches('/').to_owned(),
-    })
+    )
+    .at(row.url.trim_end_matches('/'));
+    project.close_on_completion = row.close_on_completion;
+    Ok(project)
 }
 
 /// The Projects the Factory tracks, as they are now.
@@ -264,9 +269,13 @@ pub struct Poller<S> {
     outposts: Outposts,
     /// What each Project's issues waited for at the last poll that found them waiting.
     waiting: Mutex<BTreeMap<String, String>>,
+    poll_lock: Mutex<()>,
+    wrq: Arc<dyn crate::wrq::WrqClient>,
 }
 
-impl<S: Store + Failures + Fleet + Intents> Poller<S> {
+impl<S: Store + Failures + Fleet + Intents + Findings + Messages + Merges + People + Registry>
+    Poller<S>
+{
     /// A poller of `projects`, registering what it finds in `store`.
     #[must_use]
     pub fn new(store: Arc<S>, projects: Vec<Project>) -> Self {
@@ -293,7 +302,16 @@ impl<S: Store + Failures + Fleet + Intents> Poller<S> {
             projects: Arc::new(Projects(tracked)),
             outposts: Outposts::default(),
             waiting: Mutex::new(BTreeMap::new()),
+            poll_lock: Mutex::new(()),
+            wrq: Arc::new(crate::wrq::NoWrq),
         }
+    }
+
+    /// Use the Factory's `wrq` connection to recheck Evidence before merging.
+    #[must_use]
+    pub fn with_wrq(mut self, wrq: Arc<dyn crate::wrq::WrqClient>) -> Self {
+        self.wrq = wrq;
+        self
     }
 
     /// The poller, registering an issue only when one of `outposts` says it can run the kind of Agent of the Triage Role of its Project: one
@@ -342,53 +360,79 @@ impl<S: Store + Failures + Fleet + Intents> Poller<S> {
         ))
     }
 
-    /// Bind the Triage Worker of the issue `id` to the Host that takes new work of its Role: the first Host, by Outpost and name, of the
-    /// Outposts that say Hosts. With no Outpost that says Hosts the Worker is bound to none, and any Outpost may read its Command; when some do
-    /// and none has room, why not.
-    fn route(&self, worker: &WorkerId, id: &str) -> Result<(), String> {
-        // What the Outposts say is the store's; the Role's threshold is the layers', which may ask the Forge, so only when there are Hosts.
+    /// Register the issue and place its Triage Worker on the first eligible Host, if the Outposts say Hosts.
+    fn register(
+        &self,
+        issue: &Issue,
+        worker: WorkerId,
+        id: &str,
+    ) -> Result<Option<CommandId>, StoreError> {
+        let role = TRIAGE;
         let mut hosted = Vec::new();
         for outpost in self.outposts.ids() {
-            if let Some(hosts) = crate::hosts::restore(&*self.store, &*self.projects, &outpost)
-                .map_err(|e| e.to_string())?
-            {
+            if let Some(hosts) = crate::hosts::restore(&*self.store, &*self.projects, &outpost)? {
                 hosted.push((outpost, hosts));
             }
         }
         if hosted.is_empty() {
-            return Ok(());
+            return self.store.adopt_issue(issue, role, worker, clock::now_ms());
         }
-        let fast = resolve(&*self.store, &*self.projects, id, TRIAGE)
-            .map_err(|e| e.to_string())?
+        let fast_after = resolve(&*self.store, &*self.projects, id, role)
+            .map_err(|error| StoreError::Storage(error.to_string()))?
             .fast_after;
         for (outpost, hosts) in &hosted {
-            if let Some(host) = hosts.place(fast, clock::now_ms()) {
-                return self
+            let now = clock::now_ms();
+            if let Some(host) = hosts.place(fast_after, now) {
+                let placement = HostPlacement {
+                    outpost,
+                    host: &host,
+                    fast_after,
+                };
+                match self
                     .store
-                    .bind(worker, outpost, &host)
-                    .map_err(|e| e.to_string());
+                    .adopt_placed_issue(issue, role, &worker, placement, now)
+                {
+                    Err(StoreError::NoHost) => {}
+                    result => return result,
+                }
             }
         }
-        let pressured = crate::hosts::pressured_names(&*self.store, &self.outposts.ids())
-            .map_err(|e| e.to_string())?;
-        if pressured.is_empty() {
-            Err(format!(
-                "no Host of the Outposts takes new work of the {TRIAGE} Role: the issue is registered when one does"
-            ))
+        Err(StoreError::NoHost)
+    }
+
+    fn no_triage_host(&self) -> Result<String, StoreError> {
+        let pressured = crate::hosts::pressured_names(&*self.store, &self.outposts.ids())?;
+        let absent = format!("no Host of the Outposts takes new work of the {TRIAGE} Role");
+        Ok(if pressured.is_empty() {
+            absent
         } else {
-            Err(format!(
-                "host_pressured: no Host of the Outposts takes new work of the {TRIAGE} Role (pressured: {}): the issue is registered when pressure clears",
+            format!(
+                "host_pressured: {absent} (pressured: {})",
                 pressured.join(", ")
-            ))
-        }
+            )
+        })
     }
 
     /// Read each Project's open issues and register those the Factory has no record of. Blocking: the ports are.
     pub fn poll(&self) -> (Vec<Registered>, Vec<Trouble>) {
+        let _poll = self
+            .poll_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let (tracked, mut troubles) = self.projects.0.projects();
         let mut registered = Vec::new();
         for project in &tracked {
-            let issues = match project.forge.open_issues(&project.repo) {
+            let issues = project.forge.inspect_open_issues(&project.repo);
+            let mut observed =
+                self.follow_confidential_listing(project, issues.confidential, &mut troubles);
+            if let Some(error) = issues.confidential_incomplete {
+                troubles.push(Trouble {
+                    project: project.id.clone(),
+                    what: format!("cannot finish reading confidential Forge issues: {error}"),
+                    again: false,
+                });
+            }
+            let shared = match issues.shared {
                 Ok(issues) => issues,
                 Err(error) => {
                     troubles.push(Trouble {
@@ -397,6 +441,7 @@ impl<S: Store + Failures + Fleet + Intents> Poller<S> {
                         again: false,
                     });
                     troubles.extend(self.forge_down(project, &error));
+                    troubles.extend(self.follow_absent_courses(project, &observed));
                     continue;
                 }
             };
@@ -405,12 +450,16 @@ impl<S: Store + Failures + Fleet + Intents> Poller<S> {
             let mut runs: Option<Result<(), String>> = None;
             let mut waiting: BTreeMap<String, Vec<u64>> = BTreeMap::new();
             // Number 0 is the Project's own, where its Coordinator works: no issue of a Forge has it.
-            for issue in issues.into_iter().filter(|issue| issue.number != 0) {
+            for issue in shared.into_iter().filter(|issue| issue.number != 0) {
                 let id = format!("{}#{}", project.id, issue.number);
+                if observed.contains(&id) {
+                    continue;
+                }
                 match self.to_register(&id, &mut runs) {
                     Ok(true) => {}
                     Ok(false) => {
-                        troubles.extend(self.finish(project, &issue, &id));
+                        troubles.extend(self.follow_course(project, &issue, &id));
+                        observed.insert(id);
                         continue;
                     }
                     Err(why) => {
@@ -424,20 +473,21 @@ impl<S: Store + Failures + Fleet + Intents> Poller<S> {
                     title: issue.title,
                 };
                 let worker = WorkerId(format!("{TRIAGE}-{}-{}", project.id, issue.number));
-                if let Err(why) = self.route(&worker, &id) {
-                    waiting.entry(why).or_default().push(issue.number);
-                    continue;
-                }
-                match self
-                    .store
-                    .adopt_issue(&first, TRIAGE, worker, clock::now_ms())
-                {
+                match self.register(&first, worker, &id) {
                     Ok(Some(command)) => registered.push(Registered {
                         project: project.id.clone(),
                         number: issue.number,
                         command: command.0,
                     }),
                     Ok(None) => {}
+                    Err(StoreError::NoHost) => match self.no_triage_host() {
+                        Ok(why) => waiting.entry(why).or_default().push(issue.number),
+                        Err(error) => troubles.push(Trouble {
+                            project: project.id.clone(),
+                            what: format!("issue {}: {error}", issue.number),
+                            again: false,
+                        }),
+                    },
                     Err(error) => troubles.push(Trouble {
                         project: project.id.clone(),
                         what: format!("issue {}: {error}", issue.number),
@@ -445,223 +495,18 @@ impl<S: Store + Failures + Fleet + Intents> Poller<S> {
                     }),
                 }
             }
+            troubles.extend(self.follow_absent_courses(project, &observed));
             troubles.extend(self.waiting(&project.id, waiting));
         }
         (registered, troubles)
     }
 
-    /// An issue of the Forge that the Factory has a record of, and whose Pipeline has completed, is labelled so and, unless its Project says otherwise, closed there: the Forge's own
-    /// state follows the Factory's, so that what failed to be written is written at the next poll, which lists the issue while it is open.
-    fn finish(&self, project: &Project, issue: &jidoka_forge::Issue, id: &str) -> Option<Trouble> {
-        let trouble = |what: String| Trouble {
+    fn trouble(project: &Project, issue: &str, what: &str) -> Trouble {
+        Trouble {
             project: project.id.clone(),
-            what: format!("issue {}: {what}", issue.number),
+            what: format!("issue {issue}: {what}"),
             again: false,
-        };
-        let row = match self.store.course(id) {
-            Ok(Some(row)) => row,
-            Ok(None) => return None,
-            Err(error) => return Some(trouble(error.to_string())),
-        };
-        if row.state != State::Completed {
-            return None;
         }
-        if let Err(what) = self.land_branch(project, issue, id) {
-            return Some(trouble(what));
-        }
-        let mut labels = issue.labels.clone();
-        if !labels.iter().any(|label| label == COMPLETED) {
-            labels.push(COMPLETED.to_owned());
-            if let Err(error) = project
-                .forge
-                .set_labels(&project.repo, issue.number, &labels)
-            {
-                return Some(trouble(format!(
-                    "its Pipeline completed, and it cannot be labelled: {error}"
-                )));
-            }
-        }
-        if !project.close_on_completion {
-            return None;
-        }
-        if let Err(error) = project.forge.close(&project.repo, issue.number) {
-            return Some(trouble(format!(
-                "its Pipeline completed, and it cannot be closed: {error}"
-            )));
-        }
-        tracing::info!(project = %project.id, issue = issue.number, "an issue whose Pipeline completed was closed");
-        None
-    }
-
-    fn visible_id_for(intent_id: &str) -> jidoka_domain::intent::VisibleId {
-        let mut hash: u32 = 0x811C_9DC5;
-        for byte in intent_id.as_bytes() {
-            hash ^= u32::from(*byte);
-            hash = hash.wrapping_mul(0x0100_0193);
-        }
-        jidoka_domain::intent::VisibleId::from_u32(hash)
-    }
-
-    /// Ensure a completed Pipeline's branch on the Forge is opened as a merge request and merged via ADR 0015 Intents before closing the issue.
-    fn land_branch(
-        &self,
-        project: &Project,
-        issue: &jidoka_forge::Issue,
-        id: &str,
-    ) -> Result<(), String> {
-        let merge_id = format!("merge-mr:{}:{}", project.id, issue.number);
-        if let Some(existing_intent) = self
-            .store
-            .intent_by_id(&merge_id)
-            .map_err(|e| format!("cannot read merge intent: {e}"))?
-        {
-            if existing_intent.completed_at.is_some() {
-                return Ok(());
-            }
-            crate::intents::execute(
-                &*self.store,
-                &*project.forge,
-                &project.repo,
-                &existing_intent,
-                clock::now_ms(),
-            )
-            .map_err(|e| {
-                format!(
-                    "merge request #{} cannot be merged: {e}",
-                    existing_intent.target
-                )
-            })?;
-            return Ok(());
-        }
-        let stored_title = self
-            .store
-            .issue(id)
-            .map_err(|e| format!("cannot read stored issue: {e}"))?
-            .map_or_else(|| issue.title.clone(), |row| row.title);
-        let branch = crate::brief::branch_of(&issue.number.to_string(), &stored_title);
-        let existing = project
-            .forge
-            .find_merge_request(&project.repo, &branch)
-            .map_err(|e| format!("cannot check merge request for {branch}: {e}"))?;
-        let (mr, method) = match existing {
-            Some(mr) => {
-                let rules = project
-                    .forge
-                    .repo_rules(&project.repo)
-                    .map_err(|e| format!("cannot read repository rules: {e}"))?;
-                let method = rules
-                    .allowed_merge_methods
-                    .first()
-                    .copied()
-                    .unwrap_or(jidoka_domain::merge::MergeMethod::Merge);
-                (mr, method)
-            }
-            None => match self.open_branch_mr(project, issue, &branch)? {
-                Some(pair) => pair,
-                None => return Ok(()),
-            },
-        };
-        if mr.draft {
-            project
-                .forge
-                .mark_ready(&project.repo, mr.number)
-                .map_err(|e| format!("cannot mark merge request #{} ready: {e}", mr.number))?;
-        }
-        let intent = ForgeIntent {
-            id: merge_id.clone(),
-            project: project.id.clone(),
-            kind: jidoka_domain::intent::IntentKind::Merge,
-            target: mr.number.to_string(),
-            visible_id: Self::visible_id_for(&merge_id),
-            body: serde_json::json!({
-                "expected_head_sha": mr.head_sha,
-                "method": method.as_str(),
-            })
-            .to_string(),
-            decided_at: clock::now_ms(),
-            completed_at: None,
-        };
-        crate::intents::execute(
-            &*self.store,
-            &*project.forge,
-            &project.repo,
-            &intent,
-            clock::now_ms(),
-        )
-        .map_err(|e| format!("merge request #{} cannot be merged: {e}", mr.number))?;
-        tracing::info!(
-            project = %project.id,
-            issue = issue.number,
-            mr = mr.number,
-            "merged merge request for completed Pipeline"
-        );
-        Ok(())
-    }
-
-    fn open_branch_mr(
-        &self,
-        project: &Project,
-        issue: &jidoka_forge::Issue,
-        branch: &str,
-    ) -> Result<
-        Option<(
-            jidoka_forge::MergeRequest,
-            jidoka_domain::merge::MergeMethod,
-        )>,
-        String,
-    > {
-        let head = project
-            .forge
-            .branch_head_tree(&project.repo, branch)
-            .map_err(|e| format!("cannot inspect branch {branch}: {e}"))?;
-        if head.is_none() {
-            return Ok(None);
-        }
-        let rules = project
-            .forge
-            .repo_rules(&project.repo)
-            .map_err(|e| format!("cannot read repository rules: {e}"))?;
-        let base_branch = if rules.default_branch.is_empty() {
-            "main"
-        } else {
-            rules.default_branch.as_str()
-        };
-        let method = rules
-            .allowed_merge_methods
-            .first()
-            .copied()
-            .unwrap_or(jidoka_domain::merge::MergeMethod::Merge);
-        let open_id = format!("open-mr:{}:{}", project.id, issue.number);
-        let intent = ForgeIntent {
-            id: open_id.clone(),
-            project: project.id.clone(),
-            kind: jidoka_domain::intent::IntentKind::OpenMergeRequest,
-            target: branch.to_owned(),
-            visible_id: Self::visible_id_for(&open_id),
-            body: serde_json::json!({
-                "base_branch": base_branch,
-                "title": format!("{} (#{})", issue.title, issue.number),
-                "body": format!("Closes #{}", issue.number),
-                "draft": false,
-            })
-            .to_string(),
-            decided_at: clock::now_ms(),
-            completed_at: None,
-        };
-        crate::intents::execute(
-            &*self.store,
-            &*project.forge,
-            &project.repo,
-            &intent,
-            clock::now_ms(),
-        )
-        .map_err(|e| format!("cannot open merge request for {branch}: {e}"))?;
-        let mr = project
-            .forge
-            .find_merge_request(&project.repo, branch)
-            .map_err(|e| format!("cannot read opened merge request for {branch}: {e}"))?
-            .ok_or_else(|| format!("opened merge request for {branch} was not found"))?;
-        Ok(Some((mr, method)))
     }
 
     /// The Projects on the same Forge as `project`, itself included.
@@ -755,6 +600,24 @@ impl std::fmt::Debug for Project {
 /// The Projects the Factory tracks, shared by what polls their Forges and what reads their repositories.
 pub struct Projects(Arc<dyn Tracked>);
 
+impl Projects {
+    /// Read the live merge request to validate a human decision.
+    ///
+    /// # Errors
+    /// The Project or merge request could not be read.
+    pub fn merge_request(
+        &self,
+        project: &str,
+        number: u64,
+    ) -> Result<jidoka_forge::MergeRequest, jidoka_forge::Error> {
+        let found = self
+            .0
+            .project(project)
+            .ok_or_else(|| jidoka_forge::Error::NotFound(format!("Project {project:?}")))?;
+        found.forge.merge_request(&found.repo, number)
+    }
+}
+
 impl Files for Projects {
     fn read(&self, project: &str, path: &str) -> Result<Option<String>, String> {
         let Some(found) = self.0.project(project) else {
@@ -796,6 +659,20 @@ impl crate::wrq::BranchTrees for Projects {
         found
             .forge
             .branch_head_tree(&found.repo, branch)
+            .map_err(|e| e.to_string())
+    }
+
+    fn revision(
+        &self,
+        project: &str,
+        branch: &str,
+    ) -> Result<Option<jidoka_forge::Revision>, String> {
+        let Some(found) = self.0.project(project) else {
+            return Err(format!("unknown Project {project:?}"));
+        };
+        found
+            .forge
+            .branch_revision(&found.repo, branch)
             .map_err(|e| e.to_string())
     }
 }

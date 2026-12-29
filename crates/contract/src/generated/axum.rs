@@ -300,6 +300,7 @@ pub mod jidoka_api {
         ReadGlobalRole(super::Route),
         SetGlobalRole(super::Route),
         Health(super::Route),
+        ListInboxProjects(super::Route),
         ListManagerAuthorizations(super::Route),
         EndManagerAuthorization(super::Route),
         ListManagerRequests(super::Route),
@@ -309,7 +310,9 @@ pub mod jidoka_api {
         WhoAmI(super::Route),
         DecideStep(super::Route),
         FollowUpMessage(super::Route),
+        DecideGuardedHandoff(super::Route),
         ReplyToMessage(super::Route),
+        ResolveInput(super::Route),
         ListEnrolments(super::Route),
         CreateEnrolment(super::Route),
         CancelEnrolment(super::Route),
@@ -330,6 +333,7 @@ pub mod jidoka_api {
         ListFailures(super::Route),
         ListInbox(super::Route),
         ReplaceWorker(super::Route),
+        ListMergeWaits(super::Route),
         ListPipelines(super::Route),
         ClearPipeline(super::Route),
         ReadPipeline(super::Route),
@@ -396,6 +400,11 @@ pub mod jidoka_api {
             path: "/api/health",
             extensions: &[],
         });
+        pub const LIST_INBOX_PROJECTS: Operation = Operation::ListInboxProjects(super::Route {
+            method: AxMethod::GET,
+            path: "/api/inbox/projects",
+            extensions: &[],
+        });
         pub const LIST_MANAGER_AUTHORIZATIONS: Operation =
             Operation::ListManagerAuthorizations(super::Route {
                 method: AxMethod::GET,
@@ -445,9 +454,20 @@ pub mod jidoka_api {
             path: "/api/messages/{id}/follow-up",
             extensions: &[],
         });
+        pub const DECIDE_GUARDED_HANDOFF: Operation =
+            Operation::DecideGuardedHandoff(super::Route {
+                method: AxMethod::POST,
+                path: "/api/messages/{id}/guarded-handoff-decision",
+                extensions: &[],
+            });
         pub const REPLY_TO_MESSAGE: Operation = Operation::ReplyToMessage(super::Route {
             method: AxMethod::POST,
             path: "/api/messages/{id}/reply",
+            extensions: &[],
+        });
+        pub const RESOLVE_INPUT: Operation = Operation::ResolveInput(super::Route {
+            method: AxMethod::POST,
+            path: "/api/messages/{id}/resolve-input",
             extensions: &[],
         });
         pub const LIST_ENROLMENTS: Operation = Operation::ListEnrolments(super::Route {
@@ -553,6 +573,11 @@ pub mod jidoka_api {
             path: "/api/projects/{project}/issues/{number}/roles/{role}/replace",
             extensions: &[],
         });
+        pub const LIST_MERGE_WAITS: Operation = Operation::ListMergeWaits(super::Route {
+            method: AxMethod::GET,
+            path: "/api/projects/{project}/merge-waits",
+            extensions: &[],
+        });
         pub const LIST_PIPELINES: Operation = Operation::ListPipelines(super::Route {
             method: AxMethod::GET,
             path: "/api/projects/{project}/pipelines",
@@ -646,7 +671,7 @@ pub mod jidoka_api {
                 extensions: &[],
             });
 
-        pub const ALL: [Operation; 57] = [
+        pub const ALL: [Operation; 61] = [
             Self::LIST_COMMANDS,
             Self::LIST_FORGES,
             Self::LIST_GLOBAL_PIPELINES,
@@ -656,6 +681,7 @@ pub mod jidoka_api {
             Self::READ_GLOBAL_ROLE,
             Self::SET_GLOBAL_ROLE,
             Self::HEALTH,
+            Self::LIST_INBOX_PROJECTS,
             Self::LIST_MANAGER_AUTHORIZATIONS,
             Self::END_MANAGER_AUTHORIZATION,
             Self::LIST_MANAGER_REQUESTS,
@@ -665,7 +691,9 @@ pub mod jidoka_api {
             Self::WHO_AM_I,
             Self::DECIDE_STEP,
             Self::FOLLOW_UP_MESSAGE,
+            Self::DECIDE_GUARDED_HANDOFF,
             Self::REPLY_TO_MESSAGE,
+            Self::RESOLVE_INPUT,
             Self::LIST_ENROLMENTS,
             Self::CREATE_ENROLMENT,
             Self::CANCEL_ENROLMENT,
@@ -686,6 +714,7 @@ pub mod jidoka_api {
             Self::LIST_FAILURES,
             Self::LIST_INBOX,
             Self::REPLACE_WORKER,
+            Self::LIST_MERGE_WAITS,
             Self::LIST_PIPELINES,
             Self::CLEAR_PIPELINE,
             Self::READ_PIPELINE,
@@ -719,6 +748,7 @@ pub mod jidoka_api {
                 | Self::ReadGlobalRole(route)
                 | Self::SetGlobalRole(route)
                 | Self::Health(route)
+                | Self::ListInboxProjects(route)
                 | Self::ListManagerAuthorizations(route)
                 | Self::EndManagerAuthorization(route)
                 | Self::ListManagerRequests(route)
@@ -728,7 +758,9 @@ pub mod jidoka_api {
                 | Self::WhoAmI(route)
                 | Self::DecideStep(route)
                 | Self::FollowUpMessage(route)
+                | Self::DecideGuardedHandoff(route)
                 | Self::ReplyToMessage(route)
+                | Self::ResolveInput(route)
                 | Self::ListEnrolments(route)
                 | Self::CreateEnrolment(route)
                 | Self::CancelEnrolment(route)
@@ -749,6 +781,7 @@ pub mod jidoka_api {
                 | Self::ListFailures(route)
                 | Self::ListInbox(route)
                 | Self::ReplaceWorker(route)
+                | Self::ListMergeWaits(route)
                 | Self::ListPipelines(route)
                 | Self::ClearPipeline(route)
                 | Self::ReadPipeline(route)
@@ -1053,7 +1086,7 @@ pub mod jidoka_api {
             path = "/api/global/pipelines",
             operation_id = "listGlobalPipelines",
             description = "The names of the Pipelines the global layer holds; for a Factory admin.",
-            responses((status = 200, description = "The request has succeeded.", body = crate::types::PipelineNames, content_type = "application/json"), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon60, content_type = "application/json"), (status = 403, description = "The signed-in User has not the Access that this needs.", body = crate::types::Anon61, content_type = "application/json")),
+            responses((status = 200, description = "The request has succeeded.", body = crate::types::PipelineNames, content_type = "application/json"), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon71, content_type = "application/json"), (status = 403, description = "The signed-in User has not the Access that this needs.", body = crate::types::Anon72, content_type = "application/json")),
         )]
         pub(crate) async fn run(AxState(call): AxState<Call>, request: AxRequest) -> AxResponse {
             let (mut parts, body) = request.into_parts();
@@ -1157,7 +1190,7 @@ pub mod jidoka_api {
             operation_id = "clearGlobalPipeline",
             description = "The global layer holds no Pipeline of that name; for a Factory admin.",
             params(("name" = String, Path)),
-            responses((status = 204, description = "The layer says nothing more: what it held is removed."), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon68, content_type = "application/json"), (status = 403, description = "The signed-in User has not the Access that this needs.", body = crate::types::Anon69, content_type = "application/json"), (status = 404, description = "There is no Pipeline of that name in the Project's layer.", body = crate::types::Anon70, content_type = "application/json")),
+            responses((status = 204, description = "The layer says nothing more: what it held is removed."), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon79, content_type = "application/json"), (status = 403, description = "The signed-in User has not the Access that this needs.", body = crate::types::Anon80, content_type = "application/json"), (status = 404, description = "There is no Pipeline of that name in the Project's layer.", body = crate::types::Anon81, content_type = "application/json")),
         )]
         pub(crate) async fn run(AxState(call): AxState<Call>, request: AxRequest) -> AxResponse {
             let (mut parts, body) = request.into_parts();
@@ -1279,7 +1312,7 @@ pub mod jidoka_api {
             operation_id = "readGlobalPipeline",
             description = "A Pipeline of the global layer; for a Factory admin.",
             params(("name" = String, Path)),
-            responses((status = 200, description = "The request has succeeded.", body = crate::types::PipelineBody, content_type = "application/json"), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon62, content_type = "application/json"), (status = 403, description = "The signed-in User has not the Access that this needs.", body = crate::types::Anon63, content_type = "application/json"), (status = 404, description = "There is no Pipeline of that name in the Project's layer.", body = crate::types::Anon64, content_type = "application/json")),
+            responses((status = 200, description = "The request has succeeded.", body = crate::types::PipelineBody, content_type = "application/json"), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon73, content_type = "application/json"), (status = 403, description = "The signed-in User has not the Access that this needs.", body = crate::types::Anon74, content_type = "application/json"), (status = 404, description = "There is no Pipeline of that name in the Project's layer.", body = crate::types::Anon75, content_type = "application/json")),
         )]
         pub(crate) async fn run(AxState(call): AxState<Call>, request: AxRequest) -> AxResponse {
             let (mut parts, body) = request.into_parts();
@@ -1402,7 +1435,7 @@ pub mod jidoka_api {
             description = "The global layer holds this Pipeline from now on, replacing one of the name; it must be a Pipeline. For a Factory admin.",
             params(("name" = String, Path)),
             request_body(content = crate::types::PipelineBody, content_type = "application/json"),
-            responses((status = 200, description = "The request has succeeded.", body = crate::types::PipelineBody, content_type = "application/json"), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon65, content_type = "application/json"), (status = 403, description = "The signed-in User has not the Access that this needs.", body = crate::types::Anon66, content_type = "application/json"), (status = 422, description = "What was sent is not a setting or a Pipeline the Factory can use.", body = crate::types::Anon67, content_type = "application/json")),
+            responses((status = 200, description = "The request has succeeded.", body = crate::types::PipelineBody, content_type = "application/json"), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon76, content_type = "application/json"), (status = 403, description = "The signed-in User has not the Access that this needs.", body = crate::types::Anon77, content_type = "application/json"), (status = 422, description = "What was sent is not a setting or a Pipeline the Factory can use.", body = crate::types::Anon78, content_type = "application/json")),
         )]
         pub(crate) async fn run(AxState(call): AxState<Call>, request: AxRequest) -> AxResponse {
             let (mut parts, body) = request.into_parts();
@@ -1554,7 +1587,7 @@ pub mod jidoka_api {
             operation_id = "readGlobalRole",
             description = "What the Factory's global layer says of a Role: the default under every Project's own; for a Factory admin.",
             params(("role" = String, Path)),
-            responses((status = 200, description = "The request has succeeded.", body = crate::types::RoleView, content_type = "application/json"), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon55, content_type = "application/json"), (status = 403, description = "The signed-in User has not the Access that this needs.", body = crate::types::Anon56, content_type = "application/json")),
+            responses((status = 200, description = "The request has succeeded.", body = crate::types::RoleView, content_type = "application/json"), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon66, content_type = "application/json"), (status = 403, description = "The signed-in User has not the Access that this needs.", body = crate::types::Anon67, content_type = "application/json")),
         )]
         pub(crate) async fn run(AxState(call): AxState<Call>, request: AxRequest) -> AxResponse {
             let (mut parts, body) = request.into_parts();
@@ -1677,7 +1710,7 @@ pub mod jidoka_api {
             description = "The global layer says this of the Role from now on, replacing what it said; a body that says nothing removes what it said. For a Factory admin.",
             params(("role" = String, Path)),
             request_body(content = crate::types::RoleView, content_type = "application/json"),
-            responses((status = 200, description = "The request has succeeded.", body = crate::types::RoleView, content_type = "application/json"), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon57, content_type = "application/json"), (status = 403, description = "The signed-in User has not the Access that this needs.", body = crate::types::Anon58, content_type = "application/json"), (status = 422, description = "What was sent is not a setting or a Pipeline the Factory can use.", body = crate::types::Anon59, content_type = "application/json")),
+            responses((status = 200, description = "The request has succeeded.", body = crate::types::RoleView, content_type = "application/json"), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon68, content_type = "application/json"), (status = 403, description = "The signed-in User has not the Access that this needs.", body = crate::types::Anon69, content_type = "application/json"), (status = 422, description = "What was sent is not a setting or a Pipeline the Factory can use.", body = crate::types::Anon70, content_type = "application/json")),
         )]
         pub(crate) async fn run(AxState(call): AxState<Call>, request: AxRequest) -> AxResponse {
             let (mut parts, body) = request.into_parts();
@@ -1842,6 +1875,106 @@ pub mod jidoka_api {
         }
     }
 
+    pub trait ListInboxProjects: Send + Sync {
+        /// The handler of this operation, or `None` when this node cannot serve it, so the router does not mount the route. The handler
+        /// takes only what it needs from the node (`list_inbox_projects::call` boxes a function of the request).
+        fn list_inbox_projects_handler(&self) -> Option<list_inbox_projects::Call>;
+    }
+
+    pub mod list_inbox_projects {
+        use super::*;
+        use axum::extract::FromRequest as _;
+        use axum::response::IntoResponse as _;
+
+        pub const DESCRIPTION: &'static str =
+            r#"IDs of tracked Projects whose human Inboxes the signed-in User may read."#;
+
+        #[derive(Debug)]
+        pub struct Input {
+            /// How many query pairs name a parameter this operation does not list.
+            pub unknown: usize,
+        }
+
+        pub type Answer = Vec<String>;
+
+        fn respond(answer: Answer) -> AxResponse {
+            let mut response = AxJson(answer).into_response();
+            *response.status_mut() = AxStatusCode::from_u16(200).expect("contract status");
+            response
+        }
+
+        pub type Call = std::sync::Arc<
+            dyn std::ops::Fn(
+                    AxParts,
+                    Input,
+                ) -> std::pin::Pin<
+                    std::boxed::Box<
+                        dyn std::future::Future<Output = Result<Answer, super::super::Refused>>
+                            + Send,
+                    >,
+                > + Send
+                + Sync,
+        >;
+
+        /// A handler made of a function of the request: boxes the function's future.
+        pub fn call<F, Fut>(handler: F) -> Call
+        where
+            F: Fn(AxParts, Input) -> Fut + Send + Sync + 'static,
+            Fut: std::future::Future<Output = Result<Answer, super::super::Refused>>
+                + Send
+                + 'static,
+        {
+            std::sync::Arc::new(move |parts, input| std::boxed::Box::pin(handler(parts, input)))
+        }
+
+        /// A handler made of a function of a state and the request, such as `State::list_inbox_projects` for an `async fn list_inbox_projects(self: Arc<Self>, ..)`:
+        /// each request gets a clone of the `Arc`.
+        pub fn call_with_state<T, F, Fut>(state: std::sync::Arc<T>, handler: F) -> Call
+        where
+            T: Send + Sync + 'static,
+            F: Fn(std::sync::Arc<T>, AxParts, Input) -> Fut + Send + Sync + 'static,
+            Fut: std::future::Future<Output = Result<Answer, super::super::Refused>>
+                + Send
+                + 'static,
+        {
+            std::sync::Arc::new(move |parts, input| {
+                std::boxed::Box::pin(handler(state.clone(), parts, input))
+            })
+        }
+
+        /// Mounts this operation's route on `router` when the node has a handler for it, and leaves `router` as it is when not.
+        pub fn mount<S: ListInboxProjects>(router: AxRouter, api: &S) -> AxRouter {
+            match api.list_inbox_projects_handler() {
+                Some(call) => router.route(
+                    Operation::LIST_INBOX_PROJECTS.as_ref().path,
+                    axum::routing::get(run).with_state(call),
+                ),
+                None => router,
+            }
+        }
+
+        #[utoipa::path(
+            get,
+            path = "/api/inbox/projects",
+            operation_id = "listInboxProjects",
+            description = "IDs of tracked Projects whose human Inboxes the signed-in User may read.",
+            responses((status = 200, description = "The request has succeeded.", body = inline(Vec<String>), content_type = "application/json"), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon8, content_type = "application/json")),
+        )]
+        pub(crate) async fn run(AxState(call): AxState<Call>, request: AxRequest) -> AxResponse {
+            let (mut parts, body) = request.into_parts();
+            if let Err(message) = query_within_bounds(&parts.uri) {
+                return reject(AxStatusCode::UNAUTHORIZED, message);
+            }
+            let unknown =
+                form_urlencoded::parse(parts.uri.query().unwrap_or("").as_bytes()).count();
+            let input = Input { unknown };
+            match call(parts, input).await {
+                Ok(answer) => respond(answer),
+                Err(refused) => refused.into_response(),
+            }
+        }
+    }
+
     pub trait ListManagerAuthorizations: Send + Sync {
         /// The handler of this operation, or `None` when this node cannot serve it, so the router does not mount the route. The handler
         /// takes only what it needs from the node (`list_manager_authorizations::call` boxes a function of the request).
@@ -1924,7 +2057,7 @@ pub mod jidoka_api {
             path = "/api/manager-authorizations",
             operation_id = "listManagerAuthorizations",
             description = "The authorizations of Managers that the signed-in User approved for their own Outposts and that are still good.",
-            responses((status = 200, description = "The request has succeeded.", body = inline(Vec<crate::types::ManagerAuthorizationView>), content_type = "application/json"), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon111, content_type = "application/json")),
+            responses((status = 200, description = "The request has succeeded.", body = inline(Vec<crate::types::ManagerAuthorizationView>), content_type = "application/json"), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon122, content_type = "application/json")),
         )]
         pub(crate) async fn run(AxState(call): AxState<Call>, request: AxRequest) -> AxResponse {
             let (mut parts, body) = request.into_parts();
@@ -2027,7 +2160,7 @@ pub mod jidoka_api {
             operation_id = "endManagerAuthorization",
             description = "The owner ends an authorization before its time.",
             params(("id" = String, Path)),
-            responses((status = 204, description = "The authorization is ended: its token stands for no Manager from now on."), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon112, content_type = "application/json"), (status = 404, description = "There is no such request awaiting an answer from this User: only the owner of the Outpost that asked answers it.", body = crate::types::Anon113, content_type = "application/json")),
+            responses((status = 204, description = "The authorization is ended: its token stands for no Manager from now on."), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon123, content_type = "application/json"), (status = 404, description = "There is no such request awaiting an answer from this User: only the owner of the Outpost that asked answers it.", body = crate::types::Anon124, content_type = "application/json")),
         )]
         pub(crate) async fn run(AxState(call): AxState<Call>, request: AxRequest) -> AxResponse {
             let (mut parts, body) = request.into_parts();
@@ -2144,7 +2277,7 @@ pub mod jidoka_api {
             path = "/api/manager-requests",
             operation_id = "listManagerRequests",
             description = "The authorization requests of Managers that await the answer of the signed-in User, for the Outposts that are theirs.",
-            responses((status = 200, description = "The request has succeeded.", body = inline(Vec<crate::types::ManagerRequestView>), content_type = "application/json"), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon101, content_type = "application/json")),
+            responses((status = 200, description = "The request has succeeded.", body = inline(Vec<crate::types::ManagerRequestView>), content_type = "application/json"), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon112, content_type = "application/json")),
         )]
         pub(crate) async fn run(AxState(call): AxState<Call>, request: AxRequest) -> AxResponse {
             let (mut parts, body) = request.into_parts();
@@ -2249,7 +2382,7 @@ pub mod jidoka_api {
             description = "The tap of the passkey: if it is the owner's, was asked for this request in this browser, and verifies, the request is approved.",
             params(("id" = String, Path)),
             request_body(content = crate::types::PasskeySignIn, content_type = "application/json"),
-            responses((status = 204, description = "The authorization is approved: the Outpost that asked can take its token."), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon106, content_type = "application/json"), (status = 404, description = "There is no such request awaiting an answer from this User: only the owner of the Outpost that asked answers it.", body = crate::types::Anon107, content_type = "application/json"), (status = 403, description = "The ceremony is not completed: the account has no passkey, this browser did not begin it, it took too long, or the answer was not accepted.", body = crate::types::Anon108, content_type = "application/json")),
+            responses((status = 204, description = "The authorization is approved: the Outpost that asked can take its token."), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon117, content_type = "application/json"), (status = 404, description = "There is no such request awaiting an answer from this User: only the owner of the Outpost that asked answers it.", body = crate::types::Anon118, content_type = "application/json"), (status = 403, description = "The ceremony is not completed: the account has no passkey, this browser did not begin it, it took too long, or the answer was not accepted.", body = crate::types::Anon119, content_type = "application/json")),
         )]
         pub(crate) async fn run(AxState(call): AxState<Call>, request: AxRequest) -> AxResponse {
             let (mut parts, body) = request.into_parts();
@@ -2336,7 +2469,7 @@ pub mod jidoka_api {
         }
 
         pub struct Answer {
-            pub body: crate::types::Anon102,
+            pub body: crate::types::Anon113,
             pub set_cookie: String,
         }
 
@@ -2408,7 +2541,7 @@ pub mod jidoka_api {
             operation_id = "startManagerApproval",
             description = "The owner begins to approve a request: the browser is asked to touch one of the passkeys of the owner, for this request.",
             params(("id" = String, Path)),
-            responses((status = 200, description = "The request has succeeded.", body = crate::types::Anon102, content_type = "application/json", headers(("set-cookie" = String))), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon103, content_type = "application/json"), (status = 404, description = "There is no such request awaiting an answer from this User: only the owner of the Outpost that asked answers it.", body = crate::types::Anon104, content_type = "application/json"), (status = 403, description = "The ceremony is not completed: the account has no passkey, this browser did not begin it, it took too long, or the answer was not accepted.", body = crate::types::Anon105, content_type = "application/json")),
+            responses((status = 200, description = "The request has succeeded.", body = crate::types::Anon113, content_type = "application/json", headers(("set-cookie" = String))), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon114, content_type = "application/json"), (status = 404, description = "There is no such request awaiting an answer from this User: only the owner of the Outpost that asked answers it.", body = crate::types::Anon115, content_type = "application/json"), (status = 403, description = "The ceremony is not completed: the account has no passkey, this browser did not begin it, it took too long, or the answer was not accepted.", body = crate::types::Anon116, content_type = "application/json")),
         )]
         pub(crate) async fn run(AxState(call): AxState<Call>, request: AxRequest) -> AxResponse {
             let (mut parts, body) = request.into_parts();
@@ -2529,7 +2662,7 @@ pub mod jidoka_api {
             operation_id = "denyManagerRequest",
             description = "The owner refuses a request.",
             params(("id" = String, Path)),
-            responses((status = 204, description = "The request is refused: the Outpost that asked has no token."), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon109, content_type = "application/json"), (status = 404, description = "There is no such request awaiting an answer from this User: only the owner of the Outpost that asked answers it.", body = crate::types::Anon110, content_type = "application/json")),
+            responses((status = 204, description = "The request is refused: the Outpost that asked has no token."), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon120, content_type = "application/json"), (status = 404, description = "There is no such request awaiting an answer from this User: only the owner of the Outpost that asked answers it.", body = crate::types::Anon121, content_type = "application/json")),
         )]
         pub(crate) async fn run(AxState(call): AxState<Call>, request: AxRequest) -> AxResponse {
             let (mut parts, body) = request.into_parts();
@@ -2646,7 +2779,7 @@ pub mod jidoka_api {
             path = "/api/me",
             operation_id = "whoAmI",
             description = "The signed-in User.",
-            responses((status = 200, description = "The request has succeeded.", body = crate::types::Me, content_type = "application/json"), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon30, content_type = "application/json")),
+            responses((status = 200, description = "The request has succeeded.", body = crate::types::Me, content_type = "application/json"), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon41, content_type = "application/json")),
         )]
         pub(crate) async fn run(AxState(call): AxState<Call>, request: AxRequest) -> AxResponse {
             let (mut parts, body) = request.into_parts();
@@ -2751,7 +2884,7 @@ pub mod jidoka_api {
             description = "A person decides whether the optional Step that a Decision request, or the Escalation that passed it to them, asks about runs: the Pipeline goes on as they decide. For a User with write Access to the Message's Project.",
             params(("id" = crate::types::Seq, Path)),
             request_body(content = crate::types::StepDecision, content_type = "application/json"),
-            responses((status = 200, description = "The request has succeeded.", body = crate::types::Replied, content_type = "application/json"), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon22, content_type = "application/json"), (status = 403, description = "The signed-in User has not the Access that this needs.", body = crate::types::Anon23, content_type = "application/json"), (status = 404, description = "There is no such Message.", body = crate::types::Anon24, content_type = "application/json"), (status = 409, description = "The Message cannot be replied to by this: it awaits no reply, or it is not the User's to answer.", body = crate::types::Anon25, content_type = "application/json")),
+            responses((status = 200, description = "The request has succeeded.", body = crate::types::Replied, content_type = "application/json"), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon25, content_type = "application/json"), (status = 403, description = "The signed-in User has not the Access that this needs.", body = crate::types::Anon26, content_type = "application/json"), (status = 404, description = "There is no such Message.", body = crate::types::Anon27, content_type = "application/json"), (status = 409, description = "The Message cannot be replied to by this: it awaits no reply, or it is not the User's to answer.", body = crate::types::Anon28, content_type = "application/json")),
         )]
         pub(crate) async fn run(AxState(call): AxState<Call>, request: AxRequest) -> AxResponse {
             let (mut parts, body) = request.into_parts();
@@ -2903,7 +3036,7 @@ pub mod jidoka_api {
             description = "A person sends a non-closing follow-up reply on an open Escalation or Handoff to steer without closing it. For a User with write Access to the Message's Project.",
             params(("id" = crate::types::Seq, Path)),
             request_body(content = crate::types::FollowUp, content_type = "application/json"),
-            responses((status = 200, description = "The request has succeeded.", body = crate::types::FollowUpRecorded, content_type = "application/json"), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon18, content_type = "application/json"), (status = 403, description = "The signed-in User has not the Access that this needs.", body = crate::types::Anon19, content_type = "application/json"), (status = 404, description = "There is no such Message.", body = crate::types::Anon20, content_type = "application/json"), (status = 409, description = "The Message cannot be replied to by this: it awaits no reply, or it is not the User's to answer.", body = crate::types::Anon21, content_type = "application/json")),
+            responses((status = 200, description = "The request has succeeded.", body = crate::types::FollowUpRecorded, content_type = "application/json"), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon21, content_type = "application/json"), (status = 403, description = "The signed-in User has not the Access that this needs.", body = crate::types::Anon22, content_type = "application/json"), (status = 404, description = "There is no such Message.", body = crate::types::Anon23, content_type = "application/json"), (status = 409, description = "The Message cannot be replied to by this: it awaits no reply, or it is not the User's to answer.", body = crate::types::Anon24, content_type = "application/json")),
         )]
         pub(crate) async fn run(AxState(call): AxState<Call>, request: AxRequest) -> AxResponse {
             let (mut parts, body) = request.into_parts();
@@ -2955,6 +3088,159 @@ pub mod jidoka_api {
                     );
                 }
             };
+            let input = Input {
+                unknown,
+                id: path_param0,
+                body,
+            };
+            match call(parts, input).await {
+                Ok(answer) => respond(answer),
+                Err(refused) => refused.into_response(),
+            }
+        }
+    }
+
+    pub trait DecideGuardedHandoff: Send + Sync {
+        /// The handler of this operation, or `None` when this node cannot serve it, so the router does not mount the route. The handler
+        /// takes only what it needs from the node (`decide_guarded_handoff::call` boxes a function of the request).
+        fn decide_guarded_handoff_handler(&self) -> Option<decide_guarded_handoff::Call>;
+    }
+
+    pub mod decide_guarded_handoff {
+        use super::*;
+        use axum::extract::FromRequest as _;
+        use axum::response::IntoResponse as _;
+
+        /// Where `id` sits in `/api/messages/{id}/guarded-handoff-decision`: its index among the path's `/`-separated texts, the empty text before the first `/` being 0.
+        const ID_SEGMENT: usize = 3;
+        pub const DESCRIPTION: &'static str = r#"Approve or decline the Guarded-path Handoff for the current open merge request head. Requires write Access to the Project."#;
+
+        #[derive(Debug)]
+        pub struct Input {
+            /// How many query pairs name a parameter this operation does not list.
+            pub unknown: usize,
+            pub id: String,
+            pub body: crate::types::GuardedHandoffDecision,
+        }
+
+        pub type Answer = crate::types::Replied;
+
+        fn respond(answer: Answer) -> AxResponse {
+            let mut response = AxJson(answer).into_response();
+            *response.status_mut() = AxStatusCode::from_u16(200).expect("contract status");
+            response
+        }
+
+        pub type Call = std::sync::Arc<
+            dyn std::ops::Fn(
+                    AxParts,
+                    Input,
+                ) -> std::pin::Pin<
+                    std::boxed::Box<
+                        dyn std::future::Future<Output = Result<Answer, super::super::Refused>>
+                            + Send,
+                    >,
+                > + Send
+                + Sync,
+        >;
+
+        /// A handler made of a function of the request: boxes the function's future.
+        pub fn call<F, Fut>(handler: F) -> Call
+        where
+            F: Fn(AxParts, Input) -> Fut + Send + Sync + 'static,
+            Fut: std::future::Future<Output = Result<Answer, super::super::Refused>>
+                + Send
+                + 'static,
+        {
+            std::sync::Arc::new(move |parts, input| std::boxed::Box::pin(handler(parts, input)))
+        }
+
+        /// A handler made of a function of a state and the request, such as `State::decide_guarded_handoff` for an `async fn decide_guarded_handoff(self: Arc<Self>, ..)`:
+        /// each request gets a clone of the `Arc`.
+        pub fn call_with_state<T, F, Fut>(state: std::sync::Arc<T>, handler: F) -> Call
+        where
+            T: Send + Sync + 'static,
+            F: Fn(std::sync::Arc<T>, AxParts, Input) -> Fut + Send + Sync + 'static,
+            Fut: std::future::Future<Output = Result<Answer, super::super::Refused>>
+                + Send
+                + 'static,
+        {
+            std::sync::Arc::new(move |parts, input| {
+                std::boxed::Box::pin(handler(state.clone(), parts, input))
+            })
+        }
+
+        /// Mounts this operation's route on `router` when the node has a handler for it, and leaves `router` as it is when not.
+        pub fn mount<S: DecideGuardedHandoff>(router: AxRouter, api: &S) -> AxRouter {
+            match api.decide_guarded_handoff_handler() {
+                Some(call) => router.route(
+                    Operation::DECIDE_GUARDED_HANDOFF.as_ref().path,
+                    axum::routing::post(run).with_state(call),
+                ),
+                None => router,
+            }
+        }
+
+        #[utoipa::path(
+            post,
+            path = "/api/messages/{id}/guarded-handoff-decision",
+            operation_id = "decideGuardedHandoff",
+            description = "Approve or decline the Guarded-path Handoff for the current open merge request head. Requires write Access to the Project.",
+            params(("id" = crate::types::Seq, Path)),
+            request_body(content = crate::types::GuardedHandoffDecision, content_type = "application/json"),
+            responses((status = 200, description = "The request has succeeded.", body = crate::types::Replied, content_type = "application/json"), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon29, content_type = "application/json"), (status = 403, description = "The signed-in User has not the Access that this needs.", body = crate::types::Anon30, content_type = "application/json"), (status = 404, description = "There is no such Message.", body = crate::types::Anon31, content_type = "application/json"), (status = 409, description = "The Message cannot be replied to by this: it awaits no reply, or it is not the User's to answer.", body = crate::types::Anon32, content_type = "application/json")),
+        )]
+        pub(crate) async fn run(AxState(call): AxState<Call>, request: AxRequest) -> AxResponse {
+            let (mut parts, body) = request.into_parts();
+            if let Err(message) = query_within_bounds(&parts.uri) {
+                return reject(AxStatusCode::UNAUTHORIZED, message);
+            }
+            let mut path_param0: Option<String> = None;
+            for (index, segment) in parts.uri.path().split('/').enumerate() {
+                match index {
+                    ID_SEGMENT => {
+                        path_param0 = Some(match decode_segment(segment) {
+                            Ok(text) => text,
+                            Err(message) => return reject(AxStatusCode::UNAUTHORIZED, message),
+                        })
+                    }
+                    _ => {}
+                }
+            }
+            let Some(path_param0) = path_param0 else {
+                return missing_segment();
+            };
+            let unknown =
+                form_urlencoded::parse(parts.uri.query().unwrap_or("").as_bytes()).count();
+            let mut body_request = AxRequest::new(body);
+            *body_request.extensions_mut() = parts.extensions.clone();
+            let bytes = match AxBytes::from_request(body_request, &()).await {
+                Ok(bytes) => bytes,
+                // A body that cannot be read (too large, say) is axum's own answer, whatever the application refuses with.
+                Err(error) => return error.into_response(),
+            };
+            if !json_depth_within(&bytes, MAX_JSON_DEPTH) {
+                return reject(
+                    AxStatusCode::UNAUTHORIZED,
+                    "the request body nests deeper than this API accepts",
+                );
+            }
+            if !json_content_type(&parts.headers) {
+                return reject(
+                    AxStatusCode::UNSUPPORTED_MEDIA_TYPE,
+                    "the request body must be JSON",
+                );
+            }
+            let AxJson(body) =
+                match AxJson::<crate::types::GuardedHandoffDecision>::from_bytes(&bytes) {
+                    Ok(body) => body,
+                    Err(error) => {
+                        return reject(
+                            AxStatusCode::UNAUTHORIZED,
+                            "the request body does not match the API contract",
+                        );
+                    }
+                };
             let input = Input {
                 unknown,
                 id: path_param0,
@@ -3055,7 +3341,7 @@ pub mod jidoka_api {
             description = "A person replies to a Message: the first reply closes it. For a User with write Access to the Message's Project.",
             params(("id" = crate::types::Seq, Path)),
             request_body(content = crate::types::Reply, content_type = "application/json"),
-            responses((status = 200, description = "The request has succeeded.", body = crate::types::Replied, content_type = "application/json"), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon14, content_type = "application/json"), (status = 403, description = "The signed-in User has not the Access that this needs.", body = crate::types::Anon15, content_type = "application/json"), (status = 404, description = "There is no such Message.", body = crate::types::Anon16, content_type = "application/json"), (status = 409, description = "The Message cannot be replied to by this: it awaits no reply, or it is not the User's to answer.", body = crate::types::Anon17, content_type = "application/json")),
+            responses((status = 200, description = "The request has succeeded.", body = crate::types::Replied, content_type = "application/json"), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon17, content_type = "application/json"), (status = 403, description = "The signed-in User has not the Access that this needs.", body = crate::types::Anon18, content_type = "application/json"), (status = 404, description = "There is no such Message.", body = crate::types::Anon19, content_type = "application/json"), (status = 409, description = "The Message cannot be replied to by this: it awaits no reply, or it is not the User's to answer.", body = crate::types::Anon20, content_type = "application/json")),
         )]
         pub(crate) async fn run(AxState(call): AxState<Call>, request: AxRequest) -> AxResponse {
             let (mut parts, body) = request.into_parts();
@@ -3111,6 +3397,127 @@ pub mod jidoka_api {
                 unknown,
                 id: path_param0,
                 body,
+            };
+            match call(parts, input).await {
+                Ok(answer) => respond(answer),
+                Err(refused) => refused.into_response(),
+            }
+        }
+    }
+
+    pub trait ResolveInput: Send + Sync {
+        /// The handler of this operation, or `None` when this node cannot serve it, so the router does not mount the route. The handler
+        /// takes only what it needs from the node (`resolve_input::call` boxes a function of the request).
+        fn resolve_input_handler(&self) -> Option<resolve_input::Call>;
+    }
+
+    pub mod resolve_input {
+        use super::*;
+        use axum::extract::FromRequest as _;
+        use axum::response::IntoResponse as _;
+
+        /// Where `id` sits in `/api/messages/{id}/resolve-input`: its index among the path's `/`-separated texts, the empty text before the first `/` being 0.
+        const ID_SEGMENT: usize = 3;
+        pub const DESCRIPTION: &'static str = r#"Resolve the Input shown in the human Inbox. Requires write Access to the Project. Newer comments in the thread still hold the merge."#;
+
+        #[derive(Debug)]
+        pub struct Input {
+            /// How many query pairs name a parameter this operation does not list.
+            pub unknown: usize,
+            pub id: String,
+        }
+
+        pub type Answer = ();
+
+        fn respond(answer: Answer) -> AxResponse {
+            let mut response = ().into_response();
+            *response.status_mut() = AxStatusCode::from_u16(204).expect("contract status");
+            response
+        }
+
+        pub type Call = std::sync::Arc<
+            dyn std::ops::Fn(
+                    AxParts,
+                    Input,
+                ) -> std::pin::Pin<
+                    std::boxed::Box<
+                        dyn std::future::Future<Output = Result<Answer, super::super::Refused>>
+                            + Send,
+                    >,
+                > + Send
+                + Sync,
+        >;
+
+        /// A handler made of a function of the request: boxes the function's future.
+        pub fn call<F, Fut>(handler: F) -> Call
+        where
+            F: Fn(AxParts, Input) -> Fut + Send + Sync + 'static,
+            Fut: std::future::Future<Output = Result<Answer, super::super::Refused>>
+                + Send
+                + 'static,
+        {
+            std::sync::Arc::new(move |parts, input| std::boxed::Box::pin(handler(parts, input)))
+        }
+
+        /// A handler made of a function of a state and the request, such as `State::resolve_input` for an `async fn resolve_input(self: Arc<Self>, ..)`:
+        /// each request gets a clone of the `Arc`.
+        pub fn call_with_state<T, F, Fut>(state: std::sync::Arc<T>, handler: F) -> Call
+        where
+            T: Send + Sync + 'static,
+            F: Fn(std::sync::Arc<T>, AxParts, Input) -> Fut + Send + Sync + 'static,
+            Fut: std::future::Future<Output = Result<Answer, super::super::Refused>>
+                + Send
+                + 'static,
+        {
+            std::sync::Arc::new(move |parts, input| {
+                std::boxed::Box::pin(handler(state.clone(), parts, input))
+            })
+        }
+
+        /// Mounts this operation's route on `router` when the node has a handler for it, and leaves `router` as it is when not.
+        pub fn mount<S: ResolveInput>(router: AxRouter, api: &S) -> AxRouter {
+            match api.resolve_input_handler() {
+                Some(call) => router.route(
+                    Operation::RESOLVE_INPUT.as_ref().path,
+                    axum::routing::post(run).with_state(call),
+                ),
+                None => router,
+            }
+        }
+
+        #[utoipa::path(
+            post,
+            path = "/api/messages/{id}/resolve-input",
+            operation_id = "resolveInput",
+            description = "Resolve the Input shown in the human Inbox. Requires write Access to the Project. Newer comments in the thread still hold the merge.",
+            params(("id" = crate::types::Seq, Path)),
+            responses((status = 204, description = "There is no content to send for this request, but the headers may be useful. "), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon33, content_type = "application/json"), (status = 403, description = "The signed-in User has not the Access that this needs.", body = crate::types::Anon34, content_type = "application/json"), (status = 404, description = "There is no such Message.", body = crate::types::Anon35, content_type = "application/json"), (status = 409, description = "The Message cannot be replied to by this: it awaits no reply, or it is not the User's to answer.", body = crate::types::Anon36, content_type = "application/json")),
+        )]
+        pub(crate) async fn run(AxState(call): AxState<Call>, request: AxRequest) -> AxResponse {
+            let (mut parts, body) = request.into_parts();
+            if let Err(message) = query_within_bounds(&parts.uri) {
+                return reject(AxStatusCode::UNAUTHORIZED, message);
+            }
+            let mut path_param0: Option<String> = None;
+            for (index, segment) in parts.uri.path().split('/').enumerate() {
+                match index {
+                    ID_SEGMENT => {
+                        path_param0 = Some(match decode_segment(segment) {
+                            Ok(text) => text,
+                            Err(message) => return reject(AxStatusCode::UNAUTHORIZED, message),
+                        })
+                    }
+                    _ => {}
+                }
+            }
+            let Some(path_param0) = path_param0 else {
+                return missing_segment();
+            };
+            let unknown =
+                form_urlencoded::parse(parts.uri.query().unwrap_or("").as_bytes()).count();
+            let input = Input {
+                unknown,
+                id: path_param0,
             };
             match call(parts, input).await {
                 Ok(answer) => respond(answer),
@@ -3201,7 +3608,7 @@ pub mod jidoka_api {
             path = "/api/outpost-enrolments",
             operation_id = "listEnrolments",
             description = "Pending enrolment codes: a User sees their own, and a Factory admin sees all plus the hourly refused count.",
-            responses((status = 200, description = "The request has succeeded.", body = crate::types::EnrolmentList, content_type = "application/json"), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon124, content_type = "application/json")),
+            responses((status = 200, description = "The request has succeeded.", body = crate::types::EnrolmentList, content_type = "application/json"), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon135, content_type = "application/json")),
         )]
         pub(crate) async fn run(AxState(call): AxState<Call>, request: AxRequest) -> AxResponse {
             let (mut parts, body) = request.into_parts();
@@ -3237,7 +3644,7 @@ pub mod jidoka_api {
             pub unknown: usize,
         }
 
-        pub type Answer = crate::types::Anon122;
+        pub type Answer = crate::types::Anon133;
 
         fn respond(answer: Answer) -> AxResponse {
             let mut response = AxJson(answer).into_response();
@@ -3300,7 +3707,7 @@ pub mod jidoka_api {
             path = "/api/outpost-enrolments",
             operation_id = "createEnrolment",
             description = "A signed-in User creates a short-lived, single-use enrolment code for a new Outpost.",
-            responses((status = 201, description = "A newly minted one-time Outpost enrolment code, shown once to its creator.", body = crate::types::Anon122, content_type = "application/json"), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon123, content_type = "application/json")),
+            responses((status = 201, description = "A newly minted one-time Outpost enrolment code, shown once to its creator.", body = crate::types::Anon133, content_type = "application/json"), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon134, content_type = "application/json")),
         )]
         pub(crate) async fn run(AxState(call): AxState<Call>, request: AxRequest) -> AxResponse {
             let (mut parts, body) = request.into_parts();
@@ -3404,7 +3811,7 @@ pub mod jidoka_api {
             operation_id = "cancelEnrolment",
             description = "The owner of a pending enrolment code, or a Factory admin, cancels it.",
             params(("id" = String, Path)),
-            responses((status = 204, description = "The pending enrolment code was cancelled."), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon125, content_type = "application/json"), (status = 403, description = "The signed-in User has not the Access that this needs.", body = crate::types::Anon126, content_type = "application/json"), (status = 404, description = "No pending enrolment code of that id exists.")),
+            responses((status = 204, description = "The pending enrolment code was cancelled."), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon136, content_type = "application/json"), (status = 403, description = "The signed-in User has not the Access that this needs.", body = crate::types::Anon137, content_type = "application/json"), (status = 404, description = "No pending enrolment code of that id exists.")),
         )]
         pub(crate) async fn run(AxState(call): AxState<Call>, request: AxRequest) -> AxResponse {
             let (mut parts, body) = request.into_parts();
@@ -3626,7 +4033,7 @@ pub mod jidoka_api {
             operation_id = "removeOutpost",
             description = "The owner of an Outpost, or a Factory admin, removes its registration.",
             params(("id" = crate::types::OutpostId, Path)),
-            responses((status = 204, description = "The Outpost is no longer registered: the Factory serves it no more."), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon116, content_type = "application/json"), (status = 403, description = "The signed-in User has not the Access that this needs.", body = crate::types::Anon117, content_type = "application/json"), (status = 404, description = "There is no such Outpost.", body = crate::types::Anon118, content_type = "application/json")),
+            responses((status = 204, description = "The Outpost is no longer registered: the Factory serves it no more."), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon127, content_type = "application/json"), (status = 403, description = "The signed-in User has not the Access that this needs.", body = crate::types::Anon128, content_type = "application/json"), (status = 404, description = "There is no such Outpost.", body = crate::types::Anon129, content_type = "application/json")),
         )]
         pub(crate) async fn run(AxState(call): AxState<Call>, request: AxRequest) -> AxResponse {
             let (mut parts, body) = request.into_parts();
@@ -3747,7 +4154,7 @@ pub mod jidoka_api {
             operation_id = "registerOutpost",
             description = "A person registers the Outpost they run by its endpoint id, which `jidoka-outpost run` says when it starts.",
             params(("id" = crate::types::OutpostId, Path)),
-            responses((status = 204, description = "The Outpost is registered for the signed-in User, its owner: the Factory serves its endpoint id from then on."), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon114, content_type = "application/json"), (status = 409, description = "The endpoint id is no endpoint id, or the Outpost is registered already: an endpoint id has one owner.", body = crate::types::Anon115, content_type = "application/json")),
+            responses((status = 204, description = "The Outpost is registered for the signed-in User, its owner: the Factory serves its endpoint id from then on."), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon125, content_type = "application/json"), (status = 409, description = "The endpoint id is no endpoint id, or the Outpost is registered already: an endpoint id has one owner.", body = crate::types::Anon126, content_type = "application/json")),
         )]
         pub(crate) async fn run(AxState(call): AxState<Call>, request: AxRequest) -> AxResponse {
             let (mut parts, body) = request.into_parts();
@@ -4001,7 +4408,7 @@ pub mod jidoka_api {
             operation_id = "listOutpostInbox",
             description = "The Messages of an Outpost's Inbox, after a cursor; for its owner and the Factory admins.",
             params(("id" = crate::types::OutpostId, Path), ("after" = Option<crate::types::Seq>, Query)),
-            responses((status = 200, description = "The request has succeeded.", body = inline(Vec<crate::types::MessageView>), content_type = "application/json"), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon10, content_type = "application/json"), (status = 403, description = "The signed-in User has not the Access that this needs.", body = crate::types::Anon11, content_type = "application/json")),
+            responses((status = 200, description = "The request has succeeded.", body = inline(Vec<crate::types::MessageView>), content_type = "application/json"), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon13, content_type = "application/json"), (status = 403, description = "The signed-in User has not the Access that this needs.", body = crate::types::Anon14, content_type = "application/json")),
         )]
         pub(crate) async fn run(AxState(call): AxState<Call>, request: AxRequest) -> AxResponse {
             let (mut parts, body) = request.into_parts();
@@ -4132,7 +4539,7 @@ pub mod jidoka_api {
             operation_id = "reregisterOutpost",
             description = "A Factory admin re-registers an existing Outpost whose local database was lost, giving it a fresh Event stream identity.",
             params(("id" = crate::types::OutpostId, Path)),
-            responses((status = 204, description = "The Outpost's Event stream was reset to a fresh identity while keeping its prior Events as history."), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon119, content_type = "application/json"), (status = 403, description = "The signed-in User has not the Access that this needs.", body = crate::types::Anon120, content_type = "application/json"), (status = 404, description = "There is no such Outpost.", body = crate::types::Anon121, content_type = "application/json")),
+            responses((status = 204, description = "The Outpost's Event stream was reset to a fresh identity while keeping its prior Events as history."), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon130, content_type = "application/json"), (status = 403, description = "The signed-in User has not the Access that this needs.", body = crate::types::Anon131, content_type = "application/json"), (status = 404, description = "There is no such Outpost.", body = crate::types::Anon132, content_type = "application/json")),
         )]
         pub(crate) async fn run(AxState(call): AxState<Call>, request: AxRequest) -> AxResponse {
             let (mut parts, body) = request.into_parts();
@@ -4252,7 +4659,7 @@ pub mod jidoka_api {
             operation_id = "finishPasskeyRegistration",
             description = "The authenticator's answer: the passkey is the User's from then on, and the Forge sign-in is closed to them.",
             request_body(content = crate::types::PasskeyRegistration, content_type = "application/json"),
-            responses((status = 204, description = "The authenticator is registered for the signed-in User."), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon34, content_type = "application/json"), (status = 403, description = "The ceremony is not completed: the account has no passkey, this browser did not begin it, it took too long, or the answer was not accepted.", body = crate::types::Anon35, content_type = "application/json")),
+            responses((status = 204, description = "The authenticator is registered for the signed-in User."), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon45, content_type = "application/json"), (status = 403, description = "The ceremony is not completed: the account has no passkey, this browser did not begin it, it took too long, or the answer was not accepted.", body = crate::types::Anon46, content_type = "application/json")),
         )]
         pub(crate) async fn run(AxState(call): AxState<Call>, request: AxRequest) -> AxResponse {
             let (mut parts, body) = request.into_parts();
@@ -4319,7 +4726,7 @@ pub mod jidoka_api {
         }
 
         pub struct Answer {
-            pub body: crate::types::Anon31,
+            pub body: crate::types::Anon42,
             pub set_cookie: String,
         }
 
@@ -4390,7 +4797,7 @@ pub mod jidoka_api {
             path = "/api/passkeys/register/start",
             operation_id = "startPasskeyRegistration",
             description = "A signed-in User begins to register an authenticator.",
-            responses((status = 200, description = "The request has succeeded.", body = crate::types::Anon31, content_type = "application/json", headers(("set-cookie" = String))), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon32, content_type = "application/json"), (status = 403, description = "The ceremony is not completed: the account has no passkey, this browser did not begin it, it took too long, or the answer was not accepted.", body = crate::types::Anon33, content_type = "application/json")),
+            responses((status = 200, description = "The request has succeeded.", body = crate::types::Anon42, content_type = "application/json", headers(("set-cookie" = String))), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon43, content_type = "application/json"), (status = 403, description = "The ceremony is not completed: the account has no passkey, this browser did not begin it, it took too long, or the answer was not accepted.", body = crate::types::Anon44, content_type = "application/json")),
         )]
         pub(crate) async fn run(AxState(call): AxState<Call>, request: AxRequest) -> AxResponse {
             let (mut parts, body) = request.into_parts();
@@ -4500,7 +4907,7 @@ pub mod jidoka_api {
             operation_id = "finishPasskeySignIn",
             description = "The authenticator's answer: if it is a passkey of the account's User and it verifies, the browser is signed in.",
             request_body(content = crate::types::PasskeySignIn, content_type = "application/json"),
-            responses((status = 204, description = "The passkey is accepted: the browser is signed in, by a cookie.", headers(("set-cookie" = String))), (status = 403, description = "The ceremony is not completed: the account has no passkey, this browser did not begin it, it took too long, or the answer was not accepted.", body = crate::types::Anon38, content_type = "application/json")),
+            responses((status = 204, description = "The passkey is accepted: the browser is signed in, by a cookie.", headers(("set-cookie" = String))), (status = 403, description = "The ceremony is not completed: the account has no passkey, this browser did not begin it, it took too long, or the answer was not accepted.", body = crate::types::Anon49, content_type = "application/json")),
         )]
         pub(crate) async fn run(AxState(call): AxState<Call>, request: AxRequest) -> AxResponse {
             let (mut parts, body) = request.into_parts();
@@ -4563,7 +4970,7 @@ pub mod jidoka_api {
         }
 
         pub struct Answer {
-            pub body: crate::types::Anon36,
+            pub body: crate::types::Anon47,
             pub set_cookie: String,
         }
 
@@ -4635,7 +5042,7 @@ pub mod jidoka_api {
             operation_id = "startPasskeySignIn",
             description = "A person begins to sign in with a passkey of the account they name.",
             request_body(content = crate::types::PasskeyAccount, content_type = "application/json"),
-            responses((status = 200, description = "The request has succeeded.", body = crate::types::Anon36, content_type = "application/json", headers(("set-cookie" = String))), (status = 403, description = "The ceremony is not completed: the account has no passkey, this browser did not begin it, it took too long, or the answer was not accepted.", body = crate::types::Anon37, content_type = "application/json")),
+            responses((status = 200, description = "The request has succeeded.", body = crate::types::Anon47, content_type = "application/json", headers(("set-cookie" = String))), (status = 403, description = "The ceremony is not completed: the account has no passkey, this browser did not begin it, it took too long, or the answer was not accepted.", body = crate::types::Anon48, content_type = "application/json")),
         )]
         pub(crate) async fn run(AxState(call): AxState<Call>, request: AxRequest) -> AxResponse {
             let (mut parts, body) = request.into_parts();
@@ -4758,7 +5165,7 @@ pub mod jidoka_api {
             path = "/api/projects",
             operation_id = "listProjects",
             description = "The Projects the Factory tracks; for a Factory admin.",
-            responses((status = 200, description = "The request has succeeded.", body = crate::types::ProjectList, content_type = "application/json"), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon71, content_type = "application/json"), (status = 403, description = "The signed-in User has not the Access that this needs.", body = crate::types::Anon72, content_type = "application/json")),
+            responses((status = 200, description = "The request has succeeded.", body = crate::types::ProjectList, content_type = "application/json"), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon82, content_type = "application/json"), (status = 403, description = "The signed-in User has not the Access that this needs.", body = crate::types::Anon83, content_type = "application/json")),
         )]
         pub(crate) async fn run(AxState(call): AxState<Call>, request: AxRequest) -> AxResponse {
             let (mut parts, body) = request.into_parts();
@@ -4861,7 +5268,7 @@ pub mod jidoka_api {
             operation_id = "removeProject",
             description = "The Factory tracks the Project no more, and forgets its token; for a Factory admin.",
             params(("project" = String, Path)),
-            responses((status = 204, description = "The layer says nothing more: what it held is removed."), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon79, content_type = "application/json"), (status = 403, description = "The signed-in User has not the Access that this needs.", body = crate::types::Anon80, content_type = "application/json"), (status = 404, description = "There is no such Project.", body = crate::types::Anon81, content_type = "application/json")),
+            responses((status = 204, description = "The layer says nothing more: what it held is removed."), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon90, content_type = "application/json"), (status = 403, description = "The signed-in User has not the Access that this needs.", body = crate::types::Anon91, content_type = "application/json"), (status = 404, description = "There is no such Project.", body = crate::types::Anon92, content_type = "application/json")),
         )]
         pub(crate) async fn run(AxState(call): AxState<Call>, request: AxRequest) -> AxResponse {
             let (mut parts, body) = request.into_parts();
@@ -4983,7 +5390,7 @@ pub mod jidoka_api {
             operation_id = "readProject",
             description = "A Project the Factory tracks; for a Factory admin.",
             params(("project" = String, Path)),
-            responses((status = 200, description = "The request has succeeded.", body = crate::types::ProjectView, content_type = "application/json"), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon73, content_type = "application/json"), (status = 403, description = "The signed-in User has not the Access that this needs.", body = crate::types::Anon74, content_type = "application/json"), (status = 404, description = "There is no such Project.", body = crate::types::Anon75, content_type = "application/json")),
+            responses((status = 200, description = "The request has succeeded.", body = crate::types::ProjectView, content_type = "application/json"), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon84, content_type = "application/json"), (status = 403, description = "The signed-in User has not the Access that this needs.", body = crate::types::Anon85, content_type = "application/json"), (status = 404, description = "There is no such Project.", body = crate::types::Anon86, content_type = "application/json")),
         )]
         pub(crate) async fn run(AxState(call): AxState<Call>, request: AxRequest) -> AxResponse {
             let (mut parts, body) = request.into_parts();
@@ -5106,7 +5513,7 @@ pub mod jidoka_api {
             description = "The Factory tracks the Project as this says from now on, replacing what it was told of it; for a Factory admin.",
             params(("project" = String, Path)),
             request_body(content = crate::types::ProjectSetting, content_type = "application/json"),
-            responses((status = 200, description = "The request has succeeded.", body = crate::types::ProjectView, content_type = "application/json"), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon76, content_type = "application/json"), (status = 403, description = "The signed-in User has not the Access that this needs.", body = crate::types::Anon77, content_type = "application/json"), (status = 422, description = "What was sent is not a setting or a Pipeline the Factory can use.", body = crate::types::Anon78, content_type = "application/json")),
+            responses((status = 200, description = "The request has succeeded.", body = crate::types::ProjectView, content_type = "application/json"), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon87, content_type = "application/json"), (status = 403, description = "The signed-in User has not the Access that this needs.", body = crate::types::Anon88, content_type = "application/json"), (status = 422, description = "What was sent is not a setting or a Pipeline the Factory can use.", body = crate::types::Anon89, content_type = "application/json")),
         )]
         pub(crate) async fn run(AxState(call): AxState<Call>, request: AxRequest) -> AxResponse {
             let (mut parts, body) = request.into_parts();
@@ -5260,7 +5667,7 @@ pub mod jidoka_api {
             operation_id = "listFailures",
             description = "The Failures that a Project's Inboxes were told of, after a cursor; for a User with read Access to the Project.",
             params(("project" = String, Path), ("after" = Option<crate::types::Seq>, Query), ("open" = Option<bool>, Query)),
-            responses((status = 200, description = "The request has succeeded.", body = inline(Vec<crate::types::FailureView>), content_type = "application/json"), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon12, content_type = "application/json"), (status = 403, description = "The signed-in User has not the Access that this needs.", body = crate::types::Anon13, content_type = "application/json")),
+            responses((status = 200, description = "The request has succeeded.", body = inline(Vec<crate::types::FailureView>), content_type = "application/json"), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon15, content_type = "application/json"), (status = 403, description = "The signed-in User has not the Access that this needs.", body = crate::types::Anon16, content_type = "application/json")),
         )]
         pub(crate) async fn run(AxState(call): AxState<Call>, request: AxRequest) -> AxResponse {
             let (mut parts, body) = request.into_parts();
@@ -5400,7 +5807,7 @@ pub mod jidoka_api {
             operation_id = "listInbox",
             description = "The Messages of a Project's `human` or `coordinator` Inbox, after a cursor; for a User with read Access to the Project.",
             params(("project" = String, Path), ("inbox" = String, Path), ("after" = Option<crate::types::Seq>, Query), ("open" = Option<bool>, Query)),
-            responses((status = 200, description = "The request has succeeded.", body = inline(Vec<crate::types::MessageView>), content_type = "application/json"), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon8, content_type = "application/json"), (status = 403, description = "The signed-in User has not the Access that this needs.", body = crate::types::Anon9, content_type = "application/json")),
+            responses((status = 200, description = "The request has succeeded.", body = inline(Vec<crate::types::MessageView>), content_type = "application/json"), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon11, content_type = "application/json"), (status = 403, description = "The signed-in User has not the Access that this needs.", body = crate::types::Anon12, content_type = "application/json")),
         )]
         pub(crate) async fn run(AxState(call): AxState<Call>, request: AxRequest) -> AxResponse {
             let (mut parts, body) = request.into_parts();
@@ -5553,7 +5960,7 @@ pub mod jidoka_api {
             operation_id = "replaceWorker",
             description = "A person replaces the current Worker of a Role on an issue, say one that is silent: the new Worker is current from then on, the old one is superseded, and its Failure of silence ends; for a User with write Access to the Project. Number 0 is the Project's Coordinator.",
             params(("project" = String, Path), ("number" = crate::types::Seq, Path), ("role" = String, Path)),
-            responses((status = 200, description = "The request has succeeded.", body = crate::types::WorkerReplaced, content_type = "application/json"), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon98, content_type = "application/json"), (status = 403, description = "The signed-in User has not the Access that this needs.", body = crate::types::Anon99, content_type = "application/json"), (status = 404, description = "The Role has no current Worker on the issue.", body = crate::types::Anon100, content_type = "application/json")),
+            responses((status = 200, description = "The request has succeeded.", body = crate::types::WorkerReplaced, content_type = "application/json"), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon109, content_type = "application/json"), (status = 403, description = "The signed-in User has not the Access that this needs.", body = crate::types::Anon110, content_type = "application/json"), (status = 404, description = "The Role has no current Worker on the issue.", body = crate::types::Anon111, content_type = "application/json")),
         )]
         pub(crate) async fn run(AxState(call): AxState<Call>, request: AxRequest) -> AxResponse {
             let (mut parts, body) = request.into_parts();
@@ -5602,6 +6009,128 @@ pub mod jidoka_api {
                 project: path_param0,
                 number: path_param1,
                 role: path_param2,
+            };
+            match call(parts, input).await {
+                Ok(answer) => respond(answer),
+                Err(refused) => refused.into_response(),
+            }
+        }
+    }
+
+    pub trait ListMergeWaits: Send + Sync {
+        /// The handler of this operation, or `None` when this node cannot serve it, so the router does not mount the route. The handler
+        /// takes only what it needs from the node (`list_merge_waits::call` boxes a function of the request).
+        fn list_merge_waits_handler(&self) -> Option<list_merge_waits::Call>;
+    }
+
+    pub mod list_merge_waits {
+        use super::*;
+        use axum::extract::FromRequest as _;
+        use axum::response::IntoResponse as _;
+
+        /// Where `project` sits in `/api/projects/{project}/merge-waits`: its index among the path's `/`-separated texts, the empty text before the first `/` being 0.
+        const PROJECT_SEGMENT: usize = 3;
+        pub const DESCRIPTION: &'static str =
+            r#"The current merge Waits in a Project, for a User with read Access to the Project."#;
+
+        #[derive(Debug)]
+        pub struct Input {
+            /// How many query pairs name a parameter this operation does not list.
+            pub unknown: usize,
+            pub project: String,
+        }
+
+        pub type Answer = Vec<crate::types::MergeWaitView>;
+
+        fn respond(answer: Answer) -> AxResponse {
+            let mut response = AxJson(answer).into_response();
+            *response.status_mut() = AxStatusCode::from_u16(200).expect("contract status");
+            response
+        }
+
+        pub type Call = std::sync::Arc<
+            dyn std::ops::Fn(
+                    AxParts,
+                    Input,
+                ) -> std::pin::Pin<
+                    std::boxed::Box<
+                        dyn std::future::Future<Output = Result<Answer, super::super::Refused>>
+                            + Send,
+                    >,
+                > + Send
+                + Sync,
+        >;
+
+        /// A handler made of a function of the request: boxes the function's future.
+        pub fn call<F, Fut>(handler: F) -> Call
+        where
+            F: Fn(AxParts, Input) -> Fut + Send + Sync + 'static,
+            Fut: std::future::Future<Output = Result<Answer, super::super::Refused>>
+                + Send
+                + 'static,
+        {
+            std::sync::Arc::new(move |parts, input| std::boxed::Box::pin(handler(parts, input)))
+        }
+
+        /// A handler made of a function of a state and the request, such as `State::list_merge_waits` for an `async fn list_merge_waits(self: Arc<Self>, ..)`:
+        /// each request gets a clone of the `Arc`.
+        pub fn call_with_state<T, F, Fut>(state: std::sync::Arc<T>, handler: F) -> Call
+        where
+            T: Send + Sync + 'static,
+            F: Fn(std::sync::Arc<T>, AxParts, Input) -> Fut + Send + Sync + 'static,
+            Fut: std::future::Future<Output = Result<Answer, super::super::Refused>>
+                + Send
+                + 'static,
+        {
+            std::sync::Arc::new(move |parts, input| {
+                std::boxed::Box::pin(handler(state.clone(), parts, input))
+            })
+        }
+
+        /// Mounts this operation's route on `router` when the node has a handler for it, and leaves `router` as it is when not.
+        pub fn mount<S: ListMergeWaits>(router: AxRouter, api: &S) -> AxRouter {
+            match api.list_merge_waits_handler() {
+                Some(call) => router.route(
+                    Operation::LIST_MERGE_WAITS.as_ref().path,
+                    axum::routing::get(run).with_state(call),
+                ),
+                None => router,
+            }
+        }
+
+        #[utoipa::path(
+            get,
+            path = "/api/projects/{project}/merge-waits",
+            operation_id = "listMergeWaits",
+            description = "The current merge Waits in a Project, for a User with read Access to the Project.",
+            params(("project" = String, Path)),
+            responses((status = 200, description = "The request has succeeded.", body = inline(Vec<crate::types::MergeWaitView>), content_type = "application/json"), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon9, content_type = "application/json"), (status = 403, description = "The signed-in User has not the Access that this needs.", body = crate::types::Anon10, content_type = "application/json")),
+        )]
+        pub(crate) async fn run(AxState(call): AxState<Call>, request: AxRequest) -> AxResponse {
+            let (mut parts, body) = request.into_parts();
+            if let Err(message) = query_within_bounds(&parts.uri) {
+                return reject(AxStatusCode::UNAUTHORIZED, message);
+            }
+            let mut path_param0: Option<String> = None;
+            for (index, segment) in parts.uri.path().split('/').enumerate() {
+                match index {
+                    PROJECT_SEGMENT => {
+                        path_param0 = Some(match decode_segment(segment) {
+                            Ok(text) => text,
+                            Err(message) => return reject(AxStatusCode::UNAUTHORIZED, message),
+                        })
+                    }
+                    _ => {}
+                }
+            }
+            let Some(path_param0) = path_param0 else {
+                return missing_segment();
+            };
+            let unknown =
+                form_urlencoded::parse(parts.uri.query().unwrap_or("").as_bytes()).count();
+            let input = Input {
+                unknown,
+                project: path_param0,
             };
             match call(parts, input).await {
                 Ok(answer) => respond(answer),
@@ -5696,7 +6225,7 @@ pub mod jidoka_api {
             operation_id = "listPipelines",
             description = "The names of the Pipelines the Project's own layer holds; for a User with read Access to the Project.",
             params(("project" = String, Path)),
-            responses((status = 200, description = "The request has succeeded.", body = crate::types::PipelineNames, content_type = "application/json"), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon44, content_type = "application/json"), (status = 403, description = "The signed-in User has not the Access that this needs.", body = crate::types::Anon45, content_type = "application/json")),
+            responses((status = 200, description = "The request has succeeded.", body = crate::types::PipelineNames, content_type = "application/json"), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon55, content_type = "application/json"), (status = 403, description = "The signed-in User has not the Access that this needs.", body = crate::types::Anon56, content_type = "application/json")),
         )]
         pub(crate) async fn run(AxState(call): AxState<Call>, request: AxRequest) -> AxResponse {
             let (mut parts, body) = request.into_parts();
@@ -5821,7 +6350,7 @@ pub mod jidoka_api {
             operation_id = "clearPipeline",
             description = "The Project's own layer holds no Pipeline of that name; for a User with admin Access to the Project.",
             params(("project" = String, Path), ("name" = String, Path)),
-            responses((status = 204, description = "The layer says nothing more: what it held is removed."), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon52, content_type = "application/json"), (status = 403, description = "The signed-in User has not the Access that this needs.", body = crate::types::Anon53, content_type = "application/json"), (status = 404, description = "There is no Pipeline of that name in the Project's layer.", body = crate::types::Anon54, content_type = "application/json")),
+            responses((status = 204, description = "The layer says nothing more: what it held is removed."), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon63, content_type = "application/json"), (status = 403, description = "The signed-in User has not the Access that this needs.", body = crate::types::Anon64, content_type = "application/json"), (status = 404, description = "There is no Pipeline of that name in the Project's layer.", body = crate::types::Anon65, content_type = "application/json")),
         )]
         pub(crate) async fn run(AxState(call): AxState<Call>, request: AxRequest) -> AxResponse {
             let (mut parts, body) = request.into_parts();
@@ -5958,7 +6487,7 @@ pub mod jidoka_api {
             operation_id = "readPipeline",
             description = "A Pipeline of the Project's own layer; for a User with read Access to the Project.",
             params(("project" = String, Path), ("name" = String, Path)),
-            responses((status = 200, description = "The request has succeeded.", body = crate::types::PipelineBody, content_type = "application/json"), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon46, content_type = "application/json"), (status = 403, description = "The signed-in User has not the Access that this needs.", body = crate::types::Anon47, content_type = "application/json"), (status = 404, description = "There is no Pipeline of that name in the Project's layer.", body = crate::types::Anon48, content_type = "application/json")),
+            responses((status = 200, description = "The request has succeeded.", body = crate::types::PipelineBody, content_type = "application/json"), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon57, content_type = "application/json"), (status = 403, description = "The signed-in User has not the Access that this needs.", body = crate::types::Anon58, content_type = "application/json"), (status = 404, description = "There is no Pipeline of that name in the Project's layer.", body = crate::types::Anon59, content_type = "application/json")),
         )]
         pub(crate) async fn run(AxState(call): AxState<Call>, request: AxRequest) -> AxResponse {
             let (mut parts, body) = request.into_parts();
@@ -6096,7 +6625,7 @@ pub mod jidoka_api {
             description = "The Project's own layer holds this Pipeline from now on, replacing one of the name; it must be a Pipeline. For a User with admin Access to the Project.",
             params(("project" = String, Path), ("name" = String, Path)),
             request_body(content = crate::types::PipelineBody, content_type = "application/json"),
-            responses((status = 200, description = "The request has succeeded.", body = crate::types::PipelineBody, content_type = "application/json"), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon49, content_type = "application/json"), (status = 403, description = "The signed-in User has not the Access that this needs.", body = crate::types::Anon50, content_type = "application/json"), (status = 422, description = "What was sent is not a setting or a Pipeline the Factory can use.", body = crate::types::Anon51, content_type = "application/json")),
+            responses((status = 200, description = "The request has succeeded.", body = crate::types::PipelineBody, content_type = "application/json"), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon60, content_type = "application/json"), (status = 403, description = "The signed-in User has not the Access that this needs.", body = crate::types::Anon61, content_type = "application/json"), (status = 422, description = "What was sent is not a setting or a Pipeline the Factory can use.", body = crate::types::Anon62, content_type = "application/json")),
         )]
         pub(crate) async fn run(AxState(call): AxState<Call>, request: AxRequest) -> AxResponse {
             let (mut parts, body) = request.into_parts();
@@ -6265,7 +6794,7 @@ pub mod jidoka_api {
             operation_id = "readRole",
             description = "What the Project's own layer says of a Role; for a User with read Access to the Project.",
             params(("project" = String, Path), ("role" = String, Path)),
-            responses((status = 200, description = "The request has succeeded.", body = crate::types::RoleView, content_type = "application/json"), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon39, content_type = "application/json"), (status = 403, description = "The signed-in User has not the Access that this needs.", body = crate::types::Anon40, content_type = "application/json")),
+            responses((status = 200, description = "The request has succeeded.", body = crate::types::RoleView, content_type = "application/json"), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon50, content_type = "application/json"), (status = 403, description = "The signed-in User has not the Access that this needs.", body = crate::types::Anon51, content_type = "application/json")),
         )]
         pub(crate) async fn run(AxState(call): AxState<Call>, request: AxRequest) -> AxResponse {
             let (mut parts, body) = request.into_parts();
@@ -6403,7 +6932,7 @@ pub mod jidoka_api {
             description = "The Project's own layer says this of the Role from now on, replacing what it said; for a User with admin Access to the Project. A body that says nothing removes what the layer said.",
             params(("project" = String, Path), ("role" = String, Path)),
             request_body(content = crate::types::RoleView, content_type = "application/json"),
-            responses((status = 200, description = "The request has succeeded.", body = crate::types::RoleView, content_type = "application/json"), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon41, content_type = "application/json"), (status = 403, description = "The signed-in User has not the Access that this needs.", body = crate::types::Anon42, content_type = "application/json"), (status = 422, description = "What was sent is not a setting or a Pipeline the Factory can use.", body = crate::types::Anon43, content_type = "application/json")),
+            responses((status = 200, description = "The request has succeeded.", body = crate::types::RoleView, content_type = "application/json"), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon52, content_type = "application/json"), (status = 403, description = "The signed-in User has not the Access that this needs.", body = crate::types::Anon53, content_type = "application/json"), (status = 422, description = "What was sent is not a setting or a Pipeline the Factory can use.", body = crate::types::Anon54, content_type = "application/json")),
         )]
         pub(crate) async fn run(AxState(call): AxState<Call>, request: AxRequest) -> AxResponse {
             let (mut parts, body) = request.into_parts();
@@ -6565,7 +7094,7 @@ pub mod jidoka_api {
             path = "/api/settings",
             operation_id = "readSettings",
             description = "What the Factory is set to do; for a Factory admin.",
-            responses((status = 200, description = "The request has succeeded.", body = crate::types::FactorySettings, content_type = "application/json"), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon93, content_type = "application/json"), (status = 403, description = "The signed-in User has not the Access that this needs.", body = crate::types::Anon94, content_type = "application/json")),
+            responses((status = 200, description = "The request has succeeded.", body = crate::types::FactorySettings, content_type = "application/json"), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon104, content_type = "application/json"), (status = 403, description = "The signed-in User has not the Access that this needs.", body = crate::types::Anon105, content_type = "application/json")),
         )]
         pub(crate) async fn run(AxState(call): AxState<Call>, request: AxRequest) -> AxResponse {
             let (mut parts, body) = request.into_parts();
@@ -6668,7 +7197,7 @@ pub mod jidoka_api {
             operation_id = "setSettings",
             description = "The Factory is set to do as this says from now on; for a Factory admin.",
             request_body(content = crate::types::FactorySettings, content_type = "application/json"),
-            responses((status = 200, description = "The request has succeeded.", body = crate::types::FactorySettings, content_type = "application/json"), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon95, content_type = "application/json"), (status = 403, description = "The signed-in User has not the Access that this needs.", body = crate::types::Anon96, content_type = "application/json"), (status = 422, description = "What was sent is not a setting or a Pipeline the Factory can use.", body = crate::types::Anon97, content_type = "application/json")),
+            responses((status = 200, description = "The request has succeeded.", body = crate::types::FactorySettings, content_type = "application/json"), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon106, content_type = "application/json"), (status = 403, description = "The signed-in User has not the Access that this needs.", body = crate::types::Anon107, content_type = "application/json"), (status = 422, description = "What was sent is not a setting or a Pipeline the Factory can use.", body = crate::types::Anon108, content_type = "application/json")),
         )]
         pub(crate) async fn run(AxState(call): AxState<Call>, request: AxRequest) -> AxResponse {
             let (mut parts, body) = request.into_parts();
@@ -6796,7 +7325,7 @@ pub mod jidoka_api {
             path = "/api/sign-in-forges",
             operation_id = "listSignInForges",
             description = "The Forges a person may sign in with, as a Factory admin sees them.",
-            responses((status = 200, description = "The request has succeeded.", body = crate::types::SignInForgeList, content_type = "application/json"), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon82, content_type = "application/json"), (status = 403, description = "The signed-in User has not the Access that this needs.", body = crate::types::Anon83, content_type = "application/json")),
+            responses((status = 200, description = "The request has succeeded.", body = crate::types::SignInForgeList, content_type = "application/json"), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon93, content_type = "application/json"), (status = 403, description = "The signed-in User has not the Access that this needs.", body = crate::types::Anon94, content_type = "application/json")),
         )]
         pub(crate) async fn run(AxState(call): AxState<Call>, request: AxRequest) -> AxResponse {
             let (mut parts, body) = request.into_parts();
@@ -6899,7 +7428,7 @@ pub mod jidoka_api {
             operation_id = "removeSignInForge",
             description = "A person may sign in with the Forge no more, and its secret is forgotten; for a Factory admin.",
             params(("name" = String, Path)),
-            responses((status = 204, description = "The layer says nothing more: what it held is removed."), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon90, content_type = "application/json"), (status = 403, description = "The signed-in User has not the Access that this needs.", body = crate::types::Anon91, content_type = "application/json"), (status = 404, description = "There is no such Forge to sign in with.", body = crate::types::Anon92, content_type = "application/json")),
+            responses((status = 204, description = "The layer says nothing more: what it held is removed."), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon101, content_type = "application/json"), (status = 403, description = "The signed-in User has not the Access that this needs.", body = crate::types::Anon102, content_type = "application/json"), (status = 404, description = "There is no such Forge to sign in with.", body = crate::types::Anon103, content_type = "application/json")),
         )]
         pub(crate) async fn run(AxState(call): AxState<Call>, request: AxRequest) -> AxResponse {
             let (mut parts, body) = request.into_parts();
@@ -7021,7 +7550,7 @@ pub mod jidoka_api {
             operation_id = "readSignInForge",
             description = "A Forge a person may sign in with; for a Factory admin.",
             params(("name" = String, Path)),
-            responses((status = 200, description = "The request has succeeded.", body = crate::types::SignInForgeView, content_type = "application/json"), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon84, content_type = "application/json"), (status = 403, description = "The signed-in User has not the Access that this needs.", body = crate::types::Anon85, content_type = "application/json"), (status = 404, description = "There is no such Forge to sign in with.", body = crate::types::Anon86, content_type = "application/json")),
+            responses((status = 200, description = "The request has succeeded.", body = crate::types::SignInForgeView, content_type = "application/json"), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon95, content_type = "application/json"), (status = 403, description = "The signed-in User has not the Access that this needs.", body = crate::types::Anon96, content_type = "application/json"), (status = 404, description = "There is no such Forge to sign in with.", body = crate::types::Anon97, content_type = "application/json")),
         )]
         pub(crate) async fn run(AxState(call): AxState<Call>, request: AxRequest) -> AxResponse {
             let (mut parts, body) = request.into_parts();
@@ -7144,7 +7673,7 @@ pub mod jidoka_api {
             description = "A person may sign in with the Forge as this says from now on, replacing what it was told of it; for a Factory admin.",
             params(("name" = String, Path)),
             request_body(content = crate::types::SignInForgeSetting, content_type = "application/json"),
-            responses((status = 200, description = "The request has succeeded.", body = crate::types::SignInForgeView, content_type = "application/json"), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon87, content_type = "application/json"), (status = 403, description = "The signed-in User has not the Access that this needs.", body = crate::types::Anon88, content_type = "application/json"), (status = 422, description = "What was sent is not a setting or a Pipeline the Factory can use.", body = crate::types::Anon89, content_type = "application/json")),
+            responses((status = 200, description = "The request has succeeded.", body = crate::types::SignInForgeView, content_type = "application/json"), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon98, content_type = "application/json"), (status = 403, description = "The signed-in User has not the Access that this needs.", body = crate::types::Anon99, content_type = "application/json"), (status = 422, description = "What was sent is not a setting or a Pipeline the Factory can use.", body = crate::types::Anon100, content_type = "application/json")),
         )]
         pub(crate) async fn run(AxState(call): AxState<Call>, request: AxRequest) -> AxResponse {
             let (mut parts, body) = request.into_parts();
@@ -7315,7 +7844,7 @@ pub mod jidoka_api {
             operation_id = "finishSignIn",
             description = "The Forge sends the browser back with a code: if its account is invited, or is a configured Factory admin, and has no passkey yet, it is signed in.",
             params(("forge" = String, Path), ("state" = Option<String>, Query), ("code" = Option<String>, Query), ("error" = Option<String>, Query)),
-            responses((status = 302, description = "The Forge's account is a User: the browser goes on to the Factory's page, signed in by a cookie.", headers(("location" = String), ("set-cookie" = String))), (status = 403, description = "The Forge's answer does not make the account a User: it is not invited, it has a passkey, or the attempt was not this browser's.", body = crate::types::Anon27, content_type = "application/json"), (status = 404, description = "There is no such Forge.", body = crate::types::Anon28, content_type = "application/json")),
+            responses((status = 302, description = "The Forge's account is a User: the browser goes on to the Factory's page, signed in by a cookie.", headers(("location" = String), ("set-cookie" = String))), (status = 403, description = "The Forge's answer does not make the account a User: it is not invited, it has a passkey, or the attempt was not this browser's.", body = crate::types::Anon38, content_type = "application/json"), (status = 404, description = "There is no such Forge.", body = crate::types::Anon39, content_type = "application/json")),
         )]
         pub(crate) async fn run(AxState(call): AxState<Call>, request: AxRequest) -> AxResponse {
             let (mut parts, body) = request.into_parts();
@@ -7468,7 +7997,7 @@ pub mod jidoka_api {
             operation_id = "startSignIn",
             description = "The first sign-in begins: the browser is sent to the Forge's authorization page.",
             params(("forge" = String, Path)),
-            responses((status = 302, description = "The browser goes to the Forge to sign in, with a cookie that holds the attempt.", headers(("location" = String), ("set-cookie" = String))), (status = 404, description = "There is no such Forge.", body = crate::types::Anon26, content_type = "application/json")),
+            responses((status = 302, description = "The browser goes to the Forge to sign in, with a cookie that holds the attempt.", headers(("location" = String), ("set-cookie" = String))), (status = 404, description = "There is no such Forge.", body = crate::types::Anon37, content_type = "application/json")),
         )]
         pub(crate) async fn run(AxState(call): AxState<Call>, request: AxRequest) -> AxResponse {
             let (mut parts, body) = request.into_parts();
@@ -7593,7 +8122,7 @@ pub mod jidoka_api {
             path = "/api/sign-out",
             operation_id = "signOut",
             description = "The signed-in User ends their sign-in.",
-            responses((status = 204, description = "The sign-in is ended: the cookie is taken from the browser.", headers(("set-cookie" = String))), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon29, content_type = "application/json")),
+            responses((status = 204, description = "The sign-in is ended: the cookie is taken from the browser.", headers(("set-cookie" = String))), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon40, content_type = "application/json")),
         )]
         pub(crate) async fn run(AxState(call): AxState<Call>, request: AxRequest) -> AxResponse {
             let (mut parts, body) = request.into_parts();
@@ -7692,7 +8221,7 @@ pub mod jidoka_api {
             path = "/api/updates",
             operation_id = "getUpdates",
             description = "Factory version, Outpost versions, and recent self-update history (Factory admin only).",
-            responses((status = 200, description = "The request has succeeded.", body = crate::types::UpdatesOverview, content_type = "application/json"), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon127, content_type = "application/json"), (status = 403, description = "The signed-in User has not the Access that this needs.", body = crate::types::Anon128, content_type = "application/json")),
+            responses((status = 200, description = "The request has succeeded.", body = crate::types::UpdatesOverview, content_type = "application/json"), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon138, content_type = "application/json"), (status = 403, description = "The signed-in User has not the Access that this needs.", body = crate::types::Anon139, content_type = "application/json")),
         )]
         pub(crate) async fn run(AxState(call): AxState<Call>, request: AxRequest) -> AxResponse {
             let (mut parts, body) = request.into_parts();
@@ -7795,7 +8324,7 @@ pub mod jidoka_api {
             operation_id = "triggerFactoryUpdate",
             description = "Trigger a self-update of the Factory itself (Factory admin only).",
             request_body(content = crate::types::UpdateTriggerBody, content_type = "application/json"),
-            responses((status = 200, description = "The request has succeeded.", body = crate::types::UpdateRequestView, content_type = "application/json"), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon129, content_type = "application/json"), (status = 403, description = "The signed-in User has not the Access that this needs.", body = crate::types::Anon130, content_type = "application/json"), (status = 409, description = "A self-update request was refused (not configured or already in progress).", body = crate::types::Anon131, content_type = "application/json")),
+            responses((status = 200, description = "The request has succeeded.", body = crate::types::UpdateRequestView, content_type = "application/json"), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon140, content_type = "application/json"), (status = 403, description = "The signed-in User has not the Access that this needs.", body = crate::types::Anon141, content_type = "application/json"), (status = 409, description = "A self-update request was refused (not configured or already in progress).", body = crate::types::Anon142, content_type = "application/json")),
         )]
         pub(crate) async fn run(AxState(call): AxState<Call>, request: AxRequest) -> AxResponse {
             let (mut parts, body) = request.into_parts();
@@ -7933,7 +8462,7 @@ pub mod jidoka_api {
             description = "Queue a self-update for a registered Outpost (Factory admin only).",
             params(("id" = crate::types::OutpostId, Path)),
             request_body(content = crate::types::UpdateTriggerBody, content_type = "application/json"),
-            responses((status = 200, description = "The request has succeeded.", body = crate::types::UpdateRequestView, content_type = "application/json"), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon132, content_type = "application/json"), (status = 403, description = "The signed-in User has not the Access that this needs.", body = crate::types::Anon133, content_type = "application/json"), (status = 404, description = "There is no such Outpost.", body = crate::types::Anon134, content_type = "application/json"), (status = 409, description = "A self-update request was refused (not configured or already in progress).", body = crate::types::Anon135, content_type = "application/json")),
+            responses((status = 200, description = "The request has succeeded.", body = crate::types::UpdateRequestView, content_type = "application/json"), (status = 401, description = "The request names no signed-in User.", body = crate::types::Anon143, content_type = "application/json"), (status = 403, description = "The signed-in User has not the Access that this needs.", body = crate::types::Anon144, content_type = "application/json"), (status = 404, description = "There is no such Outpost.", body = crate::types::Anon145, content_type = "application/json"), (status = 409, description = "A self-update request was refused (not configured or already in progress).", body = crate::types::Anon146, content_type = "application/json")),
         )]
         pub(crate) async fn run(AxState(call): AxState<Call>, request: AxRequest) -> AxResponse {
             let (mut parts, body) = request.into_parts();
@@ -8014,6 +8543,7 @@ pub mod jidoka_api {
             + ReadGlobalRole
             + SetGlobalRole
             + Health
+            + ListInboxProjects
             + ListManagerAuthorizations
             + EndManagerAuthorization
             + ListManagerRequests
@@ -8023,7 +8553,9 @@ pub mod jidoka_api {
             + WhoAmI
             + DecideStep
             + FollowUpMessage
+            + DecideGuardedHandoff
             + ReplyToMessage
+            + ResolveInput
             + ListEnrolments
             + CreateEnrolment
             + CancelEnrolment
@@ -8044,6 +8576,7 @@ pub mod jidoka_api {
             + ListFailures
             + ListInbox
             + ReplaceWorker
+            + ListMergeWaits
             + ListPipelines
             + ClearPipeline
             + ReadPipeline
@@ -8072,6 +8605,7 @@ pub mod jidoka_api {
         let router = read_global_role::mount(router, api);
         let router = set_global_role::mount(router, api);
         let router = health::mount(router, api);
+        let router = list_inbox_projects::mount(router, api);
         let router = list_manager_authorizations::mount(router, api);
         let router = end_manager_authorization::mount(router, api);
         let router = list_manager_requests::mount(router, api);
@@ -8081,7 +8615,9 @@ pub mod jidoka_api {
         let router = who_am_i::mount(router, api);
         let router = decide_step::mount(router, api);
         let router = follow_up_message::mount(router, api);
+        let router = decide_guarded_handoff::mount(router, api);
         let router = reply_to_message::mount(router, api);
+        let router = resolve_input::mount(router, api);
         let router = list_enrolments::mount(router, api);
         let router = create_enrolment::mount(router, api);
         let router = cancel_enrolment::mount(router, api);
@@ -8102,6 +8638,7 @@ pub mod jidoka_api {
         let router = list_failures::mount(router, api);
         let router = list_inbox::mount(router, api);
         let router = replace_worker::mount(router, api);
+        let router = list_merge_waits::mount(router, api);
         let router = list_pipelines::mount(router, api);
         let router = clear_pipeline::mount(router, api);
         let router = read_pipeline::mount(router, api);
@@ -8140,6 +8677,7 @@ pub mod jidoka_api {
             read_global_role::run,
             set_global_role::run,
             health::run,
+            list_inbox_projects::run,
             list_manager_authorizations::run,
             end_manager_authorization::run,
             list_manager_requests::run,
@@ -8149,7 +8687,9 @@ pub mod jidoka_api {
             who_am_i::run,
             decide_step::run,
             follow_up_message::run,
+            decide_guarded_handoff::run,
             reply_to_message::run,
+            resolve_input::run,
             list_enrolments::run,
             create_enrolment::run,
             cancel_enrolment::run,
@@ -8170,6 +8710,7 @@ pub mod jidoka_api {
             list_failures::run,
             list_inbox::run,
             replace_worker::run,
+            list_merge_waits::run,
             list_pipelines::run,
             clear_pipeline::run,
             read_pipeline::run,
@@ -8196,11 +8737,13 @@ pub mod jidoka_api {
             crate::types::EventView,
             crate::types::MessageView,
             crate::types::FailureView,
+            crate::types::MergeWaitView,
             crate::types::Reply,
             crate::types::FollowUp,
             crate::types::FollowUpRecorded,
             crate::types::Replied,
             crate::types::StepDecision,
+            crate::types::GuardedHandoffDecision,
             crate::types::ForgeView,
             crate::types::Me,
             crate::types::PasskeyRelyingParty,
@@ -8247,76 +8790,6 @@ pub mod jidoka_api {
             crate::types::Seq,
             crate::types::Anon3,
             crate::types::Anon4,
-            crate::types::Anon60,
-            crate::types::Anon61,
-            crate::types::Anon68,
-            crate::types::Anon69,
-            crate::types::Anon70,
-            crate::types::Anon62,
-            crate::types::Anon63,
-            crate::types::Anon64,
-            crate::types::Anon65,
-            crate::types::Anon66,
-            crate::types::Anon67,
-            crate::types::Anon55,
-            crate::types::Anon56,
-            crate::types::Anon57,
-            crate::types::Anon58,
-            crate::types::Anon59,
-            crate::types::Anon111,
-            crate::types::Anon112,
-            crate::types::Anon113,
-            crate::types::Anon101,
-            crate::types::Anon106,
-            crate::types::Anon107,
-            crate::types::Anon108,
-            crate::types::Anon102,
-            crate::types::Anon103,
-            crate::types::Anon104,
-            crate::types::Anon105,
-            crate::types::Anon109,
-            crate::types::Anon110,
-            crate::types::Anon30,
-            crate::types::Anon22,
-            crate::types::Anon23,
-            crate::types::Anon24,
-            crate::types::Anon25,
-            crate::types::Anon18,
-            crate::types::Anon19,
-            crate::types::Anon20,
-            crate::types::Anon21,
-            crate::types::Anon14,
-            crate::types::Anon15,
-            crate::types::Anon16,
-            crate::types::Anon17,
-            crate::types::Anon124,
-            crate::types::Anon122,
-            crate::types::Anon123,
-            crate::types::Anon125,
-            crate::types::Anon126,
-            crate::types::Anon1,
-            crate::types::Anon2,
-            crate::types::Anon116,
-            crate::types::Anon117,
-            crate::types::Anon118,
-            crate::types::Anon114,
-            crate::types::Anon115,
-            crate::types::Anon5,
-            crate::types::Anon6,
-            crate::types::Anon7,
-            crate::types::Anon10,
-            crate::types::Anon11,
-            crate::types::Anon119,
-            crate::types::Anon120,
-            crate::types::Anon121,
-            crate::types::Anon34,
-            crate::types::Anon35,
-            crate::types::Anon31,
-            crate::types::Anon32,
-            crate::types::Anon33,
-            crate::types::Anon38,
-            crate::types::Anon36,
-            crate::types::Anon37,
             crate::types::Anon71,
             crate::types::Anon72,
             crate::types::Anon79,
@@ -8328,34 +8801,74 @@ pub mod jidoka_api {
             crate::types::Anon76,
             crate::types::Anon77,
             crate::types::Anon78,
-            crate::types::Anon12,
-            crate::types::Anon13,
+            crate::types::Anon66,
+            crate::types::Anon67,
+            crate::types::Anon68,
+            crate::types::Anon69,
+            crate::types::Anon70,
             crate::types::Anon8,
-            crate::types::Anon9,
-            crate::types::Anon98,
-            crate::types::Anon99,
-            crate::types::Anon100,
-            crate::types::Anon44,
-            crate::types::Anon45,
-            crate::types::Anon52,
-            crate::types::Anon53,
-            crate::types::Anon54,
-            crate::types::Anon46,
-            crate::types::Anon47,
-            crate::types::Anon48,
-            crate::types::Anon49,
-            crate::types::Anon50,
-            crate::types::Anon51,
-            crate::types::Anon39,
-            crate::types::Anon40,
+            crate::types::Anon122,
+            crate::types::Anon123,
+            crate::types::Anon124,
+            crate::types::Anon112,
+            crate::types::Anon117,
+            crate::types::Anon118,
+            crate::types::Anon119,
+            crate::types::Anon113,
+            crate::types::Anon114,
+            crate::types::Anon115,
+            crate::types::Anon116,
+            crate::types::Anon120,
+            crate::types::Anon121,
             crate::types::Anon41,
+            crate::types::Anon25,
+            crate::types::Anon26,
+            crate::types::Anon27,
+            crate::types::Anon28,
+            crate::types::Anon21,
+            crate::types::Anon22,
+            crate::types::Anon23,
+            crate::types::Anon24,
+            crate::types::Anon29,
+            crate::types::Anon30,
+            crate::types::Anon31,
+            crate::types::Anon32,
+            crate::types::Anon17,
+            crate::types::Anon18,
+            crate::types::Anon19,
+            crate::types::Anon20,
+            crate::types::Anon33,
+            crate::types::Anon34,
+            crate::types::Anon35,
+            crate::types::Anon36,
+            crate::types::Anon135,
+            crate::types::Anon133,
+            crate::types::Anon134,
+            crate::types::Anon136,
+            crate::types::Anon137,
+            crate::types::Anon1,
+            crate::types::Anon2,
+            crate::types::Anon127,
+            crate::types::Anon128,
+            crate::types::Anon129,
+            crate::types::Anon125,
+            crate::types::Anon126,
+            crate::types::Anon5,
+            crate::types::Anon6,
+            crate::types::Anon7,
+            crate::types::Anon13,
+            crate::types::Anon14,
+            crate::types::Anon130,
+            crate::types::Anon131,
+            crate::types::Anon132,
+            crate::types::Anon45,
+            crate::types::Anon46,
             crate::types::Anon42,
             crate::types::Anon43,
-            crate::types::Anon93,
-            crate::types::Anon94,
-            crate::types::Anon95,
-            crate::types::Anon96,
-            crate::types::Anon97,
+            crate::types::Anon44,
+            crate::types::Anon49,
+            crate::types::Anon47,
+            crate::types::Anon48,
             crate::types::Anon82,
             crate::types::Anon83,
             crate::types::Anon90,
@@ -8367,19 +8880,60 @@ pub mod jidoka_api {
             crate::types::Anon87,
             crate::types::Anon88,
             crate::types::Anon89,
-            crate::types::Anon27,
-            crate::types::Anon28,
-            crate::types::Anon26,
-            crate::types::Anon29,
-            crate::types::Anon127,
-            crate::types::Anon128,
-            crate::types::Anon129,
-            crate::types::Anon130,
-            crate::types::Anon131,
-            crate::types::Anon132,
-            crate::types::Anon133,
-            crate::types::Anon134,
-            crate::types::Anon135
+            crate::types::Anon15,
+            crate::types::Anon16,
+            crate::types::Anon11,
+            crate::types::Anon12,
+            crate::types::Anon109,
+            crate::types::Anon110,
+            crate::types::Anon111,
+            crate::types::Anon9,
+            crate::types::Anon10,
+            crate::types::Anon55,
+            crate::types::Anon56,
+            crate::types::Anon63,
+            crate::types::Anon64,
+            crate::types::Anon65,
+            crate::types::Anon57,
+            crate::types::Anon58,
+            crate::types::Anon59,
+            crate::types::Anon60,
+            crate::types::Anon61,
+            crate::types::Anon62,
+            crate::types::Anon50,
+            crate::types::Anon51,
+            crate::types::Anon52,
+            crate::types::Anon53,
+            crate::types::Anon54,
+            crate::types::Anon104,
+            crate::types::Anon105,
+            crate::types::Anon106,
+            crate::types::Anon107,
+            crate::types::Anon108,
+            crate::types::Anon93,
+            crate::types::Anon94,
+            crate::types::Anon101,
+            crate::types::Anon102,
+            crate::types::Anon103,
+            crate::types::Anon95,
+            crate::types::Anon96,
+            crate::types::Anon97,
+            crate::types::Anon98,
+            crate::types::Anon99,
+            crate::types::Anon100,
+            crate::types::Anon38,
+            crate::types::Anon39,
+            crate::types::Anon37,
+            crate::types::Anon40,
+            crate::types::Anon138,
+            crate::types::Anon139,
+            crate::types::Anon140,
+            crate::types::Anon141,
+            crate::types::Anon142,
+            crate::types::Anon143,
+            crate::types::Anon144,
+            crate::types::Anon145,
+            crate::types::Anon146
         ))
     )]
     pub struct ApiDoc;
@@ -8401,6 +8955,7 @@ pub mod jidoka_api {
                 ("readGlobalRole", &[], false, None),
                 ("setGlobalRole", &[], false, Some(true)),
                 ("health", &[], false, None),
+                ("listInboxProjects", &[], false, None),
                 ("listManagerAuthorizations", &[], false, None),
                 ("endManagerAuthorization", &[], false, None),
                 ("listManagerRequests", &[], false, None),
@@ -8410,7 +8965,9 @@ pub mod jidoka_api {
                 ("whoAmI", &[], false, None),
                 ("decideStep", &[], false, Some(true)),
                 ("followUpMessage", &[], false, Some(true)),
+                ("decideGuardedHandoff", &[], false, Some(true)),
                 ("replyToMessage", &[], false, Some(true)),
+                ("resolveInput", &[], false, None),
                 ("listEnrolments", &[], false, None),
                 ("createEnrolment", &[], false, None),
                 ("cancelEnrolment", &[], false, None),
@@ -8431,6 +8988,7 @@ pub mod jidoka_api {
                 ("listFailures", &[], false, None),
                 ("listInbox", &[], false, None),
                 ("replaceWorker", &[], false, None),
+                ("listMergeWaits", &[], false, None),
                 ("listPipelines", &[], false, None),
                 ("clearPipeline", &[], false, None),
                 ("readPipeline", &[], false, None),

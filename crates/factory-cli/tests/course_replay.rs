@@ -9,25 +9,56 @@
 
 use std::sync::Arc;
 
-use anyhow::Result;
-use jidoka_domain::pipeline::State as CourseState;
-use jidoka_factory_cli::drive::{Driver as FactoryDriver, worker_for};
-use jidoka_factory_store::{Event, Issue, Store, WorkerId};
+use anyhow::{Context as _, Result, ensure};
+use jidoka_domain::intent::{IntentKind, VisibleId};
+use jidoka_domain::merge::{MergeObservation, MergeReconciliation, reconcile_merge};
+use jidoka_domain::pipeline::{MergeOutcome, State as CourseState};
+use jidoka_factory_cli::drive::{Driver as FactoryDriver, mechanical_merge_advance, worker_for};
+use jidoka_factory_cli::wrq::BranchTrees;
+use jidoka_factory_store::{
+    Event, Fleet, ForgeIntent, Intents, Issue, MergeEffect, Merges, Store, WorkerId,
+};
 use jidoka_factory_store_sqlite::Sqlite;
+use jidoka_forge::Revision;
 use quint_connect::{Config, Driver, State, Step, quint_run, switch};
 use serde::Deserialize;
 
 const ISSUE: &str = "p#1";
-/// The Role of each Step of `dev`, in the order of the Steps: the model numbers Roles as it numbers Steps.
+/// The last Role is included to replay attempts by a merger Worker that should not exist.
 const ROLES: [&str; 4] = ["planner", "developer", "reviewer", "merger"];
 const STEPS: [&str; 4] = ["plan", "develop", "review", "merge"];
-/// The outcomes of the Pipeline, numbered as the model numbers them: a Step has only its own, and the others are named to be refused.
-const OUTCOMES: [&str; 5] = ["planned", "done", "approved", "changes_requested", "merged"];
+const OUTCOMES: [&str; 7] = [
+    "planned",
+    "done",
+    "approved",
+    "changes_requested",
+    "merged",
+    "return_to_development",
+    "return_to_review",
+];
+const HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+struct StableBranch;
+
+impl BranchTrees for StableBranch {
+    fn head_tree(&self, _: &str, _: &str) -> Result<Option<String>, String> {
+        Ok(Some("b".repeat(40)))
+    }
+
+    fn revision(&self, project: &str, branch: &str) -> Result<Option<Revision>, String> {
+        Ok(self.head_tree(project, branch)?.map(|tree| Revision {
+            sha: HEAD.to_owned(),
+            tree,
+        }))
+    }
+}
 
 #[derive(Debug, PartialEq, Eq, Deserialize)]
 struct Observed {
     at: i64,
     visits: i64,
+    #[serde(rename = "lastOutcome")]
+    last_outcome: i64,
     c0: i64,
     c1: i64,
     c2: i64,
@@ -56,8 +87,10 @@ impl Default for Replay {
             )
             .unwrap();
         store.set_kinds("o1", &["claude-code".to_owned()]).unwrap();
+        store.set_hosts("o1", &[("host".to_owned(), 1)]).unwrap();
         Self {
-            driver: FactoryDriver::new(Arc::clone(&store), vec!["o1".to_owned()]),
+            driver: FactoryDriver::new(Arc::clone(&store), vec!["o1".to_owned()])
+                .with_branches(Arc::new(StableBranch)),
             store,
             seq: 0,
         }
@@ -67,8 +100,13 @@ impl Default for Replay {
 impl Replay {
     /// An Outpost reports that an Agent said it is done, and the Factory looks at it.
     fn say_done(&mut self, worker: &str, outcome: &str) {
+        let worker_id = WorkerId(worker.to_owned());
+        if let Some((_, true)) = self.store.worker_standing(&worker_id).unwrap() {
+            self.store.bind(&worker_id, "o1", "host").unwrap();
+        }
         self.seq += 1;
-        let body = serde_json::json!({"worker": worker, "outcome": outcome}).to_string();
+        let body =
+            serde_json::json!({"worker": worker, "outcome": outcome, "head_sha": HEAD}).to_string();
         self.store
             .accept_events(
                 "o1",
@@ -126,9 +164,13 @@ impl Replay {
 impl State<Replay> for Observed {
     fn from_driver(driver: &Replay) -> Result<Self> {
         let row = driver.store.course(ISSUE)?.unwrap();
+        let last_outcome = row.visits.last().map_or(Ok(-1), |(_, outcome)| {
+            i64::try_from(OUTCOMES.iter().position(|name| *name == outcome.0).unwrap())
+        })?;
         Ok(Self {
             at: i64::try_from(driver.at())?,
             visits: i64::try_from(row.visits.len())?,
+            last_outcome,
             c0: driver.current(0),
             c1: driver.current(1),
             c2: driver.current(2),
@@ -159,6 +201,41 @@ impl Driver for Replay {
                 let at = self.at();
                 let worker = self.current_worker(at);
                 self.say_done(&worker, OUTCOMES[usize::try_from(outcome)?]);
+            },
+            mechanical(outcome: u64, observed: u64) => {
+                let outcome = [
+                    MergeOutcome::Merged,
+                    MergeOutcome::ReturnToDevelopment,
+                    MergeOutcome::ReturnToReview,
+                ][usize::try_from(outcome)? - 4];
+                let observed = match observed {
+                    0 => None,
+                    1 => Some(HEAD),
+                    _ => Some("another head"),
+                };
+                if outcome != MergeOutcome::Merged
+                    || reconcile_merge(HEAD, MergeObservation::Merged(observed)) == MergeReconciliation::Confirmed
+                {
+                    let row = self.store.course(ISSUE)?.context("missing Course during merge replay")?;
+                    let change = mechanical_merge_advance(ISSUE, &row, outcome)
+                        .map_err(anyhow::Error::msg)?;
+                    if outcome == MergeOutcome::Merged {
+                        let id = "land:p#1:1";
+                        self.store.record_intent(&ForgeIntent {
+                            id: id.to_owned(), project: "p".to_owned(), target: "1".to_owned(),
+                            visible_id: VisibleId::from_u32(1), kind: IntentKind::Merge,
+                            body: serde_json::json!({"expected_head_sha": HEAD}).to_string(),
+                            decided_at: 1, completed_at: None,
+                        })?;
+                        let mut progress = self.store.merge_progress(ISSUE)?;
+                        progress.intent = Some(id.to_owned());
+                        ensure!(self.store.save_merge(ISSUE, &progress, MergeEffect {
+                            complete: Some(id), advance: Some(&change), ..MergeEffect::default()
+                        }, 2)?, "the confirmed merge should commit");
+                    } else {
+                        self.store.advance("o1", 0, Some(&change), 1)?;
+                    }
+                }
             },
             wild(role: u64, w: u64, outcome: u64) => {
                 let worker = worker_for(ISSUE, ROLES[usize::try_from(role)?], usize::try_from(w)?);

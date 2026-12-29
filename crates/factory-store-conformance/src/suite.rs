@@ -1,7 +1,7 @@
 use jidoka_domain::agent::AgentKind;
 use jidoka_domain::intent::{IntentKind, VisibleId};
 use jidoka_domain::pipeline::{
-    Course, Next, Outcome, Pipeline, State as CourseState, Step, StepName,
+    Course, MergeOutcome, Next, Outcome, Pipeline, State as CourseState, Step, StepName,
 };
 use jidoka_domain::strategy::{Capability, QuotaReport, SubscriptionId};
 use jidoka_factory_store::{
@@ -10,9 +10,11 @@ use jidoka_factory_store::{
     Sealed, SecretError, Settings, SignIns,
 };
 use jidoka_factory_store::{
-    Advance, CommandId, CourseRow, Error, Event, FailureId, FailureRefusal, Failures, Inbox, Issue,
-    Key, Kind, MessageId, MessageRefusal, Messages, Refusal, Replier, Resolution, RoleSetting,
-    Sender, Standing, State, Store, Subject, Thing, WorkerId,
+    Advance, CommandId, CourseRow, Error, Event, FailureId, FailureRefusal, Failures,
+    ForgeInputComment, GuardedActor, Inbox, Issue, Key, Kind, MergeCheckWait, MergeDecisionPurpose,
+    MergeEffect, MergeProgress, MergeReturn, MergeWorkerBinding, Merges, Message, MessageId,
+    MessageRefusal, Messages, NewMergeRequest, Refusal, Replier, Resolution, RoleSetting, Sender,
+    Standing, State, Store, Stored, Subject, Thing, WorkerId,
 };
 
 fn key(issue: &str) -> Key {
@@ -60,6 +62,7 @@ pub fn conformance<
         + Managers
         + Quotas
         + Intents
+        + Merges
         + jidoka_factory_store::Findings
         + jidoka_factory_store::Usage
         + jidoka_factory_store::Updates,
@@ -85,6 +88,7 @@ pub fn conformance<
     a_layer_says_of_a_role_what_it_was_last_told(&make());
     a_layer_holds_pipelines_by_name(&make());
     the_projects_are_kept_with_their_sealed_tokens_and_a_key_is_rotated_all_together(&make());
+    a_project_with_work_and_no_known_repository_cannot_be_bound(&make());
     the_forges_to_sign_in_with_are_kept_with_their_sealed_secrets(&make());
     what_the_factory_is_set_to_do_is_the_default_until_it_is_set(&make());
     the_limits_of_a_role_are_told_with_it_or_alone(&make());
@@ -118,6 +122,41 @@ pub fn conformance<
     the_first_reply_closes_a_message_and_an_escalation_goes_with_its_request(&make());
     quotas_and_capabilities_are_persisted_and_role_models_round_trip(&make());
     forge_intents_and_input_messages_are_persisted(&make());
+    merge_intents_change_only_with_the_current_revision(&make());
+    merge_confirmation_advances_the_course_and_completes_the_intent(&make());
+    only_the_reviewing_outpost_can_authorize_a_head(&make(), true);
+    only_the_reviewing_outpost_can_authorize_a_head(&make(), false);
+    confirming_an_unindexed_legacy_intent_keeps_completion_scheduled(&make());
+    merge_progress_keeps_the_decision_and_check_deadline_across_waits(&make());
+    replacing_a_merge_decision_supersedes_its_open_messages(&make());
+    merge_handoffs_deduplicate_by_subject(&make());
+    check_handoffs_retire_only_obsolete_requests(&make());
+    merge_return_and_worker_binding_commit_together(&make(), false);
+    merge_return_and_worker_binding_commit_together(&make(), true);
+    a_host_must_still_have_room_for_the_returning_worker(&make());
+    a_review_refresh_requires_current_access_and_an_eligible_slot(&make());
+    let store = make();
+    merge_claims_are_exclusive(&store, &store);
+    accepted_heads_belong_to_individual_visits(&make());
+    guarded_handoffs_require_an_explicit_decision_for_the_bound_head(&make());
+    guarded_handoff_approval_does_not_transfer_between_path_sets(&make());
+    displaced_guarded_heads_are_retired_without_a_reply(&make());
+    guarded_handoffs_recheck_access_and_manager_authorization(&make());
+    open_forge_inputs_keep_an_active_course_scheduled_without_progress(&make());
+    forge_inputs_are_delivered_once_per_agent_role(&make());
+    forge_inputs_are_delivered_once_per_source_and_routed_inbox(&make());
+    changed_forge_input_coverage_requires_a_new_decision(&make());
+    editing_the_latest_forge_input_replaces_the_snapshot(&make());
+    editing_a_resolved_forge_input_requires_a_new_decision(&make());
+    editing_an_earlier_forge_input_replaces_the_snapshot(&make());
+    editing_earlier_text_and_appending_retires_the_prior_snapshot(&make());
+    deleted_input_is_retired_only_within_its_observed_scope(&make());
+    resolving_a_forge_input_covers_earlier_comments_in_its_source(&make());
+    native_forge_resolution_closes_inputs_without_a_factory_decision(&make());
+    withdrawing_forge_inputs_redacts_only_linked_copies(&make());
+    public_forge_inputs_are_delivered_again_after_withdrawal(&make());
+    a_withdrawal_fences_older_forge_input_snapshots(&make());
+    a_directory_change_fences_older_forge_input_snapshots(&make());
 }
 
 fn placing_records_the_command_and_its_event(store: &impl Store) {
@@ -151,9 +190,9 @@ fn superseding_voids_and_refuses_the_old_claims(store: &impl Store) {
     let first = store.place(&key("i1"), worker("w1"), 10).unwrap();
     let second = store.supersede(&key("i1"), worker("w2"), 11).unwrap();
     assert_eq!(second, CommandId(2));
-    let old = store.claim(first, 12).unwrap().unwrap().claim;
+    let old = store.claim("o1", first, 12).unwrap().unwrap().claim;
     assert!(!old.granted, "the voided Command is refused");
-    let answer = store.claim(second, 13).unwrap().unwrap();
+    let answer = store.claim("o1", second, 13).unwrap().unwrap();
     assert_eq!(answer.command.key, key("i1"));
     assert_eq!(answer.command.id, second);
     let new = answer.claim;
@@ -180,7 +219,7 @@ fn command_ids_are_unique_across_records(store: &impl Store) {
     let one = store.place(&key("i1"), worker("w1"), 10).unwrap();
     let two = store.place(&key("i2"), worker("w2"), 11).unwrap();
     assert_eq!((one, two), (CommandId(1), CommandId(2)));
-    let claim = store.claim(two, 12).unwrap().unwrap().claim;
+    let claim = store.claim("o1", two, 12).unwrap().unwrap().claim;
     assert!(
         claim.granted,
         "the claim is decided in the Command's own record"
@@ -189,11 +228,11 @@ fn command_ids_are_unique_across_records(store: &impl Store) {
 
 fn claims_are_granted_again_and_unknown_ones_are_none(store: &impl Store) {
     let command = store.place(&key("i1"), worker("w1"), 10).unwrap();
-    let first = store.claim(command, 11).unwrap().unwrap().claim;
-    let second = store.claim(command, 12).unwrap().unwrap().claim;
+    let first = store.claim("o1", command, 11).unwrap().unwrap().claim;
+    let second = store.claim("o1", command, 12).unwrap().unwrap().claim;
     assert!(first.granted && second.granted);
     assert_eq!(first, second);
-    assert_eq!(store.claim(CommandId(99), 13).unwrap(), None);
+    assert_eq!(store.claim("o1", CommandId(99), 13).unwrap(), None);
 }
 
 fn commands_and_supersessions_are_read_by_cursor(store: &impl Store) {
@@ -393,7 +432,7 @@ fn what_was_written_is_what_is_read_back(store: &impl Store) {
 
     // A refused claim says where the Command stands.
     store.supersede(&key("i1"), worker("w2"), 3).unwrap();
-    let refused = store.claim(CommandId(1), 4).unwrap().unwrap();
+    let refused = store.claim("o1", CommandId(1), 4).unwrap().unwrap();
     assert!(!refused.claim.granted);
     assert_eq!(refused.standing, jidoka_factory_store::Status::Voided);
 
@@ -522,27 +561,25 @@ fn a_course_is_advanced_with_its_next_worker_and_the_place_looked_at(store: &imp
         Some((triage.clone(), true))
     );
 
-    let step = |state: CourseState, next: Option<(&str, &str)>| Advance {
+    let pipeline = jidoka_domain::pipeline::dev();
+    let mut course = Course::begin(&pipeline);
+    let step = |course: &Course, name: &str| Advance {
         issue: "i1".to_owned(),
-        course: row(state),
-        next: next.map(|(role, name)| (role.to_owned(), worker(name))),
+        course: CourseRow::of("dev", &pipeline, course),
+        next: Some(("planner".to_owned(), worker(name))),
         close: false,
         decision: None,
     };
+    let first = step(&course, "w2");
+    store.advance("o1", 1, Some(&first), 10).unwrap();
+    assert_eq!(store.course("i1").unwrap(), None, "no Event was stored");
+    assert_eq!(store.driven("o1").unwrap(), 0);
     store
-        .advance(
-            "o1",
-            3,
-            Some(&step(at("write"), Some(("planner", "w2")))),
-            10,
-        )
+        .accept_events("o1", &[event(1), event(2), event(3), event(4)])
         .unwrap();
-    assert_eq!(
-        store.course("i1").unwrap().unwrap(),
-        row(at("write")),
-        "where it stands, its visits and the Pipeline it follows, as they were written"
-    );
-    assert_eq!(store.driven("o1").unwrap(), 3);
+    store.advance("o1", 1, Some(&first), 10).unwrap();
+    assert_eq!(store.course("i1").unwrap(), Some(first.course));
+    assert_eq!(store.driven("o1").unwrap(), 1);
     let planner = Key {
         issue: "i1".to_owned(),
         role: "planner".to_owned(),
@@ -553,13 +590,11 @@ fn a_course_is_advanced_with_its_next_worker_and_the_place_looked_at(store: &imp
     );
 
     // A later visit of the Role replaces its Worker, as a supersession does.
+    course
+        .done(&pipeline, &Outcome("planned".to_owned()))
+        .unwrap();
     store
-        .advance(
-            "o1",
-            4,
-            Some(&step(at("review"), Some(("planner", "w3")))),
-            11,
-        )
+        .advance("o1", 2, Some(&step(&course, "w3")), 11)
         .unwrap();
     assert_eq!(
         store.worker_standing(&worker("w2")).unwrap(),
@@ -569,7 +604,7 @@ fn a_course_is_advanced_with_its_next_worker_and_the_place_looked_at(store: &imp
         store.worker_standing(&worker("w3")).unwrap(),
         Some((planner, true))
     );
-    assert_eq!(store.course("i1").unwrap().unwrap().state, at("review"));
+    assert_eq!(store.course("i1").unwrap().unwrap().state, *course.state());
     assert_eq!(
         kinds(store),
         [
@@ -581,26 +616,24 @@ fn a_course_is_advanced_with_its_next_worker_and_the_place_looked_at(store: &imp
         ]
     );
 
-    // Looking at Events that changed nothing only moves the place, and never back.
-    store.advance("o1", 9, None, 12).unwrap();
-    assert_eq!(store.driven("o1").unwrap(), 9);
-    store.advance("o1", 5, None, 13).unwrap();
-    assert_eq!(store.driven("o1").unwrap(), 9);
+    // Looking at Events that changed nothing only moves the cursor, never past a gap or back.
+    store.advance("o1", 4, None, 12).unwrap();
+    assert_eq!(store.driven("o1").unwrap(), 2);
+    store.advance("o1", 3, None, 12).unwrap();
+    store.advance("o1", 2, None, 13).unwrap();
+    assert_eq!(store.driven("o1").unwrap(), 3);
     assert_eq!(store.driven("o2").unwrap(), 0, "each Outpost has its own");
 
     // A refused step writes nothing: not the Course, not the Events, not the place.
-    let refused = store.advance(
-        "o1",
-        20,
-        Some(&step(at("polish"), Some(("planner", "w1")))),
-        14,
-    );
+    let before = store.course("i1").unwrap();
+    course.done(&pipeline, &Outcome("done".to_owned())).unwrap();
+    let refused = store.advance("o1", 4, Some(&step(&course, "w1")), 14);
     assert!(matches!(
         refused,
         Err(Error::Refused(Refusal::UsedElsewhere))
     ));
-    assert_eq!(store.course("i1").unwrap().unwrap().state, at("review"));
-    assert_eq!(store.driven("o1").unwrap(), 9);
+    assert_eq!(store.course("i1").unwrap(), before);
+    assert_eq!(store.driven("o1").unwrap(), 3);
     assert_eq!(kinds(store).len(), 5);
 }
 
@@ -615,7 +648,7 @@ fn the_end_of_a_course_closes_the_workers_of_its_issue(store: &impl Store) {
     store
         .advance(
             "o1",
-            1,
+            0,
             Some(&step(at("write"), Some(("ui_reviewer", "w1")), false)),
             10,
         )
@@ -636,7 +669,7 @@ fn the_end_of_a_course_closes_the_workers_of_its_issue(store: &impl Store) {
     assert_eq!(active_before.len(), 1);
     assert_eq!(active_before[0].0, "i1");
     let over = step(CourseState::Completed, None, true);
-    store.advance("o1", 2, Some(&over), 13).unwrap();
+    store.advance("o1", 0, Some(&over), 13).unwrap();
     assert_eq!(store.active_courses().unwrap().len(), 0);
     for (name, current) in [("w1", false), ("w2", false), ("w9", true)] {
         assert_eq!(
@@ -663,7 +696,7 @@ fn the_end_of_a_course_closes_the_workers_of_its_issue(store: &impl Store) {
         "the Outpost learns of both when it reconciles"
     );
     // Closing again closes nothing.
-    store.advance("o1", 3, Some(&over), 14).unwrap();
+    store.advance("o1", 0, Some(&over), 14).unwrap();
     assert_eq!(kinds(store).len(), before + 4);
 }
 
@@ -844,6 +877,7 @@ fn docs() -> Pipeline {
         name: StepName(name.to_owned()),
         role: role.to_owned(),
         optional,
+        factory_merge: false,
         routes: routes
             .iter()
             .map(|(outcome, next)| {
@@ -965,15 +999,20 @@ fn the_projects_are_kept_with_their_sealed_tokens_and_a_key_is_rotated_all_toget
     );
     assert_eq!(store.secret("project/gadgets/token").unwrap(), None);
 
-    // Without a token the one a Project had is kept; what else it says is replaced.
     let mut again = project("widgets", "acme/widgets", "");
-    "gitea".clone_into(&mut again.forge);
+    "https://FORGE.example:443/".clone_into(&mut again.url);
     again.close_on_completion = false;
     store.set_project(&again, None).unwrap();
     let kept = store.projects().unwrap();
-    assert_eq!(kept[1].forge, "gitea");
+    assert_eq!(kept[1].url, "https://forge.example");
     assert!(!kept[1].close_on_completion);
     assert_eq!(kept[1].token_last_four, "WXYZ");
+    refuses_project_rebinding(store, &again, &sealed("k2", "ABCD"));
+    assert_eq!(store.projects().unwrap(), kept);
+    assert_eq!(
+        store.secret("project/widgets/token").unwrap(),
+        Some(sealed("k1", "WXYZ"))
+    );
     // The repository of one Project is not another's.
     assert!(
         store
@@ -982,13 +1021,32 @@ fn the_projects_are_kept_with_their_sealed_tokens_and_a_key_is_rotated_all_toget
     );
     assert_eq!(store.projects().unwrap().len(), 2);
 
-    // A key is rotated for every secret that is under another key, all together, and what is under the current key is left.
-    store
-        .set_project(
-            &project("gadgets", "acme/gadgets", ""),
-            Some(&sealed("k2", "")),
-        )
-        .unwrap();
+    rotates_project_secrets(
+        store,
+        &again,
+        &project("gadgets", "acme/gadgets", ""),
+        sealed,
+    );
+
+    assert!(store.remove_project("widgets").unwrap());
+    assert_eq!(store.secret("project/widgets/token").unwrap(), None);
+    assert!(!store.remove_project("widgets").unwrap());
+    assert!(matches!(
+        store.set_project(&project("widgets", "acme/mirror", ""), None),
+        Err(Error::ProjectRepository)
+    ));
+    assert_eq!(store.projects().unwrap().len(), 1);
+    store.set_project(&again, None).unwrap();
+    assert_eq!(store.projects().unwrap()[1].repo, "acme/widgets");
+}
+
+fn rotates_project_secrets(
+    store: &impl Registry,
+    widgets: &ProjectRow,
+    gadgets: &ProjectRow,
+    sealed: impl Fn(&str, &str) -> Sealed,
+) {
+    store.set_project(gadgets, Some(&sealed("k2", ""))).unwrap();
     let wrap_again = |name: &str, old: &Sealed| {
         Ok(Sealed {
             key: "k2".to_owned(),
@@ -1004,14 +1062,9 @@ fn the_projects_are_kept_with_their_sealed_tokens_and_a_key_is_rotated_all_toget
     assert_eq!(store.rewrap_secrets("k2", &wrap_again).unwrap(), 0);
     // A secret that cannot be sealed again stops the rotation and changes none.
     store
-        .set_project(&again, Some(&sealed("k1", "WXYZ")))
+        .set_project(widgets, Some(&sealed("k1", "WXYZ")))
         .unwrap();
-    store
-        .set_project(
-            &project("gadgets", "acme/gadgets", ""),
-            Some(&sealed("k1", "")),
-        )
-        .unwrap();
+    store.set_project(gadgets, Some(&sealed("k1", ""))).unwrap();
     let failing = |name: &str, old: &Sealed| {
         if name.contains("widgets") {
             Err(SecretError::Unsealed)
@@ -1025,12 +1078,81 @@ fn the_projects_are_kept_with_their_sealed_tokens_and_a_key_is_rotated_all_toget
         "k1",
         "gadgets was sealed again first, and is as it was"
     );
+}
 
-    // A Project is forgotten with its token, once.
-    assert!(store.remove_project("widgets").unwrap());
-    assert_eq!(store.secret("project/widgets/token").unwrap(), None);
-    assert!(!store.remove_project("widgets").unwrap());
-    assert_eq!(store.projects().unwrap().len(), 1);
+fn refuses_project_rebinding(store: &impl Registry, existing: &ProjectRow, token: &Sealed) {
+    for (forge, url, repo) in [
+        ("gitea", "https://forge.example", "acme/widgets"),
+        ("forgejo", "https://forge.example/mirror", "acme/widgets"),
+        ("forgejo", "https://mirror.example", "acme/widgets"),
+        ("forgejo", "https://forge.example", "acme/mirror"),
+    ] {
+        let other = ProjectRow {
+            forge: forge.to_owned(),
+            url: url.to_owned(),
+            repo: repo.to_owned(),
+            ..existing.clone()
+        };
+        assert!(matches!(
+            store.set_project(&other, Some(token)),
+            Err(Error::ProjectRepository)
+        ));
+    }
+}
+
+fn a_project_with_work_and_no_known_repository_cannot_be_bound(
+    store: &(impl Registry + Intents + People + Store),
+) {
+    use jidoka_auth::{Account, ProjectId};
+
+    let intent = merge_intent("merge-unbound", "head");
+    store.record_intent(&intent).unwrap();
+    let pipeline = jidoka_domain::pipeline::dev();
+    let advance = Advance {
+        issue: "gadgets#1".to_owned(),
+        course: CourseRow::of("dev", &pipeline, &Course::begin(&pipeline)),
+        next: None,
+        close: false,
+        decision: None,
+    };
+    store.advance("o1", 0, Some(&advance), 10).unwrap();
+    let issue = Issue {
+        project: "sprockets".to_owned(),
+        number: 1,
+        title: "a registered issue".to_owned(),
+    };
+    store
+        .adopt_issue(&issue, "triage", worker("triage-sprockets-1"), 11)
+        .unwrap();
+    let admins = [("forgejo".to_owned(), "root".to_owned())];
+    store
+        .change_directory(&admins, 12, "adopt a Project", &mut |directory| {
+            let admin = directory.forge_sign_in(
+                &Account {
+                    forge: "forgejo".to_owned(),
+                    id: "1".to_owned(),
+                    username: "root".to_owned(),
+                },
+                12,
+            )?;
+            directory.adopt(admin, &ProjectId("cogs".to_owned()))
+        })
+        .unwrap();
+    for id in ["widgets", "gadgets", "sprockets", "cogs"] {
+        let project = ProjectRow {
+            id: id.to_owned(),
+            forge: "forgejo".to_owned(),
+            url: "https://forge.example".to_owned(),
+            repo: "acme/mirror".to_owned(),
+            close_on_completion: true,
+            token_last_four: String::new(),
+        };
+        assert!(matches!(
+            store.set_project(&project, None),
+            Err(Error::ProjectRepository)
+        ));
+    }
+    assert_eq!(store.projects().unwrap(), []);
 }
 
 fn the_forges_to_sign_in_with_are_kept_with_their_sealed_secrets(store: &impl Registry) {
@@ -1057,11 +1179,21 @@ fn the_forges_to_sign_in_with_are_kept_with_their_sealed_secrets(store: &impl Re
         .unwrap();
     let mut github = forge("gh", "");
     "github".clone_into(&mut github.kind);
-    github.api = Some("https://api.github.com".to_owned());
+    "https://github.com".clone_into(&mut github.url);
     github.issuer = None;
     github.pkce = false;
     store.set_sign_in_forge(&github, None).unwrap();
-    github.secret_last_four = String::new();
+    "https://github-web.example".clone_into(&mut github.url);
+    github.api = Some("https://API.GITHUB.com:443/".to_owned());
+    store.set_sign_in_forge(&github, None).unwrap();
+    let wrong_api = ForgeRow {
+        api: Some("https://other.example".to_owned()),
+        ..github.clone()
+    };
+    assert!(matches!(
+        store.set_sign_in_forge(&wrong_api, None),
+        Err(Error::ForgeAuthority)
+    ));
     assert_eq!(
         store.sign_in_forges().unwrap(),
         [github.clone(), forge("work", "WXYZ")]
@@ -1071,19 +1203,56 @@ fn the_forges_to_sign_in_with_are_kept_with_their_sealed_secrets(store: &impl Re
         Some(sealed("WXYZ"))
     );
 
-    // Without a secret the one a Forge had is kept; what else it says is replaced.
+    // Without a secret the one a Forge had is kept; equivalent endpoint spelling is allowed.
     let mut again = forge("work", "");
+    "https://GITLAB.example:443/".clone_into(&mut again.url);
     "def".clone_into(&mut again.client_id);
     store.set_sign_in_forge(&again, None).unwrap();
     let kept = store.sign_in_forges().unwrap();
     assert_eq!(kept[1].client_id, "def");
     assert_eq!(kept[1].secret_last_four, "WXYZ");
 
-    // A Forge is forgotten with its secret, once.
+    let other = ForgeRow {
+        url: "https://gitlab.example/another-instance".to_owned(),
+        ..again.clone()
+    };
+    let other_kind = ForgeRow {
+        kind: "forgejo".to_owned(),
+        ..again.clone()
+    };
+    for changed in [&other, &other_kind] {
+        assert!(matches!(
+            store.set_sign_in_forge(changed, Some(&sealed("ABCD"))),
+            Err(Error::ForgeAuthority)
+        ));
+    }
+    assert_eq!(
+        store.secret("forge/work/client_secret").unwrap(),
+        Some(sealed("WXYZ"))
+    );
+
+    // Removing a Forge forgets its secret, not the authority of its name.
     assert!(store.remove_sign_in_forge("work").unwrap());
     assert_eq!(store.secret("forge/work/client_secret").unwrap(), None);
     assert!(!store.remove_sign_in_forge("work").unwrap());
-    assert_eq!(store.sign_in_forges().unwrap().len(), 1);
+    assert_eq!(store.sign_in_forges().unwrap(), [github]);
+    let identity = store
+        .forge_identities()
+        .unwrap()
+        .into_iter()
+        .find(|identity| identity.name == "work")
+        .unwrap();
+    assert_eq!(identity.kind, again.kind);
+    assert_eq!(identity.url, again.url);
+    assert_eq!(identity.api, again.api);
+    assert!(matches!(
+        store.set_sign_in_forge(&other, Some(&sealed("ABCD"))),
+        Err(Error::ForgeAuthority)
+    ));
+    store
+        .set_sign_in_forge(&again, Some(&sealed("ABCD")))
+        .unwrap();
+    assert_eq!(store.sign_in_forges().unwrap()[1].secret_last_four, "ABCD");
 }
 
 fn what_the_factory_is_set_to_do_is_the_default_until_it_is_set(store: &impl Registry) {
@@ -1610,7 +1779,7 @@ fn a_course_that_reaches_an_optional_step_asks_and_the_decision_moves_the_course
     };
     // The request is written with the Course, in one transaction, and is the Factory's own: nothing is delivered for its answer.
     store
-        .advance("o1", 1, Some(&step(deciding("polish"), true)), 10)
+        .advance("o1", 0, Some(&step(deciding("polish"), true)), 10)
         .unwrap();
     let asked = store
         .inbox(Some("p"), &Inbox::Coordinator, true, MessageId(0), 10)
@@ -2297,7 +2466,7 @@ fn the_hosts_of_an_outpost_are_what_it_last_said_and_the_workers_are_bound_to_th
     let bound = |name: &str, outpost: &str, host: &str| Bound {
         worker: worker(name),
         outpost: outpost.to_owned(),
-        host: host.to_owned(),
+        host: Some(host.to_owned()),
     };
     assert_eq!(
         store.bound().unwrap(),
@@ -2601,6 +2770,2457 @@ fn forge_intents_and_input_messages_are_persisted(store: &(impl Intents + Messag
     assert_eq!(msg.body, "Please add a regression test.");
 }
 
+fn merge_intent(id: &str, head: &str) -> ForgeIntent {
+    ForgeIntent {
+        id: id.to_owned(),
+        project: "widgets".to_owned(),
+        kind: IntentKind::Merge,
+        target: "42".to_owned(),
+        visible_id: VisibleId::from_u32(0x00A1_B2C3),
+        body: head.to_owned(),
+        decided_at: 10,
+        completed_at: None,
+    }
+}
+
+/// Verify that two connections to the same store cannot both record a merge decision at one revision.
+///
+/// # Panics
+/// When the store commits both decisions or fails to keep the winning Intent.
+pub fn competing_merge_decisions(first: &(impl Merges + Intents), second: &impl Merges) {
+    let issue = "widgets#1";
+    let intent_a = merge_intent("merge-a", "head-a");
+    let intent_b = merge_intent("merge-b", "head-b");
+    let next_a = first.merge_progress(issue).unwrap();
+    let next_b = second.merge_progress(issue).unwrap();
+    let start = std::sync::Barrier::new(2);
+    let decide = |store: &dyn Merges, mut next: MergeProgress, intent: &ForgeIntent| {
+        next.intent = Some(intent.id.clone());
+        next.number = Some(42);
+        start.wait();
+        store
+            .save_merge(
+                issue,
+                &next,
+                MergeEffect {
+                    record: Some(intent),
+                    ..MergeEffect::default()
+                },
+                10,
+            )
+            .unwrap()
+    };
+    let (a, b) = std::thread::scope(|scope| {
+        let a = scope.spawn(|| decide(first, next_a, &intent_a));
+        let b = scope.spawn(|| decide(second, next_b, &intent_b));
+        (a.join().unwrap(), b.join().unwrap())
+    });
+    assert_ne!(a, b);
+    let winner = if a { intent_a } else { intent_b };
+    assert_eq!(
+        first.merge_progress(issue).unwrap().intent.as_deref(),
+        Some(winner.id.as_str())
+    );
+    assert_eq!(first.pending_intents("widgets").unwrap(), [winner]);
+}
+
+/// Verify that independent clients exclude reconciliation only for the claimed issue.
+///
+/// # Panics
+/// When the same issue can be claimed twice, or a claim survives dropping its guard.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "PostgreSQL releases the session lock after observing the disconnect, without notifying this client. Pace the bounded reacquisition check instead of opening sessions in a tight loop."
+)]
+pub fn merge_claims_are_exclusive(first: &impl Merges, second: &impl Merges) {
+    let claim = first.try_lock_merge("widgets#1").unwrap().unwrap();
+    claim.check().unwrap();
+    assert!(second.try_lock_merge("widgets#1").unwrap().is_none());
+    assert!(second.try_lock_merge("widgets#2").unwrap().is_some());
+    drop(claim);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+    while second.try_lock_merge("widgets#1").unwrap().is_none() {
+        assert!(std::time::Instant::now() < deadline, "claim survived drop");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+fn merge_intents_change_only_with_the_current_revision(store: &(impl Merges + Intents + Store)) {
+    let issue = "widgets#1";
+    let first = merge_intent("merge-a", "head-a");
+    let second = merge_intent("merge-b", "head-b");
+    let mut next = store.merge_progress(issue).unwrap();
+    next.number = Some(42);
+    next.intent = Some(first.id.clone());
+    next.wait = Some("Required check is pending".to_owned());
+    let record = |intent| MergeEffect {
+        record: Some(intent),
+        ..MergeEffect::default()
+    };
+    assert!(store.save_merge(issue, &next, record(&first), 10).unwrap());
+    assert_eq!(store.unfinished_merges("widgets").unwrap(), [issue]);
+    assert_eq!(
+        store.unfinished_merges("other").unwrap(),
+        Vec::<String>::new()
+    );
+
+    next.intent = Some(second.id.clone());
+    assert!(!store.save_merge(issue, &next, record(&second), 11).unwrap());
+    assert_eq!(store.intent_by_id(&second.id).unwrap(), None);
+
+    let mut held = store.merge_progress(issue).unwrap();
+    assert_eq!(held.intent.as_deref(), Some(first.id.as_str()));
+    assert!(!held.receipt);
+    held.receipt = true;
+    assert!(
+        store
+            .save_merge(issue, &held, MergeEffect::default(), 11)
+            .unwrap()
+    );
+    let held = store.merge_progress(issue).unwrap();
+    assert_eq!(held.intent.as_deref(), Some(first.id.as_str()));
+    assert!(held.receipt);
+    assert_eq!(held.wait_since, Some(10));
+    next.version = held.version;
+    store
+        .save_merge(
+            issue,
+            &next,
+            MergeEffect {
+                retire: Some("missing"),
+                ..record(&second)
+            },
+            12,
+        )
+        .unwrap_err();
+    assert_eq!(store.intent_by_id(&second.id).unwrap(), None);
+    assert_eq!(store.merge_progress(issue).unwrap(), held);
+
+    assert!(
+        store
+            .save_merge(
+                issue,
+                &next,
+                MergeEffect {
+                    retire: Some(&first.id),
+                    ..record(&second)
+                },
+                13,
+            )
+            .unwrap()
+    );
+    assert_eq!(store.pending_intents("widgets").unwrap(), [second]);
+    assert_eq!(store.intent_by_id(&first.id).unwrap(), Some(first));
+    let mut next = store.merge_progress(issue).unwrap();
+    assert_eq!(next.wait_since, Some(10));
+    assert!(!next.receipt);
+    next.wait = Some("Guarded path approval needed".to_owned());
+    assert!(
+        store
+            .save_merge(issue, &next, MergeEffect::default(), 14)
+            .unwrap()
+    );
+    assert_eq!(store.merge_progress(issue).unwrap().wait_since, Some(14));
+    assert!(
+        kinds(store)
+            .iter()
+            .any(|kind| kind == "merge_intent_retired")
+    );
+}
+
+fn confirming_an_unindexed_legacy_intent_keeps_completion_scheduled(
+    store: &(impl Merges + Intents),
+) {
+    let issue = "widgets#1";
+    let intent = merge_intent("merge-mr:widgets:1", "head-a");
+    store.record_intent(&intent).unwrap();
+    assert_eq!(
+        store.unfinished_merges("widgets").unwrap(),
+        Vec::<String>::new()
+    );
+    let progress = store.merge_progress(issue).unwrap();
+    assert!(
+        store
+            .save_merge(
+                issue,
+                &progress,
+                MergeEffect {
+                    complete: Some(&intent.id),
+                    ..MergeEffect::default()
+                },
+                15
+            )
+            .unwrap()
+    );
+    assert_eq!(store.pending_intents("widgets").unwrap(), []);
+    assert_eq!(store.unfinished_merges("widgets").unwrap(), [issue]);
+}
+
+fn merge_confirmation_advances_the_course_and_completes_the_intent(
+    store: &(impl Merges + Intents + Store + Fleet + jidoka_factory_store::Findings),
+) {
+    let issue = "widgets#1";
+    let pipeline = jidoka_domain::pipeline::dev();
+    let mut course = Course::begin(&pipeline);
+    let reviewed = accept_replacement_review(store, issue, &pipeline, &mut course);
+    let mut advance = reviewed.clone();
+    let stored = store.course(issue).unwrap().unwrap();
+    assert!(
+        stored
+            .definition
+            .is_factory_merge(&StepName("merge".to_owned()))
+    );
+
+    let intent = merge_intent("merge-a", "head-a");
+    let progress = MergeProgress {
+        number: Some(42),
+        intent: Some(intent.id.clone()),
+        wait: Some("Awaiting Forge confirmation".to_owned()),
+        ..MergeProgress::default()
+    };
+    assert!(
+        store
+            .save_merge(
+                issue,
+                &progress,
+                MergeEffect {
+                    record: Some(&intent),
+                    ..MergeEffect::default()
+                },
+                11,
+            )
+            .unwrap()
+    );
+    course.merge_done(&pipeline, MergeOutcome::Merged).unwrap();
+    advance.course = CourseRow::of("dev", &pipeline, &course);
+    advance.close = true;
+    let mut next = store.merge_progress(issue).unwrap();
+    next.finalized = true;
+    next.intent = None;
+    next.wait = None;
+    assert!(
+        store
+            .save_merge(
+                issue,
+                &next,
+                MergeEffect {
+                    complete: Some(&intent.id),
+                    advance: Some(&advance),
+                    ..MergeEffect::default()
+                },
+                12,
+            )
+            .unwrap()
+    );
+    assert_eq!(
+        store
+            .intent_by_id(&intent.id)
+            .unwrap()
+            .unwrap()
+            .completed_at,
+        Some(12)
+    );
+    assert_eq!(
+        store.unfinished_merges("widgets").unwrap(),
+        Vec::<String>::new()
+    );
+    assert_eq!(store.merge_progress(issue).unwrap().wait_since, None);
+    assert_stale_review_cannot_resurrect_merge(store, &advance.course, &reviewed);
+}
+
+fn accept_replacement_review(
+    store: &(impl Store + Fleet + jidoka_factory_store::Findings),
+    issue: &str,
+    pipeline: &Pipeline,
+    course: &mut Course,
+) -> Advance {
+    for outcome in ["planned", "done"] {
+        course.done(pipeline, &Outcome(outcome.to_owned())).unwrap();
+    }
+    let reviewer = Key {
+        issue: issue.to_owned(),
+        role: "reviewer".to_owned(),
+    };
+    let review = CourseRow::of("dev", pipeline, course);
+    let mut advance = Advance {
+        issue: issue.to_owned(),
+        course: review.clone(),
+        next: Some((reviewer.role.clone(), worker("reviewer-1"))),
+        close: false,
+        decision: None,
+    };
+    store.advance("outpost", 0, Some(&advance), 9).unwrap();
+    let done = |seq, worker| Event {
+        kind: "agent_done".to_owned(),
+        body: format!(r#"{{"worker":"{worker}","outcome":"approved"}}"#),
+        ..event(seq)
+    };
+    store
+        .accept_events(
+            "outpost",
+            &[
+                done(1, "reviewer-1"),
+                done(2, "reviewer-2"),
+                done(3, "reviewer-2"),
+            ],
+        )
+        .unwrap();
+    course
+        .done(pipeline, &Outcome("approved".to_owned()))
+        .unwrap();
+    advance.course = CourseRow::of("dev", pipeline, course);
+    advance.next = None;
+
+    // The Driver prepared the Advance while reviewer-1 was current. Replacement does not move the Course.
+    store
+        .set_hosts("outpost", &[("host".to_owned(), 1)])
+        .unwrap();
+    store
+        .bind(&worker("reviewer-1"), "outpost", "host")
+        .unwrap();
+    store
+        .supersede(&reviewer, worker("reviewer-2"), 10)
+        .unwrap();
+    store
+        .bind(&worker("reviewer-2"), "outpost", "host")
+        .unwrap();
+    assert!(
+        !store
+            .advance_with_findings("outpost", 1, Some(&advance), None, None, 10)
+            .unwrap()
+    );
+    assert_eq!(store.course(issue).unwrap(), Some(review));
+    assert_eq!(store.done_decision("outpost", 1).unwrap(), Some(false));
+    assert!(
+        store
+            .advance_with_findings("outpost", 2, Some(&advance), None, None, 10)
+            .unwrap()
+    );
+    assert_eq!(store.done_decision("outpost", 2).unwrap(), Some(true));
+    advance
+}
+
+fn only_the_reviewing_outpost_can_authorize_a_head(
+    store: &(impl Store + Fleet + People + jidoka_factory_store::Findings),
+    bound: bool,
+) {
+    use jidoka_factory_store::{AcceptedHead, FindingsCommit};
+
+    let (_, writer, _) = merge_access(store);
+    store
+        .change_directory(&[], 3, "register another Outpost", &mut |directory| {
+            directory.register_outpost(writer, "o2")
+        })
+        .unwrap();
+    let issue = "widgets#1";
+    let pipeline = jidoka_domain::pipeline::dev();
+    let mut course = Course::begin(&pipeline);
+    for outcome in ["planned", "done"] {
+        course
+            .done(&pipeline, &Outcome(outcome.to_owned()))
+            .unwrap();
+    }
+    let review = CourseRow::of("dev", &pipeline, &course);
+    let worker = worker("review-worker");
+    let mut advance = Advance {
+        issue: issue.to_owned(),
+        course: review.clone(),
+        next: Some(("reviewer".to_owned(), worker.clone())),
+        close: false,
+        decision: None,
+    };
+    store.advance("o1", 0, Some(&advance), 10).unwrap();
+    if bound {
+        store.set_hosts("o1", &[("host".to_owned(), 1)]).unwrap();
+        store.bind(&worker, "o1", "host").unwrap();
+    } else {
+        let start = store.commands_after(0, 10).unwrap()[0].id;
+        assert!(store.claim("o1", start, 11).unwrap().unwrap().claim.granted);
+        assert!(store.claim("o2", start, 12).unwrap().is_none());
+        assert!(store.claim("o1", start, 13).unwrap().unwrap().claim.granted);
+    }
+
+    course
+        .done(&pipeline, &Outcome("approved".to_owned()))
+        .unwrap();
+    advance.course = CourseRow::of("dev", &pipeline, &course);
+    advance.next = None;
+    let head = AcceptedHead {
+        sha: "a".repeat(40),
+        tree: "b".repeat(40),
+        evidence: vec!["check-1".to_owned()],
+    };
+    let done = Event {
+        kind: "agent_done".to_owned(),
+        body: format!(
+            r#"{{"worker":"{}","outcome":"approved","head_sha":"{}","evidence_json":"[\"check-1\"]"}}"#,
+            worker.0, head.sha
+        ),
+        ..event(1)
+    };
+    let findings = FindingsCommit {
+        accepted_head: Some(head.clone()),
+        ..FindingsCommit::default()
+    };
+    let submit = |outpost| {
+        store
+            .accept_events(outpost, std::slice::from_ref(&done))
+            .unwrap();
+        store
+            .advance_with_findings(outpost, 1, Some(&advance), Some(&findings), None, 14)
+            .unwrap()
+    };
+
+    assert!(!submit("o2"));
+    assert_eq!(store.done_decision("o2", 1).unwrap(), Some(false));
+    assert_eq!(store.course(issue).unwrap(), Some(review));
+    assert_eq!(store.accepted_head(issue, 3).unwrap(), None);
+    assert!(submit("o1"));
+    assert_eq!(store.done_decision("o1", 1).unwrap(), Some(true));
+    assert_eq!(store.course(issue).unwrap(), Some(advance.course));
+    assert_eq!(store.accepted_head(issue, 3).unwrap(), Some(head));
+}
+
+fn assert_stale_review_cannot_resurrect_merge(
+    store: &(impl Merges + Store + jidoka_factory_store::Findings),
+    completed: &CourseRow,
+    reviewed: &Advance,
+) {
+    use jidoka_domain::finding::Severity;
+    use jidoka_factory_store::{AcceptedHead, FindingsCommit, NewFinding};
+
+    let issue = reviewed.issue.as_str();
+    let findings = FindingsCommit {
+        new_findings: vec![NewFinding {
+            issue: issue.to_owned(),
+            step: "review".to_owned(),
+            role: "reviewer".to_owned(),
+            categories: vec!["correctness".to_owned()],
+            severity: Severity::Major,
+            location: "src/lib.rs:10".to_owned(),
+            problem: "Missing check".to_owned(),
+            fix: "Validate input".to_owned(),
+            blocking: true,
+        }],
+        accepted_head: Some(AcceptedHead {
+            sha: "stale-head".to_owned(),
+            tree: "tree".to_owned(),
+            evidence: vec![],
+        }),
+        ..FindingsCommit::default()
+    };
+    let before = kinds(store);
+    // Both Drivers computed this Advance at review, before another Driver and the merge won.
+    // The first uses the same Event again; the second holds the next Event for the old visit.
+    for (seq, accepted) in [(2, true), (3, false)] {
+        assert!(
+            !store
+                .advance_with_findings("outpost", seq, Some(reviewed), Some(&findings), None, 13)
+                .unwrap()
+        );
+        assert_eq!(store.driven("outpost").unwrap(), seq);
+        assert_eq!(store.done_decision("outpost", seq).unwrap(), Some(accepted));
+        assert_eq!(store.course(issue).unwrap().as_ref(), Some(completed));
+        assert!(store.merge_progress(issue).unwrap().finalized);
+        assert_eq!(store.open_findings(issue, None).unwrap(), Vec::new());
+        assert_eq!(store.accepted_head(issue, 3).unwrap(), None);
+        assert_eq!(kinds(store), before);
+    }
+}
+
+fn merge_progress_keeps_the_decision_and_check_deadline_across_waits(
+    store: &(impl Merges + Messages),
+) {
+    let issue = "widgets#1";
+    let next = MergeProgress {
+        wait: Some("waiting for required checks".to_owned()),
+        check_wait: Some(MergeCheckWait {
+            head: "head-a".to_owned(),
+            since: 9,
+        }),
+        returns: vec![
+            MergeReturn {
+                head: "head-a".to_owned(),
+                reasons: vec!["failed checks".to_owned(), "rebase".to_owned()],
+                finding: None,
+            },
+            MergeReturn {
+                head: "head-b".to_owned(),
+                reasons: vec!["rebase".to_owned()],
+                finding: None,
+            },
+            MergeReturn {
+                head: "head-b".to_owned(),
+                reasons: vec!["blocking Finding #42".to_owned()],
+                finding: Some(42),
+            },
+        ],
+        ..MergeProgress::default()
+    };
+    let message = NewMergeRequest {
+        body: "Choose what to do next",
+        head: "head-a",
+        purpose: &MergeDecisionPurpose::ChecksTimeout,
+    };
+    let request = || MergeEffect {
+        request: Some(&message),
+        ..MergeEffect::default()
+    };
+    store
+        .save_merge(
+            issue,
+            &next,
+            MergeEffect {
+                complete: Some("missing intent"),
+                ..request()
+            },
+            10,
+        )
+        .unwrap_err();
+    let inbox = || {
+        store
+            .inbox(
+                Some("widgets"),
+                &Inbox::Coordinator,
+                false,
+                MessageId(0),
+                10,
+            )
+            .unwrap()
+    };
+    assert_eq!(inbox(), Vec::<(MessageId, Message)>::new());
+    assert_eq!(
+        store.merge_progress(issue).unwrap(),
+        MergeProgress::default()
+    );
+
+    assert!(store.save_merge(issue, &next, request(), 11).unwrap());
+    assert!(!store.save_merge(issue, &next, request(), 12).unwrap());
+    let mut held = store.merge_progress(issue).unwrap();
+    let decision = held.decision.clone().unwrap();
+    assert_eq!(decision.head, "head-a");
+    assert_eq!(decision.purpose, MergeDecisionPurpose::ChecksTimeout);
+    let messages = inbox();
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0].0, decision.message);
+    assert_eq!(messages[0].1.kind, Kind::DecisionRequest);
+    assert_eq!(messages[0].1.body, "Choose what to do next");
+
+    held.wait = Some("Forge unavailable".to_owned());
+    assert!(
+        store
+            .save_merge(issue, &held, MergeEffect::default(), 15)
+            .unwrap()
+    );
+    let read = store.merge_progress(issue).unwrap();
+    assert_eq!(read.wait_since, Some(15));
+    assert_eq!(read.check_wait, next.check_wait);
+    assert_eq!(read.returns, next.returns);
+    assert_eq!(read.decision, Some(decision));
+}
+
+fn replacing_a_merge_decision_supersedes_its_open_messages(store: &(impl Merges + Messages)) {
+    let issue = "widgets#1";
+    let save_request = |progress: &MergeProgress, request: &NewMergeRequest<'_>, at| {
+        assert!(
+            store
+                .save_merge(
+                    issue,
+                    progress,
+                    MergeEffect {
+                        request: Some(request),
+                        ..MergeEffect::default()
+                    },
+                    at,
+                )
+                .unwrap()
+        );
+        store.merge_progress(issue).unwrap()
+    };
+    let first = save_request(
+        &MergeProgress::default(),
+        &NewMergeRequest {
+            body: "Resolve the conflict",
+            head: "head-a",
+            purpose: &MergeDecisionPurpose::Conflict,
+        },
+        10,
+    );
+    let old = first.conflict.as_ref().unwrap().message;
+    let escalation = store.escalate(old, "Needs a person", 11).unwrap();
+    let purpose = MergeDecisionPurpose::Return(vec!["check lint failed".to_owned()]);
+    let second = save_request(
+        &first,
+        &NewMergeRequest {
+            body: "Review the return",
+            head: "head-b",
+            purpose: &purpose,
+        },
+        12,
+    );
+    let decision = second.decision.as_ref().unwrap();
+    assert_eq!(decision.head, "head-b");
+    assert_eq!(decision.purpose, purpose);
+    assert_eq!(second.conflict, first.conflict);
+    for id in [old, escalation] {
+        assert_eq!(store.message(id).unwrap().unwrap().state, State::Open);
+    }
+    let mut without_conflict = second.clone();
+    without_conflict.conflict = None;
+    assert!(
+        store
+            .save_merge(issue, &without_conflict, MergeEffect::default(), 13)
+            .unwrap()
+    );
+    assert_eq!(
+        store.merge_progress(issue).unwrap().decision.as_ref(),
+        Some(decision)
+    );
+    for id in [old, escalation] {
+        assert_eq!(
+            store.message(id).unwrap().unwrap().state,
+            State::Closed(None)
+        );
+    }
+
+    store
+        .reply(decision.message, Replier::Coordinator, None, "retry", 13)
+        .unwrap();
+    let mut next = store.merge_progress(issue).unwrap();
+    next.decision = None;
+    assert!(
+        store
+            .save_merge(issue, &next, MergeEffect::default(), 14)
+            .unwrap()
+    );
+    assert_eq!(
+        store.message(decision.message).unwrap().unwrap().state,
+        State::Closed(Some((Replier::Coordinator, "retry".to_owned())))
+    );
+}
+
+fn merge_handoffs_deduplicate_by_subject(store: &(impl Merges + Messages + Store)) {
+    for (number, head, check, body) in [
+        (42, "a", "lint", "Approve lint"),
+        (42, "a", "lint", "A different description"),
+        (42, "a", "tests", "Approve tests"),
+        (42, "b", "lint", "Approve lint"),
+        (43, "a", "lint", "Approve lint"),
+    ] {
+        store
+            .ensure_check_handoff("widgets", number, head, check, body, 10)
+            .unwrap();
+    }
+    store
+        .ensure_check_handoff("other", 42, "a", "lint", "Approve lint", 10)
+        .unwrap();
+    for (issue, subject, body) in [
+        ("widgets#1", "settings", "Select merge settings"),
+        ("widgets#1", "settings", "A different description"),
+        ("widgets#1", "branch", "Restore the branch"),
+        ("widgets#2", "settings", "Select merge settings"),
+    ] {
+        store
+            .ensure_merge_handoff(issue, subject, body, 12)
+            .unwrap();
+    }
+    let events = kinds(store);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|kind| *kind == "checks_awaiting_approval")
+            .count(),
+        5
+    );
+    let messages = store
+        .inbox(Some("widgets"), &Inbox::Human, true, MessageId(0), 20)
+        .unwrap();
+    let mut handoffs = messages
+        .iter()
+        .map(|(id, message)| {
+            assert_eq!(message.kind, Kind::Handoff);
+            (
+                store.message_extras(*id).unwrap().head,
+                message.body.as_str(),
+            )
+        })
+        .collect::<Vec<_>>();
+    handoffs.sort_unstable();
+    assert_eq!(
+        handoffs,
+        [
+            (None, "Restore the branch"),
+            (None, "Select merge settings"),
+            (None, "Select merge settings"),
+            (Some("a".to_owned()), "Approve lint"),
+            (Some("a".to_owned()), "Approve lint"),
+            (Some("a".to_owned()), "Approve tests"),
+            (Some("b".to_owned()), "Approve lint"),
+        ]
+    );
+
+    let original = messages
+        .iter()
+        .find(|(_, message)| message.body == "Restore the branch")
+        .unwrap()
+        .0;
+    assert!(
+        store
+            .save_merge(
+                "widgets#1",
+                &store.merge_progress("widgets#1").unwrap(),
+                MergeEffect {
+                    retire_handoffs: &["branch"],
+                    ..MergeEffect::default()
+                },
+                13,
+            )
+            .unwrap()
+    );
+    assert_eq!(
+        store.message(original).unwrap().unwrap().state,
+        State::Closed(None)
+    );
+    for (id, message) in &messages {
+        if *id != original {
+            assert_eq!(store.message(*id).unwrap().as_ref(), Some(message));
+        }
+    }
+
+    store
+        .ensure_merge_handoff("widgets#1", "branch", "The branch vanished again", 14)
+        .unwrap();
+    store
+        .ensure_merge_handoff("widgets#1", "branch", "Duplicate report", 15)
+        .unwrap();
+    let open = store
+        .inbox(Some("widgets"), &Inbox::Human, true, MessageId(0), 20)
+        .unwrap();
+    assert_eq!(open.len(), messages.len());
+    let (fresh, _) = open
+        .iter()
+        .find(|(_, message)| message.body == "The branch vanished again")
+        .unwrap();
+    assert_ne!(*fresh, original);
+}
+
+fn check_handoffs_retire_only_obsolete_requests(store: &(impl Merges + Messages)) {
+    for (project, number, head, check) in [
+        ("widgets", 42, "a", "old-head"),
+        ("widgets", 42, "b", "lint"),
+        ("widgets", 42, "b", "tests"),
+        ("widgets", 42, "b", "manual"),
+        ("widgets", 43, "b", "other-request"),
+        ("other", 42, "b", "other-project"),
+    ] {
+        store
+            .ensure_check_handoff(project, number, head, check, check, 10)
+            .unwrap();
+    }
+    let open = |project| {
+        store
+            .inbox(Some(project), &Inbox::Human, true, MessageId(0), 20)
+            .unwrap()
+    };
+    let messages = open("widgets");
+    let id = |body| messages.iter().find(|(_, m)| m.body == body).unwrap().0;
+    let state = |id| store.message(id).unwrap().unwrap().state;
+    let other_project = open("other")[0].0;
+    let unlinked = store
+        .record_checks_awaiting_approval("widgets", "b", &["lint".to_owned()], "lint", 11)
+        .unwrap();
+    let manual = id("manual");
+    assert!(matches!(
+        store.reply(manual, Replier::Person, None, "no head", 12),
+        Err(Error::Message(MessageRefusal::StaleHead))
+    ));
+    assert!(matches!(
+        store.reply_for_head(manual, Replier::Person, None, Some("a"), "stale head", 12),
+        Err(Error::Message(MessageRefusal::StaleHead))
+    ));
+    assert!(matches!(
+        store.reply_for_head(
+            manual,
+            Replier::Coordinator,
+            None,
+            Some("b"),
+            "not a person",
+            12
+        ),
+        Err(Error::Message(MessageRefusal::NotYours))
+    ));
+    let replied = store
+        .reply_for_head(
+            manual,
+            Replier::Person,
+            None,
+            Some("b"),
+            "approved on Forge",
+            12,
+        )
+        .unwrap();
+    assert_eq!(replied.closed, Vec::<MessageId>::new());
+    assert_eq!(replied.delivered, None);
+    assert_eq!(
+        store.message_extras(manual).unwrap().follow_ups,
+        ["approved on Forge"]
+    );
+
+    store
+        .retire_check_handoffs("widgets", 42, Some("b"), None, 13)
+        .unwrap();
+    assert_eq!(state(id("old-head")), State::Closed(None));
+    assert_eq!(state(id("lint")), State::Open);
+
+    let awaiting = ["tests".to_owned(), "manual".to_owned()];
+    store
+        .retire_check_handoffs("widgets", 42, Some("b"), Some(&awaiting), 14)
+        .unwrap();
+    assert_eq!(state(id("lint")), State::Closed(None));
+    assert_eq!(state(id("tests")), State::Open);
+    store
+        .ensure_check_handoff("widgets", 42, "b", "manual", "repeat manual", 15)
+        .unwrap();
+    let still_open = open("widgets");
+    assert!(still_open.iter().any(|(id, _)| *id == manual));
+    assert!(still_open.iter().all(|(_, m)| m.body != "repeat manual"));
+
+    store
+        .ensure_check_handoff("widgets", 42, "b", "lint", "lint again", 16)
+        .unwrap();
+    let recurring = open("widgets")
+        .into_iter()
+        .find(|(_, m)| m.body == "lint again")
+        .unwrap()
+        .0;
+    assert_ne!(recurring, id("lint"));
+
+    store
+        .retire_check_handoffs("widgets", 42, None, None, 17)
+        .unwrap();
+    assert_eq!(state(recurring), State::Closed(None));
+    assert_eq!(state(id("tests")), State::Closed(None));
+    assert_eq!(state(manual), State::Closed(None));
+    for untouched in [id("other-request"), other_project, unlinked] {
+        assert_eq!(state(untouched), State::Open);
+    }
+}
+
+fn merge_access(
+    store: &impl People,
+) -> (
+    jidoka_auth::UserId,
+    jidoka_auth::UserId,
+    jidoka_auth::ProjectId,
+) {
+    use jidoka_auth::{Access, Account, ProjectId};
+
+    let admins = [("forge".to_owned(), "root".to_owned())];
+    let account = |name: &str| Account {
+        forge: "forge".to_owned(),
+        id: name.to_owned(),
+        username: name.to_owned(),
+    };
+    let project = ProjectId("widgets".to_owned());
+    let mut users = None;
+    store
+        .change_directory(&admins, 1, "set up Project Access", &mut |directory| {
+            let admin = directory.forge_sign_in(&account("root"), 1)?;
+            directory.invite(admin, "forge", "writer", 100)?;
+            let writer = directory.forge_sign_in(&account("writer"), 2)?;
+            directory.adopt(admin, &project)?;
+            directory.grant(admin, &project, writer, Access::Write)?;
+            directory.register_outpost(writer, "o1")?;
+            users = Some((admin, writer));
+            Ok(())
+        })
+        .unwrap();
+    let (admin, writer) = users.unwrap();
+    (admin, writer, project)
+}
+
+fn merge_return_advance(store: &impl Store, issue: &str, worker: WorkerId) -> (CourseRow, Advance) {
+    let pipeline = jidoka_domain::pipeline::dev();
+    let mut course = Course::begin(&pipeline);
+    for outcome in ["planned", "done", "approved"] {
+        course
+            .done(&pipeline, &Outcome(outcome.to_owned()))
+            .unwrap();
+    }
+    let at_merge = CourseRow::of("dev", &pipeline, &course);
+    store
+        .advance(
+            "outpost",
+            0,
+            Some(&Advance {
+                issue: issue.to_owned(),
+                course: at_merge.clone(),
+                next: None,
+                close: false,
+                decision: None,
+            }),
+            10,
+        )
+        .unwrap();
+    course
+        .merge_done(&pipeline, MergeOutcome::ReturnToDevelopment)
+        .unwrap();
+    let advance = Advance {
+        issue: issue.to_owned(),
+        course: CourseRow::of("dev", &pipeline, &course),
+        next: Some(("developer".to_owned(), worker)),
+        close: false,
+        decision: None,
+    };
+    (at_merge, advance)
+}
+
+fn merge_return_and_worker_binding_commit_together(
+    store: &(impl Merges + Store + People + Fleet + Messages),
+    hostless: bool,
+) {
+    use jidoka_auth::Access;
+
+    let (admin, writer, project) = merge_access(store);
+    let issue = "widgets#1";
+    let binding = MergeWorkerBinding {
+        worker: worker("w1"),
+        outpost: "o1".to_owned(),
+        host: (!hostless).then(|| "h1".to_owned()),
+        fast_after: 0,
+    };
+    let (at_merge, advance) = merge_return_advance(store, issue, binding.worker.clone());
+    let note = "Required check lint failed. Fix it and push the updated branch.";
+    let effect = || MergeEffect {
+        advance: Some(&advance),
+        binding: Some(&binding),
+        worker_note: Some(note),
+        ..MergeEffect::default()
+    };
+    let inbox = || {
+        store
+            .inbox(
+                Some("widgets"),
+                &Inbox::Agent {
+                    issue: issue.to_owned(),
+                    role: "developer".to_owned(),
+                },
+                false,
+                MessageId(0),
+                10,
+            )
+            .unwrap()
+    };
+    let next = MergeProgress::default();
+    let hosts = [("h1".to_owned(), 1)];
+    let available: &[_] = if hostless { &[] } else { &hosts };
+    let unavailable: &[_] = if hostless { &hosts } else { &[] };
+    store.set_hosts(&binding.outpost, available).unwrap();
+    let set_access = |access| {
+        store
+            .change_directory(&[], 11, "change writer Access", &mut |directory| {
+                directory.grant(admin, &project, writer, access)
+            })
+            .unwrap();
+    };
+
+    set_access(Access::Read);
+    assert!(!store.save_merge(issue, &next, effect(), 12).unwrap());
+    set_access(Access::Write);
+    store.set_hosts(&binding.outpost, unavailable).unwrap();
+    assert!(!store.save_merge(issue, &next, effect(), 13).unwrap());
+    store.set_hosts(&binding.outpost, available).unwrap();
+    store
+        .save_merge(
+            issue,
+            &next,
+            MergeEffect {
+                retire: Some("missing intent"),
+                ..effect()
+            },
+            14,
+        )
+        .unwrap_err();
+    assert_eq!(store.course(issue).unwrap(), Some(at_merge));
+    assert_eq!(store.merge_progress(issue).unwrap(), next);
+    assert_eq!(store.bound().unwrap(), Vec::<Bound>::new());
+    assert_eq!(store.commands_after(0, 10).unwrap(), Vec::<Stored>::new());
+    assert_eq!(inbox(), Vec::<(MessageId, Message)>::new());
+
+    assert!(store.save_merge(issue, &next, effect(), 15).unwrap());
+    let notes = inbox();
+    assert_eq!(notes.len(), 1);
+    assert_eq!(notes[0].1.kind, Kind::Reply);
+    assert_eq!(notes[0].1.body, note);
+    assert_eq!(store.course(issue).unwrap(), Some(advance.course));
+    let routed = store.commands_for(&binding.outpost, 0, 10).unwrap();
+    assert_eq!(routed.len(), 1);
+    assert_eq!(routed[0].worker, binding.worker);
+    assert_eq!(
+        store.commands_for("o2", 0, 10).unwrap(),
+        Vec::<Stored>::new()
+    );
+    assert_eq!(
+        store.routed_to(routed[0].id).unwrap().as_deref(),
+        Some(binding.outpost.as_str())
+    );
+    assert_eq!(
+        store.bound().unwrap(),
+        [Bound {
+            worker: binding.worker,
+            outpost: binding.outpost,
+            host: binding.host,
+        }]
+    );
+}
+
+fn a_host_must_still_have_room_for_the_returning_worker(
+    store: &(impl Merges + Store + People + Fleet),
+) {
+    merge_access(store);
+    let issue = "widgets#1";
+    let (at_merge, advance) = merge_return_advance(store, issue, worker("returning"));
+    let binding = MergeWorkerBinding {
+        worker: worker("returning"),
+        outpost: "o1".to_owned(),
+        host: Some("h1".to_owned()),
+        fast_after: 5,
+    };
+    let next = MergeProgress::default();
+    let save = |at| {
+        store
+            .save_merge(
+                issue,
+                &next,
+                MergeEffect {
+                    advance: Some(&advance),
+                    binding: Some(&binding),
+                    ..MergeEffect::default()
+                },
+                at,
+            )
+            .unwrap()
+    };
+
+    let h1 = [("h1".to_owned(), 1)];
+    store.set_hosts("o1", &h1).unwrap();
+    let earlier = worker("already working");
+    store.place(&key("widgets#2"), earlier.clone(), 10).unwrap();
+    store.bind(&earlier, "o1", "h1").unwrap();
+    assert!(!save(11));
+    store.hear(&earlier, 12, Some(i64::MAX)).unwrap();
+
+    store.set_fault("o1", "h1", Some(13)).unwrap();
+    assert!(!save(19));
+    store.set_fault("o1", "h1", None).unwrap();
+    let vitals = jidoka_factory_store::HostVitals {
+        avail_ram_mb: Some(1),
+        ..jidoka_factory_store::HostVitals::default()
+    };
+    store
+        .set_hosts_with_vitals("o1", &[("h1".to_owned(), 1, Some(vitals))])
+        .unwrap();
+    assert!(!save(20));
+    assert_eq!(store.course(issue).unwrap(), Some(at_merge));
+
+    store
+        .set_hosts_with_vitals("o1", &[("h1".to_owned(), 1, None)])
+        .unwrap();
+    store.set_fault("o1", "h1", Some(21)).unwrap();
+    assert!(save(26));
+    assert_eq!(store.course(issue).unwrap(), Some(advance.course));
+}
+
+fn a_review_refresh_requires_current_access_and_an_eligible_slot(
+    store: &(impl Store + People + Fleet),
+) {
+    use jidoka_auth::Access;
+    use jidoka_factory_store::OutpostPlacement;
+
+    let (admin, writer, project) = merge_access(store);
+    let issue = "widgets#1";
+    let key = Key {
+        issue: issue.to_owned(),
+        role: "reviewer".to_owned(),
+    };
+    let current = worker("old review");
+    let replacement = worker("fresh review");
+    let pipeline = jidoka_domain::pipeline::dev();
+    let mut course = Course::begin(&pipeline);
+    for outcome in ["planned", "done"] {
+        course
+            .done(&pipeline, &Outcome(outcome.to_owned()))
+            .unwrap();
+    }
+    let review = CourseRow::of("dev", &pipeline, &course);
+    let advance = Advance {
+        issue: issue.to_owned(),
+        course: review.clone(),
+        next: Some((key.role.clone(), current.clone())),
+        close: false,
+        decision: None,
+    };
+    store.advance("o1", 0, Some(&advance), 10).unwrap();
+    store.set_hosts("o1", &[("h1".to_owned(), 1)]).unwrap();
+    store.bind(&current, "o1", "h1").unwrap();
+    let original = store.commands_for("o1", 0, 10).unwrap().pop().unwrap();
+    let kind = AgentKind::Codex;
+    let advertised = [kind.name().to_owned()];
+    store.set_kinds("o1", &advertised).unwrap();
+    let placement = OutpostPlacement {
+        outpost: "o1",
+        kind,
+        fast_after: 0,
+    };
+    let refresh = |at| store.refresh_worker(&key, &current, &replacement, &review, placement, at);
+    let access = |grant| {
+        store
+            .change_directory(&[], 11, "change writer Access", &mut |directory| {
+                directory.grant(admin, &project, writer, grant)
+            })
+            .unwrap();
+    };
+    access(Access::Read);
+    assert!(matches!(refresh(12), Err(Error::NoHost)));
+    access(Access::Write);
+    store.set_fault("o1", "h1", Some(13)).unwrap();
+    assert!(matches!(refresh(14), Err(Error::NoHost)));
+    store.set_fault("o1", "h1", None).unwrap();
+    for kinds in [&[][..], &[AgentKind::ClaudeCode.name().to_owned()][..]] {
+        store.set_kinds("o1", kinds).unwrap();
+        assert!(matches!(refresh(15), Err(Error::NoHost)));
+    }
+    assert!(
+        store
+            .claim("o1", original.id, 16)
+            .unwrap()
+            .unwrap()
+            .claim
+            .granted
+    );
+    assert_eq!(store.commands_for("o1", original.id.0, 10).unwrap(), []);
+    assert_eq!(store.worker_standing(&replacement).unwrap(), None);
+    assert_eq!(store.course(issue).unwrap().as_ref(), Some(&review));
+
+    store.set_kinds("o1", &advertised).unwrap();
+    assert!(refresh(17).unwrap());
+    assert!(!refresh(18).unwrap());
+    let fresh = store.commands_for("o1", original.id.0, 10).unwrap();
+    assert_eq!(fresh[0].worker, replacement);
+    assert_eq!(store.routed_to(fresh[0].id).unwrap().as_deref(), Some("o1"));
+    assert_eq!(store.course(issue).unwrap(), Some(review));
+}
+
+fn guarded_handoffs_require_an_explicit_decision_for_the_bound_head(
+    store: &(impl Merges + Messages + Store + People),
+) {
+    let paths = [".wrq.toml".to_owned()];
+    let ensure = |head, body, at| {
+        store
+            .ensure_guarded_handoff("widgets", "widgets#1", 42, head, &paths, body, at)
+            .unwrap()
+    };
+    let first = ensure("head-a", "Guarded path changed", 10);
+    assert_eq!(ensure("head-a", "Different text", 11), first);
+    let (_, user, _) = merge_access(store);
+    let actor = GuardedActor::User(user);
+    store
+        .follow_up(first.message, Some(user), "Looks fine", 12)
+        .unwrap();
+    assert!(matches!(
+        store.reply_for_head(
+            first.message,
+            Replier::Person,
+            Some(user),
+            Some("head-a"),
+            "Approved",
+            13,
+        ),
+        Err(Error::Message(MessageRefusal::NotYours))
+    ));
+    assert!(matches!(
+        store.decide_guarded_handoff_as(first.message, "head-b", &actor, true, 14),
+        Err(Error::Message(MessageRefusal::StaleHead))
+    ));
+    assert_eq!(
+        store.message(first.message).unwrap().unwrap().state,
+        State::Open
+    );
+    assert!(
+        !store
+            .guarded_handoff(first.message)
+            .unwrap()
+            .unwrap()
+            .approved
+    );
+
+    let replied = store
+        .decide_guarded_handoff_as(first.message, "head-a", &actor, true, 15)
+        .unwrap();
+    assert_eq!(replied.closed, [first.message]);
+    assert!(ensure("head-a", "Guarded path changed", 16).approved);
+    let second = ensure("head-b", "Guarded path changed", 17);
+    assert_ne!(second.message, first.message);
+    store
+        .decide_guarded_handoff_as(second.message, "head-b", &actor, false, 18)
+        .unwrap();
+    assert!(!ensure("head-b", "Guarded path changed", 19).approved);
+    assert!(matches!(
+        store.decide_guarded_handoff_as(second.message, "head-b", &actor, true, 20),
+        Err(Error::Message(MessageRefusal::NotOpen))
+    ));
+    assert_eq!(
+        kinds(store)
+            .iter()
+            .filter(|kind| *kind == "guarded_handoff_decided")
+            .count(),
+        2
+    );
+}
+
+fn guarded_handoff_approval_does_not_transfer_between_path_sets(
+    store: &(impl Merges + Messages + Store + People),
+) {
+    let (_, user, _) = merge_access(store);
+    let actor = GuardedActor::User(user);
+    let ensure = |paths: &[String], at| {
+        store
+            .ensure_guarded_handoff(
+                "widgets",
+                "widgets#1",
+                42,
+                "head-a",
+                paths,
+                "Review Guarded paths",
+                at,
+            )
+            .unwrap()
+    };
+    let original = [".wrq.toml".to_owned(), "mise.toml".to_owned()];
+    let first = ensure(&original, 10);
+    store
+        .decide_guarded_handoff_as(first.message, "head-a", &actor, true, 11)
+        .unwrap();
+    let reordered = [
+        original[1].clone(),
+        original[0].clone(),
+        original[1].clone(),
+    ];
+    assert_eq!(ensure(&reordered, 12).message, first.message);
+    assert!(ensure(&original, 13).approved);
+
+    let changed = ensure(&original[..1], 14);
+    assert_ne!(changed.message, first.message);
+    assert!(!changed.approved);
+    let restored = ensure(&original, 15);
+    assert_ne!(restored.message, first.message);
+    assert!(!restored.approved);
+    assert_eq!(restored.paths.as_deref(), Some(original.as_slice()));
+    assert_eq!(
+        store.message(changed.message).unwrap().unwrap().state,
+        State::Closed(None)
+    );
+    assert!(matches!(
+        store.decide_guarded_handoff_as(changed.message, "head-a", &actor, true, 16),
+        Err(Error::Message(MessageRefusal::NotOpen))
+    ));
+    store
+        .decide_guarded_handoff_as(restored.message, "head-a", &actor, true, 17)
+        .unwrap();
+    store
+        .clear_guarded_handoff("widgets", 42, "head-a", 18)
+        .unwrap();
+    assert!(
+        !store
+            .guarded_handoff(restored.message)
+            .unwrap()
+            .unwrap()
+            .approved
+    );
+    let after_clear = ensure(&original, 19);
+    assert_ne!(after_clear.message, restored.message);
+    assert!(!after_clear.approved);
+}
+
+fn displaced_guarded_heads_are_retired_without_a_reply(
+    store: &(impl Merges + Messages + Store + People),
+) {
+    let (_, user, _) = merge_access(store);
+    let paths = [".wrq.toml".to_owned()];
+    let ensure = |project, number, head| {
+        store
+            .ensure_guarded_handoff(
+                project,
+                "widgets#1",
+                number,
+                head,
+                &paths,
+                "Review Guarded paths",
+                10,
+            )
+            .unwrap()
+    };
+    let approved = ensure("widgets", 42, "head-a");
+    let actor = GuardedActor::User(user);
+    store
+        .decide_guarded_handoff_as(approved.message, "head-a", &actor, true, 11)
+        .unwrap();
+    let approval_state = store.message(approved.message).unwrap().unwrap().state;
+    let displaced = ensure("widgets", 42, "head-b");
+    let current = ensure("widgets", 42, "head-c");
+    let other_number = ensure("widgets", 43, "head-b");
+    let other_project = ensure("other", 42, "head-b");
+
+    for at in [12, 13] {
+        store
+            .retire_guarded_heads("widgets", 42, Some("head-c"), at)
+            .unwrap();
+    }
+
+    assert_eq!(
+        store.message(displaced.message).unwrap().unwrap().state,
+        State::Closed(None)
+    );
+    let approval = store.message(approved.message).unwrap().unwrap();
+    assert_eq!(approval.state, approval_state);
+    assert!(
+        !store
+            .guarded_handoff(approved.message)
+            .unwrap()
+            .unwrap()
+            .approved
+    );
+    for preserved in [current, other_number, other_project] {
+        assert_eq!(
+            store.message(preserved.message).unwrap().unwrap().state,
+            State::Open
+        );
+    }
+    assert_eq!(
+        kinds(store)
+            .iter()
+            .filter(|kind| *kind == "guarded_handoff_superseded")
+            .count(),
+        2
+    );
+    let returned = ensure("widgets", 42, "head-a");
+    assert_ne!(returned.message, approved.message);
+    assert!(!returned.approved);
+}
+
+fn guarded_handoffs_recheck_access_and_manager_authorization(
+    store: &(impl Merges + Messages + Managers + Store + People),
+) {
+    use jidoka_auth::Access;
+
+    let (admin, user, project) = merge_access(store);
+    let ensure = |head| {
+        store
+            .ensure_guarded_handoff(
+                "widgets",
+                "widgets#1",
+                42,
+                head,
+                &[".wrq.toml".to_owned()],
+                "Guarded path changed",
+                10,
+            )
+            .unwrap()
+    };
+    let first = ensure("head-a");
+    let second = ensure("head-b");
+    let decide = |handoff: &jidoka_factory_store::GuardedHandoff, actor: &GuardedActor, at| {
+        store.decide_guarded_handoff_as(handoff.message, &handoff.head, actor, true, at)
+    };
+    let actor = GuardedActor::User(user);
+    let set_access = |access| {
+        store
+            .change_directory(&[], 11, "change writer Access", &mut |directory| {
+                directory.grant(admin, &project, user, access)
+            })
+            .unwrap();
+    };
+    set_access(Access::Read);
+    assert!(matches!(
+        decide(&first, &actor, 12),
+        Err(Error::GuardedAccess)
+    ));
+    set_access(Access::Write);
+
+    let ended = merge_manager(store, &project, user, "ended");
+    assert!(store.end_request("ended").unwrap());
+    assert!(matches!(
+        decide(&first, &ended, 15),
+        Err(Error::GuardedManager)
+    ));
+    let live = merge_manager(store, &project, user, "live");
+    assert!(matches!(
+        decide(&first, &live, 60_013),
+        Err(Error::GuardedManager)
+    ));
+    assert_eq!(
+        store.message(first.message).unwrap().unwrap().state,
+        State::Open
+    );
+    assert!(
+        !store
+            .guarded_handoff(first.message)
+            .unwrap()
+            .unwrap()
+            .approved
+    );
+    assert!(
+        !kinds(store)
+            .iter()
+            .any(|kind| matches!(kind.as_str(), "guarded_handoff_decided" | "manager_acted"))
+    );
+
+    assert_eq!(decide(&second, &live, 17).unwrap().closed, [second.message]);
+    assert!(
+        store
+            .guarded_handoff(second.message)
+            .unwrap()
+            .unwrap()
+            .approved
+    );
+    let audited: Vec<_> = store
+        .events(0, 100)
+        .unwrap()
+        .into_iter()
+        .filter(|event| {
+            matches!(
+                event.kind.as_str(),
+                "guarded_handoff_decided" | "manager_acted"
+            )
+        })
+        .map(|event| (event.at, event.kind))
+        .collect();
+    assert_eq!(
+        audited,
+        [
+            (17, "guarded_handoff_decided".to_owned()),
+            (17, "manager_acted".to_owned())
+        ]
+    );
+}
+
+fn merge_manager(
+    store: &impl Managers,
+    project: &jidoka_auth::ProjectId,
+    user: jidoka_auth::UserId,
+    id: &str,
+) -> GuardedActor {
+    store
+        .open_request(&ManagerRequest {
+            id: id.to_owned(),
+            outpost: "o1".to_owned(),
+            projects: vec![project.0.clone()],
+            minutes: 1,
+            created: 12,
+            consent: Consent::Pending,
+            taken: false,
+        })
+        .unwrap();
+    assert!(store.answer_request(id, Some(user), 13).unwrap());
+    assert!(store.issue_token(id, "o1", id, 14).unwrap());
+    GuardedActor::Manager {
+        user,
+        outpost: "o1".to_owned(),
+        authorization_id: id.to_owned(),
+    }
+}
+
+fn input_comment(id: u64, revision: &str) -> ForgeInputComment {
+    ForgeInputComment {
+        id,
+        revision: revision.to_owned(),
+    }
+}
+
+fn open_forge_inputs_keep_an_active_course_scheduled_without_progress(
+    store: &(impl Merges + Store),
+) {
+    let issue = "widgets#1";
+    let pipeline = jidoka_domain::pipeline::dev();
+    let course = Course::begin(&pipeline);
+    let advance = Advance {
+        issue: issue.to_owned(),
+        course: CourseRow::of("dev", &pipeline, &course),
+        next: Some(("planner".to_owned(), worker("planner-1"))),
+        close: false,
+        decision: None,
+    };
+    store.advance("outpost", 0, Some(&advance), 9).unwrap();
+    assert_eq!(
+        store.unfinished_merges("widgets").unwrap(),
+        Vec::<String>::new()
+    );
+
+    let inbox = Inbox::Agent {
+        issue: issue.to_owned(),
+        role: "planner".to_owned(),
+    };
+    for (id, source) in [(1, "issue:1"), (2, "issue:2")] {
+        assert!(
+            store
+                .deliver_forge_input(
+                    "widgets",
+                    issue,
+                    source,
+                    &input_comment(id, "original"),
+                    &[],
+                    std::slice::from_ref(&inbox),
+                    "Fix it",
+                    10,
+                    0,
+                )
+                .unwrap()
+        );
+    }
+    assert_eq!(store.unfinished_merges("widgets").unwrap(), [issue]);
+    assert_eq!(
+        store.unfinished_merges("other").unwrap(),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        store.merge_progress(issue).unwrap(),
+        MergeProgress::default()
+    );
+
+    store
+        .retire_missing_forge_inputs(
+            "widgets",
+            issue,
+            "issue:",
+            &std::collections::BTreeMap::new(),
+            11,
+            0,
+        )
+        .unwrap();
+    assert_eq!(
+        store.unfinished_merges("widgets").unwrap(),
+        Vec::<String>::new()
+    );
+}
+
+fn forge_inputs_are_delivered_once_per_agent_role(store: &(impl Merges + Messages)) {
+    let agent = Inbox::Agent {
+        issue: "widgets#1".to_owned(),
+        role: "developer".to_owned(),
+    };
+    let next_agent = Inbox::Agent {
+        issue: "widgets#1".to_owned(),
+        role: "reviewer".to_owned(),
+    };
+    let comment = input_comment(90, "original");
+    for (inbox, at, delivered) in [
+        (&agent, 7, true),
+        (&next_agent, 8, true),
+        (&next_agent, 9, false),
+    ] {
+        assert_eq!(
+            store
+                .deliver_forge_input(
+                    "widgets",
+                    "widgets#1",
+                    "issue",
+                    &comment,
+                    &[],
+                    std::slice::from_ref(inbox),
+                    "Earlier comment",
+                    at,
+                    0,
+                )
+                .unwrap(),
+            delivered
+        );
+    }
+    for inbox in [&agent, &next_agent] {
+        let open = store
+            .inbox(Some("widgets"), inbox, true, MessageId(0), 10)
+            .unwrap();
+        assert_eq!(
+            open.iter()
+                .map(|(_, m)| m.body.as_str())
+                .collect::<Vec<_>>(),
+            ["Earlier comment"]
+        );
+    }
+
+    let edited = input_comment(90, "edited");
+    for (at, delivered) in [(10, true), (11, false)] {
+        assert_eq!(
+            store
+                .deliver_forge_input(
+                    "widgets",
+                    "widgets#1",
+                    "issue",
+                    &edited,
+                    &[],
+                    std::slice::from_ref(&next_agent),
+                    "Updated comment",
+                    at,
+                    0,
+                )
+                .unwrap(),
+            delivered
+        );
+    }
+    assert_eq!(
+        store
+            .inbox(Some("widgets"), &agent, true, MessageId(0), 10)
+            .unwrap(),
+        Vec::new()
+    );
+    let open = store
+        .inbox(Some("widgets"), &next_agent, true, MessageId(0), 10)
+        .unwrap();
+    assert_eq!(
+        open.iter()
+            .map(|(_, m)| m.body.as_str())
+            .collect::<Vec<_>>(),
+        ["Updated comment"]
+    );
+}
+
+fn forge_inputs_are_delivered_once_per_source_and_routed_inbox(store: &(impl Merges + Messages)) {
+    let issue = "widgets#1";
+    let routed = [Inbox::Human, Inbox::Coordinator];
+    let comment = input_comment(5, "original");
+    store
+        .deliver_forge_input(
+            "widgets",
+            issue,
+            "issue",
+            &comment,
+            &[],
+            &[Inbox::Coordinator],
+            "Fix it",
+            9,
+            0,
+        )
+        .unwrap();
+    for (source, body, at, delivered) in [
+        ("issue", "Fix it", 10, true),
+        ("issue", "Edited", 11, false),
+        ("merge:42", "Fix it", 12, true),
+    ] {
+        assert_eq!(
+            store
+                .deliver_forge_input(
+                    "widgets",
+                    issue,
+                    source,
+                    &comment,
+                    &[],
+                    &routed,
+                    body,
+                    at,
+                    0,
+                )
+                .unwrap(),
+            delivered
+        );
+    }
+    for inbox in &routed {
+        let messages = store
+            .inbox(Some("widgets"), inbox, false, MessageId(0), 10)
+            .unwrap();
+        assert_eq!(
+            messages
+                .iter()
+                .map(|(_, m)| (m.kind, m.body.as_str()))
+                .collect::<Vec<_>>(),
+            [(Kind::Input, "Fix it"), (Kind::Input, "Fix it")]
+        );
+    }
+}
+
+fn changed_forge_input_coverage_requires_a_new_decision(store: &(impl Merges + Messages + People)) {
+    let (_, writer, _) = merge_access(store);
+    let issue = "widgets#1";
+    let source = "issue";
+    let routed = [Inbox::Human, Inbox::Coordinator];
+    let latest = input_comment(5, "original");
+    let earlier = input_comment(19, "original");
+    let included = input_comment(90, "original");
+    let deliver = |earlier: &[ForgeInputComment], body, at| {
+        store
+            .deliver_forge_input(
+                "widgets", issue, source, &latest, earlier, &routed, body, at, 0,
+            )
+            .unwrap()
+    };
+    let inbox = |inbox: &Inbox, open_only| {
+        store
+            .inbox(Some("widgets"), inbox, open_only, MessageId(0), 10)
+            .unwrap()
+    };
+
+    let original = "Earlier comment\n\nFix it";
+    let refreshed = "Earlier comment\n\nNewly included comment\n\nFix it";
+    assert!(deliver(std::slice::from_ref(&earlier), original, 10));
+    let old = routed.each_ref().map(|route| inbox(route, true)[0].0);
+    assert!(deliver(
+        &[included.clone(), earlier.clone(), included.clone()],
+        refreshed,
+        11
+    ));
+    let covered = [earlier, included];
+    assert!(!deliver(&covered, "Same coverage, edited text", 12));
+
+    let fresh = routed.each_ref().map(|route| {
+        let messages = inbox(route, false);
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0].1.state, State::Closed(None));
+        assert_eq!(messages[0].1.body, original);
+        assert_eq!(messages[1].1.state, State::Open);
+        assert_eq!(messages[1].1.body, refreshed);
+        (messages[0].0, messages[1].0)
+    });
+    let actor = GuardedActor::User(writer);
+    for ((previous, current), expected) in fresh.into_iter().zip(old) {
+        assert_eq!(previous, expected);
+        assert_ne!(previous, current);
+    }
+    assert!(matches!(
+        store.resolve_forge_input(old[0], &actor, 13),
+        Err(Error::Message(MessageRefusal::NotOpen))
+    ));
+    for comment in std::iter::once(&latest).chain(&covered) {
+        assert!(!store.forge_input_resolved(issue, source, comment).unwrap());
+    }
+
+    store.resolve_forge_input(fresh[0].1, &actor, 14).unwrap();
+    for comment in std::iter::once(&latest).chain(&covered) {
+        assert!(store.forge_input_resolved(issue, source, comment).unwrap());
+    }
+    assert!(!deliver(&[], "Already resolved", 15));
+    for route in &routed {
+        assert_eq!(inbox(route, true), Vec::new());
+    }
+}
+
+fn open_projected_forge_inputs(store: &impl Messages, body: &str) -> [MessageId; 2] {
+    [Inbox::Human, Inbox::Coordinator].map(|inbox| {
+        let open = store
+            .inbox(Some("widgets"), &inbox, true, MessageId(0), 10)
+            .unwrap();
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].1.kind, Kind::Input);
+        assert_eq!(open[0].1.body, body);
+        open[0].0
+    })
+}
+
+fn editing_the_latest_forge_input_replaces_the_snapshot(store: &(impl Merges + Messages + People)) {
+    let (_, writer, _) = merge_access(store);
+    let issue = "widgets#1";
+    let source = "issue";
+    let routed = [Inbox::Human, Inbox::Coordinator];
+    let original = input_comment(5, "original");
+    let edited = input_comment(5, "edited");
+    let deliver = |comment: &ForgeInputComment, body, at| {
+        store
+            .deliver_forge_input("widgets", issue, source, comment, &[], &routed, body, at, 0)
+            .unwrap()
+    };
+
+    assert!(deliver(&original, "Fix it", 10));
+    let old = open_projected_forge_inputs(store, "Fix it");
+    assert!(deliver(&edited, "Fix the retry", 11));
+    let fresh = open_projected_forge_inputs(store, "Fix the retry");
+    for id in old {
+        assert_eq!(
+            store.message(id).unwrap().unwrap().state,
+            State::Closed(None)
+        );
+    }
+
+    let actor = GuardedActor::User(writer);
+    assert!(matches!(
+        store.resolve_forge_input(old[0], &actor, 12),
+        Err(Error::Message(MessageRefusal::NotOpen))
+    ));
+    assert!(!store.forge_input_resolved(issue, source, &edited).unwrap());
+    store.resolve_forge_input(fresh[0], &actor, 13).unwrap();
+    assert!(store.forge_input_resolved(issue, source, &edited).unwrap());
+    assert!(
+        !store
+            .forge_input_resolved(issue, source, &original)
+            .unwrap()
+    );
+}
+
+fn editing_a_resolved_forge_input_requires_a_new_decision(
+    store: &(impl Merges + Messages + People),
+) {
+    let (_, writer, _) = merge_access(store);
+    let issue = "widgets#1";
+    let source = "merge:42";
+    let routed = [Inbox::Human, Inbox::Coordinator];
+    let original = input_comment(5, "original");
+    let edited = input_comment(5, "edited");
+    let deliver = |comment: &ForgeInputComment, body, at| {
+        store
+            .deliver_forge_input("widgets", issue, source, comment, &[], &routed, body, at, 0)
+            .unwrap()
+    };
+
+    assert!(deliver(&original, "Fix it", 10));
+    let old = open_projected_forge_inputs(store, "Fix it");
+    let actor = GuardedActor::User(writer);
+    store.resolve_forge_input(old[0], &actor, 11).unwrap();
+    assert!(
+        store
+            .forge_input_resolved(issue, source, &original)
+            .unwrap()
+    );
+    assert!(!store.forge_input_resolved(issue, source, &edited).unwrap());
+    assert!(!deliver(&original, "Fix it", 12));
+
+    assert!(deliver(&edited, "Fix the retry", 13));
+    let fresh = open_projected_forge_inputs(store, "Fix the retry");
+    assert!(!store.forge_input_resolved(issue, source, &edited).unwrap());
+    store.resolve_forge_input(fresh[0], &actor, 14).unwrap();
+    assert!(
+        store
+            .forge_input_resolved(issue, source, &original)
+            .unwrap()
+    );
+    assert!(store.forge_input_resolved(issue, source, &edited).unwrap());
+}
+
+fn editing_earlier_text_and_appending_retires_the_prior_snapshot(
+    store: &(impl Merges + Messages + People),
+) {
+    let (_, writer, _) = merge_access(store);
+    let issue = "widgets#1";
+    let source = "issue";
+    let routed = [Inbox::Human, Inbox::Coordinator];
+    let earlier = input_comment(90, "initial");
+    let edited = input_comment(90, "edited");
+    let latest = input_comment(5, "initial");
+    let appended = input_comment(12, "initial");
+    let deliver = |comment: &ForgeInputComment, earlier: &[ForgeInputComment], body, at| {
+        store
+            .deliver_forge_input(
+                "widgets", issue, source, comment, earlier, &routed, body, at, 0,
+            )
+            .unwrap()
+    };
+    assert!(deliver(
+        &latest,
+        std::slice::from_ref(&earlier),
+        "Original A, B",
+        10
+    ));
+    let old = open_projected_forge_inputs(store, "Original A, B");
+    assert!(deliver(
+        &appended,
+        &[edited.clone(), latest],
+        "Edited A, B, C",
+        11
+    ));
+    let fresh = open_projected_forge_inputs(store, "Edited A, B, C");
+    for id in old {
+        assert_eq!(
+            store.message(id).unwrap().unwrap().state,
+            State::Closed(None)
+        );
+    }
+    let actor = GuardedActor::User(writer);
+    assert!(matches!(
+        store.resolve_forge_input(old[0], &actor, 12),
+        Err(Error::Message(MessageRefusal::NotOpen))
+    ));
+    assert!(!store.forge_input_resolved(issue, source, &edited).unwrap());
+    store.resolve_forge_input(fresh[0], &actor, 13).unwrap();
+    assert!(store.forge_input_resolved(issue, source, &edited).unwrap());
+    assert!(!store.forge_input_resolved(issue, source, &earlier).unwrap());
+}
+
+fn deleted_input_is_retired_only_within_its_observed_scope(store: &(impl Merges + Messages)) {
+    let issue = "widgets#1";
+    let latest = input_comment(5, "present");
+    let missing = input_comment(90, "deleted");
+    let request = "mr:7:code:t1";
+    let other_request = "mr:70:code:t1";
+    let issue_source = "issue:1";
+    let deliver = |source, coverage: &[ForgeInputComment], body| {
+        assert!(
+            store
+                .deliver_forge_input(
+                    "widgets",
+                    issue,
+                    source,
+                    &latest,
+                    coverage,
+                    &[Inbox::Human],
+                    body,
+                    10,
+                    0,
+                )
+                .unwrap()
+        );
+    };
+    deliver(
+        request,
+        std::slice::from_ref(&missing),
+        "Removed earlier text",
+    );
+    deliver(other_request, &[], "A different merge request");
+    deliver(issue_source, &[], "Unobserved Issue");
+    let observed = [(request.to_owned(), [latest.id].into())].into();
+    store
+        .retire_missing_forge_inputs("widgets", issue, "mr:7:", &observed, 11, 0)
+        .unwrap();
+    let open = || {
+        store
+            .inbox(Some("widgets"), &Inbox::Human, true, MessageId(0), 20)
+            .unwrap()
+    };
+    assert_eq!(
+        open()
+            .iter()
+            .map(|(_, m)| m.body.as_str())
+            .collect::<Vec<_>>(),
+        ["A different merge request", "Unobserved Issue"]
+    );
+
+    assert!(!store.forge_input_resolved(issue, request, &latest).unwrap());
+    deliver(request, &[], "Latest text only");
+    store
+        .retire_missing_forge_inputs(
+            "widgets",
+            issue,
+            "mr:7:",
+            &std::collections::BTreeMap::new(),
+            12,
+            0,
+        )
+        .unwrap();
+    assert_eq!(
+        open()
+            .iter()
+            .map(|(_, m)| m.body.as_str())
+            .collect::<Vec<_>>(),
+        ["A different merge request", "Unobserved Issue"]
+    );
+}
+
+fn editing_an_earlier_forge_input_replaces_the_snapshot(store: &(impl Merges + Messages + People)) {
+    let (_, writer, _) = merge_access(store);
+    let issue = "widgets#1";
+    let source = "issue";
+    let routed = [Inbox::Human, Inbox::Coordinator];
+    let latest = input_comment(5, "original");
+    let earlier = input_comment(90, "original");
+    let edited = input_comment(90, "edited");
+    let deliver = |earlier: &ForgeInputComment, body, at| {
+        store
+            .deliver_forge_input(
+                "widgets",
+                issue,
+                source,
+                &latest,
+                std::slice::from_ref(earlier),
+                &routed,
+                body,
+                at,
+                0,
+            )
+            .unwrap()
+    };
+
+    assert!(deliver(&earlier, "Handle failures\n\nFix it", 10));
+    let old = open_projected_forge_inputs(store, "Handle failures\n\nFix it");
+    assert!(deliver(&edited, "Handle timeouts\n\nFix it", 11));
+    let fresh = open_projected_forge_inputs(store, "Handle timeouts\n\nFix it");
+    for id in old {
+        assert_eq!(
+            store.message(id).unwrap().unwrap().state,
+            State::Closed(None)
+        );
+    }
+
+    let actor = GuardedActor::User(writer);
+    assert!(matches!(
+        store.resolve_forge_input(old[0], &actor, 12),
+        Err(Error::Message(MessageRefusal::NotOpen))
+    ));
+    for comment in [&latest, &earlier, &edited] {
+        assert!(!store.forge_input_resolved(issue, source, comment).unwrap());
+    }
+    store.resolve_forge_input(fresh[0], &actor, 13).unwrap();
+    assert!(store.forge_input_resolved(issue, source, &latest).unwrap());
+    assert!(store.forge_input_resolved(issue, source, &edited).unwrap());
+    assert!(!store.forge_input_resolved(issue, source, &earlier).unwrap());
+}
+
+fn resolving_a_forge_input_covers_earlier_comments_in_its_source(
+    store: &(impl Merges + Messages + People),
+) {
+    let (_, writer, _) = merge_access(store);
+    let issue = "widgets#1";
+    let agent_inboxes = ["developer", "reviewer"].map(|role| Inbox::Agent {
+        issue: issue.to_owned(),
+        role: role.to_owned(),
+    });
+    let routed = [Inbox::Human, Inbox::Coordinator];
+    let latest = input_comment(5, "original");
+    let earlier = input_comment(90, "original");
+    for (source, comment, covered, inboxes, body, at) in [
+        (
+            "issue",
+            &earlier,
+            &[][..],
+            &agent_inboxes[..],
+            "Earlier comment",
+            7,
+        ),
+        (
+            "issue",
+            &latest,
+            std::slice::from_ref(&earlier),
+            &routed[..],
+            "Earlier comment\n\nFix it",
+            10,
+        ),
+        (
+            "merge:42",
+            &latest,
+            &[][..],
+            &routed[..],
+            "Separate input",
+            12,
+        ),
+    ] {
+        store
+            .deliver_forge_input(
+                "widgets", issue, source, comment, covered, inboxes, body, at, 0,
+            )
+            .unwrap();
+    }
+    let human = store
+        .inbox(Some("widgets"), &Inbox::Human, true, MessageId(0), 10)
+        .unwrap();
+    let message = human[0].0;
+    assert!(matches!(
+        store.reply(message, Replier::Person, Some(writer), "Fixed", 13),
+        Err(Error::Message(_))
+    ));
+    assert!(matches!(
+        store.resolve_forge_input(message, &GuardedActor::User(jidoka_auth::UserId(99)), 14),
+        Err(Error::GuardedAccess)
+    ));
+    assert!(!store.forge_input_resolved(issue, "issue", &latest).unwrap());
+    store
+        .resolve_forge_input(message, &GuardedActor::User(writer), 15)
+        .unwrap();
+    assert!(store.forge_input_resolved(issue, "issue", &latest).unwrap());
+    assert!(
+        store
+            .forge_input_resolved(issue, "issue", &earlier)
+            .unwrap()
+    );
+    for inbox in &agent_inboxes {
+        assert_eq!(
+            store
+                .inbox(Some("widgets"), inbox, true, MessageId(0), 10)
+                .unwrap(),
+            Vec::<(MessageId, Message)>::new()
+        );
+    }
+    assert!(
+        !store
+            .forge_input_resolved(issue, "merge:42", &latest)
+            .unwrap()
+    );
+}
+
+fn native_forge_resolution_closes_inputs_without_a_factory_decision(
+    store: &(impl Merges + Messages + People + Store),
+) {
+    let (_, writer, _) = merge_access(store);
+    let issue = "widgets#1";
+    let routed = [Inbox::Human, Inbox::Coordinator];
+    let first = input_comment(5, "original");
+    let latest = input_comment(6, "original");
+    for (source, at) in [("issue", 10), ("merge:42", 12)] {
+        store
+            .deliver_forge_input(
+                "widgets",
+                issue,
+                source,
+                &first,
+                &[],
+                &routed,
+                "Fix it",
+                at,
+                0,
+            )
+            .unwrap();
+    }
+    let human = store
+        .inbox(Some("widgets"), &Inbox::Human, true, MessageId(0), 10)
+        .unwrap();
+    store
+        .resolve_forge_input(human[0].0, &GuardedActor::User(writer), 15)
+        .unwrap();
+    store
+        .deliver_forge_input(
+            "widgets",
+            issue,
+            "issue",
+            &latest,
+            &[],
+            &routed,
+            "Still failing",
+            16,
+            0,
+        )
+        .unwrap();
+    assert!(!store.forge_input_resolved(issue, "issue", &latest).unwrap());
+    for inbox in &routed {
+        let open = store
+            .inbox(Some("widgets"), inbox, true, MessageId(0), 10)
+            .unwrap();
+        assert_eq!(open[0].1.body, "Fix it");
+        assert_eq!(open[1].1.body, "Still failing");
+        assert_eq!(open.len(), 2);
+    }
+
+    for at in [17, 18] {
+        store
+            .resolve_native_forge_input("widgets", issue, "issue", &[5, 6], at, 0)
+            .unwrap();
+    }
+    for inbox in &routed {
+        let messages = store
+            .inbox(Some("widgets"), inbox, false, MessageId(0), 10)
+            .unwrap();
+        assert!(matches!(
+            &messages[0].1.state,
+            State::Closed(Some((Replier::Person, _)))
+        ));
+        assert_eq!(messages[1].1.state, State::Open);
+        assert_eq!(messages[2].1.state, State::Closed(None));
+    }
+    assert!(!store.forge_input_resolved(issue, "issue", &latest).unwrap());
+    let events = kinds(store);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|kind| *kind == "input_resolved")
+            .count(),
+        1
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|kind| *kind == "input_resolved_on_forge")
+            .count(),
+        1
+    );
+    assert!(
+        store
+            .deliver_forge_input(
+                "widgets",
+                issue,
+                "issue",
+                &latest,
+                &[first],
+                &routed,
+                "Reopened on Forge",
+                19,
+                0,
+            )
+            .unwrap()
+    );
+}
+
+fn withdrawing_forge_inputs_redacts_only_linked_copies(
+    store: &(impl Merges + Messages + People + Store),
+) {
+    let (_, writer, _) = merge_access(store);
+    let issue = "widgets#1";
+    let resolved = input_comment(5, "resolved");
+    let still_open = input_comment(6, "unresolved");
+    let routed = [
+        Inbox::Human,
+        Inbox::Coordinator,
+        Inbox::Agent {
+            issue: issue.to_owned(),
+            role: "developer".to_owned(),
+        },
+        Inbox::Outpost("o1".to_owned()),
+    ];
+    let actor = GuardedActor::User(writer);
+    let inbox = |project, destination, awaiting_only| {
+        store
+            .inbox(Some(project), destination, awaiting_only, MessageId(0), 20)
+            .unwrap()
+    };
+
+    let deliver = |source, comment, body, at| {
+        store
+            .deliver_forge_input("widgets", issue, source, comment, &[], &routed, body, at, 0)
+            .unwrap()
+    };
+    deliver("issue:1", &resolved, "Closed issue comment", 16);
+    let closed = inbox("widgets", &Inbox::Human, true)[0].0;
+    store.resolve_forge_input(closed, &actor, 17).unwrap();
+    let resolution = store.message(closed).unwrap().unwrap().state;
+    for (source, body) in [
+        ("issue:1", "Open issue comment"),
+        ("mr:42:code:t1", "Open MR comment"),
+    ] {
+        deliver(source, &still_open, body, 18);
+    }
+    for (project, issue, body) in [
+        ("other", issue, "Other Project"),
+        ("widgets", "widgets#2", "Other issue"),
+    ] {
+        store
+            .deliver_forge_input(
+                project,
+                issue,
+                "issue:1",
+                &input_comment(7, "unchanged"),
+                &[],
+                &[Inbox::Human],
+                body,
+                19,
+                0,
+            )
+            .unwrap();
+    }
+    store
+        .send_input("widgets", Inbox::Human, "Unlinked input", 20)
+        .unwrap();
+
+    store.withdraw_forge_inputs("widgets", issue, 21).unwrap();
+    let epoch = store.forge_input_epoch(issue).unwrap();
+    let events = kinds(store);
+    store.withdraw_forge_inputs("widgets", issue, 22).unwrap();
+    assert!(store.forge_input_epoch(issue).unwrap() > epoch);
+    assert_eq!(kinds(store), events);
+
+    let closed_copy = store.message(closed).unwrap().unwrap();
+    assert_eq!(closed_copy.state, resolution);
+    assert_ne!(closed_copy.body, "Closed issue comment");
+    assert!(
+        store
+            .forge_input_resolved(issue, "issue:1", &resolved)
+            .unwrap()
+    );
+    assert!(
+        !store
+            .forge_input_resolved(issue, "issue:1", &still_open)
+            .unwrap()
+    );
+    for destination in &routed {
+        let history = inbox("widgets", destination, false);
+        for (id, message) in &history[..3] {
+            assert_eq!(message.body, closed_copy.body);
+            assert_ne!(message.state, State::Open);
+            assert_eq!(store.message(*id).unwrap().as_ref(), Some(message));
+        }
+    }
+    for (project, bodies) in [
+        ("widgets", &["Other issue", "Unlinked input"][..]),
+        ("other", &["Other Project"][..]),
+    ] {
+        assert_eq!(
+            inbox(project, &Inbox::Human, true)
+                .iter()
+                .map(|(_, message)| message.body.as_str())
+                .collect::<Vec<_>>(),
+            bodies
+        );
+    }
+}
+
+fn public_forge_inputs_are_delivered_again_after_withdrawal(
+    store: &(impl Merges + Messages + People),
+) {
+    let (_, writer, _) = merge_access(store);
+    let issue = "widgets#1";
+    let source = "mr:42:code:t1";
+    let comment = input_comment(5, "original");
+    let deliver = |body, at, epoch| {
+        store
+            .deliver_forge_input(
+                "widgets",
+                issue,
+                source,
+                &comment,
+                &[],
+                &[Inbox::Human, Inbox::Coordinator],
+                body,
+                at,
+                epoch,
+            )
+            .unwrap()
+    };
+
+    let epoch = store.forge_input_epoch(issue).unwrap();
+    assert!(deliver("@former-name: Fix it", 16, epoch));
+    let old = open_projected_forge_inputs(store, "@former-name: Fix it");
+    store.withdraw_forge_inputs("widgets", issue, 17).unwrap();
+    let actor = GuardedActor::User(writer);
+    assert!(matches!(
+        store.resolve_forge_input(old[0], &actor, 18),
+        Err(Error::Message(MessageRefusal::NotOpen))
+    ));
+    let epoch = store.forge_input_epoch(issue).unwrap();
+    assert!(deliver("@current-name: Fix it", 19, epoch));
+    let fresh = open_projected_forge_inputs(store, "@current-name: Fix it");
+    for (old, fresh) in old.into_iter().zip(fresh) {
+        assert_ne!(old, fresh);
+        let history = store.message(old).unwrap().unwrap();
+        assert_eq!(history.state, State::Closed(None));
+        assert_ne!(history.body, "@former-name: Fix it");
+        assert_ne!(history.body, "@current-name: Fix it");
+    }
+    assert!(matches!(
+        store.resolve_forge_input(old[0], &actor, 20),
+        Err(Error::Message(MessageRefusal::NotOpen))
+    ));
+    store.resolve_forge_input(fresh[0], &actor, 21).unwrap();
+    assert!(store.forge_input_resolved(issue, source, &comment).unwrap());
+}
+
+fn a_withdrawal_fences_older_forge_input_snapshots(store: &(impl Merges + Messages + Store)) {
+    let project = "widgets";
+    let issue = "widgets#1";
+    let source = "issue:1";
+    let comment = input_comment(5, "original");
+    let deliver = |body, at, epoch| {
+        store.deliver_forge_input(
+            project,
+            issue,
+            source,
+            &comment,
+            &[],
+            &[Inbox::Human, Inbox::Coordinator],
+            body,
+            at,
+            epoch,
+        )
+    };
+    let stale = store.forge_input_epoch(issue).unwrap();
+    assert_eq!(stale, 0);
+
+    store.withdraw_forge_inputs(project, issue, 10).unwrap();
+    assert_eq!(kinds(store), Vec::<String>::new());
+    assert!(matches!(
+        deliver("Stale text", 11, stale),
+        Err(Error::StaleForgeInputSnapshot)
+    ));
+
+    let epoch = store.forge_input_epoch(issue).unwrap();
+    assert!(epoch > stale);
+    assert!(deliver("Public text", 12, epoch).unwrap());
+    let present = std::collections::BTreeMap::new();
+    assert!(matches!(
+        store.retire_missing_forge_inputs(project, issue, "issue:", &present, 13, stale),
+        Err(Error::StaleForgeInputSnapshot)
+    ));
+    assert!(matches!(
+        store.resolve_native_forge_input(project, issue, source, &[comment.id], 14, stale),
+        Err(Error::StaleForgeInputSnapshot)
+    ));
+
+    open_projected_forge_inputs(store, "Public text");
+    assert_eq!(kinds(store), ["message_sent", "message_sent"]);
+}
+
+fn a_directory_change_fences_older_forge_input_snapshots(
+    store: &(impl Merges + Messages + People),
+) {
+    use jidoka_auth::Access;
+
+    let (admin, writer, project) = merge_access(store);
+    let issue = "widgets#1";
+    let stale = store.forge_input_epoch(issue).unwrap();
+    store
+        .change_directory(&[], 10, "revoke write Access", &mut |directory| {
+            directory.grant(admin, &project, writer, Access::Read)
+        })
+        .unwrap();
+    let comment = input_comment(5, "original");
+    assert!(matches!(
+        store.deliver_forge_input(
+            "widgets",
+            issue,
+            "issue:1",
+            &comment,
+            &[],
+            &[Inbox::Human],
+            "Stale text",
+            11,
+            stale
+        ),
+        Err(Error::StaleForgeInputSnapshot)
+    ));
+    assert!(matches!(
+        store.resolve_native_forge_input("widgets", issue, "issue:1", &[comment.id], 12, stale),
+        Err(Error::StaleForgeInputSnapshot)
+    ));
+    assert_eq!(
+        store
+            .inbox(Some("widgets"), &Inbox::Human, false, MessageId(0), 20)
+            .unwrap(),
+        Vec::new()
+    );
+}
+
+fn accepted_heads_belong_to_individual_visits(store: &impl jidoka_factory_store::Findings) {
+    use jidoka_factory_store::{AcceptedHead, FindingsCommit};
+
+    let issue = "widgets#1";
+    let pipeline = jidoka_domain::pipeline::dev();
+    let mut course = Course::begin(&pipeline);
+    course
+        .done(&pipeline, &Outcome("planned".to_owned()))
+        .unwrap();
+    let mut accept = |outcome: &str, head: &AcceptedHead| {
+        course
+            .done(&pipeline, &Outcome(outcome.to_owned()))
+            .unwrap();
+        let advance = Advance {
+            issue: issue.to_owned(),
+            course: CourseRow::of("dev", &pipeline, &course),
+            next: None,
+            close: false,
+            decision: None,
+        };
+        let findings = FindingsCommit {
+            accepted_head: Some(head.clone()),
+            ..FindingsCommit::default()
+        };
+        store
+            .advance_with_findings("outpost", 0, Some(&advance), Some(&findings), None, 10)
+            .unwrap();
+    };
+    let developed = AcceptedHead {
+        sha: "development-head".to_owned(),
+        tree: "tree".to_owned(),
+        evidence: vec!["job-1".to_owned(), "job-2".to_owned()],
+    };
+    let reviewed = AcceptedHead {
+        sha: "rebased-head".to_owned(),
+        ..developed.clone()
+    };
+    accept("done", &developed);
+    accept("approved", &reviewed);
+    assert_eq!(store.accepted_head(issue, 1).unwrap(), None);
+    assert_eq!(store.accepted_head(issue, 2).unwrap(), Some(developed));
+    assert_eq!(store.accepted_head(issue, 3).unwrap(), Some(reviewed));
+}
+
 fn findings_and_review_heads_persist(
     store: &(impl Store + jidoka_factory_store::Findings + Messages),
 ) {
@@ -2740,13 +5360,17 @@ fn advance_with_findings_commits_atomically(
             "deadbeef".to_owned(),
             Some("cafebabe".to_owned()),
         )),
+        accepted_head: None,
         post_merge_actions: actions,
         dispute_escalations: vec![("p".to_owned(), "Dispute limit reached".to_owned())],
     };
-    store
-        .advance_with_findings("o1", 5, Some(&adv), Some(&commit), 20)
-        .unwrap();
-    assert_eq!(store.driven("o1").unwrap(), 5);
+    store.accept_events("o1", &[event(1)]).unwrap();
+    assert!(
+        store
+            .advance_with_findings("o1", 1, Some(&adv), Some(&commit), None, 20)
+            .unwrap()
+    );
+    assert_eq!(store.driven("o1").unwrap(), 1);
     let p2_open = store.open_findings("p#2", Some("reviewer")).unwrap();
     assert_eq!(p2_open.len(), 1);
     assert_ne!(p2_open[0].id, p2_id);

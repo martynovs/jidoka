@@ -125,6 +125,12 @@ async fn a_factory_with_no_sign_in_forge_keeps_the_one_it_is_told_and_seals_its_
         .sign_in_forges()
         .unwrap();
     assert_eq!(forges.first().unwrap().client_id, "the-id");
+
+    // Restarting with bootstrap settings cannot bring back a removed Forge.
+    assert!(store.remove_sign_in_forge("git.pve.local").unwrap());
+    factory(&said("another-id")).await.unwrap();
+    assert_eq!(store.sign_in_forges().unwrap(), Vec::new());
+    assert_eq!(store.secret(&forge_secret("git.pve.local")).unwrap(), None);
     drop(std::fs::remove_dir_all(dir));
 }
 

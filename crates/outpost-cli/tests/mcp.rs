@@ -243,86 +243,82 @@ async fn an_agent_has_only_the_tools_of_its_role_and_errors_are_answered_as_json
     endpoint.task.abort();
 }
 
+struct Failing;
+impl OutpostStore for Failing {
+    fn record_commands(
+        &self,
+        _: &[jidoka_outpost_store::Known],
+        _: u64,
+    ) -> Result<(), jidoka_outpost_store::Error> {
+        Ok(())
+    }
+    fn commands_cursor(&self) -> Result<u64, jidoka_outpost_store::Error> {
+        Ok(0)
+    }
+    fn unapplied(&self) -> Result<Vec<jidoka_outpost_store::Known>, jidoka_outpost_store::Error> {
+        Ok(vec![])
+    }
+    fn receive(
+        &self,
+        _: &jidoka_outpost_store::Claim,
+        _: i64,
+    ) -> Result<jidoka_outpost_store::Outcome, jidoka_outpost_store::Error> {
+        Ok(jidoka_outpost_store::Outcome::Refused)
+    }
+    fn reconcile(
+        &self,
+        _: &[(u64, WorkerId)],
+        _: i64,
+    ) -> Result<std::collections::BTreeSet<WorkerId>, jidoka_outpost_store::Error> {
+        Ok(std::collections::BTreeSet::default())
+    }
+    fn superseded_cursor(&self) -> Result<u64, jidoka_outpost_store::Error> {
+        Ok(0)
+    }
+    fn seen(&self) -> Result<std::collections::BTreeSet<WorkerId>, jidoka_outpost_store::Error> {
+        Ok(std::collections::BTreeSet::default())
+    }
+    fn record_exit(
+        &self,
+        _: &str,
+        _: &WorkerId,
+        _: &str,
+        _: i64,
+    ) -> Result<bool, jidoka_outpost_store::Error> {
+        Ok(false)
+    }
+    fn running(&self) -> Result<Vec<jidoka_outpost_store::Known>, jidoka_outpost_store::Error> {
+        Ok(vec![])
+    }
+    fn exited(&self) -> Result<std::collections::BTreeSet<WorkerId>, jidoka_outpost_store::Error> {
+        Ok(std::collections::BTreeSet::default())
+    }
+    fn agents(&self) -> Result<std::collections::BTreeSet<WorkerId>, jidoka_outpost_store::Error> {
+        Ok(std::collections::BTreeSet::default())
+    }
+    fn record_event(&self, _: &str, _: &str, _: i64) -> Result<u64, jidoka_outpost_store::Error> {
+        Err(jidoka_outpost_store::Error::Storage(
+            "the disk is gone".to_owned(),
+        ))
+    }
+    fn events_after(
+        &self,
+        _: u64,
+        _: u32,
+    ) -> Result<Vec<jidoka_outpost_store::Event>, jidoka_outpost_store::Error> {
+        Ok(vec![])
+    }
+    fn done_events_after(
+        &self,
+        _: u64,
+        _: u32,
+    ) -> Result<Vec<jidoka_outpost_store::Event>, jidoka_outpost_store::Error> {
+        Ok(vec![])
+    }
+}
+
 #[tokio::test]
 async fn a_failing_store_is_a_tool_error_and_not_a_lost_call() {
-    struct Failing;
-    impl OutpostStore for Failing {
-        fn record_commands(
-            &self,
-            _: &[jidoka_outpost_store::Known],
-        ) -> Result<(), jidoka_outpost_store::Error> {
-            Ok(())
-        }
-        fn commands_cursor(&self) -> Result<u64, jidoka_outpost_store::Error> {
-            Ok(0)
-        }
-        fn unapplied(
-            &self,
-        ) -> Result<Vec<jidoka_outpost_store::Known>, jidoka_outpost_store::Error> {
-            Ok(vec![])
-        }
-        fn receive(
-            &self,
-            _: &jidoka_outpost_store::Claim,
-            _: i64,
-        ) -> Result<jidoka_outpost_store::Outcome, jidoka_outpost_store::Error> {
-            Ok(jidoka_outpost_store::Outcome::Refused)
-        }
-        fn reconcile(
-            &self,
-            _: &[(u64, WorkerId)],
-            _: i64,
-        ) -> Result<std::collections::BTreeSet<WorkerId>, jidoka_outpost_store::Error> {
-            Ok(std::collections::BTreeSet::default())
-        }
-        fn superseded_cursor(&self) -> Result<u64, jidoka_outpost_store::Error> {
-            Ok(0)
-        }
-        fn seen(
-            &self,
-        ) -> Result<std::collections::BTreeSet<WorkerId>, jidoka_outpost_store::Error> {
-            Ok(std::collections::BTreeSet::default())
-        }
-        fn record_exit(
-            &self,
-            _: &str,
-            _: &WorkerId,
-            _: &str,
-            _: i64,
-        ) -> Result<bool, jidoka_outpost_store::Error> {
-            Ok(false)
-        }
-        fn running(&self) -> Result<Vec<jidoka_outpost_store::Known>, jidoka_outpost_store::Error> {
-            Ok(vec![])
-        }
-        fn exited(
-            &self,
-        ) -> Result<std::collections::BTreeSet<WorkerId>, jidoka_outpost_store::Error> {
-            Ok(std::collections::BTreeSet::default())
-        }
-        fn agents(
-            &self,
-        ) -> Result<std::collections::BTreeSet<WorkerId>, jidoka_outpost_store::Error> {
-            Ok(std::collections::BTreeSet::default())
-        }
-        fn record_event(
-            &self,
-            _: &str,
-            _: &str,
-            _: i64,
-        ) -> Result<u64, jidoka_outpost_store::Error> {
-            Err(jidoka_outpost_store::Error::Storage(
-                "the disk is gone".to_owned(),
-            ))
-        }
-        fn events_after(
-            &self,
-            _: u64,
-            _: u32,
-        ) -> Result<Vec<jidoka_outpost_store::Event>, jidoka_outpost_store::Error> {
-            Ok(vec![])
-        }
-    }
     let tokens = Arc::new(Tokens::default());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/mcp", listener.local_addr().unwrap());
@@ -683,7 +679,7 @@ async fn read_only_grant_taints_ask_and_done_and_escalate_validates_structured_f
         .tokens
         .mint(&worker("ro1"), &["done", "ask", "escalate", "push", "sync"])
         .unwrap();
-    endpoint.tokens.mark_read_only(&bearer);
+    endpoint.tokens.mark_read_only(&bearer, None);
 
     // read_only revokes push and sync MCP tools.
     let push_denied = rpc(
@@ -702,6 +698,14 @@ async fn read_only_grant_taints_ask_and_done_and_escalate_validates_structured_f
     .await;
     assert_eq!(asked["result"]["isError"], false);
 
+    let without_worktree = rpc(
+        &endpoint,
+        &bearer,
+        &json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "done", "arguments": {"outcome": "dev", "head_sha": "a".repeat(40)}}}),
+    )
+    .await;
+    assert_eq!(without_worktree["result"]["isError"], true);
+
     let done = rpc(
         &endpoint,
         &bearer,
@@ -711,6 +715,9 @@ async fn read_only_grant_taints_ask_and_done_and_escalate_validates_structured_f
     assert_eq!(done["result"]["isError"], false);
 
     let events = endpoint.store.events_after(0, 10).unwrap();
+    let done_body: Value = serde_json::from_str(&events[1].body).unwrap();
+    assert!(done_body.get("head_sha").is_none());
+    assert!(done_body.get("pushed_head_sha").is_none());
     let ask_body: Value = serde_json::from_str(&events[0].body).unwrap();
     assert!(
         ask_body["question"]

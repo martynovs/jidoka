@@ -4,7 +4,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use jidoka_auth::{Account, Attempt, ForgeLogin, LoginFailure};
+use jidoka_auth::{Account, Attempt, ForgeLogin, LoginFailure, forge_endpoint, github_api};
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 
@@ -46,28 +46,15 @@ impl Forges {
     }
 }
 
-fn endpoints(config: &Config) -> (String, String, String) {
-    let base = &config.url;
-    match config.kind {
-        Kind::Gitlab => (
-            format!("{base}/oauth/authorize"),
-            format!("{base}/oauth/token"),
-            format!("{base}/oauth/userinfo"),
-        ),
+fn oauth_paths(kind: Kind) -> (&'static str, &'static str, Option<&'static str>) {
+    match kind {
+        Kind::Gitlab => ("/oauth/authorize", "/oauth/token", Some("/oauth/userinfo")),
         Kind::Forgejo | Kind::Gitea => (
-            format!("{base}/login/oauth/authorize"),
-            format!("{base}/login/oauth/access_token"),
-            format!("{base}/login/oauth/userinfo"),
+            "/login/oauth/authorize",
+            "/login/oauth/access_token",
+            Some("/login/oauth/userinfo"),
         ),
-        Kind::Github => (
-            format!("{base}/login/oauth/authorize"),
-            format!("{base}/login/oauth/access_token"),
-            // GitHub's identity is read from its API, not from a userinfo endpoint.
-            config
-                .api
-                .clone()
-                .unwrap_or_else(|| "https://api.github.com".to_owned()),
-        ),
+        Kind::Github => ("/login/oauth/authorize", "/login/oauth/access_token", None),
     }
 }
 
@@ -94,7 +81,9 @@ impl ForgeLogin for Forges {
 
     fn authorize_url(&self, forge: &str, redirect_uri: &str, attempt: &Attempt) -> Option<String> {
         let config = self.config(forge)?;
-        let (authorize, _, _) = endpoints(config);
+        let url = forge_endpoint(&config.url)?;
+        let base = url.as_str().trim_end_matches('/');
+        let (authorize, _, _) = oauth_paths(config.kind);
         let challenge = challenge(&attempt.verifier);
         let mut pairs = vec![
             ("response_type", "code"),
@@ -110,7 +99,7 @@ impl ForgeLogin for Forges {
             pairs.push(("code_challenge", challenge.as_str()));
             pairs.push(("code_challenge_method", "S256"));
         }
-        Some(format!("{authorize}?{}", query(&pairs)))
+        Some(format!("{base}{authorize}?{}", query(&pairs)))
     }
 
     fn identify(
@@ -119,11 +108,19 @@ impl ForgeLogin for Forges {
         redirect_uri: &str,
         code: &str,
         attempt: &Attempt,
+        authorized_at: &str,
     ) -> Result<Account, LoginFailure> {
-        let config = self
+        let (config, url) = self
             .config(forge)
+            .and_then(|config| forge_endpoint(&config.url).map(|url| (config, url)))
             .ok_or_else(|| LoginFailure::Refused("no such Forge".to_owned()))?;
-        let (_, token_url, identity_url) = endpoints(config);
+        let base = url.as_str().trim_end_matches('/');
+        let (authorize, token_path, userinfo) = oauth_paths(config.kind);
+        if authorized_at.strip_suffix(authorize) != Some(base) {
+            return Err(LoginFailure::Refused(
+                "the Forge's sign-in address has changed".to_owned(),
+            ));
+        }
         let mut form = vec![
             ("grant_type", "authorization_code"),
             ("code", code),
@@ -136,7 +133,7 @@ impl ForgeLogin for Forges {
         }
         let answer = answered(
             self.agent
-                .post(&token_url)
+                .post(format!("{base}{token_path}"))
                 .header("Accept", "application/json")
                 .send_form(form),
         )?;
@@ -145,10 +142,18 @@ impl ForgeLogin for Forges {
             .and_then(Value::as_str)
             .ok_or_else(|| LoginFailure::Unreadable("the answer has no access token".to_owned()))?;
         // The token is used for the one read of who it is, and no longer.
-        let (id, username) = if config.kind.openid() {
-            self.openid(config, &identity_url, &answer, token, attempt)?
+        let (id, username) = if let Some(userinfo) = userinfo {
+            self.openid(
+                config,
+                &format!("{base}{userinfo}"),
+                &answer,
+                token,
+                attempt,
+            )?
         } else {
-            self.github(&identity_url, token)?
+            let api = forge_endpoint(github_api(config.api.as_deref()))
+                .ok_or_else(|| LoginFailure::Refused("no such Forge API".to_owned()))?;
+            self.github(api.as_str().trim_end_matches('/'), token)?
         };
         Ok(Account {
             forge: config.name.clone(),
@@ -220,6 +225,14 @@ fn now_seconds() -> i64 {
 }
 
 impl Forges {
+    fn issuer_matches(config: &Config, issuer: &str) -> bool {
+        let expected = config.issuer.as_deref().unwrap_or(&config.url);
+        issuer.trim_end_matches('/') == expected
+            || (config.issuer.is_none()
+                && forge_endpoint(issuer)
+                    .is_some_and(|issuer| forge_endpoint(expected).as_ref() == Some(&issuer)))
+    }
+
     /// Who an `OpenID` Connect Forge says the token is: the ID token, checked, and the username from it or from the userinfo.
     fn openid(
         &self,
@@ -233,8 +246,7 @@ impl Forges {
         let id_token = text(answer, "id_token")
             .ok_or_else(|| LoginFailure::Unreadable("the answer has no ID token".to_owned()))?;
         let claims = claims_of(id_token)?;
-        if text(&claims, "iss").map(|iss| iss.trim_end_matches('/')) != Some(config.issuer.as_str())
-        {
+        if !text(&claims, "iss").is_some_and(|issuer| Self::issuer_matches(config, issuer)) {
             return Err(refused("is of another issuer"));
         }
         let audience = match claims.get("aud") {

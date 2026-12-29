@@ -8,6 +8,7 @@ mod findings;
 mod fleet;
 mod intents;
 mod managers;
+mod merges;
 mod messages;
 mod pendings;
 mod quotas;

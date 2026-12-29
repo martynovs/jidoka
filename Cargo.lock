@@ -2219,6 +2219,7 @@ dependencies = [
  "anyhow",
  "quint-connect",
  "serde",
+ "url",
 ]
 
 [[package]]
@@ -2302,6 +2303,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "thiserror 2.0.21",
  "time",
  "tokio",
  "toml",
@@ -2320,6 +2322,7 @@ dependencies = [
  "jidoka-auth",
  "jidoka-domain",
  "jidoka-secrets",
+ "serde",
  "thiserror 2.0.21",
 ]
 
@@ -2341,19 +2344,25 @@ dependencies = [
  "jidoka-factory-store",
  "jidoka-factory-store-conformance",
  "postgres",
+ "serde",
  "serde_json",
+ "tokio",
+ "tokio-postgres",
 ]
 
 [[package]]
 name = "jidoka-factory-store-sqlite"
 version = "0.0.0"
 dependencies = [
+ "hex",
  "jidoka-auth",
  "jidoka-domain",
  "jidoka-factory-store",
  "jidoka-factory-store-conformance",
  "rusqlite",
+ "serde",
  "serde_json",
+ "sha2",
 ]
 
 [[package]]
@@ -2402,9 +2411,13 @@ dependencies = [
 name = "jidoka-forge-gitlab"
 version = "0.0.0"
 dependencies = [
+ "hex",
  "jidoka-forge",
  "jidoka-forge-conformance",
  "serde_json",
+ "sha1_smol",
+ "sha2",
+ "time",
  "tiny_http",
  "ureq",
 ]

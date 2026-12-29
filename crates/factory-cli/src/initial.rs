@@ -1,7 +1,6 @@
 //! The first sign-in of a Factory that has none: the Forge a person signs in with, and who that is. Signing in needs a Forge and the OAuth
 //! application the Factory is registered as on it, and setting a Forge through the UI API needs a Factory admin who is signed in, so a fresh
-//! Factory is told these by its environment. They are read when the Factory has no sign-in Forge, and never again: what a Factory admin
-//! then sets through the UI API is the Forge's, and the environment says nothing more of it.
+//! Factory is told these by its environment. Once a sign-in Forge is configured, its settings are managed through the UI API.
 
 use anyhow::{Context as _, Result};
 use jidoka_auth_forge::{Draft, config_of};
@@ -82,12 +81,12 @@ impl Initial {
         Ok((self.name()?, self.user.clone()))
     }
 
-    /// Keep the Forge, with its secret sealed, when the Factory has none; whether it was kept. A Forge that is there is left as it is.
+    /// Keep the Forge, with its secret sealed, when the Factory has never had one; whether it was kept.
     ///
     /// # Errors
     /// When the Forge is not one the sign-in can use, the Factory has no seed to seal the secret with, or the store fails.
     pub fn keep<S: Registry>(&self, store: &S, vault: Option<&Vault>) -> Result<bool> {
-        if !store.sign_in_forges()?.is_empty() {
+        if store.has_sign_in_forge_history()? {
             return Ok(false);
         }
         let vault =

@@ -1,5 +1,5 @@
-//! Moving Courses from what Agents said was done: a Course follows its Pipeline, each Step's Worker is placed as it is reached, and
-//! what moves nothing is gone past, not stuck on.
+//! Moving Courses from what Agents said was done: a Course follows its Pipeline, placing a Worker for each Worker Step, and what moves
+//! nothing is gone past, not stuck on.
 
 #![expect(
     clippy::unwrap_used,
@@ -8,16 +8,52 @@
     reason = "the helpers of a test: a failed step is a failed test"
 )]
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
-use jidoka_domain::pipeline::State;
+use jidoka_domain::pipeline::{MergeOutcome, State};
 use jidoka_factory_cli::app::drive_once;
-use jidoka_factory_cli::drive::Driver;
+use jidoka_factory_cli::drive::{Driver, mechanical_merge_advance};
+use jidoka_factory_cli::wrq::BranchTrees;
 use jidoka_factory_store::{
     Advance, Answer, CommandId, CourseRow, Dynamic, Error as StoreError, Event, Issue, Key, Store,
     Stored, WorkerId,
 };
 use jidoka_factory_store_sqlite::Sqlite;
+use jidoka_forge::Revision;
+
+const HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const NEW_HEAD: &str = "cccccccccccccccccccccccccccccccccccccccc";
+
+struct StableBranch;
+
+impl BranchTrees for StableBranch {
+    fn head_tree(&self, _: &str, _: &str) -> Result<Option<String>, String> {
+        Ok(Some("b".repeat(40)))
+    }
+
+    fn revision(&self, project: &str, branch: &str) -> Result<Option<Revision>, String> {
+        Ok(self.head_tree(project, branch)?.map(|tree| Revision {
+            sha: HEAD.to_owned(),
+            tree,
+        }))
+    }
+}
+
+struct ForgeHead(Mutex<&'static str>);
+
+impl BranchTrees for ForgeHead {
+    fn head_tree(&self, project: &str, branch: &str) -> Result<Option<String>, String> {
+        StableBranch.head_tree(project, branch)
+    }
+
+    fn revision(&self, project: &str, branch: &str) -> Result<Option<Revision>, String> {
+        let sha = self.0.lock().map_err(|why| why.to_string())?.to_string();
+        Ok(self
+            .head_tree(project, branch)?
+            .map(|tree| Revision { sha, tree }))
+    }
+}
 
 struct World {
     store: Arc<Sqlite>,
@@ -26,7 +62,12 @@ struct World {
 }
 
 fn world() -> World {
+    world_owned(false)
+}
+
+fn world_owned(o2_is_eve: bool) -> World {
     let store = Arc::new(Sqlite::memory().unwrap());
+    owned(&store, o2_is_eve);
     store
         .adopt_issue(
             &Issue {
@@ -56,15 +97,57 @@ fn world() -> World {
 }
 
 impl World {
+    fn with_forge_clock(mut self) -> (Self, Arc<Mutex<Instant>>) {
+        let now = Arc::new(Mutex::new(Instant::now()));
+        let clock = Arc::clone(&now);
+        self.driver = self
+            .driver
+            .with_forge_visibility_clock(move || *clock.lock().unwrap());
+        (self, now)
+    }
+
     /// The Outpost reports an Event, and the Factory looks at it.
     fn report(&mut self, kind: &str, body: &str) -> Vec<String> {
+        self.report_at(kind, body, 1)
+    }
+
+    fn report_at(&mut self, kind: &str, body: &str, at: i64) -> Vec<String> {
+        if kind == "agent_done"
+            && let Ok(done) = serde_json::from_str::<serde_json::Value>(body)
+            && let Some(worker) = done.get("worker").and_then(serde_json::Value::as_str)
+        {
+            let worker = WorkerId(worker.to_owned());
+            if self.store.worker_outpost(&worker).unwrap().is_none()
+                && self
+                    .store
+                    .worker_standing(&worker)
+                    .unwrap()
+                    .is_some_and(|(_, current)| current)
+            {
+                let command = self
+                    .store
+                    .commands_after(0, 100)
+                    .unwrap()
+                    .into_iter()
+                    .find(|command| command.worker == worker)
+                    .unwrap();
+                assert!(
+                    self.store
+                        .claim("o1", command.id, at)
+                        .unwrap()
+                        .unwrap()
+                        .claim
+                        .granted
+                );
+            }
+        }
         self.seq += 1;
         self.store
             .accept_events(
                 "o1",
                 &[Event {
                     seq: self.seq,
-                    at: 1,
+                    at,
                     kind: kind.to_owned(),
                     body: body.to_owned(),
                 }],
@@ -80,6 +163,14 @@ impl World {
         self.report(
             "agent_done",
             &serde_json::json!({"worker": worker, "outcome": outcome}).to_string(),
+        )
+    }
+
+    fn done_at_head(&mut self, worker: &str, outcome: &str) -> Vec<String> {
+        self.report(
+            "agent_done",
+            &serde_json::json!({"worker": worker, "outcome": outcome, "head_sha": HEAD})
+                .to_string(),
         )
     }
 
@@ -104,9 +195,420 @@ fn at(step: &str) -> State {
     State::At(jidoka_domain::pipeline::StepName(step.to_owned()))
 }
 
+fn read_only_review(store: &Sqlite) {
+    store
+        .set_role_setting(
+            &jidoka_factory_store::project_scope("p"),
+            "reviewer",
+            &jidoka_factory_store::RoleSetting {
+                read_only: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+}
+
 #[test]
-fn a_course_follows_its_pipeline_and_places_the_worker_of_each_step() {
+fn a_review_done_requires_a_named_head_and_waits_for_that_head_to_be_visible() {
+    use jidoka_factory_store::Findings;
+
+    struct LaggingBranch(Mutex<Result<bool, &'static str>>);
+
+    impl BranchTrees for LaggingBranch {
+        fn head_tree(&self, project: &str, branch: &str) -> Result<Option<String>, String> {
+            StableBranch.head_tree(project, branch)
+        }
+
+        fn revision(&self, project: &str, branch: &str) -> Result<Option<Revision>, String> {
+            match *self.0.lock().map_err(|why| why.to_string())? {
+                Ok(true) => StableBranch.revision(project, branch),
+                Ok(false) => Ok(None),
+                Err(why) => Err(why.to_owned()),
+            }
+        }
+    }
+
+    let (mut world, now) = world().with_forge_clock();
+    read_only_review(&world.store);
+    let branch = Arc::new(LaggingBranch(Mutex::new(Ok(true))));
+    world.driver = world.driver.with_branches(branch.clone());
+    world.done("triage-p-1", "dev");
+    world.done(&world.latest("planner"), "planned");
+    world.done_at_head(&world.latest("developer"), "done");
+    let reviewer = world.latest("reviewer");
+    let refused = world.done(&reviewer, "approved");
+    assert!(refused[0].contains("supply the full published commit SHA"));
+    assert_eq!(world.stands(), at("review"));
+    assert!(world.store.accepted_head("p#1", 3).unwrap().is_none());
+
+    let done = serde_json::json!({"worker": reviewer, "outcome": "approved", "head_sha": HEAD})
+        .to_string();
+    *branch.0.lock().unwrap() = Err("Forge unavailable");
+    let waiting = world.report("agent_done", &done);
+    let expired_seq = world.seq;
+    assert!(waiting[0].contains("waiting for the Forge"));
+    assert_eq!(world.store.driven("o1").unwrap(), expired_seq - 1);
+    assert_eq!(world.store.done_decision("o1", expired_seq).unwrap(), None);
+
+    *now.lock().unwrap() += Duration::from_secs(29);
+    // The following Event is already queued when the first wait expires.
+    assert_eq!(world.report("agent_done", &done), waiting);
+    *now.lock().unwrap() += Duration::from_secs(1);
+    let (skipped, error) = world.driver.pass();
+    assert!(error.is_none(), "{error:?}");
+    assert_eq!(skipped.len(), 2, "{skipped:?}");
+    assert!(skipped[0].why.contains("done refused"));
+    assert!(skipped[0].why.contains("Forge unavailable"));
+    assert!(skipped[1].why.contains("waiting for the Forge"));
+    assert_eq!(world.store.driven("o1").unwrap(), expired_seq);
+    assert_eq!(
+        world.store.done_decision("o1", expired_seq).unwrap(),
+        Some(false)
+    );
+    assert_eq!(world.stands(), at("review"));
+    assert_eq!(world.latest("reviewer"), reviewer);
+
+    *branch.0.lock().unwrap() = Ok(false);
+    let (skipped, error) = world.driver.pass();
+    assert!(error.is_none(), "{error:?}");
+    assert!(skipped[0].why.contains("waiting for the Forge"));
+    assert_eq!(world.store.driven("o1").unwrap(), world.seq - 1);
+    assert_eq!(world.store.done_decision("o1", world.seq).unwrap(), None);
+    assert_eq!(world.stands(), at("review"));
+    *branch.0.lock().unwrap() = Ok(true);
+    let (skipped, error) = world.driver.pass();
+    assert_eq!(skipped.len(), 0, "{skipped:?}");
+    assert!(error.is_none(), "{error:?}");
+    assert_eq!(world.stands(), at("merge"));
+    assert_eq!(
+        world.store.done_decision("o1", world.seq).unwrap(),
+        Some(true)
+    );
+    assert_eq!(
+        world.store.done_decision("o1", expired_seq).unwrap(),
+        Some(false)
+    );
+    let accepted = world.store.accepted_head("p#1", 3).unwrap().unwrap();
+    assert_eq!(accepted.sha, HEAD);
+    assert_eq!(accepted.tree, "b".repeat(40));
+}
+
+#[test]
+fn only_the_reviewers_own_outpost_can_report_its_done() {
+    use jidoka_factory_store::{Findings, Fleet};
+
     let mut world = world();
+    read_only_review(&world.store);
+    world.driver = Driver::new(
+        Arc::clone(&world.store),
+        vec!["o1".to_owned(), "o2".to_owned()],
+    )
+    .with_branches(Arc::new(StableBranch));
+    world
+        .store
+        .set_hosts("o1", &[("host".to_owned(), 1)])
+        .unwrap();
+    advertise_review_host(&world, 1);
+    world.done("triage-p-1", "dev");
+    world.done(&world.latest("planner"), "planned");
+    world.done_at_head(&world.latest("developer"), "done");
+    let reviewer = world.latest("reviewer");
+    assert_eq!(
+        world
+            .store
+            .worker_outpost(&WorkerId(reviewer.clone()))
+            .unwrap()
+            .as_deref(),
+        Some("o1")
+    );
+
+    for (seq, sha) in [(1, NEW_HEAD), (2, HEAD)] {
+        world
+            .store
+            .accept_events(
+                "o2",
+                &[Event {
+                    seq,
+                    at: 1,
+                    kind: "agent_done".to_owned(),
+                    body: serde_json::json!({
+                        "worker": reviewer, "outcome": "approved", "head_sha": sha
+                    })
+                    .to_string(),
+                }],
+            )
+            .unwrap();
+        let (skipped, failure) = world.driver.pass();
+        assert!(failure.is_none(), "{failure:?}");
+        assert!(skipped[0].why.contains("not reported by its Outpost"));
+        assert_eq!(world.store.done_decision("o2", seq).unwrap(), Some(false));
+        assert_eq!(world.latest("reviewer"), reviewer);
+        assert_eq!(world.stands(), at("review"));
+        assert!(world.store.accepted_head("p#1", 3).unwrap().is_none());
+    }
+
+    assert_eq!(
+        world.done_at_head(&reviewer, "approved"),
+        Vec::<String>::new()
+    );
+    assert_eq!(world.stands(), at("merge"));
+    assert_eq!(
+        world.store.accepted_head("p#1", 3).unwrap().unwrap().sha,
+        HEAD
+    );
+}
+
+#[test]
+fn a_review_of_a_stale_head_is_replaced_even_when_the_role_can_run_local_checks() {
+    use jidoka_factory_store::{Findings, Fleet, OutpostPlacement};
+
+    let (mut world, now) = world().with_forge_clock();
+    let branch = Arc::new(ForgeHead(Mutex::new(HEAD)));
+    world.driver = world.driver.with_branches(branch.clone());
+    world
+        .store
+        .set_hosts("o1", &[("only".to_owned(), 1)])
+        .unwrap();
+    world.done("triage-p-1", "dev");
+    world.done(&world.latest("planner"), "planned");
+    world.done_at_head(&world.latest("developer"), "done");
+    let course = world.store.course("p#1").unwrap().unwrap();
+    let reviewer = world.latest("reviewer");
+
+    *branch.0.lock().unwrap() = NEW_HEAD;
+    let done = serde_json::json!({"worker": reviewer, "outcome": "approved", "head_sha": HEAD})
+        .to_string();
+    let future = jidoka_factory_cli::clock::now_ms() + 3_600_000;
+    let waiting = world.report_at("agent_done", &done, future);
+    assert!(waiting[0].contains("waiting for the Forge"));
+    assert_eq!(world.store.done_decision("o1", world.seq).unwrap(), None);
+    assert_eq!(world.latest("reviewer"), reviewer);
+
+    *now.lock().unwrap() += Duration::from_secs(30);
+    let (skipped, error) = world.driver.pass();
+    assert!(error.is_none(), "{error:?}");
+    assert!(skipped[0].why.contains(NEW_HEAD));
+    assert_eq!(
+        world.store.done_decision("o1", world.seq).unwrap(),
+        Some(false)
+    );
+    assert_eq!(world.store.course("p#1").unwrap().unwrap(), course);
+    assert!(world.store.accepted_head("p#1", 3).unwrap().is_none());
+
+    let replacement = world.latest("reviewer");
+    assert_ne!(replacement, reviewer);
+    let (key, current) = world
+        .store
+        .worker_standing(&WorkerId(reviewer.clone()))
+        .unwrap()
+        .unwrap();
+    assert!(!current);
+    let binding = world
+        .store
+        .bound()
+        .unwrap()
+        .into_iter()
+        .find(|bound| bound.worker.0 == replacement)
+        .unwrap();
+    assert_eq!(binding.outpost, "o1");
+    assert_eq!(binding.host.as_deref(), Some("only"));
+
+    let done = |worker| {
+        serde_json::json!({"worker": worker, "outcome": "approved", "head_sha": NEW_HEAD})
+            .to_string()
+    };
+    assert_ne!(
+        world.report("agent_done", &done(&reviewer)),
+        Vec::<String>::new()
+    );
+    assert_eq!(world.stands(), at("review"));
+    *branch.0.lock().unwrap() = HEAD;
+    let pending = world.report("agent_done", &done(&replacement));
+    assert!(pending[0].contains("waiting for the Forge"));
+    assert_eq!(world.latest("reviewer"), replacement);
+    assert_eq!(world.store.done_decision("o1", world.seq).unwrap(), None);
+    *branch.0.lock().unwrap() = NEW_HEAD;
+    let (skipped, failure) = world.driver.pass();
+    assert_eq!(skipped.len(), 0, "{skipped:?}");
+    assert!(failure.is_none(), "{failure:?}");
+    assert_eq!(world.stands(), at("merge"));
+    assert_eq!(
+        world.store.accepted_head("p#1", 3).unwrap().unwrap().sha,
+        NEW_HEAD
+    );
+    assert!(
+        !world
+            .store
+            .refresh_worker(
+                &key,
+                &WorkerId(replacement),
+                &WorkerId("too-late".to_owned()),
+                &course,
+                OutpostPlacement {
+                    outpost: "o1",
+                    kind: jidoka_domain::agent::AgentKind::ClaudeCode,
+                    fast_after: 0,
+                },
+                1,
+            )
+            .unwrap()
+    );
+}
+
+fn stale_review_on_revoked_outpost() -> (World, WorkerId) {
+    use jidoka_auth::{Access, ProjectId};
+    use jidoka_factory_store::{Fleet, People};
+
+    let mut world = world_owned(true);
+    world.driver = Driver::new(
+        Arc::clone(&world.store),
+        vec!["o1".to_owned(), "o2".to_owned()],
+    );
+    let (mut world, now) = world.with_forge_clock();
+    let project = ProjectId("p".to_owned());
+    world
+        .store
+        .change_directory(&[], 3, "set review routes", &mut |directory| {
+            let (bob, eve) = (directory.outposts()["o1"], directory.outposts()["o2"]);
+            directory.grant(bob, &project, eve, Access::Admin)?;
+            directory.grant(eve, &project, bob, Access::Write)
+        })
+        .unwrap();
+    read_only_review(&world.store);
+    let branch = Arc::new(ForgeHead(Mutex::new(HEAD)));
+    world.driver = world.driver.with_branches(branch.clone());
+    world
+        .store
+        .set_hosts("o1", &[("old".to_owned(), 1)])
+        .unwrap();
+    world.done("triage-p-1", "dev");
+    world.done(&world.latest("planner"), "planned");
+    world.done_at_head(&world.latest("developer"), "done");
+    let reviewer = WorkerId(world.latest("reviewer"));
+
+    world
+        .store
+        .change_directory(&[], 4, "revoke write Access", &mut |directory| {
+            let (bob, eve) = (directory.outposts()["o1"], directory.outposts()["o2"]);
+            directory.grant(eve, &project, bob, Access::Read)
+        })
+        .unwrap();
+    *branch.0.lock().unwrap() = NEW_HEAD;
+    let waiting = world.done_at_head(&reviewer.0, "approved");
+    assert!(waiting.first().unwrap().contains("waiting for the Forge"));
+    *now.lock().unwrap() += Duration::from_secs(30);
+    (world, reviewer)
+}
+
+fn advertise_review_host(world: &World, slots: u32) {
+    use jidoka_factory_cli::{clock, silence::LINK};
+    use jidoka_factory_store::Fleet;
+
+    world
+        .store
+        .touch_outpost("o2", clock::now_ms(), LINK)
+        .unwrap();
+    world
+        .store
+        .set_kinds("o2", &["claude-code".to_owned()])
+        .unwrap();
+    world
+        .store
+        .set_hosts("o2", &[("next".to_owned(), slots)])
+        .unwrap();
+}
+
+#[test]
+fn a_stale_review_on_a_revoked_outpost_is_replaced_on_an_eligible_outpost() {
+    use jidoka_factory_store::{Findings, Fleet};
+
+    let (world, reviewer) = stale_review_on_revoked_outpost();
+    let course = world.store.course("p#1").unwrap().unwrap();
+    advertise_review_host(&world, 1);
+    let (skipped, error) = world.driver.pass();
+    assert!(error.is_none(), "{error:?}");
+    assert!(skipped[0].why.contains(NEW_HEAD));
+    assert_eq!(
+        world.store.done_decision("o1", world.seq).unwrap(),
+        Some(false)
+    );
+    assert_eq!(world.store.course("p#1").unwrap().unwrap(), course);
+    assert!(world.store.accepted_head("p#1", 3).unwrap().is_none());
+
+    let replacement = WorkerId(world.latest("reviewer"));
+    assert_ne!(replacement, reviewer);
+    let start = world
+        .store
+        .commands_for("o2", 0, 100)
+        .unwrap()
+        .into_iter()
+        .find(|row| row.worker == replacement)
+        .unwrap();
+    let now = jidoka_factory_cli::clock::now_ms();
+    for at in [now, now + 1] {
+        assert!(
+            world
+                .store
+                .claim("o2", start.id, at)
+                .unwrap()
+                .unwrap()
+                .claim
+                .granted
+        );
+        assert_eq!(
+            world.store.routed_to(start.id).unwrap().as_deref(),
+            Some("o2")
+        );
+    }
+    assert_eq!(host_of(&world, &replacement.0).as_deref(), Some("next"));
+    assert_eq!(host_of(&world, &reviewer.0).as_deref(), Some("old"));
+    assert!(
+        !world
+            .store
+            .commands_for("o1", 0, 100)
+            .unwrap()
+            .into_iter()
+            .any(|row| row.worker == replacement)
+    );
+}
+
+#[test]
+fn a_stale_review_on_a_revoked_outpost_retries_until_an_outpost_has_room() {
+    use jidoka_factory_store::Findings;
+
+    let (world, reviewer) = stale_review_on_revoked_outpost();
+    let course = world.store.course("p#1").unwrap().unwrap();
+    // First no Outpost can take it, then the eligible Outpost has no slots.
+    for slots in [None, Some(0)] {
+        if let Some(slots) = slots {
+            advertise_review_host(&world, slots);
+        }
+        let (skipped, error) = world.driver.pass();
+        assert!(error.is_none(), "{error:?}");
+        assert!(skipped[0].why.contains("waiting for an eligible Outpost"));
+        assert_eq!(world.store.driven("o1").unwrap(), world.seq - 1);
+        assert_eq!(world.store.done_decision("o1", world.seq).unwrap(), None);
+        assert_eq!(world.latest("reviewer"), reviewer.0);
+        assert_eq!(world.store.course("p#1").unwrap().unwrap(), course);
+        assert!(world.store.accepted_head("p#1", 3).unwrap().is_none());
+    }
+
+    advertise_review_host(&world, 1);
+    let (skipped, error) = world.driver.pass();
+    assert!(error.is_none(), "{error:?}");
+    assert!(skipped[0].why.contains(NEW_HEAD));
+    assert_eq!(
+        world.store.done_decision("o1", world.seq).unwrap(),
+        Some(false)
+    );
+    assert_ne!(world.latest("reviewer"), reviewer.0);
+    assert_eq!(world.store.course("p#1").unwrap().unwrap(), course);
+}
+
+#[test]
+fn a_course_places_workers_until_it_reaches_the_factory_owned_merge() {
+    let mut world = world();
+    world.driver = world.driver.with_branches(Arc::new(StableBranch));
     assert_eq!(world.done("triage-p-1", "dev"), Vec::<String>::new());
     assert_eq!(world.store.course("p#1").unwrap().unwrap().pipeline, "dev");
     assert_eq!(world.stands(), at("plan"));
@@ -115,10 +617,10 @@ fn a_course_follows_its_pipeline_and_places_the_worker_of_each_step() {
     assert_eq!(world.done(&planner, "planned"), Vec::<String>::new());
     assert_eq!(world.stands(), at("develop"));
     let first_developer = world.latest("developer");
-    world.done(&first_developer, "done");
+    world.done_at_head(&first_developer, "done");
     assert_eq!(world.stands(), at("review"));
     let reviewer = world.latest("reviewer");
-    world.done(&reviewer, "changes_requested");
+    world.done_at_head(&reviewer, "changes_requested");
     assert_eq!(world.stands(), at("develop"));
 
     // The second visit of the development Step is another Worker, which replaces the first.
@@ -137,13 +639,26 @@ fn a_course_follows_its_pipeline_and_places_the_worker_of_each_step() {
             + ", which is not the current Worker of a Role"],
         "the old Worker's done moves nothing"
     );
-    world.done(&second_developer, "done");
+    world.done_at_head(&second_developer, "done");
     let reviewer = world.latest("reviewer");
-    world.done(&reviewer, "approved");
+    world.done_at_head(&reviewer, "approved");
     assert_eq!(world.stands(), at("merge"));
-    let merger = world.latest("merger");
+    assert!(
+        world
+            .store
+            .commands_after(0, 100)
+            .unwrap()
+            .iter()
+            .all(|command| command.key.role != "merger"),
+        "the Factory-owned merge Step places no Worker"
+    );
+    assert_ne!(world.done(&reviewer, "merged"), Vec::<String>::new());
+    assert_eq!(world.stands(), at("merge"));
+
     let commands = world.store.commands_after(0, 100).unwrap().len();
-    world.done(&merger, "merged");
+    let row = world.store.course("p#1").unwrap().unwrap();
+    let change = mechanical_merge_advance("p#1", &row, MergeOutcome::Merged).unwrap();
+    world.store.advance("o1", 0, Some(&change), 1).unwrap();
     assert_eq!(world.stands(), State::Completed);
     assert_eq!(
         world.store.commands_after(0, 100).unwrap().len(),
@@ -151,7 +666,7 @@ fn a_course_follows_its_pipeline_and_places_the_worker_of_each_step() {
         "a completed Course places no Worker"
     );
     // Every Worker of the issue is closed with it, whatever its Role, which its Outpost learns when it reconciles.
-    for role in ["triage", "planner", "developer", "reviewer", "merger"] {
+    for role in ["triage", "planner", "developer", "reviewer"] {
         let current = world.latest(role);
         assert_eq!(
             world
@@ -164,10 +679,10 @@ fn a_course_follows_its_pipeline_and_places_the_worker_of_each_step() {
         );
     }
     let closed = world.store.superseded_after(0, 100).unwrap();
-    assert!(closed.iter().any(|(_, worker)| worker.0 == merger));
+    assert!(closed.iter().any(|(_, worker)| worker.0 == reviewer));
     assert_eq!(
-        world.done(&merger, "merged"),
-        ["the done of ".to_owned() + &merger + ", which is not the current Worker of a Role"],
+        world.done(&reviewer, "approved"),
+        ["the done of ".to_owned() + &reviewer + ", which is not the current Worker of a Role"],
         "a closed Worker's done moves nothing"
     );
 }
@@ -241,7 +756,7 @@ fn a_course_that_stands_where_no_done_moves_it_goes_past_the_done() {
         decision: None,
     };
     let say = |world: &mut World, row: &jidoka_factory_store::Advance| {
-        world.store.advance("o1", world.seq, Some(row), 1).unwrap();
+        world.store.advance("o1", 0, Some(row), 1).unwrap();
         world.done(&planner, "planned")
     };
     assert_eq!(
@@ -294,6 +809,14 @@ fn a_store_that_fails_is_reported_and_the_events_wait_for_the_next_pass() {
 /// A store that panics when it is asked anything, as a bug in an engine would.
 struct Panicking;
 
+include!("support/merge_failure.rs");
+
+fn panicking_merges() -> StoreError {
+    panic!("merges")
+}
+
+failing_merges!(Panicking, panicking_merges);
+
 impl Store for Panicking {
     fn place(&self, _: &Key, _: WorkerId, _: i64) -> Result<CommandId, StoreError> {
         panic!("place")
@@ -301,7 +824,7 @@ impl Store for Panicking {
     fn supersede(&self, _: &Key, _: WorkerId, _: i64) -> Result<CommandId, StoreError> {
         panic!("supersede")
     }
-    fn claim(&self, _: CommandId, _: i64) -> Result<Option<Answer>, StoreError> {
+    fn claim(&self, _: &str, _: CommandId, _: i64) -> Result<Option<Answer>, StoreError> {
         panic!("claim")
     }
     fn adopt_issue(
@@ -331,6 +854,9 @@ impl Store for Panicking {
     fn outpost_events(&self, _: &str, _: u64, _: u32) -> Result<Vec<Event>, StoreError> {
         panic!("outpost_events")
     }
+    fn done_decision(&self, _: &str, _: u64) -> Result<Option<bool>, StoreError> {
+        panic!("done_decision")
+    }
     fn course(&self, _: &str) -> Result<Option<CourseRow>, StoreError> {
         panic!("course")
     }
@@ -339,6 +865,9 @@ impl Store for Panicking {
     }
     fn worker_standing(&self, _: &WorkerId) -> Result<Option<(Key, bool)>, StoreError> {
         panic!("worker_standing")
+    }
+    fn worker_outpost(&self, _: &WorkerId) -> Result<Option<String>, StoreError> {
+        panic!("worker_outpost")
     }
     fn driven(&self, _: &str) -> Result<u64, StoreError> {
         panic!("driven")
@@ -505,6 +1034,7 @@ fn a_course_that_waits_for_the_coordinator_is_stored_and_read_back() {
         name: StepName("ui".to_owned()),
         role: "ui_reviewer".to_owned(),
         optional: true,
+        factory_merge: false,
         routes: [
             (Outcome("approved".to_owned()), Next::End),
             (Outcome::not_run(), Next::End),
@@ -678,7 +1208,7 @@ routes = { written = "publish" }
 [[steps]]
 name = "publish"
 role = "merger"
-ends = ["published"]
+ends = ["merged"]
 "#;
 
 /// The same Pipeline as a Project's repository holds it, named `docs`.
@@ -690,7 +1220,7 @@ routes = { written = "publish" }
 [[docs.steps]]
 name = "publish"
 role = "merger"
-ends = ["published"]
+ends = ["merged"]
 "#;
 
 #[test]
@@ -711,7 +1241,7 @@ fn triage_names_a_pipeline_the_layers_define_and_the_course_follows_it() {
     world.done(&writer, "written");
     assert_eq!(world.stands(), at("publish"));
     let merger = world.latest("merger");
-    world.done(&merger, "published");
+    assert_eq!(world.done(&merger, "merged"), Vec::<String>::new());
     assert_eq!(world.stands(), State::Completed);
 }
 
@@ -755,6 +1285,64 @@ fn a_course_keeps_the_pipeline_it_began_with_when_a_layer_changes_it() {
 }
 
 #[test]
+fn triage_refuses_evidence_that_a_mechanical_merge_cannot_refresh() {
+    use jidoka_factory_cli::layers::Files;
+    use jidoka_factory_store::{Inbox, MessageId, Messages};
+
+    struct EvidenceFiles;
+    impl Files for EvidenceFiles {
+        fn read(&self, _: &str, path: &str) -> Result<Option<String>, String> {
+            Ok((path == ".jidoka/pipelines.toml").then(|| {
+                r#"
+                [[dev.steps]]
+                name = "plan"
+                evidence = { jobs = ["plan-check"] }
+
+                [[manual.steps]]
+                name = "plan"
+                role = "planner"
+                ends = ["done"]
+                evidence = { jobs = ["plan-check"] }
+                "#
+                .to_owned()
+            }))
+        }
+    }
+
+    let mut world = world();
+    world.driver = world.driver.with_files(Arc::new(EvidenceFiles));
+    let refused = world.done("triage-p-1", "dev");
+    assert!(
+        refused
+            .first()
+            .is_some_and(|why| why.contains("Evidence on Step \"plan\" cannot be refreshed")),
+        "{refused:?}"
+    );
+    assert!(world.store.course("p#1").unwrap().is_none());
+    let replies = world
+        .store
+        .inbox(
+            Some("p"),
+            &Inbox::Agent {
+                issue: "p#1".to_owned(),
+                role: "triage".to_owned(),
+            },
+            false,
+            MessageId(0),
+            10,
+        )
+        .unwrap();
+    assert!(
+        replies
+            .iter()
+            .any(|(_, message)| message.body.contains("cannot be refreshed"))
+    );
+
+    assert_eq!(world.done("triage-p-1", "manual"), Vec::<String>::new());
+    assert_eq!(world.stands(), at("plan"));
+}
+
+#[test]
 fn a_done_waits_while_the_repository_cannot_be_read_and_is_not_answered_by_a_layer_below() {
     use jidoka_factory_cli::layers::Files;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -795,6 +1383,7 @@ fn a_done_waits_while_the_repository_cannot_be_read_and_is_not_answered_by_a_lay
 
 #[test]
 fn a_store_that_cannot_give_the_layers_stops_the_pass_and_the_event_waits() {
+    use jidoka_factory_store::Fleet as _;
     let dir = std::env::temp_dir().join(format!("jidoka-drive-layers-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let file = dir.join("factory.db");
@@ -812,6 +1401,10 @@ fn a_store_that_cannot_give_the_layers_stops_the_pass_and_the_event_waits() {
         )
         .unwrap();
     store.set_kinds("o1", &["claude-code".to_owned()]).unwrap();
+    store.set_hosts("o1", &[("host".to_owned(), 1)]).unwrap();
+    store
+        .bind(&WorkerId("triage-p-1".to_owned()), "o1", "host")
+        .unwrap();
     store
         .accept_events(
             "o1",
@@ -1303,8 +1896,9 @@ impl jidoka_factory_store::Findings for Panicking {
         _: u64,
         _: Option<&jidoka_factory_store::Advance>,
         _: Option<&jidoka_factory_store::FindingsCommit>,
+        _: Option<i64>,
         _: i64,
-    ) -> Result<(), StoreError> {
+    ) -> Result<bool, StoreError> {
         panic!("panicking store")
     }
 }
@@ -1593,6 +2187,14 @@ impl jidoka_factory_store::Registry for Panicking {
     ) -> Result<Vec<jidoka_factory_store::ForgeRow>, jidoka_factory_store::Error> {
         panic!("forges")
     }
+    fn forge_identities(
+        &self,
+    ) -> Result<Vec<jidoka_factory_store::ForgeIdentity>, jidoka_factory_store::Error> {
+        panic!("forges")
+    }
+    fn has_sign_in_forge_history(&self) -> Result<bool, jidoka_factory_store::Error> {
+        panic!("forges")
+    }
     fn set_sign_in_forge(
         &self,
         _: &jidoka_factory_store::ForgeRow,
@@ -1662,6 +2264,37 @@ impl jidoka_factory_store::Fleet for Panicking {
     ) -> Result<(), jidoka_factory_store::Error> {
         panic!("fleet")
     }
+    fn adopt_placed_issue(
+        &self,
+        _: &Issue,
+        _: &str,
+        _: &WorkerId,
+        _: jidoka_factory_store::HostPlacement<'_>,
+        _: i64,
+    ) -> Result<Option<CommandId>, StoreError> {
+        panic!("panicking store")
+    }
+    fn replace_on_host(
+        &self,
+        _: &Key,
+        _: &WorkerId,
+        _: &WorkerId,
+        _: jidoka_factory_store::HostPlacement<'_>,
+        _: i64,
+    ) -> Result<bool, StoreError> {
+        panic!("panicking store")
+    }
+    fn refresh_worker(
+        &self,
+        _: &Key,
+        _: &WorkerId,
+        _: &WorkerId,
+        _: &CourseRow,
+        _: jidoka_factory_store::OutpostPlacement<'_>,
+        _: i64,
+    ) -> Result<bool, StoreError> {
+        panic!("fleet")
+    }
     fn bound(&self) -> Result<Vec<jidoka_factory_store::Bound>, jidoka_factory_store::Error> {
         panic!("fleet")
     }
@@ -1670,6 +2303,12 @@ impl jidoka_factory_store::Fleet for Panicking {
         _: &str,
         _: u64,
         _: u32,
+    ) -> Result<Vec<jidoka_factory_store::Stored>, jidoka_factory_store::Error> {
+        panic!("fleet")
+    }
+    fn pending_project_commands_through(
+        &self,
+        _: u64,
     ) -> Result<Vec<jidoka_factory_store::Stored>, jidoka_factory_store::Error> {
         panic!("fleet")
     }
@@ -1762,7 +2401,7 @@ fn host_of(world: &World, worker: &str) -> Option<String> {
         .unwrap()
         .into_iter()
         .find(|bound| bound.worker.0 == worker)
-        .map(|bound| bound.host)
+        .and_then(|bound| bound.host)
 }
 
 fn two_hosts(world: &World) {
@@ -1775,30 +2414,31 @@ fn two_hosts(world: &World) {
 
 #[test]
 fn a_worker_goes_on_the_lowest_named_host_with_room_and_its_step_waits_when_there_is_none() {
+    use jidoka_factory_store::Fleet;
     let mut world = world();
+    world.driver = world.driver.with_branches(Arc::new(StableBranch));
     two_hosts(&world);
     world.done("triage-p-1", "dev");
     let planner = world.latest("planner");
     assert_eq!(host_of(&world, &planner).as_deref(), Some("a"));
 
-    // The Planner holds the slot of a, so the Developer goes on b.
+    // The fault of a has passed the fast threshold; the Developer must go on b.
+    world.store.set_fault("o1", "a", Some(1)).unwrap();
     world.done(&planner, "planned");
     let developer = world.latest("developer");
     assert_eq!(host_of(&world, &developer).as_deref(), Some("b"));
 
-    // Both hold a Worker: the Reviewer has no room, its Step waits and the Event is looked at again.
-    let waited = world.done(&developer, "done");
+    // Neither Host can take the Reviewer, even if the outgoing slot could be reused.
+    world.store.set_fault("o1", "b", Some(1)).unwrap();
+    let waited = world.done_at_head(&developer, "done");
     assert_eq!(
         waited,
         ["no Host of the Outpost takes new work of the reviewer Role"]
     );
     assert_eq!(world.stands(), at("develop"));
 
-    // The Planner said its Step was done, so its slot is free, and the Reviewer goes there.
-    world
-        .store
-        .hear(&WorkerId(planner), 5, Some(i64::MAX))
-        .unwrap();
+    // The Planner's slot was released by acceptance; after the fault of a clears the Reviewer goes there.
+    world.store.set_fault("o1", "a", None).unwrap();
     let (skipped, failure) = world.driver.pass();
     assert_eq!((skipped.len(), failure.is_none()), (0, true));
     assert_eq!(world.stands(), at("review"));
@@ -1864,8 +2504,7 @@ fn a_host_that_stays_faulty_past_the_slow_threshold_has_its_workers_replaced_on_
     );
 }
 
-/// Bob adopts the Project `p` and owns the Outposts `o0` to `o3`, but for `o2` when `o2_is_eve`: Eve owns it, and has no Access to `p`; she
-/// adopts `q`.
+/// Bob adopts `p` and owns `o0` to `o3`; `q` and `o2` are Eve's when she needs her own route.
 fn owned(store: &Sqlite, o2_is_eve: bool) {
     use jidoka_auth::{Account, ProjectId};
     use jidoka_factory_store::People;
@@ -1883,7 +2522,10 @@ fn owned(store: &Sqlite, o2_is_eve: bool) {
             let bob = directory.forge_sign_in(&account("2", "bob"), 2)?;
             let eve = directory.forge_sign_in(&account("3", "eve"), 2)?;
             directory.adopt(bob, &ProjectId("p".to_owned()))?;
-            directory.adopt(eve, &ProjectId("q".to_owned()))?;
+            directory.adopt(
+                if o2_is_eve { eve } else { bob },
+                &ProjectId("q".to_owned()),
+            )?;
             for outpost in ["o0", "o1", "o3"] {
                 directory.register_outpost(bob, outpost)?;
             }
@@ -1902,12 +2544,11 @@ fn a_worker_with_no_room_on_its_own_outpost_is_replaced_on_a_host_of_another_tha
     // The Worker is on o1's a, and o1 has b too; o2 has c and o3 has d, and o0 has room but is not an Outpost the Driver drives. Bob adopted
     // the Project and owns the Outposts; `o2` says what keeps o2 from taking the work, if anything does.
     let faulted = |faulty: &[(&str, &str)], o2: &str| {
-        let mut world = world();
+        let mut world = world_owned(o2 == "no access");
         world.driver = Driver::new(
             Arc::clone(&world.store),
             vec!["o1".to_owned(), "o2".to_owned(), "o3".to_owned()],
         );
-        owned(&world.store, o2 == "no access");
         for outpost in ["o0", "o2", "o3"] {
             if !(outpost == "o2" && o2 == "quiet") {
                 world.store.touch_outpost(outpost, now, LINK).unwrap();
@@ -1951,7 +2592,7 @@ fn a_worker_with_no_room_on_its_own_outpost_is_replaced_on_a_host_of_another_tha
             .unwrap()
             .into_iter()
             .find(|bound| bound.worker == replacement)
-            .map(|bound| (bound.outpost, bound.host));
+            .and_then(|bound| bound.host.map(|host| (bound.outpost, host)));
         (replacement, bound)
     };
     let commanded = |world: &World, outpost: &str, replacement: &WorkerId| {
@@ -1997,7 +2638,7 @@ fn a_worker_that_may_not_go_to_another_outpost_does_not_hold_its_slot_from_one_t
     use jidoka_factory_cli::silence::LINK;
     use jidoka_factory_store::Fleet;
     let now = jidoka_factory_cli::clock::now_ms();
-    let mut world = world();
+    let mut world = world_owned(true);
     world.driver = Driver::new(
         Arc::clone(&world.store),
         vec!["o1".to_owned(), "o2".to_owned()],
@@ -2016,7 +2657,6 @@ fn a_worker_that_may_not_go_to_another_outpost_does_not_hold_its_slot_from_one_t
         )
         .unwrap();
     // Both Workers are on o1's only Host, which is faulty; o2 has one slot, and Eve, who owns it, takes q's work and not p's.
-    owned(&world.store, true);
     world.store.touch_outpost("o2", now, LINK).unwrap();
     world
         .store

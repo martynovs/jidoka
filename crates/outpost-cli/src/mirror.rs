@@ -254,6 +254,16 @@ impl Mirrors {
         cmd
     }
 
+    fn checkout_git(&self, worktree: &Path, git_dir: Option<&Path>) -> Command {
+        let mut git = self.agent_git(worktree);
+        if let Some(git_dir) = git_dir {
+            git.env_remove("GIT_COMMON_DIR")
+                .arg("--git-dir")
+                .arg(git_dir);
+        }
+        git
+    }
+
     fn ensure_mirror(&self, project: &str, url: &str) -> Result<PathBuf, MirrorError> {
         let pdir = self.project_dir(project);
         std::fs::create_dir_all(&pdir).map_err(|e| MirrorError::Git(e.to_string()))?;
@@ -374,8 +384,8 @@ impl Mirrors {
         .unwrap_or_default()
     }
 
-    fn clone_has_commit(&self, worktree: &Path, oid: &str) -> bool {
-        self.agent_git(worktree)
+    fn clone_has_commit(&self, worktree: &Path, git_dir: Option<&Path>, oid: &str) -> bool {
+        self.checkout_git(worktree, git_dir)
             .args(["cat-file", "-e", &format!("{oid}^{{commit}}")])
             .output()
             .is_ok_and(|out| out.status.success())
@@ -384,10 +394,11 @@ impl Mirrors {
     fn stream_bundle(
         &self,
         worktree: &Path,
+        git_dir: Option<&Path>,
         exclude_tips: &[String],
         dest: &Path,
     ) -> Result<(), MirrorError> {
-        let mut cmd = self.agent_git(worktree);
+        let mut cmd = self.checkout_git(worktree, git_dir);
         cmd.args(["bundle", "create", "-", "HEAD"]);
         for tip in exclude_tips {
             cmd.arg(format!("^{tip}"));
@@ -428,6 +439,7 @@ impl Mirrors {
         &self,
         mirror: &Path,
         worktree: &Path,
+        git_dir: Option<&Path>,
         bundle: &Path,
     ) -> Result<(), MirrorError> {
         let bundled = run_ok(
@@ -441,7 +453,7 @@ impl Mirrors {
             return Err(err);
         }
         let imported = run_ok(
-            self.agent_git(worktree)
+            self.checkout_git(worktree, git_dir)
                 .args(["fetch", "--quiet"])
                 .arg(bundle)
                 .arg("+refs/heads/*:refs/forge/*"),
@@ -468,9 +480,9 @@ impl Mirrors {
         std::fs::create_dir_all(clone_dir).map_err(|e| MirrorError::Git(e.to_string()))?;
         let _ = run_ok(self.agent_git(clone_dir).args(["init", "--quiet"]))?;
         let bundle = clone_dir.join(".git").join("jidoka-bootstrap.bundle");
-        self.export_bundle_to_clone(&mirror, clone_dir, &bundle)?;
+        self.export_bundle_to_clone(&mirror, clone_dir, None, &bundle)?;
         let target = format!("refs/forge/{branch}");
-        let start = if self.clone_has_commit(clone_dir, &target) {
+        let start = if self.clone_has_commit(clone_dir, None, &target) {
             target
         } else {
             let head_ref = run_ok(self.hardened_git(Some(&mirror), "file", None).args([
@@ -502,16 +514,28 @@ impl Mirrors {
         worktree: &Path,
         branch: &str,
     ) -> Result<String, MirrorError> {
+        self.push_from(project, url, worktree, branch, None)
+    }
+
+    pub(crate) fn push_from(
+        &self,
+        project: &str,
+        url: &str,
+        worktree: &Path,
+        branch: &str,
+        git_dir: Option<&Path>,
+    ) -> Result<String, MirrorError> {
         let lock = self.project_lock(project);
         let _guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
         let mirror = self.ensure_mirror(project, url)?;
         let full_ref = format!("refs/heads/{branch}");
         let expected = self.mirror_ref(&mirror, &full_ref);
 
-        let head = run_ok(
-            self.agent_git(worktree)
-                .args(["rev-parse", "--verify", "HEAD"]),
-        )?;
+        let head =
+            run_ok(
+                self.checkout_git(worktree, git_dir)
+                    .args(["rev-parse", "--verify", "HEAD"]),
+            )?;
         if expected.as_deref() == Some(head.as_str()) {
             return Ok(head);
         }
@@ -519,27 +543,34 @@ impl Mirrors {
         let known: Vec<String> = self
             .mirror_tips(&mirror)
             .into_iter()
-            .filter(|tip| self.clone_has_commit(worktree, tip))
+            .filter(|tip| self.clone_has_commit(worktree, git_dir, tip))
             .collect();
-        if known.contains(&head) {
-            let _ = run_ok(self.hardened_git(Some(&mirror), "file", None).args([
-                "update-ref",
-                &full_ref,
-                &head,
-            ]))?;
-        } else {
+        if !known.contains(&head) {
             let tmp_bundle = self.project_dir(project).join("push.bundle");
-            self.stream_bundle(worktree, &known, &tmp_bundle)?;
+            self.stream_bundle(worktree, git_dir, &known, &tmp_bundle)?;
 
             let imported = run_ok(
                 self.hardened_git(Some(&mirror), "file", None)
-                    .args(["-c", "transfer.fsckObjects=true", "fetch", "--quiet"])
+                    .args([
+                        "-c",
+                        "transfer.fsckObjects=true",
+                        "fetch",
+                        "--quiet",
+                        "--no-tags",
+                        "--no-write-fetch-head",
+                    ])
                     .arg(&tmp_bundle)
-                    .arg(format!("+HEAD:{full_ref}")),
+                    .arg("HEAD"),
             );
             drop(std::fs::remove_file(&tmp_bundle));
             let _ = imported?;
         }
+        // HEAD in the Agent's checkout may move during bundling. Only publish the commit sampled above.
+        let _ = run_ok(self.hardened_git(Some(&mirror), "file", None).args([
+            "update-ref",
+            &full_ref,
+            &head,
+        ]))?;
 
         let pdir = self.project_dir(project);
         let eff = effective_url(&pdir, url);
@@ -553,7 +584,13 @@ impl Mirrors {
                 protocol_for(&eff),
                 ssh_for(&pdir, &eff).as_deref(),
             )
-            .args(["push", "--quiet", &lease, "origin", &full_ref]),
+            .args([
+                "push",
+                "--quiet",
+                &lease,
+                "origin",
+                &format!("{head}:{full_ref}"),
+            ]),
         );
         if let Err(err) = pushed {
             if let Some(tip) = &expected {
@@ -580,6 +617,16 @@ impl Mirrors {
     /// # Errors
     /// Returns [`MirrorError::HostKeyMismatch`] or [`MirrorError::Git`].
     pub fn sync(&self, project: &str, url: &str, worktree: &Path) -> Result<usize, MirrorError> {
+        self.sync_from(project, url, worktree, None)
+    }
+
+    pub(crate) fn sync_from(
+        &self,
+        project: &str,
+        url: &str,
+        worktree: &Path,
+        git_dir: Option<&Path>,
+    ) -> Result<usize, MirrorError> {
         let lock = self.project_lock(project);
         let _guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
         let mirror = self.ensure_mirror(project, url)?;
@@ -600,14 +647,18 @@ impl Mirrors {
             ]),
         )?;
         let tips = self.mirror_tips(&mirror);
-        if tips.is_empty() || tips.iter().all(|tip| self.clone_has_commit(worktree, tip)) {
+        if tips.is_empty()
+            || tips
+                .iter()
+                .all(|tip| self.clone_has_commit(worktree, git_dir, tip))
+        {
             return Ok(0);
         }
         let bundle = worktree
             .parent()
             .unwrap_or(worktree)
             .join(format!(".jidoka-sync-{}.bundle", std::process::id()));
-        self.export_bundle_to_clone(&mirror, worktree, &bundle)?;
+        self.export_bundle_to_clone(&mirror, worktree, git_dir, &bundle)?;
         Ok(tips.len())
     }
 }

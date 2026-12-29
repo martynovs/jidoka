@@ -2,27 +2,29 @@
 
 use std::sync::Arc;
 
+use jidoka_auth::ProjectId;
 use jidoka_domain::agent::AgentKind;
 use jidoka_domain::command::{CommandId, WorkerId};
-use jidoka_domain::message::Inbox;
+use jidoka_domain::message::{Inbox, Kind, Message, State};
 use jidoka_domain::strategy::{Capability, QuotaReport, SubscriptionId};
 use jidoka_factory_store::{
-    Answer, EnrolRefusal as StoreEnrolRefusal, Enrolments, Event, Fleet, Managers, MessageId,
-    Messages, People, Quotas, Registry, Sender, Status, Store, Stored, Updates,
+    Answer, EnrolRefusal as StoreEnrolRefusal, Enrolments, Event, Fleet, Managers, Merges,
+    MessageId, Messages, People, Quotas, Registry, Sender, Status, Store, Stored, Updates,
 };
 use jidoka_protocol::client::Error;
 use jidoka_protocol::client::jidoka_link::{
     Api, advertise, answer_request, ask_for_manager, claim, decide_step, enrol, escalate_request,
     manager_decide, manager_inbox, manager_reply, read_brief, read_commands, read_held,
     read_pending_update, read_replies, read_requests, read_superseded, report_events,
-    report_update_status, send_notice, take_manager_token,
+    report_update_status, send_notice, take_manager_token, write_guarded_handoff_decision,
+    write_input_resolution,
 };
 use jidoka_protocol::irpc::jidoka_link::{Protocol, handler};
 use jidoka_protocol::types as wire;
 use jidoka_transport::Endpoint;
 
 use crate::enrolment::RateLimiter;
-use crate::layers::{Files, NoFiles};
+use crate::layers::{Files, NoFiles, project_of};
 use crate::outposts::Outposts;
 use crate::{brief, clock, coordinator, enrolment, managers};
 
@@ -34,6 +36,7 @@ pub struct Service<S> {
     store: Arc<S>,
     outpost: String,
     files: Arc<dyn Files>,
+    merge_projects: Option<Arc<crate::poll::Projects>>,
     /// The same files, remembered, for the limits of Workers that Events are heard from.
     limits_files: Arc<dyn Files>,
     /// The Factory admins the configuration names, by Forge and username: a Manager has the Access of its User, and an admin's is that of one.
@@ -50,6 +53,7 @@ impl<
         + Fleet
         + Registry
         + Managers
+        + Merges
         + People
         + Enrolments
         + Quotas
@@ -65,6 +69,7 @@ impl<
             store,
             outpost,
             files: Arc::new(NoFiles),
+            merge_projects: None,
             limits_files: Arc::new(NoFiles),
             admins: Arc::new(Vec::new()),
             registered: None,
@@ -90,6 +95,13 @@ impl<
     #[must_use]
     pub fn with_admins(mut self, admins: Arc<Vec<(String, String)>>) -> Self {
         self.admins = admins;
+        self
+    }
+
+    /// Observe the live Forge head before accepting a Manager's Guarded-path decision.
+    #[must_use]
+    pub fn with_merge_projects(mut self, projects: Option<Arc<crate::poll::Projects>>) -> Self {
+        self.merge_projects = projects;
         self
     }
 
@@ -206,6 +218,151 @@ fn internal<R: std::fmt::Debug>(message: &str) -> Error<R> {
     }
 }
 
+fn forge_input_status(state: &State) -> &'static str {
+    match state {
+        State::Open => "INPUT",
+        State::Closed(None) => "CLOSED INPUT",
+        State::Closed(Some(_)) => "RESOLVED INPUT",
+    }
+}
+
+fn worker_inbox_access<S: Store + People>(
+    store: &S,
+    worker: &WorkerId,
+    outpost: &str,
+    project: Option<&str>,
+) -> Result<bool, jidoka_factory_store::Error> {
+    if let Some(owner) = store.worker_outpost(worker)? {
+        return Ok(owner == outpost);
+    }
+    match project {
+        Some(project) => Ok(store
+            .directory(&[])?
+            .routes(outpost, &ProjectId(project.to_owned()))),
+        None => Ok(true),
+    }
+}
+
+fn routed_commands<S: Fleet + People>(
+    store: &S,
+    outpost: &str,
+    mut after: u64,
+    limit: u32,
+) -> Result<(Vec<Stored>, u64), jidoka_factory_store::Error> {
+    let mut directory = None;
+    let mut routes = |project: &str| -> Result<bool, jidoka_factory_store::Error> {
+        let directory = match &mut directory {
+            Some(directory) => directory,
+            none => none.insert(store.directory(&[])?),
+        };
+        Ok(directory.routes(outpost, &ProjectId(project.to_owned())))
+    };
+    let mut commands = Vec::new();
+    let mut forward_limit = limit;
+    if after > 0 {
+        // A newly eligible Outpost can have passed an unbound offer. Leave room for newer Commands
+        // while replaying those still offered and unbound.
+        for stored in store.pending_project_commands_through(after)? {
+            if let Some(project) = project_of(&stored.key.issue)
+                && routes(project)?
+                && store.routed_to(stored.id)?.is_none()
+            {
+                commands.push(stored);
+                forward_limit -= 1;
+                if forward_limit == limit / 2 {
+                    break;
+                }
+            }
+        }
+    }
+    let forward_limit = forward_limit.max(1);
+    loop {
+        let raw = store.commands_for(outpost, after, forward_limit)?;
+        let exhausted = raw.len() < forward_limit as usize;
+        after = raw.last().map_or(after, |stored| stored.id.0);
+        let mut delivered = false;
+        for stored in raw {
+            if let Some(project) = project_of(&stored.key.issue) {
+                let allowed = if let Some(bound) = store.routed_to(stored.id)? {
+                    bound == outpost
+                } else {
+                    routes(project)?
+                };
+                if !allowed {
+                    continue;
+                }
+            }
+            if limit == 1 {
+                // A one-item page must advance when there's a visible newer command.
+                commands.clear();
+            }
+            commands.push(stored);
+            delivered = true;
+        }
+        // An Outpost stops reading on an empty page, so skip hidden raw pages here.
+        if exhausted || delivered {
+            return Ok((commands, after));
+        }
+    }
+}
+
+fn coordinator_inbox_project<S: Store + People>(
+    store: &S,
+    worker: &WorkerId,
+    outpost: &str,
+) -> Result<Option<String>, jidoka_factory_store::Error> {
+    let Some(project) = coordinator::project_of_coordinator(store, worker)? else {
+        return Ok(None);
+    };
+    Ok(worker_inbox_access(store, worker, outpost, Some(&project))?.then_some(project))
+}
+
+type WorkerInboxPage = (Vec<(MessageId, Message)>, MessageId);
+
+fn read_worker_inbox<S: People>(
+    store: &S,
+    outpost: &str,
+    project: Option<&str>,
+    mut after: MessageId,
+    mut read: impl FnMut(MessageId) -> Result<Vec<(MessageId, Message)>, jidoka_factory_store::Error>,
+) -> Result<WorkerInboxPage, jidoka_factory_store::Error> {
+    let mut routes = None;
+    loop {
+        let mut messages = read(after)?;
+        let Some((last, _)) = messages.last() else {
+            return Ok((messages, after));
+        };
+        after = *last;
+        // A running Worker keeps its ordinary Inbox, but newly disclosed Forge text needs current Project Access.
+        if messages
+            .iter()
+            .any(|(_, message)| message.kind == Kind::Input)
+        {
+            if routes.is_none() {
+                routes = Some(if let Some(project) = project {
+                    store
+                        .directory(&[])?
+                        .routes(outpost, &ProjectId(project.to_owned()))
+                } else {
+                    false
+                });
+            }
+            if routes == Some(false) {
+                messages.retain(|(_, message)| message.kind != Kind::Input);
+            }
+        }
+        if !messages.is_empty() {
+            return Ok((messages, after));
+        }
+    }
+}
+
+fn forge_input_body<R: std::fmt::Debug>(status: &str, body: &str) -> Result<String, Error<R>> {
+    brief::fence_untrusted("forge-input", body)
+        .map(|fenced| format!("[{status}] {fenced}"))
+        .map_err(|error| internal(&error.to_string()))
+}
+
 fn cursor<R>(text: Option<&String>, name: &str) -> Result<u64, Error<R>> {
     let text = text.ok_or_else(|| Error::Request(format!("{name} is required")))?;
     text.parse()
@@ -277,6 +434,7 @@ impl<
         + Fleet
         + Registry
         + Managers
+        + Merges
         + People
         + Enrolments
         + Quotas
@@ -293,18 +451,18 @@ impl<
         let limit = page(request.limit.as_ref())?;
         // Every pass of an Outpost reads the Commands, so this is how the Factory knows the link is up.
         let outpost = self.outpost.clone();
-        let stored = self
+        let (stored, next) = self
             .call(move |store| {
                 store.touch_outpost(&outpost, clock::now_ms(), crate::silence::LINK)?;
-                store.commands_for(&outpost, after, limit)
+                routed_commands(store, &outpost, after, limit)
             })
             .await
             .map_err(|message| internal(&message))?;
         let commands = stored.iter().map(command).collect::<Result<Vec<_>, _>>()?;
-        let next = commands
-            .last()
-            .map_or(number(after)?, |last| last.seq.clone());
-        Ok(wire::CommandPage { commands, next })
+        Ok(wire::CommandPage {
+            commands,
+            next: number(next)?,
+        })
     }
 
     async fn claim(&self, request: claim::Request) -> Result<claim::Answer, claim::Error> {
@@ -312,13 +470,7 @@ impl<
         let at = clock::now_ms();
         let outpost = self.outpost.clone();
         let answer = self
-            .call(move |store| {
-                // The Command of a Worker bound to a Host of another Outpost is not this Outpost's to claim: it is none that it can see.
-                if store.routed_to(id)?.is_some_and(|routed| routed != outpost) {
-                    return Ok(None);
-                }
-                store.claim(id, at)
-            })
+            .call(move |store| store.claim(&outpost, id, at))
             .await
             .map_err(|message| internal(&message))?;
         match answer {
@@ -450,10 +602,13 @@ impl<
                     let host = bound
                         .into_iter()
                         .find(|bound| bound.worker == worker && bound.outpost == outpost)
-                        .map(|bound| bound.host);
-                    let repository = brief::repository(store, &worker)?;
-                    Ok(brief::build(store, &*files, &worker)?
-                        .map(|built| (built, host, repository)))
+                        .and_then(|bound| bound.host);
+                    let Some(built) = brief::build(store, &*files, &worker)? else {
+                        return Ok(None);
+                    };
+                    let repository =
+                        brief::repository(store, &worker, built.read_only || built.verify_head)?;
+                    Ok(Some((built, host, repository)))
                 }
                 _ => Ok(None),
             })
@@ -474,6 +629,7 @@ impl<
                 effort: built.effort,
                 subscription: built.subscription,
                 read_only: built.read_only.then_some(true),
+                verify_head: built.verify_head.then_some(true),
             })
             .ok_or(Error::Refused(read_brief::Refusal::Status404))
     }
@@ -486,43 +642,46 @@ impl<
         let outpost = self.outpost.clone();
         let after = cursor(request.after.as_ref(), "after")?;
         let limit = page(request.limit.as_ref())?;
-        let read = self
+        let (read, next) = self
             .call(move |store| {
-                // Only the Worker now current for its Role on the issue and not bound to another Outpost has an Inbox to read.
-                if store
-                    .bound()?
-                    .into_iter()
-                    .any(|bound| bound.worker == worker && bound.outpost != outpost)
-                {
-                    return Ok(None);
-                }
                 let Some((key, true)) = store.worker_standing(&worker)? else {
                     return Ok(None);
                 };
-                let project = crate::layers::project_of(&key.issue).map(str::to_owned);
+                let project = project_of(&key.issue).map(str::to_owned);
+                if !worker_inbox_access(store, &worker, &outpost, project.as_deref())? {
+                    return Ok(None);
+                }
                 let inbox = Inbox::Agent {
                     issue: key.issue,
                     role: key.role,
                 };
-                store
-                    .inbox(project.as_deref(), &inbox, false, MessageId(after), limit)
-                    .map(Some)
+                read_worker_inbox(
+                    store,
+                    &outpost,
+                    project.as_deref(),
+                    MessageId(after),
+                    |after| store.inbox(project.as_deref(), &inbox, false, after, limit),
+                )
+                .map(Some)
             })
             .await
             .map_err(|message| internal(&message))?
             .ok_or(Error::Refused(read_replies::Refusal::Status404))?;
-        let next = read.last().map_or(after, |(id, _)| id.0);
         Ok(wire::ReplyPage {
             replies: read
                 .into_iter()
                 .map(|(id, message)| {
                     Ok(wire::ReplyView {
                         id: number(id.0)?,
-                        body: message.body,
+                        body: if message.kind == Kind::Input {
+                            forge_input_body(forge_input_status(&message.state), &message.body)?
+                        } else {
+                            message.body
+                        },
                     })
                 })
                 .collect::<Result<_, Error<_>>>()?,
-            next: number(next)?,
+            next: number(next.0)?,
         })
     }
 
@@ -531,19 +690,22 @@ impl<
         request: read_requests::Request,
     ) -> Result<read_requests::Answer, read_requests::Error> {
         let worker = WorkerId(request.id);
+        let outpost = self.outpost.clone();
         let after = cursor(request.after.as_ref(), "after")?;
         let limit = page(request.limit.as_ref())?;
-        let found = self
+        let (found, next) = self
             .call(move |store| {
-                let Some(project) = coordinator::project_of_coordinator(store, &worker)? else {
+                let Some(project) = coordinator_inbox_project(store, &worker, &outpost)? else {
                     return Ok(None);
                 };
-                coordinator::requests(store, &project, MessageId(after), limit).map(Some)
+                read_worker_inbox(store, &outpost, Some(&project), MessageId(after), |after| {
+                    coordinator::requests(store, &project, after, limit)
+                })
+                .map(Some)
             })
             .await
             .map_err(|message| internal(&message))?
             .ok_or(Error::Refused(read_requests::Refusal::Status404))?;
-        let next = found.last().map_or(after, |(id, _)| id.0);
         Ok(wire::RequestPage {
             requests: found
                 .into_iter()
@@ -553,17 +715,20 @@ impl<
                         from: match message.from {
                             Some(Sender::Agent { issue, role }) => format!("{issue} {role}"),
                             Some(Sender::Step { issue, step }) => format!("{issue} step {step}"),
+                            _ if message.kind == Kind::Input => "forge".to_owned(),
                             _ => "factory".to_owned(),
                         },
-                        body: if message.kind == jidoka_domain::message::Kind::Alert {
-                            format!("[ALERT] {}", message.body)
-                        } else {
-                            message.body
+                        body: match message.kind {
+                            Kind::Alert => {
+                                format!("[ALERT] {}", message.body)
+                            }
+                            Kind::Input => forge_input_body("INPUT", &message.body)?,
+                            _ => message.body,
                         },
                     })
                 })
                 .collect::<Result<_, Error<_>>>()?,
-            next: number(next)?,
+            next: number(next.0)?,
         })
     }
 
@@ -574,9 +739,10 @@ impl<
         let worker = WorkerId(request.id);
         let id = MessageId(cursor(Some(&request.message), "message")?);
         let body = request.body.body;
+        let outpost = self.outpost.clone();
         let said = self
             .call(move |store| {
-                let Some(project) = coordinator::project_of_coordinator(store, &worker)? else {
+                let Some(project) = coordinator_inbox_project(store, &worker, &outpost)? else {
                     return Ok(None);
                 };
                 match coordinator::answer(store, &project, id, &body, clock::now_ms()) {
@@ -605,9 +771,10 @@ impl<
         let worker = WorkerId(request.id);
         let id = MessageId(cursor(Some(&request.message), "message")?);
         let run = request.body.run;
+        let outpost = self.outpost.clone();
         let said = self
             .call(move |store| {
-                let Some(project) = coordinator::project_of_coordinator(store, &worker)? else {
+                let Some(project) = coordinator_inbox_project(store, &worker, &outpost)? else {
                     return Ok(None);
                 };
                 match coordinator::decide(store, &project, id, run, clock::now_ms()) {
@@ -636,9 +803,10 @@ impl<
         let worker = WorkerId(request.id);
         let id = MessageId(cursor(Some(&request.message), "message")?);
         let body = request.body.body;
+        let outpost = self.outpost.clone();
         let made = self
             .call(move |store| {
-                let Some(project) = coordinator::project_of_coordinator(store, &worker)? else {
+                let Some(project) = coordinator_inbox_project(store, &worker, &outpost)? else {
                     return Ok(None);
                 };
                 match coordinator::escalate(store, &project, id, &body, clock::now_ms()) {
@@ -661,9 +829,10 @@ impl<
     ) -> Result<send_notice::Answer, send_notice::Error> {
         let worker = WorkerId(request.id);
         let body = request.body.body;
+        let outpost = self.outpost.clone();
         let made = self
             .call(move |store| {
-                let Some(project) = coordinator::project_of_coordinator(store, &worker)? else {
+                let Some(project) = coordinator_inbox_project(store, &worker, &outpost)? else {
                     return Ok(None);
                 };
                 store
@@ -785,7 +954,12 @@ impl<
                         let mut out = Vec::with_capacity(messages.len());
                         for (id, m) in messages {
                             let extras = store.message_extras(id)?;
-                            out.push((id, m, extras));
+                            let guarded = if m.kind == jidoka_domain::message::Kind::Handoff {
+                                store.guarded_handoff(id)?
+                            } else {
+                                None
+                            };
+                            out.push((id, m, extras, guarded));
                         }
                         Ok(Ok(out))
                     }
@@ -798,14 +972,25 @@ impl<
             Ok(messages) => Ok(wire::ManagerInboxPage {
                 messages: messages
                     .into_iter()
-                    .map(|(id, m, extras)| {
+                    .map(|(id, m, extras, guarded)| {
                         let row = jidoka_factory_store::Row::from(&m);
+                        let (head_sha, guarded_merge_request) = match guarded {
+                            Some(handoff) => (Some(handoff.head), Some(number(handoff.number)?.0)),
+                            None => (extras.head, None),
+                        };
+                        let answered = matches!(m.state, State::Closed(_));
+                        let body = if m.kind == jidoka_domain::message::Kind::Input {
+                            forge_input_body(forge_input_status(&m.state), &row.body)?
+                        } else {
+                            row.body
+                        };
                         Ok(wire::ManagerInboxMessage {
                             id: number(id.0)?,
                             kind: row.kind,
-                            body: row.body,
-                            answered: matches!(m.state, jidoka_domain::message::State::Closed(_)),
-                            head_sha: extras.head,
+                            body,
+                            answered,
+                            head_sha,
+                            guarded_merge_request,
                             follow_ups: (!extras.follow_ups.is_empty())
                                 .then_some(extras.follow_ups),
                         })
@@ -858,6 +1043,80 @@ impl<
         }
     }
 
+    async fn write_guarded_handoff_decision(
+        &self,
+        request: write_guarded_handoff_decision::Request,
+    ) -> Result<write_guarded_handoff_decision::Answer, write_guarded_handoff_decision::Error> {
+        use write_guarded_handoff_decision::Refusal;
+        let id = MessageId(cursor(Some(&request.message), "message")?);
+        let (outpost, admins, projects) = (
+            self.outpost.clone(),
+            Arc::clone(&self.admins),
+            self.merge_projects.clone(),
+        );
+        let decision = request.body;
+        let said = self
+            .call(move |store| {
+                managers::decide_guarded(
+                    store,
+                    &admins,
+                    &outpost,
+                    projects.as_deref(),
+                    id,
+                    &decision,
+                )
+            })
+            .await
+            .map_err(|message| internal(&message))?;
+        let replied = said.map_err(|refusal| {
+            Error::Refused(match refusal {
+                managers::Refusal::Token => Refusal::Status403,
+                managers::Refusal::Message => Refusal::Status409,
+            })
+        })?;
+        Ok(wire::RequestAnswered {
+            closed: replied
+                .closed
+                .into_iter()
+                .map(|id| number(id.0))
+                .collect::<Result<_, _>>()?,
+            delivered: replied.delivered.map(|id| number(id.0)).transpose()?,
+        })
+    }
+
+    async fn write_input_resolution(
+        &self,
+        request: write_input_resolution::Request,
+    ) -> Result<write_input_resolution::Answer, write_input_resolution::Error> {
+        use jidoka_factory_store::{Error as StoreError, GuardedActor};
+        use write_input_resolution::Refusal;
+        let message = MessageId(cursor(Some(&request.message), "message")?);
+        let outpost = self.outpost.clone();
+        let token = crate::cookie::id_of(&request.body.token).0;
+        self.call(move |store| {
+            let at = clock::now_ms();
+            let Some(manager) = store.manager_of(&token, &outpost, at)? else {
+                return Ok(Err(Refusal::Status403));
+            };
+            let actor = GuardedActor::Manager {
+                user: manager.user,
+                outpost,
+                authorization_id: manager.request,
+            };
+            match store.resolve_forge_input(message, &actor, at) {
+                Ok(()) => Ok(Ok(())),
+                Err(StoreError::GuardedManager) => Ok(Err(Refusal::Status403)),
+                Err(StoreError::GuardedAccess | StoreError::Message(_)) => {
+                    Ok(Err(Refusal::Status409))
+                }
+                Err(error) => Err(error),
+            }
+        })
+        .await
+        .map_err(|message| internal(&message))?
+        .map_err(Error::Refused)
+    }
+
     async fn report_events(
         &self,
         request: report_events::Request,
@@ -876,7 +1135,7 @@ impl<
                 // A Worker is heard when its Event arrives, not when the Driver gets to it: an Event that the Driver must wait at is not a
                 // reason for the Workers behind it to look silent.
                 let now = clock::now_ms();
-                for event in &events {
+                for event in events.iter().filter(|event| event.seq <= held) {
                     if let Some(said) = crate::silence::said_by(&event.kind) {
                         crate::silence::heard(store, &*files, &event.body, said, now)?;
                     }
@@ -887,20 +1146,34 @@ impl<
             .map_err(|message| internal(&message))?;
         Ok(wire::Held {
             held: number(held)?,
+            done_accepted: None,
         })
     }
 
     async fn read_held(
         &self,
-        _request: read_held::Request,
+        request: read_held::Request,
     ) -> Result<read_held::Answer, read_held::Error> {
         let outpost = self.outpost.clone();
-        let held = self
-            .call(move |store| store.held(&outpost))
+        let done = request
+            .done
+            .as_ref()
+            .map(|seq| cursor(Some(seq), "done"))
+            .transpose()?;
+        let (held, done_accepted) = self
+            .call(move |store| {
+                let held = store.held(&outpost)?;
+                let accepted = match done {
+                    Some(seq) if seq <= held => store.done_decision(&outpost, seq)?,
+                    _ => None,
+                };
+                Ok((held, accepted))
+            })
             .await
             .map_err(|message| internal(&message))?;
         Ok(wire::Held {
             held: number(held)?,
+            done_accepted,
         })
     }
 
@@ -1064,6 +1337,7 @@ pub fn serve_with<
         + Fleet
         + Registry
         + Managers
+        + Merges
         + People
         + Enrolments
         + Quotas
@@ -1076,7 +1350,14 @@ pub fn serve_with<
     registered: Outposts,
     files: Arc<dyn Files>,
 ) -> impl std::future::Future<Output = ()> {
-    serve_as(endpoint, store, registered, files, Arc::new(Vec::new()))
+    serve_as(
+        endpoint,
+        store,
+        registered,
+        files,
+        Arc::new(Vec::new()),
+        None,
+    )
 }
 
 /// [`serve_with`], knowing the Factory admins that the configuration names, whose Access a Manager of theirs has.
@@ -1086,6 +1367,7 @@ pub async fn serve_as<
         + Fleet
         + Registry
         + Managers
+        + Merges
         + People
         + Enrolments
         + Quotas
@@ -1098,6 +1380,7 @@ pub async fn serve_as<
     registered: Outposts,
     files: Arc<dyn Files>,
     admins: Arc<Vec<(String, String)>>,
+    merge_projects: Option<Arc<crate::poll::Projects>>,
 ) {
     let limiter = Arc::new(RateLimiter::default());
     jidoka_transport::serve::<Protocol>(endpoint, move |peer| {
@@ -1105,6 +1388,7 @@ pub async fn serve_as<
             Service::new(Arc::clone(&store), peer.to_string())
                 .with_files(Arc::clone(&files))
                 .with_admins(Arc::clone(&admins))
+                .with_merge_projects(merge_projects.clone())
                 .with_enrolment(registered.clone(), Arc::clone(&limiter)),
         )))
     })

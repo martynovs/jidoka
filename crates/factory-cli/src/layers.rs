@@ -138,6 +138,14 @@ pub fn read_file(
         .filter(|text| text.len() <= MAX_FILE))
 }
 
+/// Report settings syntax errors without copying repository text into the Inbox or logs.
+pub(crate) fn parse_table(text: &str, path: &str) -> Result<toml::Table, String> {
+    toml::from_str(text).map_err(|error: toml::de::Error| match error.span() {
+        Some(span) => format!("{path}: invalid TOML at byte {}", span.start),
+        None => format!("{path}: invalid TOML"),
+    })
+}
+
 /// Where a Project's repository says how its Roles are configured: a TOML table by Role, each with optional `section`, `kind`, `read_only`,
 /// `model`, `effort`, `subscription`, `candidates`, `rotation`, `silent_after`, `wait`, `fast_after` and `slow_after`.
 pub const ROLES_FILE: &str = ".jidoka/roles.toml";
@@ -189,9 +197,6 @@ fn built_in(role: &str) -> &'static str {
         }
         "reviewer" => {
             "Review the work: read the change against the plan and the issue, run what checks it, and approve it or ask for changes."
-        }
-        "merger" => {
-            "Merge the approved change into the Project's main branch, and say when it is merged."
         }
         crate::coordinator::ROLE => {
             "Answer the Decision requests that Agents and the Factory send your Project: read them, decide what you can from the Project's plans, code and earlier decisions, and answer with what the asker needs. A request that needs a person, or a decision that is not yours, you pass on with an escalation that says what you could not decide and why; a decision that really matters, you also tell the people in a notice."

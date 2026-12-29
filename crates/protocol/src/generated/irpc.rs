@@ -310,6 +310,12 @@ pub mod jidoka_link {
         #[rpc(tx = oneshot::Sender<Reply<api::take_manager_token::Answer, api::take_manager_token::Refusal>>)]
         #[wrap(TakeManagerToken)]
         TakeManagerToken(Wire<api::take_manager_token::Request>, String),
+        #[rpc(tx = oneshot::Sender<Reply<api::write_guarded_handoff_decision::Answer, api::write_guarded_handoff_decision::Refusal>>)]
+        #[wrap(WriteGuardedHandoffDecision)]
+        WriteGuardedHandoffDecision(Wire<api::write_guarded_handoff_decision::Request>, String),
+        #[rpc(tx = oneshot::Sender<Reply<api::write_input_resolution::Answer, api::write_input_resolution::Refusal>>)]
+        #[wrap(WriteInputResolution)]
+        WriteInputResolution(Wire<api::write_input_resolution::Request>, String),
     }
 
     /// A service of this contract on the other side of an irpc client (in process or remote), called as any `Api`.
@@ -639,6 +645,50 @@ pub mod jidoka_link {
                     .rpc(TakeManagerToken(
                         Wire(request),
                         "take_manager_token".to_owned(),
+                    ))
+                    .await
+                    .map_err(|error| Error::Transport(TransportError::new(error)))?;
+                reply.into()
+            }
+        }
+
+        fn write_guarded_handoff_decision(
+            &self,
+            request: api::write_guarded_handoff_decision::Request,
+        ) -> impl Future<
+            Output = Result<
+                api::write_guarded_handoff_decision::Answer,
+                api::write_guarded_handoff_decision::Error,
+            >,
+        > + Send {
+            let client = self.0.clone();
+            async move {
+                let reply: Reply<_, _> = client
+                    .rpc(WriteGuardedHandoffDecision(
+                        Wire(request),
+                        "write_guarded_handoff_decision".to_owned(),
+                    ))
+                    .await
+                    .map_err(|error| Error::Transport(TransportError::new(error)))?;
+                reply.into()
+            }
+        }
+
+        fn write_input_resolution(
+            &self,
+            request: api::write_input_resolution::Request,
+        ) -> impl Future<
+            Output = Result<
+                api::write_input_resolution::Answer,
+                api::write_input_resolution::Error,
+            >,
+        > + Send {
+            let client = self.0.clone();
+            async move {
+                let reply: Reply<_, _> = client
+                    .rpc(WriteInputResolution(
+                        Wire(request),
+                        "write_input_resolution".to_owned(),
                     ))
                     .await
                     .map_err(|error| Error::Transport(TransportError::new(error)))?;
@@ -1003,6 +1053,42 @@ pub mod jidoka_link {
                             return;
                         }
                         tx.send(Reply::from(api.take_manager_token(request).await))
+                            .await
+                            .ok();
+                    });
+                }
+                Message::WriteGuardedHandoffDecision(WithChannels { inner, tx, .. }) => {
+                    let WriteGuardedHandoffDecision(Wire(request), operation) = inner;
+                    tokio::spawn(async move {
+                        if operation != "write_guarded_handoff_decision" {
+                            tx.send(Reply::Failed(Failure::Request(wrong_contract(
+                                &operation,
+                                "write_guarded_handoff_decision",
+                            ))))
+                            .await
+                            .ok();
+                            return;
+                        }
+                        tx.send(Reply::from(
+                            api.write_guarded_handoff_decision(request).await,
+                        ))
+                        .await
+                        .ok();
+                    });
+                }
+                Message::WriteInputResolution(WithChannels { inner, tx, .. }) => {
+                    let WriteInputResolution(Wire(request), operation) = inner;
+                    tokio::spawn(async move {
+                        if operation != "write_input_resolution" {
+                            tx.send(Reply::Failed(Failure::Request(wrong_contract(
+                                &operation,
+                                "write_input_resolution",
+                            ))))
+                            .await
+                            .ok();
+                            return;
+                        }
+                        tx.send(Reply::from(api.write_input_resolution(request).await))
                             .await
                             .ok();
                     });

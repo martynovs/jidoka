@@ -139,7 +139,7 @@
     <div class="card">
       <h2>Project Inbox &amp; Failures</h2>
       <div class="row" style="margin-bottom:10px">
-        <select id="in-project" onchange="loadInbox()" style="min-width:180px"></select>
+        <select id="in-project" aria-label="Project" onchange="loadInbox()" style="min-width:180px"></select>
         <select id="in-inbox" onchange="loadInbox()">
           <option value="human">human</option>
           <option value="coordinator">coordinator</option>
@@ -150,8 +150,11 @@
         </select>
         <button class="btn sec" onclick="loadInbox()">Load</button>
       </div>
+      <div id="inbox-project-status" class="muted" role="status"></div>
       <div id="failures-box" style="margin-bottom:14px"></div>
-      <div id="inbox-status" class="muted" style="margin-bottom:8px"></div>
+      <h3>Merge Waits</h3>
+      <div id="merge-waits-box" class="muted" style="margin-bottom:14px"></div>
+      <div id="inbox-status" class="muted" role="status" style="margin-bottom:8px"></div>
       <div id="messages-box" class="muted">Select a Project to view Inbox messages.</div>
     </div>
   </section>
@@ -313,7 +316,10 @@ async function signInPasskey() {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(credToJson(cred))
     });
     showBanner(fin.ok ? 'Signed in with passkey.' : `Passkey verification failed: ${errText(fin)}`);
-    if (fin.ok) await refreshAll();
+    if (fin.ok) {
+      clearInboxSession(false);
+      await refreshAll();
+    }
   } catch (e) {
     showBanner(`Passkey cancelled: ${e.message || e}`);
   }
@@ -352,8 +358,16 @@ async function loadHeader() {
   hp.textContent = h.ok ? 'healthy' : 'error ' + h.status;
   hp.className = 'pill ' + (h.ok ? 'ok' : 'err');
 
-  const m = await api('/api/me');
+  const request = nextInboxRequest();
+  const m = await api('/api/me', { cache: 'no-store' });
+  if (request.session !== inboxSession || request.sequence <= headerRendered
+      || (m.status === 401 && request.sequence < authenticatedInboxResponse)) return;
+  headerRendered = request.sequence;
   if (m.ok && m.data) {
+    if (inboxAccount !== null && inboxAccount !== m.data.id) clearInboxSession(false);
+    inboxSignedOut = false;
+    authenticatedInboxResponse = Math.max(authenticatedInboxResponse, request.sequence);
+    inboxAccount = m.data.id;
     me = m.data;
     $('user-badge').textContent = (me.username || ('User #' + me.id)) + (me.factoryAdmin ? ' (Factory admin)' : '');
     $('signout-btn').classList.remove('hidden');
@@ -362,11 +376,14 @@ async function loadHeader() {
     $('signin-links').innerHTML = '';
   } else {
     me = null;
+    if (m.status === 401) clearInboxSession();
     $('user-badge').textContent = 'Not signed in';
     $('signout-btn').classList.add('hidden');
     $('reg-passkey-btn').classList.add('hidden');
     $('passkey-signin').classList.remove('hidden');
+    const session = inboxSession;
     const f = await api('/api/forges');
+    if (session !== inboxSession || request.sequence !== headerRendered) return;
     const forges = f.ok ? items(f.data, 'forges') : [];
     if (forges.length) {
       if (!$('pk-forge').value) $('pk-forge').value = forges[0].name;
@@ -376,7 +393,8 @@ async function loadHeader() {
 }
 
 async function signOut() {
-  await api('/api/sign-out', { method: 'POST' });
+  const response = await api('/api/sign-out', { method: 'POST' });
+  if (response.ok || response.status === 401) clearInboxSession();
   await refreshAll();
 }
 
@@ -506,7 +524,6 @@ async function loadProjects() {
   if (!r.ok) { $('projects-list').textContent = `HTTP ${r.status}: sign in required.`; return; }
   const rows = items(r.data, 'projects');
   const ids = rows.map(p => p.id);
-  syncSelect('in-project', ids);
   syncSelect('pipe-project', ids);
   $('projects-list').innerHTML = rows.length
     ? '<table><tr><th>ID</th><th>Forge</th><th>Repo</th><th>URL</th><th>Token</th></tr>' + rows.map(p =>
@@ -596,29 +613,147 @@ async function loadEvents() {
     : '<span class="muted">No events recorded yet.</span>';
 }
 
-async function loadInbox() {
-  if (!$('in-project').value) await loadProjects();
-  const project = $('in-project').value.trim();
+let inboxLoad = 0;
+let inboxDiscoveryRendered = 0;
+let inboxSelection = null;
+let inboxAccount = null;
+let inboxSession = 0;
+let inboxSignedOut = false;
+let inboxRequestSequence = 0;
+let authenticatedInboxResponse = 0;
+let headerRendered = 0;
+
+function nextInboxRequest() {
+  return { session: inboxSession, sequence: ++inboxRequestSequence };
+}
+
+function acceptInboxResponse(request, response) {
+  if (request.session !== inboxSession) return false;
+  if (response.status === 401) {
+    if (request.sequence >= authenticatedInboxResponse) clearInboxSession();
+    return false;
+  }
+  if (response.ok || response.status === 403) {
+    inboxSignedOut = false;
+    authenticatedInboxResponse = Math.max(authenticatedInboxResponse, request.sequence);
+  }
+  return true;
+}
+
+async function inboxRequest(path) {
+  try {
+    return await api(path, { cache: 'no-store' });
+  } catch {
+    return { ok: false, data: { message: 'Could not reach the Factory.' } };
+  }
+}
+
+function clearInboxSession(signedOut = true) {
+  $('inbox-project-status').textContent = signedOut ? 'Sign in to view the Inbox.' : '';
+  if (signedOut && inboxSignedOut) return;
+  inboxSignedOut = signedOut;
+  ++inboxSession;
+  inboxAccount = null;
+  inboxSelection = null;
+  syncSelect('in-project', []);
+  for (const id of ['inbox-status', 'messages-box', 'failures-box', 'merge-waits-box']) {
+    $(id).textContent = '';
+  }
+}
+
+function selectedInbox() {
+  const project = $('in-project').value;
   const inbox = $('in-inbox').value;
   const openOnly = $('in-open').value === 'true';
-  if (!project) { $('messages-box').textContent = 'No Projects adopted yet.'; return; }
-  const [f, m] = await Promise.all([
-    api(`/api/projects/${encodeURIComponent(project)}/failures`),
-    api(`/api/projects/${encodeURIComponent(project)}/inboxes/${encodeURIComponent(inbox)}/messages?open=${openOnly}`)
+  if (inboxSelection?.project === project && inboxSelection.inbox === inbox && inboxSelection.openOnly === openOnly) {
+    return inboxSelection;
+  }
+  if (inboxSelection?.project !== project) {
+    $('merge-waits-box').textContent = project ? 'Loading merge Waits…' : '';
+    $('failures-box').textContent = project ? 'Loading Failures…' : '';
+  }
+  $('messages-box').textContent = project ? 'Loading Inbox…' : '';
+  inboxSelection = { project, inbox, openOnly, rendered: {} };
+  return inboxSelection;
+}
+
+async function loadInbox() {
+  const request = ++inboxLoad;
+  let selection = selectedInbox();
+  const discovery = nextInboxRequest();
+  const projects = await inboxRequest('/api/inbox/projects');
+  if (!acceptInboxResponse(discovery, projects)) return;
+  if (selection !== inboxSelection || request < inboxDiscoveryRendered) return;
+  inboxDiscoveryRendered = request;
+  const status = $('inbox-project-status');
+  if (projects.ok) {
+    status.textContent = '';
+    const ids = items(projects.data, 'projects');
+    const selector = $('in-project');
+    if (ids.length !== selector.options.length || ids.some((id, i) => id !== selector.options[i].value)) {
+      syncSelect('in-project', ids);
+      selection = selectedInbox();
+    }
+  } else {
+    status.textContent = `Could not load Projects: ${errText(projects)}`;
+  }
+  const { project, inbox, openOnly, rendered } = selection;
+  if (!project) {
+    $('messages-box').textContent = projects.ok ? 'No Projects with read Access.' : '';
+    return;
+  }
+  const base = `/api/projects/${encodeURIComponent(project)}`;
+  const panel = async (path, render) => {
+    const load = nextInboxRequest();
+    const response = await inboxRequest(`${base}/${path}`);
+    if (!acceptInboxResponse(load, response)) return;
+    if (selection !== inboxSelection || request <= (rendered[path] ?? 0)) return;
+    rendered[path] = request;
+    render(response);
+  };
+  await Promise.all([
+    panel('failures', response => renderInboxFailures($('failures-box'), response)),
+    panel(`inboxes/${encodeURIComponent(inbox)}/messages?open=${openOnly}`, response =>
+      renderInboxMessages($('messages-box'), response, inbox)),
+    panel('merge-waits', response => renderInboxWaits($('merge-waits-box'), response))
   ]);
-  const fails = f.ok ? items(f.data, 'failures') : [];
-  $('failures-box').innerHTML = fails.length
+}
+
+function renderInboxWaits(waitsBox, response) {
+  if (response.ok) {
+    const waits = items(response.data, 'waits');
+    waitsBox.innerHTML = waits.length
+      ? '<table aria-label="Current merge Waits"><tr><th scope="col">Issue</th><th scope="col">Reason</th></tr>' + waits.map(wait =>
+          `<tr><td><code>${esc(wait.issue)}</code></td><td>${esc(wait.reason)}</td></tr>`).join('') + '</table>'
+      : 'No current merge Waits.';
+  } else {
+    waitsBox.textContent = `Could not load merge Waits: ${errText(response)}`;
+  }
+}
+
+function renderInboxFailures(box, response) {
+  if (!response.ok) {
+    box.textContent = `Could not load Failures: ${errText(response)}`;
+    return;
+  }
+  const fails = items(response.data, 'failures');
+  box.innerHTML = fails.length
     ? '<h3>Open Failures</h3><table><tr><th>ID</th><th>Kind</th><th>Target</th><th>Name</th><th>Events</th><th>Standing</th></tr>' + fails.map(x =>
         `<tr><td>${esc(x.id)}</td><td><span class="pill err">${esc(x.kind)}</span></td><td>${esc(x.thing)}</td><td><code>${esc(x.name)}</code></td><td>${esc(x.events)}</td><td>${esc(x.standing)}</td></tr>`).join('') + '</table>'
     : '<span class="muted">No active Failures.</span>';
-  if (m.ok && m.data) {
-    const msgs = items(m.data, 'messages');
-    $('messages-box').innerHTML = msgs.length
+}
+
+function renderInboxMessages(box, response, inbox) {
+  if (response.ok && response.data) {
+    const msgs = items(response.data, 'messages');
+    box.innerHTML = msgs.length
       ? '<table><tr><th>ID</th><th>Kind</th><th>Status</th><th>Body</th><th>Action</th></tr>' + msgs.map(msg => {
           const isOpen = msg.open !== false;
-          const status = (isOpen ? '<span class="pill warn">open</span>' : '<span class="pill ok">answered</span>')
+          const guarded = msg.guardedMergeRequest != null;
+          const isInput = msg.kind === 'input';
+          const status = (isOpen ? '<span class="pill warn">open</span>' : `<span class="pill ok">${msg.reply != null ? 'answered' : 'closed'}</span>`)
             + (msg.stale ? ' <span class="pill err">stale</span>' : '')
-            + (msg.headSha ? ` <span class="muted"><code>${esc(msg.headSha.slice(0, 8))}</code></span>` : '');
+            + (msg.headSha ? ` <span class="muted" title="${esc(msg.headSha)}"><code>${esc(msg.headSha.slice(0, 8))}</code></span>` : '');
           const followUpsHtml = Array.isArray(msg.followUps) && msg.followUps.length
             ? '<div class="muted" style="margin-top:6px;font-size:12px">' + msg.followUps.map(f => `<div>↳ ${esc(f)}</div>`).join('') + '</div>'
             : '';
@@ -629,23 +764,84 @@ async function loadInbox() {
             ? `<button class="btn" data-action="decide-run" data-id="${esc(msg.id)}">Run</button><button class="btn sec" data-action="decide-skip" data-id="${esc(msg.id)}">Skip</button>`
             : '';
           const headAttr = msg.headSha ? ` data-head="${esc(msg.headSha)}"` : '';
-          const actionCell = isOpen
-            ? `<div class="reply-row"><input id="rep-${esc(msg.id)}" placeholder="reply or follow-up..." /><button class="btn sec" data-action="reply" data-id="${esc(msg.id)}"${headAttr}>Send</button>${followBtn}${decideBtns}</div>`
-            : `<span class="muted">${esc(msg.reply || 'Answered')}</span>`;
-          return `<tr><td>${esc(msg.id)}</td><td><code>${esc(msg.kind)}</code></td><td>${status}</td><td><div class="msg-body">${esc(msg.body)}</div>${followUpsHtml}</td><td>${actionCell}</td></tr>`;
+          const kind = guarded ? 'Guarded-path Handoff' : isInput ? 'Input' : msg.kind;
+          const actionCell = !isOpen
+            ? `<span class="muted">${esc(msg.reply ?? '—')}</span>`
+            : msg.canAct !== true
+              ? '<span class="muted">Write Access required.</span>'
+            : isInput
+              ? (inbox === 'human' ? `<button class="btn" aria-label="Resolve Input ${esc(msg.id)} in the Factory" data-action="resolve-input" data-id="${esc(msg.id)}">Resolve Input</button>` : '<span class="muted">Resolve from the human Inbox.</span>')
+            : guarded
+              ? `<div class="reply-row"><button class="btn" data-action="approve-guarded" data-id="${esc(msg.id)}"${headAttr}>Approve changes</button><button class="btn sec" data-action="decline-guarded" data-id="${esc(msg.id)}"${headAttr}>Decline changes</button></div>
+                 <div class="reply-row"><input id="rep-${esc(msg.id)}" aria-label="Follow-up for message ${esc(msg.id)}" placeholder="Leave a follow-up" />${followBtn}</div>`
+              : `<div class="reply-row"><input id="rep-${esc(msg.id)}" placeholder="reply or follow-up..." /><button class="btn sec" data-action="reply" data-id="${esc(msg.id)}"${headAttr}>Send</button>${followBtn}${decideBtns}</div>`;
+          const subject = guarded ? `<div class="muted">Merge request #${esc(msg.guardedMergeRequest)} · This decision applies only to the shown commit.</div>` : '';
+          return `<tr><td>${esc(msg.id)}</td><td><code>${esc(kind)}</code></td><td>${status}</td><td>${subject}<div class="msg-body">${esc(msg.body)}</div>${followUpsHtml}</td><td>${actionCell}</td></tr>`;
         }).join('') + '</table>'
       : '<span class="muted">Inbox is empty.</span>';
   } else {
-    $('messages-box').textContent = `HTTP ${m.status}: ${errText(m)}`;
+    box.textContent = `Could not load Inbox: ${errText(response)}`;
   }
 }
 
+async function inboxAction(id, action, body) {
+  const request = nextInboxRequest();
+  const options = { method: 'POST' };
+  if (body !== undefined) {
+    options.headers = { 'Content-Type': 'application/json' };
+    options.body = JSON.stringify(body);
+  }
+  const response = await api(`/api/messages/${encodeURIComponent(id)}/${action}`, options);
+  return acceptInboxResponse(request, response) ? response : null;
+}
+
 async function decideMsg(id, run) {
-  const r = await api(`/api/messages/${encodeURIComponent(id)}/decide`, {
-    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ run })
-  });
+  const session = inboxSession;
+  const r = await inboxAction(id, 'decide', { run });
+  if (!r || session !== inboxSession) return;
   $('inbox-status').textContent = r.ok ? `Recorded ${run ? 'run' : 'skip'} decision for #${id}.` : `Decision failed: ${errText(r)}`;
   if (r.ok) loadInbox();
+}
+
+async function resolveInput(button) {
+  const { id } = button.dataset;
+  const session = inboxSession;
+  button.disabled = true;
+  try {
+    const r = await inboxAction(id, 'resolve-input');
+    if (!r || session !== inboxSession) return;
+    $('inbox-status').textContent = r.ok
+      ? `Input #${id} resolved in the Factory.`
+      : `Input not resolved: ${errText(r)}`;
+    if (r.ok) await loadInbox().catch(() => {
+      if (session === inboxSession) $('inbox-status').textContent += ' Refresh the Inbox to see the updated Input.';
+    });
+  } catch {
+    if (session === inboxSession) $('inbox-status').textContent = 'Could not confirm resolution. Refresh the Inbox before trying again.';
+  } finally {
+    button.disabled = false;
+  }
+}
+
+async function decideGuardedHandoff(button, approve) {
+  const { id, head: headSha } = button.dataset;
+  const session = inboxSession;
+  const buttons = button.parentElement.querySelectorAll('button');
+  buttons.forEach(btn => { btn.disabled = true; });
+  try {
+    const r = await inboxAction(id, 'guarded-handoff-decision', { headSha, approve });
+    if (!r || session !== inboxSession) return;
+    $('inbox-status').textContent = r.ok
+      ? `Changes ${approve ? 'approved' : 'declined'} for #${id}.`
+      : `Decision not recorded: ${errText(r)}`;
+    if (r.ok) await loadInbox().catch(() => {
+      if (session === inboxSession) $('inbox-status').textContent += ' Refresh the Inbox to see the updated Message.';
+    });
+  } catch {
+    if (session === inboxSession) $('inbox-status').textContent = 'Could not confirm the decision. Refresh the Inbox before trying again.';
+  } finally {
+    buttons.forEach(btn => { btn.disabled = false; });
+  }
 }
 
 async function replyMsg(id, headSha) {
@@ -653,9 +849,9 @@ async function replyMsg(id, headSha) {
   const body = input ? input.value.trim() : '';
   if (!body) return;
   const payload = headSha ? { body, headSha } : { body };
-  const r = await api(`/api/messages/${encodeURIComponent(id)}/reply`, {
-    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload)
-  });
+  const session = inboxSession;
+  const r = await inboxAction(id, 'reply', payload);
+  if (!r || session !== inboxSession) return;
   $('inbox-status').textContent = r.ok ? `Sent reply to message #${id}.` : `Reply failed: ${errText(r)}`;
   if (r.ok) loadInbox();
 }
@@ -664,9 +860,9 @@ async function followUpMsg(id) {
   const input = $('rep-' + id);
   const body = input ? input.value.trim() : '';
   if (!body) return;
-  const r = await api(`/api/messages/${encodeURIComponent(id)}/follow-up`, {
-    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ body })
-  });
+  const session = inboxSession;
+  const r = await inboxAction(id, 'follow-up', { body });
+  if (!r || session !== inboxSession) return;
   $('inbox-status').textContent = r.ok ? `Recorded follow-up on message #${id}.` : `Follow-up failed: ${errText(r)}`;
   if (r.ok) loadInbox();
 }
@@ -756,6 +952,9 @@ document.addEventListener('click', e => {
   if (btn.dataset.action === 'follow-up') followUpMsg(id);
   if (btn.dataset.action === 'decide-run') decideMsg(id, true);
   if (btn.dataset.action === 'decide-skip') decideMsg(id, false);
+  if (btn.dataset.action === 'resolve-input') resolveInput(btn);
+  if (btn.dataset.action === 'approve-guarded') decideGuardedHandoff(btn, true);
+  if (btn.dataset.action === 'decline-guarded') decideGuardedHandoff(btn, false);
   if (btn.dataset.action === 'approve-mgr') approveMgr(id);
   if (btn.dataset.action === 'deny-mgr') denyMgr(id);
   if (btn.dataset.action === 'end-mgr') endMgr(id);

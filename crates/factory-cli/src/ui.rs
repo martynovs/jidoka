@@ -15,8 +15,9 @@ use jidoka_auth::{ProjectId, UserId};
 use jidoka_contract::api::{Refused, jidoka_api};
 use jidoka_contract::types as wire;
 use jidoka_factory_store::{
-    Enrolments, Failure, FailureId, FailureRow, Failures, Inbox, Managers, Message, MessageId,
-    Messages, Pendings, People, Registry, Replier, SignIns, Store, Updates,
+    Enrolments, Error, Failure, FailureId, FailureRow, Failures, GuardedActor, GuardedHandoff,
+    Inbox, Managers, Merges, Message, MessageId, Messages, Pendings, People, Registry, Replier,
+    SignIns, Store, Updates,
 };
 
 use crate::clock;
@@ -63,6 +64,7 @@ pub trait Backing:
     + Pendings
     + Registry
     + Managers
+    + Merges
     + Enrolments
     + Updates
 {
@@ -77,6 +79,7 @@ impl<T> Backing for T where
         + Pendings
         + Registry
         + Managers
+        + Merges
         + Enrolments
         + Updates
 {
@@ -86,6 +89,7 @@ impl<T> Backing for T where
 pub struct Ui<S> {
     store: Arc<S>,
     outposts: Outposts,
+    merge_projects: Option<Arc<crate::poll::Projects>>,
     callers: Arc<dyn Callers>,
     admins: Arc<Vec<(String, String)>>,
     origin: Option<Arc<str>>,
@@ -103,6 +107,7 @@ impl<S: Backing + 'static> Ui<S> {
         Self {
             store,
             outposts: Outposts::fixed(outposts),
+            merge_projects: None,
             callers: Arc::new(Nobody),
             admins: Arc::new(Vec::new()),
             origin: None,
@@ -114,6 +119,13 @@ impl<S: Backing + 'static> Ui<S> {
                 .saturating_mul(1000),
             updater: Arc::new(crate::update::FactoryUpdater::default()),
         }
+    }
+
+    /// Observe the live Forge head before accepting a Guarded-path decision.
+    #[must_use]
+    pub fn with_merge_projects(mut self, projects: Arc<crate::poll::Projects>) -> Self {
+        self.merge_projects = Some(projects);
+        self
     }
 
     /// Attach a [`crate::update::FactoryUpdater`] to handle Factory self-update triggers.
@@ -427,9 +439,14 @@ fn message_view(
     id: MessageId,
     message: &Message,
     extras: jidoka_factory_store::MessageExtras,
+    guarded: Option<GuardedHandoff>,
     stale: bool,
 ) -> Result<wire::MessageView, Refused> {
     let row = jidoka_factory_store::Row::from(message);
+    let (head_sha, guarded_merge_request) = match guarded {
+        Some(handoff) => (Some(handoff.head), Some(number(handoff.number)?.0)),
+        None => (extras.head, None),
+    };
     Ok(wire::MessageView {
         id: number(id.0)?,
         kind: row.kind,
@@ -438,9 +455,11 @@ fn message_view(
         refers: row.refers.map(number).transpose()?,
         failure: row.failure.map(number).transpose()?,
         open: row.open,
+        can_act: None,
         replied_by: row.by,
         reply: row.reply,
-        head_sha: extras.head,
+        head_sha,
+        guarded_merge_request,
         follow_ups: (!extras.follow_ups.is_empty()).then_some(extras.follow_ups),
         stale: stale.then_some(true),
     })
@@ -490,6 +509,62 @@ fn failure_view(id: FailureId, fault: &Failure) -> Result<wire::FailureView, Ref
     })
 }
 
+impl<S: Backing + 'static> jidoka_api::ListInboxProjects for Ui<S> {
+    fn list_inbox_projects_handler(&self) -> Option<jidoka_api::list_inbox_projects::Call> {
+        let (store, callers, admins) = (
+            Arc::clone(&self.store),
+            Arc::clone(&self.callers),
+            Arc::clone(&self.admins),
+        );
+        Some(jidoka_api::list_inbox_projects::call(move |request, _| {
+            let (store, callers, admins) = (
+                Arc::clone(&store),
+                Arc::clone(&callers),
+                Arc::clone(&admins),
+            );
+            async move {
+                let (user, directory) = caller(&store, &callers, &admins, &request).await?;
+                let projects = blocking(&store, S::projects).await?;
+                Ok(projects
+                    .into_iter()
+                    .map(|row| ProjectId(row.id))
+                    .filter(|project| directory.may_read(user, project))
+                    .map(|project| project.0)
+                    .collect())
+            }
+        }))
+    }
+}
+
+impl<S: Backing + 'static> jidoka_api::ListMergeWaits for Ui<S> {
+    fn list_merge_waits_handler(&self) -> Option<jidoka_api::list_merge_waits::Call> {
+        let (store, callers, admins) = (
+            Arc::clone(&self.store),
+            Arc::clone(&self.callers),
+            Arc::clone(&self.admins),
+        );
+        Some(jidoka_api::list_merge_waits::call(move |request, input| {
+            let (store, callers, admins) = (
+                Arc::clone(&store),
+                Arc::clone(&callers),
+                Arc::clone(&admins),
+            );
+            async move {
+                let (user, directory) = caller(&store, &callers, &admins, &request).await?;
+                let project = ProjectId(input.project);
+                if !directory.may_read(user, &project) {
+                    return Err(forbidden("read Access to the Project is needed"));
+                }
+                let waits = blocking(&store, move |store| store.merge_waits(&project.0)).await?;
+                Ok(waits
+                    .into_iter()
+                    .map(|(issue, reason)| wire::MergeWaitView { issue, reason })
+                    .collect())
+            }
+        }))
+    }
+}
+
 impl<S: Backing + 'static> jidoka_api::ListInbox for Ui<S> {
     fn list_inbox_handler(&self) -> Option<jidoka_api::list_inbox::Call> {
         let (store, callers, admins) = (
@@ -509,10 +584,11 @@ impl<S: Backing + 'static> jidoka_api::ListInbox for Ui<S> {
                 if !directory.may_read(user, &project) {
                     return Err(forbidden("read Access to the Project is needed"));
                 }
+                let can_act = directory.may_answer(user, &project);
                 let inbox = match input.inbox.as_str() {
                     "human" => Inbox::Human,
                     // The Coordinator's Inbox holds what Agents and the Factory ask of it, which docs/access.md does not open to a reader.
-                    "coordinator" if directory.may_answer(user, &project) => Inbox::Coordinator,
+                    "coordinator" if can_act => Inbox::Coordinator,
                     "coordinator" => {
                         return Err(forbidden(
                             "write Access to the Project is needed to read the Coordinator's Inbox",
@@ -536,14 +612,23 @@ impl<S: Backing + 'static> jidoka_api::ListInbox for Ui<S> {
                         .map(|(id, message)| {
                             let extras = store.message_extras(id)?;
                             let stale = is_message_stale(store, &message)?;
-                            Ok((id, message, extras, stale))
+                            let guarded = if message.kind == jidoka_domain::message::Kind::Handoff {
+                                store.guarded_handoff(id)?
+                            } else {
+                                None
+                            };
+                            Ok((id, message, extras, guarded, stale))
                         })
                         .collect::<Result<Vec<_>, jidoka_factory_store::Error>>()
                 })
                 .await?;
                 found
                     .into_iter()
-                    .map(|(id, message, extras, stale)| message_view(id, &message, extras, stale))
+                    .map(|(id, message, extras, guarded, stale)| {
+                        let mut view = message_view(id, &message, extras, guarded, stale)?;
+                        view.can_act = Some(can_act);
+                        Ok(view)
+                    })
                     .collect()
             }
         }))
@@ -584,6 +669,7 @@ impl<S: Backing + 'static> jidoka_api::ListOutpostInbox for Ui<S> {
                                 *id,
                                 message,
                                 jidoka_factory_store::MessageExtras::default(),
+                                None,
                                 false,
                             )
                         })
@@ -675,7 +761,17 @@ impl<S: Backing + 'static> jidoka_api::ReplyToMessage for Ui<S> {
             );
             async move {
                 let id = MessageId(cursor(Some(&input.id), "id")?);
-                let (user, _) = answerer(&store, &callers, &admins, &request, id).await?;
+                let (user, message) = answerer(&store, &callers, &admins, &request, id).await?;
+                if message.kind == jidoka_domain::message::Kind::Handoff
+                    && blocking(&store, move |store| store.guarded_handoff(id))
+                        .await?
+                        .is_some()
+                {
+                    return Err(refuse(
+                        StatusCode::CONFLICT,
+                        "approve or decline this Guarded-path Handoff, or send a follow-up",
+                    ));
+                }
                 // What asks whether a Step runs is decided, not answered with text.
                 if blocking(&store, move |store| {
                     crate::decisions::is_about_a_step(store, id)
@@ -1082,6 +1178,112 @@ impl<S: Backing + 'static> jidoka_api::DecideStep for Ui<S> {
                     Err(jidoka_factory_store::Error::Message(refusal)) => Err(refuse(
                         StatusCode::CONFLICT,
                         &format!("the Step cannot be decided: {refusal:?}"),
+                    )),
+                    Err(error) => Err(failure(&error.to_string())),
+                }
+            }
+        }))
+    }
+}
+
+impl<S: Backing + 'static> jidoka_api::DecideGuardedHandoff for Ui<S> {
+    fn decide_guarded_handoff_handler(&self) -> Option<jidoka_api::decide_guarded_handoff::Call> {
+        let (store, callers, admins, projects) = (
+            Arc::clone(&self.store),
+            Arc::clone(&self.callers),
+            Arc::clone(&self.admins),
+            self.merge_projects.clone(),
+        );
+        Some(jidoka_api::decide_guarded_handoff::call(
+            move |request, input| {
+                let (store, callers, admins, projects) = (
+                    Arc::clone(&store),
+                    Arc::clone(&callers),
+                    Arc::clone(&admins),
+                    projects.clone(),
+                );
+                async move {
+                    let id = MessageId(cursor(Some(&input.id), "id")?);
+                    let (user, message) = answerer(&store, &callers, &admins, &request, id).await?;
+                    let open = matches!(message.state, jidoka_factory_store::State::Open);
+                    let decision = input.body;
+                    let decided = blocking(&store, move |store| {
+                        let Some(handoff) = store.guarded_handoff(id)?.filter(|_| open) else {
+                            return Ok(Err((
+                                StatusCode::CONFLICT,
+                                "this Message is not an open Guarded-path Handoff",
+                            )));
+                        };
+                        if let Err(why) = crate::managers::guarded_head_matches(
+                            projects.as_deref(),
+                            &handoff,
+                            &decision.head_sha,
+                        ) {
+                            return Ok(Err((StatusCode::CONFLICT, why)));
+                        }
+                        match store.decide_guarded_handoff_as(
+                            id,
+                            &decision.head_sha,
+                            &GuardedActor::User(user),
+                            decision.approve,
+                            clock::now_ms(),
+                        ) {
+                            Ok(replied) => Ok(Ok(replied)),
+                            Err(Error::GuardedAccess) => Ok(Err((
+                                StatusCode::FORBIDDEN,
+                                "write Access to the Project is needed",
+                            ))),
+                            Err(Error::Message(_)) => Ok(Err((
+                                StatusCode::CONFLICT,
+                                "this Guarded-path Handoff no longer awaits a decision",
+                            ))),
+                            Err(error) => Err(error),
+                        }
+                    })
+                    .await?;
+                    let replied = decided.map_err(|(status, why)| refuse(status, why))?;
+                    Ok(wire::Replied {
+                        closed: replied
+                            .closed
+                            .into_iter()
+                            .map(|id| number(id.0))
+                            .collect::<Result<_, _>>()?,
+                        delivered: replied.delivered.map(|id| number(id.0)).transpose()?,
+                    })
+                }
+            },
+        ))
+    }
+}
+
+impl<S: Backing + 'static> jidoka_api::ResolveInput for Ui<S> {
+    fn resolve_input_handler(&self) -> Option<jidoka_api::resolve_input::Call> {
+        let (store, callers, admins) = (
+            Arc::clone(&self.store),
+            Arc::clone(&self.callers),
+            Arc::clone(&self.admins),
+        );
+        Some(jidoka_api::resolve_input::call(move |request, input| {
+            let (store, callers, admins) = (
+                Arc::clone(&store),
+                Arc::clone(&callers),
+                Arc::clone(&admins),
+            );
+            async move {
+                let id = MessageId(cursor(Some(&input.id), "id")?);
+                let (user, _) = answerer(&store, &callers, &admins, &request, id).await?;
+                match kept(&store, move |store| {
+                    store.resolve_forge_input(id, &GuardedActor::User(user), clock::now_ms())
+                })
+                .await?
+                {
+                    Ok(()) => Ok(()),
+                    Err(Error::GuardedAccess) => {
+                        Err(forbidden("write Access to the Project is needed"))
+                    }
+                    Err(Error::Message(_)) => Err(refuse(
+                        StatusCode::CONFLICT,
+                        "this Input is not open in the human Inbox",
                     )),
                     Err(error) => Err(failure(&error.to_string())),
                 }

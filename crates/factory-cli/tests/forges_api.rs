@@ -236,6 +236,83 @@ async fn a_secret_is_sealed_when_it_is_given_and_never_shown_but_its_last_four_c
 }
 
 #[tokio::test]
+async fn a_sign_in_forge_name_cannot_be_rebound_even_after_removal() {
+    let served = serve(true).await;
+    let put = |name: &'static str, body: Value| {
+        let base = served.base.clone();
+        async move {
+            call(
+                &base,
+                "PUT",
+                &format!("/api/sign-in-forges/{name}"),
+                Some(ROOT),
+                Some(body),
+            )
+            .await
+        }
+    };
+    let original = setting(Some(SECRET));
+    assert_eq!(put("work", original.clone()).await.0, 200);
+    served
+        .store
+        .change_directory(&admins(), 1, "new user", &mut |directory| {
+            directory.invite(UserId(ROOT), "work", "alice", 100)?;
+            directory.forge_sign_in(
+                &Account {
+                    forge: "work".to_owned(),
+                    id: "7".to_owned(),
+                    username: "alice".to_owned(),
+                },
+                2,
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    let mut changed = original.clone();
+    changed["url"] = json!("https://other.example");
+    let (status, refusal) = put("work", changed.clone()).await;
+    assert_eq!(status, 422);
+    assert!(refusal["message"].as_str().unwrap().contains("new name"));
+
+    assert_eq!(
+        call(
+            &served.base,
+            "DELETE",
+            "/api/sign-in-forges/work",
+            Some(ROOT),
+            None,
+        )
+        .await
+        .0,
+        204
+    );
+    assert_eq!(put("work", changed.clone()).await.0, 422);
+    assert_eq!(put("another", changed).await.0, 200);
+
+    let mut rotated = original;
+    rotated["url"] = json!("https://GitLab.example:443/");
+    rotated["clientSecret"] = json!("rotated-EFGH");
+    let (status, saved) = put("work", rotated).await;
+    assert_eq!(status, 200, "{saved}");
+    assert_eq!(saved["secretLastFour"], "EFGH");
+}
+
+#[tokio::test]
+async fn an_existing_account_without_a_known_forge_cannot_be_rebound() {
+    let served = serve(true).await;
+    let (status, _) = call(
+        &served.base,
+        "PUT",
+        "/api/sign-in-forges/gitlab",
+        Some(ROOT),
+        Some(setting(Some(SECRET))),
+    )
+    .await;
+    assert_eq!(status, 422);
+}
+
+#[tokio::test]
 async fn what_is_not_a_forge_a_person_can_sign_in_with_is_refused_and_nothing_is_kept() {
     let served = serve(true).await;
     let put = |name: &'static str, body: Value| {
@@ -424,6 +501,14 @@ impl jidoka_factory_store::Registry for Gone {
     ) -> Result<Vec<jidoka_factory_store::ForgeRow>, jidoka_factory_store::Error> {
         Err(gone())
     }
+    fn forge_identities(
+        &self,
+    ) -> Result<Vec<jidoka_factory_store::ForgeIdentity>, jidoka_factory_store::Error> {
+        Err(gone())
+    }
+    fn has_sign_in_forge_history(&self) -> Result<bool, jidoka_factory_store::Error> {
+        Err(gone())
+    }
     fn set_sign_in_forge(
         &self,
         _: &jidoka_factory_store::ForgeRow,
@@ -491,6 +576,37 @@ impl jidoka_factory_store::Fleet for Gone {
     ) -> Result<(), jidoka_factory_store::Error> {
         Err(gone())
     }
+    fn adopt_placed_issue(
+        &self,
+        _: &jidoka_factory_store::Issue,
+        _: &str,
+        _: &jidoka_factory_store::WorkerId,
+        _: jidoka_factory_store::HostPlacement<'_>,
+        _: i64,
+    ) -> Result<Option<jidoka_factory_store::CommandId>, jidoka_factory_store::Error> {
+        Err(gone())
+    }
+    fn replace_on_host(
+        &self,
+        _: &jidoka_factory_store::Key,
+        _: &jidoka_factory_store::WorkerId,
+        _: &jidoka_factory_store::WorkerId,
+        _: jidoka_factory_store::HostPlacement<'_>,
+        _: i64,
+    ) -> Result<bool, jidoka_factory_store::Error> {
+        Err(gone())
+    }
+    fn refresh_worker(
+        &self,
+        _: &jidoka_factory_store::Key,
+        _: &jidoka_factory_store::WorkerId,
+        _: &jidoka_factory_store::WorkerId,
+        _: &jidoka_factory_store::CourseRow,
+        _: jidoka_factory_store::OutpostPlacement<'_>,
+        _: i64,
+    ) -> Result<bool, jidoka_factory_store::Error> {
+        Err(gone())
+    }
     fn bound(&self) -> Result<Vec<jidoka_factory_store::Bound>, jidoka_factory_store::Error> {
         Err(gone())
     }
@@ -499,6 +615,12 @@ impl jidoka_factory_store::Fleet for Gone {
         _: &str,
         _: u64,
         _: u32,
+    ) -> Result<Vec<jidoka_factory_store::Stored>, jidoka_factory_store::Error> {
+        Err(gone())
+    }
+    fn pending_project_commands_through(
+        &self,
+        _: u64,
     ) -> Result<Vec<jidoka_factory_store::Stored>, jidoka_factory_store::Error> {
         Err(gone())
     }

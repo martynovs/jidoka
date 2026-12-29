@@ -22,4 +22,8 @@ default = "minor"
 [[dev.steps]]
 name = "merge"
 role = "merger"
+factory_merge = true
 ends = ["merged"]
+[dev.steps.routes]
+return_to_development = "develop"
+return_to_review = "review"

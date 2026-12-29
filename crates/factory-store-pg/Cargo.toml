@@ -13,7 +13,10 @@ jidoka-auth = { path = "../auth" }
 jidoka-domain = { path = "../domain" }
 jidoka-factory-store = { path = "../factory-store" }
 postgres = "0.19"
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+tokio = { version = "1", features = ["net", "rt-multi-thread", "time"] }
+tokio-postgres = "0.7"
 
 [dev-dependencies]
 jidoka-factory-store-conformance = { path = "../factory-store-conformance" }

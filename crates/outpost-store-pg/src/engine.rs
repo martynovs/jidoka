@@ -20,6 +20,7 @@ CREATE TABLE IF NOT EXISTS secrets (
 CREATE TABLE IF NOT EXISTS events (
     seq BIGINT PRIMARY KEY, at BIGINT NOT NULL, kind TEXT NOT NULL, body TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS agent_done_events ON events (seq) WHERE kind = 'agent_done';
 CREATE TABLE IF NOT EXISTS sessions (
     worker TEXT PRIMARY KEY, issue TEXT NOT NULL, role TEXT NOT NULL, source_path TEXT NOT NULL, byte_offset BIGINT NOT NULL, updated_at BIGINT NOT NULL
 );
@@ -184,7 +185,7 @@ fn knowns(rows: &[postgres::Row]) -> Result<Vec<Known>, Error> {
 }
 
 impl OutpostStore for Postgres {
-    fn record_commands(&self, commands: &[Known]) -> Result<(), Error> {
+    fn record_commands(&self, commands: &[Known], scanned_through: u64) -> Result<(), Error> {
         self.transact(|transaction| {
             for known in commands {
                 transaction
@@ -193,9 +194,8 @@ impl OutpostStore for Postgres {
                         &[&signed(known.id.0)?, &known.issue, &known.role, &known.worker.0],
                     )
                     .map_err(storage)?;
-                set_cursor(transaction, "commands", known.id.0)?;
             }
-            Ok(())
+            set_cursor(transaction, "commands", scanned_through)
         })
     }
 
@@ -350,24 +350,44 @@ impl OutpostStore for Postgres {
     }
 
     fn events_after(&self, after: u64, limit: u32) -> Result<Vec<Event>, Error> {
-        let mut client = self.lock()?;
-        client
-            .query(
-                "SELECT seq, at, kind, body FROM events WHERE seq > $1 ORDER BY seq LIMIT $2",
-                &[&signed(after)?, &i64::from(limit)],
-            )
-            .map_err(storage)?
-            .iter()
-            .map(|row| {
-                Ok(Event {
-                    seq: unsigned(row.get(0))?,
-                    at: row.get(1),
-                    kind: row.get(2),
-                    body: row.get(3),
-                })
-            })
-            .collect()
+        read_events(
+            &mut *self.lock()?,
+            "SELECT seq, at, kind, body FROM events WHERE seq > $1 ORDER BY seq LIMIT $2",
+            after,
+            limit,
+        )
     }
+
+    fn done_events_after(&self, after: u64, limit: u32) -> Result<Vec<Event>, Error> {
+        read_events(
+            &mut *self.lock()?,
+            "SELECT seq, at, kind, body FROM events
+             WHERE kind = 'agent_done' AND seq > $1 ORDER BY seq LIMIT $2",
+            after,
+            limit,
+        )
+    }
+}
+
+fn read_events(
+    client: &mut Client,
+    sql: &str,
+    after: u64,
+    limit: u32,
+) -> Result<Vec<Event>, Error> {
+    client
+        .query(sql, &[&signed(after)?, &i64::from(limit)])
+        .map_err(storage)?
+        .iter()
+        .map(|row| {
+            Ok(Event {
+                seq: unsigned(row.get(0))?,
+                at: row.get(1),
+                kind: row.get(2),
+                body: row.get(3),
+            })
+        })
+        .collect()
 }
 
 /// A connection that uses the schema, which is made with its tables if it is not there.

@@ -1,8 +1,8 @@
 //! The Projects the Factory tracks and the secrets it holds, in SQLite.
 
 use jidoka_factory_store::{
-    Error, ForgeRow, ProjectRow, Registry, Sealed, SecretError, Settings, forge_secret,
-    project_token,
+    Error, ForgeIdentity, ForgeRow, ProjectRow, Registry, Sealed, SecretError, Settings,
+    forge_secret, project_token,
 };
 use rusqlite::{OptionalExtension, Transaction, params};
 
@@ -38,6 +38,48 @@ fn sealed_of(row: &rusqlite::Row<'_>, first: usize) -> rusqlite::Result<Sealed> 
     })
 }
 
+fn pin_repository(transaction: &Transaction<'_>, project: &ProjectRow) -> Result<(), Error> {
+    let binding = transaction
+        .query_row(
+            "SELECT forge, url, repo FROM project_repositories WHERE id = ?1",
+            params![project.id],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(storage)?;
+    if let Some((forge, url, repo)) = binding {
+        return project.check_repository(&forge, &url, &repo);
+    }
+    // A Project removed before repository pins existed can still have work without a known repository.
+    let inserted = transaction
+        .execute(
+            "INSERT INTO project_repositories (id, forge, url, repo)
+             SELECT ?1, ?2, ?3, ?4
+             WHERE NOT EXISTS (SELECT 1 FROM issues WHERE project = ?1)
+               AND NOT EXISTS (SELECT 1 FROM grants WHERE project = ?1)
+               AND NOT EXISTS (SELECT 1 FROM merge_progress WHERE project = ?1)
+               AND NOT EXISTS (SELECT 1 FROM guarded_handoffs WHERE project = ?1)
+               AND NOT EXISTS (SELECT 1 FROM check_handoffs WHERE project = ?1)
+               AND NOT EXISTS (SELECT 1 FROM forge_intents WHERE project = ?1)
+               AND NOT EXISTS (
+                   SELECT 1 FROM courses WHERE substr(issue, 1, length(?1) + 1) = ?1 || '#'
+                       AND instr(substr(issue, length(?1) + 2), '#') = 0
+               )",
+            params![project.id, project.forge, project.url, project.repo],
+        )
+        .map_err(storage)?;
+    if inserted == 0 {
+        return Err(Error::ProjectRepository);
+    }
+    Ok(())
+}
+
 impl Registry for Sqlite {
     fn projects(&self) -> Result<Vec<ProjectRow>, Error> {
         let connection = self.lock()?;
@@ -67,18 +109,13 @@ impl Registry for Sqlite {
 
     fn set_project(&self, project: &ProjectRow, token: Option<&Sealed>) -> Result<(), Error> {
         self.transact(|transaction| {
+            pin_repository(transaction, project)?;
             transaction
                 .execute(
-                    "INSERT INTO projects (id, forge, url, repo, close_on_completion) VALUES (?1, ?2, ?3, ?4, ?5)
-                     ON CONFLICT (id) DO UPDATE SET forge = excluded.forge, url = excluded.url, repo = excluded.repo,
-                         close_on_completion = excluded.close_on_completion",
-                    params![
-                        project.id,
-                        project.forge,
-                        project.url,
-                        project.repo,
-                        project.close_on_completion
-                    ],
+                    "INSERT INTO projects (id, forge, url, repo, close_on_completion)
+                     SELECT id, forge, url, repo, ?2 FROM project_repositories WHERE id = ?1
+                     ON CONFLICT (id) DO UPDATE SET close_on_completion = excluded.close_on_completion",
+                    params![project.id, project.close_on_completion],
                 )
                 .map_err(storage)?;
             if let Some(token) = token {
@@ -110,7 +147,7 @@ impl Registry for Sqlite {
                 "SELECT forges.name, forges.kind, forges.url, forges.api, forges.client_id, forges.issuer, forges.pkce,
                         COALESCE(secrets.last_four, '')
                  FROM sign_in_forges AS forges LEFT JOIN secrets ON secrets.name = 'forge/' || forges.name || '/client_secret'
-                 ORDER BY forges.name",
+                 WHERE forges.enabled ORDER BY forges.name",
             )
             .map_err(storage)?;
         statement
@@ -131,13 +168,60 @@ impl Registry for Sqlite {
             .map_err(storage)
     }
 
+    fn forge_identities(&self) -> Result<Vec<ForgeIdentity>, Error> {
+        let connection = self.lock()?;
+        let mut statement = connection
+            .prepare("SELECT name, kind, url, api FROM sign_in_forges")
+            .map_err(storage)?;
+        statement
+            .query_map([], |row| {
+                Ok(ForgeIdentity {
+                    name: row.get(0)?,
+                    kind: row.get(1)?,
+                    url: row.get(2)?,
+                    api: row.get(3)?,
+                })
+            })
+            .map_err(storage)?
+            .collect::<Result<_, _>>()
+            .map_err(storage)
+    }
+
+    fn has_sign_in_forge_history(&self) -> Result<bool, Error> {
+        self.lock()?
+            .query_row("SELECT EXISTS (SELECT 1 FROM sign_in_forges)", [], |row| {
+                row.get(0)
+            })
+            .map_err(storage)
+    }
+
     fn set_sign_in_forge(&self, forge: &ForgeRow, secret: Option<&Sealed>) -> Result<(), Error> {
         self.transact(|transaction| {
+            let previous: Option<(String, String, Option<String>)> = transaction
+                .query_row(
+                    "SELECT kind, url, api FROM sign_in_forges WHERE name = ?1",
+                    params![forge.name],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()
+                .map_err(storage)?;
+            if let Some((kind, url, api)) = previous {
+                forge.check_authority(&kind, &url, api.as_deref())?;
+            } else if transaction
+                .query_row(
+                    "SELECT EXISTS (SELECT 1 FROM people WHERE forge = ?1)",
+                    params![forge.name],
+                    |row| row.get(0),
+                )
+                .map_err(storage)?
+            {
+                return Err(Error::ForgeAuthority);
+            }
             transaction
                 .execute(
                     "INSERT INTO sign_in_forges (name, kind, url, api, client_id, issuer, pkce) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-                     ON CONFLICT (name) DO UPDATE SET kind = excluded.kind, url = excluded.url, api = excluded.api,
-                         client_id = excluded.client_id, issuer = excluded.issuer, pkce = excluded.pkce",
+                     ON CONFLICT (name) DO UPDATE SET url = excluded.url, api = excluded.api,
+                         client_id = excluded.client_id, issuer = excluded.issuer, pkce = excluded.pkce, enabled = TRUE",
                     params![
                         forge.name,
                         forge.kind,
@@ -165,7 +249,10 @@ impl Registry for Sqlite {
                 )
                 .map_err(storage)?;
             let removed = transaction
-                .execute("DELETE FROM sign_in_forges WHERE name = ?1", params![name])
+                .execute(
+                    "UPDATE sign_in_forges SET enabled = FALSE WHERE name = ?1 AND enabled",
+                    params![name],
+                )
                 .map_err(storage)?;
             Ok(removed > 0)
         })

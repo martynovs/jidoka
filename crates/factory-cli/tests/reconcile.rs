@@ -8,23 +8,26 @@ use std::sync::Arc;
 
 use jidoka_domain::pipeline::{Next, Outcome, Pipeline, State, Step, StepName};
 use jidoka_factory_cli::faults::STRANDED_COURSE;
-use jidoka_factory_cli::hosts::{self, PressureThresholds, is_pressured};
+use jidoka_factory_cli::hosts;
 use jidoka_factory_cli::layers::NoFiles;
 use jidoka_factory_cli::reconcile;
 use jidoka_factory_cli::service::Service;
 use jidoka_factory_store::{
     Advance, CourseRow, FailureId, Failures, Fleet, HostVitals, Inbox, Key, MessageId, Messages,
-    Store, WorkerId,
+    PressureThresholds, Store, WorkerId, is_pressured,
 };
 use jidoka_factory_store_sqlite::Sqlite;
 use jidoka_protocol::client::jidoka_link::{Api, advertise};
 use jidoka_protocol::types as wire;
+
+const DONE: i64 = i64::MAX;
 
 fn simple_pipeline() -> Pipeline {
     Pipeline::new(vec![Step {
         name: StepName("build".to_owned()),
         role: "developer".to_owned(),
         optional: false,
+        factory_merge: false,
         routes: BTreeMap::from([(Outcome("done".to_owned()), Next::End)]),
     }])
     .unwrap()
@@ -132,6 +135,55 @@ async fn pressured_host_holds_new_placements_without_closing_running_workers() {
 }
 
 #[test]
+fn only_the_workers_own_outpost_can_suppress_recovery_with_queued_done() {
+    let store = Sqlite::memory().unwrap();
+    let worker = WorkerId("w1".to_owned());
+    let course = CourseRow {
+        legacy: false,
+        pipeline: "feature".to_owned(),
+        definition: simple_pipeline(),
+        state: State::At(StepName("build".to_owned())),
+        visits: Vec::new(),
+    };
+    store
+        .advance(
+            "owner",
+            0,
+            Some(&Advance {
+                issue: "p#1".to_owned(),
+                course,
+                next: Some(("developer".to_owned(), worker.clone())),
+                close: false,
+                decision: None,
+            }),
+            10,
+        )
+        .unwrap();
+    store.set_hosts("owner", &[("host".to_owned(), 1)]).unwrap();
+    store.bind(&worker, "owner", "host").unwrap();
+    store.hear(&worker, 15, Some(DONE)).unwrap();
+
+    let running = ["owner".to_owned(), "other".to_owned()];
+    for (outpost, stranded) in [("other", 1), ("owner", 0)] {
+        store
+            .accept_events(
+                outpost,
+                &[jidoka_factory_store::Event {
+                    seq: 1,
+                    at: 20,
+                    kind: "agent_done".to_owned(),
+                    body: serde_json::json!({"worker": worker.0, "outcome": "done"}).to_string(),
+                }],
+            )
+            .unwrap();
+        assert_eq!(
+            reconcile::sweep(&store, &NoFiles, &running, &BTreeMap::new(), 30).unwrap(),
+            stranded
+        );
+    }
+}
+
+#[test]
 fn stranded_course_reconciler_emits_and_clears_alerts() {
     let store = Sqlite::memory().unwrap();
     store.set_hosts("o1", &[("h1".to_owned(), 2)]).unwrap();
@@ -139,6 +191,7 @@ fn stranded_course_reconciler_emits_and_clears_alerts() {
 
     // Advance an active Course for p#1 at step "build" without placing a live Worker.
     let course_row = CourseRow {
+        legacy: false,
         pipeline: "feature".to_owned(),
         definition: def,
         state: State::At(StepName("build".to_owned())),
@@ -147,7 +200,7 @@ fn stranded_course_reconciler_emits_and_clears_alerts() {
     store
         .advance(
             "o1",
-            1,
+            0,
             Some(&Advance {
                 issue: "p#1".to_owned(),
                 course: course_row,
@@ -214,6 +267,7 @@ fn reconciler_handles_deciding_and_escalated_decisions() {
     let no_wait = BTreeMap::new();
     // State::Deciding with no open Decision request -> stranded!
     let deciding_row = CourseRow {
+        legacy: false,
         pipeline: "feature".to_owned(),
         definition: def,
         state: State::Deciding(StepName("build".to_owned())),
@@ -222,7 +276,7 @@ fn reconciler_handles_deciding_and_escalated_decisions() {
     store
         .advance(
             "o1",
-            1,
+            0,
             Some(&Advance {
                 issue: "p#2".to_owned(),
                 course: deciding_row,
@@ -257,7 +311,6 @@ fn reconciler_handles_deciding_and_escalated_decisions() {
 fn driver_pass_head_of_line_pressured_wait_does_not_strand_queued_course() {
     use jidoka_factory_cli::drive::Driver;
     use jidoka_factory_store::Event;
-    const DONE: i64 = i64::MAX;
 
     let store = Arc::new(Sqlite::memory().unwrap());
     store.set_kinds("o1", &["claude-code".to_owned()]).unwrap();
@@ -281,6 +334,7 @@ fn driver_pass_head_of_line_pressured_wait_does_not_strand_queued_course() {
             name: StepName("plan".to_owned()),
             role: "planner".to_owned(),
             optional: false,
+            factory_merge: false,
             routes: BTreeMap::from([(
                 Outcome("done".to_owned()),
                 Next::Step(StepName("build".to_owned())),
@@ -290,20 +344,22 @@ fn driver_pass_head_of_line_pressured_wait_does_not_strand_queued_course() {
             name: StepName("build".to_owned()),
             role: "developer".to_owned(),
             optional: false,
+            factory_merge: false,
             routes: BTreeMap::from([(Outcome("done".to_owned()), Next::End)]),
         },
     ])
     .unwrap();
 
     // Two active Courses at step "plan" with Workers w1 and w2, both already marked DONE on ingest.
-    for (seq, issue, worker) in [(1, "p#1", "w1"), (2, "p#2", "w2")] {
+    for (issue, worker) in [("p#1", "w1"), ("p#2", "w2")] {
         store
             .advance(
                 "o0",
-                seq,
+                0,
                 Some(&Advance {
                     issue: issue.to_owned(),
                     course: CourseRow {
+                        legacy: false,
                         pipeline: "feature".to_owned(),
                         definition: two_step.clone(),
                         state: State::At(StepName("plan".to_owned())),
@@ -315,6 +371,9 @@ fn driver_pass_head_of_line_pressured_wait_does_not_strand_queued_course() {
                 }),
                 10,
             )
+            .unwrap();
+        store
+            .bind(&WorkerId(worker.to_owned()), "o1", "h1")
             .unwrap();
         store
             .hear(&WorkerId(worker.to_owned()), 15, Some(DONE))

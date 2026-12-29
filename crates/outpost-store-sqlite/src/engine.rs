@@ -21,6 +21,7 @@ CREATE TABLE IF NOT EXISTS secrets (
 CREATE TABLE IF NOT EXISTS events (
     seq INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, kind TEXT NOT NULL, body TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS agent_done_events ON events (seq) WHERE kind = 'agent_done';
 CREATE TABLE IF NOT EXISTS sessions (
     worker TEXT PRIMARY KEY, issue TEXT NOT NULL, role TEXT NOT NULL, source_path TEXT NOT NULL, byte_offset INTEGER NOT NULL, updated_at INTEGER NOT NULL
 );
@@ -175,7 +176,7 @@ fn event(transaction: &Transaction<'_>, at: i64, kind: &str, body: &str) -> Resu
 }
 
 impl OutpostStore for Sqlite {
-    fn record_commands(&self, commands: &[Known]) -> Result<(), Error> {
+    fn record_commands(&self, commands: &[Known], scanned_through: u64) -> Result<(), Error> {
         self.transact(|transaction| {
             for known in commands {
                 transaction
@@ -184,9 +185,8 @@ impl OutpostStore for Sqlite {
                         params![signed(known.id.0)?, known.issue, known.role, known.worker.0],
                     )
                     .map_err(storage)?;
-                set_cursor(transaction, "commands", known.id.0)?;
             }
-            Ok(())
+            set_cursor(transaction, "commands", scanned_through)
         })
     }
 
@@ -367,32 +367,52 @@ impl OutpostStore for Sqlite {
     }
 
     fn events_after(&self, after: u64, limit: u32) -> Result<Vec<Event>, Error> {
-        let connection = self.lock()?;
-        let mut statement = connection
-            .prepare("SELECT seq, at, kind, body FROM events WHERE seq > ?1 ORDER BY seq LIMIT ?2")
-            .map_err(storage)?;
-        let rows = statement
-            .query_map(params![signed(after)?, limit], |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                ))
-            })
-            .map_err(storage)?;
-        let mut events = Vec::new();
-        for row in rows {
-            let (seq, at, kind, body) = row.map_err(storage)?;
-            events.push(Event {
-                seq: unsigned(seq)?,
-                at,
-                kind,
-                body,
-            });
-        }
-        Ok(events)
+        read_events(
+            &*self.lock()?,
+            "SELECT seq, at, kind, body FROM events WHERE seq > ?1 ORDER BY seq LIMIT ?2",
+            after,
+            limit,
+        )
     }
+
+    fn done_events_after(&self, after: u64, limit: u32) -> Result<Vec<Event>, Error> {
+        read_events(
+            &*self.lock()?,
+            "SELECT seq, at, kind, body FROM events
+             WHERE kind = 'agent_done' AND seq > ?1 ORDER BY seq LIMIT ?2",
+            after,
+            limit,
+        )
+    }
+}
+
+fn read_events(
+    connection: &Connection,
+    sql: &str,
+    after: u64,
+    limit: u32,
+) -> Result<Vec<Event>, Error> {
+    let mut statement = connection.prepare(sql).map_err(storage)?;
+    let rows = statement
+        .query_map(params![signed(after)?, limit], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        })
+        .map_err(storage)?;
+    rows.map(|row| {
+        let (seq, at, kind, body) = row.map_err(storage)?;
+        Ok(Event {
+            seq: unsigned(seq)?,
+            at,
+            kind,
+            body,
+        })
+    })
+    .collect()
 }
 
 #[cfg(test)]
@@ -430,7 +450,7 @@ mod tests {
             storage_error(&store.superseded_cursor()),
             storage_error(&store.agents()),
             storage_error(&store.events_after(0, 10)),
-            storage_error(&store.record_commands(&[known()])),
+            storage_error(&store.record_commands(&[known()], 1)),
             storage_error(&store.receive(&grant(), 1)),
             storage_error(&store.reconcile(&[(1, WorkerId("w1".to_owned()))], 1)),
             storage_error(&store.record_event("working", "{}", 1)),

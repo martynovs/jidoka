@@ -45,7 +45,7 @@ pub fn remembering(files: std::sync::Arc<dyn Files>) -> std::sync::Arc<dyn Files
     std::sync::Arc::new(crate::layers::Remembered::new(files, REPO_KEPT))
 }
 
-/// What a Worker that is done waits until: for ever.
+/// How long a Worker whose done was accepted waits: forever.
 pub(crate) const FOREVER: i64 = i64::MAX;
 
 /// How long an Outpost may go without calling the Factory before the link is quiet, in milliseconds: a pass is seconds apart.
@@ -58,23 +58,21 @@ pub enum Said {
     Working,
     /// It asked for a decision: it waits for the answer.
     Asked,
-    /// It said its Step is done: nothing more is expected of it.
-    Done,
 }
 
 /// What an Event of this kind says of the Worker it names, if it says that it is working.
 #[must_use]
 pub fn said_by(kind: &str) -> Option<Said> {
     match kind {
-        "worker_started" | "worker_status" | "wrq_started" | "wrq_finished" => Some(Said::Working),
+        "worker_started" | "worker_status" | "wrq_started" | "wrq_finished" | "agent_done" => {
+            Some(Said::Working)
+        }
         "agent_asked" => Some(Said::Asked),
-        "agent_done" => Some(Said::Done),
         _ => None,
     }
 }
 
-/// An Event named a Worker as working: it is heard now, a Decision request makes it wait as long as its Role says for the answer, and a done makes it wait for
-/// ever. What does not name the current Worker of a Role is no one's.
+/// An Event named a Worker as working: it is heard now, and a Decision request makes it wait as long as its Role says for the answer.
 ///
 /// # Errors
 /// [`Error`] when the store fails.
@@ -98,7 +96,6 @@ pub fn heard<S: Store>(
     let waiting_until = match said {
         Said::Working => None,
         Said::Asked => Some(now + resolved(store, files, &key)?.wait),
-        Said::Done => Some(FOREVER),
     };
     store.hear(&worker, now, waiting_until)
 }
@@ -299,8 +296,12 @@ fn on_faulty_hosts<S: Fleet>(store: &S) -> Result<BTreeSet<String>, Error> {
     Ok(store
         .bound()?
         .into_iter()
-        .filter(|bound| faulty.contains(&(bound.outpost.clone(), bound.host.clone())))
-        .map(|bound| bound.worker.0)
+        .filter_map(|bound| {
+            let host = bound.host?;
+            faulty
+                .contains(&(bound.outpost, host))
+                .then_some(bound.worker.0)
+        })
         .collect())
 }
 
@@ -398,6 +399,17 @@ pub fn respond_to_silent<S: Store + Failures>(
     grace_ms: i64,
     now: i64,
 ) -> Result<usize, Error> {
+    respond_to_silent_except(store, seen, &BTreeSet::new(), max_restarts, grace_ms, now)
+}
+
+pub(crate) fn respond_to_silent_except<S: Store + Failures>(
+    store: &S,
+    seen: &mut BTreeMap<WorkerId, i64>,
+    pending: &BTreeSet<String>,
+    max_restarts: u32,
+    grace_ms: i64,
+    now: i64,
+) -> Result<usize, Error> {
     let current = store.current_workers()?;
     let open = faults::open_of(store, SILENT)?;
     let open_names: BTreeSet<&str> = open.iter().map(|(_, f)| f.subject.name.as_str()).collect();
@@ -408,7 +420,10 @@ pub fn respond_to_silent<S: Store + Failures>(
             continue;
         };
         let first_seen = *seen.entry(one.worker.clone()).or_insert(now);
-        if now.saturating_sub(first_seen) < grace_ms {
+        if pending.contains(&one.worker.0)
+            || one.waiting_until == Some(FOREVER)
+            || now.saturating_sub(first_seen) < grace_ms
+        {
             continue;
         }
         let (base, prior_restarts) = coordinator::split_restart_suffix(&one.worker.0);
@@ -433,7 +448,7 @@ pub fn respond_to_silent<S: Store + Failures>(
 /// `done`, up to `max_restarts` times per `(issue, role)`, resolving any open `SILENT` Failure
 /// as `Replaced`.
 ///
-/// Workers that already reported `done` (`waiting_until == Some(FOREVER)`), belong to a Course
+/// Workers whose `done` was accepted (`waiting_until == Some(FOREVER)`), belong to a Course
 /// whose active Step has moved on (or is `Deciding` / `Completed`), are already superseded, or
 /// are Coordinators (handled by [`coordinator::restart_on_exit`]) return `Ok(false)`.
 ///
@@ -460,7 +475,7 @@ pub fn restart_on_exit<S: Store + Failures>(
     }
     if let Some(course) = store.course(&one.key.issue)? {
         let active_role = match &course.state {
-            State::At(step) => course.definition.role_of(step),
+            State::At(step) => course.definition.worker_role_of(step),
             State::Deciding(_) | State::Completed => None,
         };
         if active_role != Some(one.key.role.as_str()) {

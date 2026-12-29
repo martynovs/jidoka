@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use jidoka_domain::message::{Book, Refusal};
 use jidoka_factory_store::{
     Advance, Decision, Error, Inbox, Message, MessageExtras, MessageId, Messages, Replied, Replier,
-    Row, Sender,
+    Row, Sender, State,
 };
 use postgres::{GenericClient, Transaction};
 
@@ -170,22 +170,24 @@ impl Postgres {
         work: impl FnOnce(&mut Book) -> Result<R, Refusal>,
         event: impl FnOnce(&R) -> serde_json::Value,
     ) -> Result<R, Error> {
-        self.transact(|transaction| {
-            let before = book_around(transaction, id)?;
-            let mut after = before.clone();
-            let done = work(&mut after).map_err(Error::Message)?;
-            save(transaction, &before, &after)?;
-            let body = event(&done).to_string();
-            transaction
-                .execute(
-                    "INSERT INTO events (seq, at, kind, body)
-                     SELECT COALESCE(MAX(seq), 0) + 1, $1, $2, $3 FROM events",
-                    &[&at, &kind, &body],
-                )
-                .map_err(storage)?;
-            Ok(done)
-        })
+        self.transact(|tx| edit_in(tx, id, at, kind, work, event))
     }
+}
+
+pub(crate) fn edit_in<R>(
+    tx: &mut Transaction<'_>,
+    id: Option<MessageId>,
+    at: i64,
+    kind: &str,
+    work: impl FnOnce(&mut Book) -> Result<R, Refusal>,
+    event: impl FnOnce(&R) -> serde_json::Value,
+) -> Result<R, Error> {
+    let before = book_around(tx, id)?;
+    let mut after = before.clone();
+    let done = work(&mut after).map_err(Error::Message)?;
+    save(tx, &before, &after)?;
+    crate::merges::event(tx, at, kind, &event(&done))?;
+    Ok(done)
 }
 
 /// A Decision request from the Factory about a Step, in the caller's transaction.
@@ -222,7 +224,7 @@ pub(crate) fn send_machine_request(
     project: &str,
     body: &str,
     at: i64,
-) -> Result<(), Error> {
+) -> Result<MessageId, Error> {
     let before = book_around(transaction, None)?;
     let mut after = before.clone();
     let id = after.request(project, Sender::Machine, body);
@@ -236,7 +238,47 @@ pub(crate) fn send_machine_request(
             &[&at, &"message_sent", &event_body],
         )
         .map_err(storage)?;
-    Ok(())
+    Ok(id)
+}
+
+pub(crate) fn checks_awaiting_approval(
+    tx: &mut Transaction<'_>,
+    project: &str,
+    head: &str,
+    checks: &serde_json::Value,
+    body: &str,
+    at: i64,
+) -> Result<MessageId, Error> {
+    edit_in(
+        tx,
+        None,
+        at,
+        "checks_awaiting_approval",
+        |book| Ok(book.hand_off_for_head(project, head, body)),
+        |id| serde_json::json!({"id": id.0, "project": project, "head": head, "checks": checks}),
+    )
+}
+
+pub(crate) fn send_worker_reply(
+    tx: &mut Transaction<'_>,
+    project: &str,
+    issue: &str,
+    role: &str,
+    body: &str,
+    at: i64,
+) -> Result<MessageId, Error> {
+    edit_in(
+        tx,
+        None,
+        at,
+        "message_sent",
+        |book| Ok(book.send_reply(project, issue, role, body)),
+        |id| {
+            serde_json::json!({
+                "id": id.0, "kind": "reply", "project": project, "issue": issue, "role": role,
+            })
+        },
+    )
 }
 
 impl Messages for Postgres {
@@ -292,20 +334,9 @@ impl Messages for Postgres {
         body: &str,
         at: i64,
     ) -> Result<MessageId, Error> {
-        self.edit(
-            None,
-            at,
-            "checks_awaiting_approval",
-            |book| Ok(book.hand_off_for_head(project, head, body)),
-            |id| {
-                serde_json::json!({
-                    "id": id.0,
-                    "project": project,
-                    "head": head,
-                    "checks": checks,
-                })
-            },
-        )
+        self.transact(|tx| {
+            checks_awaiting_approval(tx, project, head, &serde_json::json!(checks), body, at)
+        })
     }
 
     fn send_notice(&self, project: &str, body: &str, at: i64) -> Result<MessageId, Error> {
@@ -342,21 +373,7 @@ impl Messages for Postgres {
         body: &str,
         at: i64,
     ) -> Result<MessageId, Error> {
-        self.edit(
-            None,
-            at,
-            "message_sent",
-            |book| Ok(book.send_reply(project, issue, role, body)),
-            |id| {
-                serde_json::json!({
-                    "id": id.0,
-                    "kind": "reply",
-                    "project": project,
-                    "issue": issue,
-                    "role": role,
-                })
-            },
-        )
+        self.transact(|tx| send_worker_reply(tx, project, issue, role, body, at))
     }
 
     fn escalate(&self, id: MessageId, body: &str, at: i64) -> Result<MessageId, Error> {
@@ -411,20 +428,60 @@ impl Messages for Postgres {
         body: &str,
         at: i64,
     ) -> Result<Replied, Error> {
-        self.edit(
-            Some(id),
-            at,
-            "message_replied",
-            |book| book.decide(id, by, current_head, body),
-            |replied| {
-                serde_json::json!({
+        self.transact(|transaction| {
+            if crate::merges::guarded_in(transaction, id)?.is_some() {
+                return Err(Error::Message(Refusal::NotYours));
+            }
+            let before = book_around(transaction, Some(id))?;
+            let mut after = before.clone();
+            // The Forge observation retires a check Handoff; a person's reply can only steer it.
+            if let Some(head) = current_head
+                && before.head_of(id) == Some(head)
+                && before
+                    .messages()
+                    .get(&id)
+                    .is_some_and(|message| message.state == State::Open)
+                && transaction
+                    .query_one(
+                        "SELECT EXISTS (SELECT 1 FROM check_handoffs WHERE message = $1)",
+                        &[&signed(id.0)?],
+                    )
+                    .map_err(storage)?
+                    .get::<_, bool>(0)
+            {
+                if by != Replier::Person {
+                    return Err(Error::Message(Refusal::NotYours));
+                }
+                after.follow_up(id, body).map_err(Error::Message)?;
+                save(transaction, &before, &after)?;
+                crate::merges::event(
+                    transaction,
+                    at,
+                    "message_followed_up",
+                    &serde_json::json!({"id": id.0, "user": user.map(|u| u.0), "body": body}),
+                )?;
+                return Ok(Replied {
+                    closed: Vec::new(),
+                    delivered: None,
+                });
+            }
+            let replied = after
+                .decide(id, by, current_head, body)
+                .map_err(Error::Message)?;
+            save(transaction, &before, &after)?;
+            crate::merges::event(
+                transaction,
+                at,
+                "message_replied",
+                &serde_json::json!({
                     "id": id.0,
                     "user": user.map(|user| user.0),
                     "closed": replied.closed.iter().map(|closed| closed.0).collect::<Vec<_>>(),
                     "delivered": replied.delivered.map(|delivered| delivered.0),
-                })
-            },
-        )
+                }),
+            )?;
+            Ok(replied)
+        })
     }
 
     fn decide(
