@@ -42,11 +42,37 @@ impl AgentKind {
         }
     }
 
+    /// The mise tool approved for this kind's binary.
+    #[must_use]
+    pub const fn mise_tool(self) -> &'static str {
+        match self {
+            Self::ClaudeCode => "claude",
+            Self::Codex => "codex",
+            Self::Pi => "pi",
+            Self::Agy => "antigravity-cli",
+            Self::OpenCode => "opencode",
+            Self::Freehand => "pipx:freehand-ai",
+        }
+    }
+
     /// The kind a name stands for.
     #[must_use]
     pub fn from_name(name: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|kind| kind.name() == name)
     }
+}
+
+/// Agent releases use three decimal components. A shorter mise version is a prefix.
+#[must_use]
+pub fn exact_version(version: &str) -> bool {
+    let mut parts = version.split('.');
+    (0..3).all(|_| {
+        parts.next().is_some_and(|part| {
+            (part == "0" || !part.starts_with('0'))
+                && part.bytes().all(|byte| byte.is_ascii_digit())
+                && part.parse::<u32>().is_ok()
+        })
+    }) && parts.next().is_none()
 }
 
 /// The kind of Agent the Workers of a Role are, until a Project configures it: Claude Code for every Role.

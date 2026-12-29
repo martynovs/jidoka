@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::message::Inbox;
+use crate::message::{Book, Inbox};
 
 /// A Failure's number in its [`Failures`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -88,7 +88,7 @@ pub enum Refusal {
 pub struct Reported {
     /// The Failure it joined or opened.
     pub id: FailureId,
-    /// Whether it opened it: only then are Alerts sent.
+    /// Whether it opened it. A later report may concern additional Inboxes.
     pub opened: bool,
 }
 
@@ -181,6 +181,90 @@ impl Failures {
         failure.standing = Standing::Resolved(how);
         Ok(())
     }
+}
+
+/// What an Outpost established about one Agent installation or a Worktree's complete preparation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProvisioningOutcome {
+    /// Installation (including CLI verification for an Agent) succeeded.
+    Installed,
+    /// Mise or the installed binary could not be used.
+    InstallFailed,
+    /// The Agent failed CLI verification.
+    CliFailed,
+    /// The configuration no longer requires the installation.
+    Withdrawn,
+}
+
+impl ProvisioningOutcome {
+    /// The Cause reported by a failed attempt, independent of any diagnostic text.
+    pub fn cause(self) -> Option<&'static str> {
+        match self {
+            Self::InstallFailed => Some("install_failed"),
+            Self::CliFailed => Some("cli_failed"),
+            Self::Installed | Self::Withdrawn => None,
+        }
+    }
+}
+
+/// One still-failing installation on a Host. Only its Project and the Outpost can see a Worktree's diagnostics.
+pub struct InstallationFault {
+    /// The Project of the bound Worktree, absent for an Agent installation.
+    pub project: Option<String>,
+    /// Whether the fault identifies a file the Project can fix.
+    pub file: bool,
+    /// A bounded diagnostic, not installer output.
+    pub detail: String,
+}
+
+/// Refresh one Alert per Inbox as affected installations join or leave an open Host Failure.
+/// `before` contains just this Failure's Alerts. A Project never learns another Project's tool or file.
+pub fn provisioning_alerts(
+    before: &Book,
+    id: FailureId,
+    subject: &Subject,
+    projects: &[String],
+    sources: &[InstallationFault],
+) -> Book {
+    let mut recipients = concerned(subject, projects);
+    for project in sources
+        .iter()
+        .filter(|s| s.file)
+        .filter_map(|s| s.project.as_ref())
+    {
+        for inbox in [Inbox::Coordinator, Inbox::Human] {
+            let concern = Concern {
+                project: Some(project.clone()),
+                inbox,
+            };
+            if !recipients.contains(&concern) {
+                recipients.push(concern);
+            }
+        }
+    }
+    let body = |project: Option<&str>| {
+        let mut text = format!("Provisioning failed on Host {}", subject.name);
+        for source in sources {
+            if project.is_none() || source.project.is_none() || source.project.as_deref() == project
+            {
+                text.push('\n');
+                text.push_str(&source.detail);
+            }
+        }
+        text
+    };
+    let mut messages = before.messages().clone();
+    for message in messages.values_mut() {
+        message.body = body(message.project.as_deref());
+        recipients.retain(|c| c.project != message.project || c.inbox != message.inbox);
+    }
+    let mut after = Book::restore(messages, before.next_id());
+    for concern in recipients {
+        let project = concern.project.as_deref();
+        after.alert(project, concern.inbox, id, &body(project));
+    }
+    after
 }
 
 /// An Inbox that an Alert of a Failure is delivered to, and the Project it belongs to, none for an Outpost's.

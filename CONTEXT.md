@@ -106,6 +106,10 @@ _Avoid_: job kind, persona, type
 A running coding agent. Its program is its Agent kind: Claude Code, Codex, Pi, Antigravity (`agy`), OpenCode or Freehand.
 _Avoid_: bot, process
 
+**Agent pin**:
+The Factory's choice of one exact program version and its mise tool for an Agent kind. A Project chooses which kinds to use, not which versions an Outpost installs.
+_Avoid_: default version, Project pin
+
 **Coordinator**:
 The Agent that keeps the Pipelines of one Project moving: it gets Agents that cannot proceed moving again and decides optional Steps.
 _Avoid_: orchestrator, main agent
@@ -157,6 +161,10 @@ _Avoid_: order, task
 **Worker**:
 The binding of an Agent to a slot on a Host, a terminal window, for an issue and a Role, using a Worktree; the Coordinator's is for its Project. Restarting the Agent in its window keeps the Worker; a later visit of a Step is a new Worker. One Worker at a time is the current one for its issue and Role (the Coordinator's, for its Project); a Worker that a replacement made not current is superseded. It ends when the Factory closes the Agent, and the slot is released for other Workers.
 _Avoid_: subagent, child, agent (for the binding)
+
+**Preparation**:
+The bounded Wait before a Run in which a claimed Worker gets its Project tools and the Outpost checks that the Agent may still start. An open terminal alone does not end this Wait.
+_Avoid_: Run, Agent silence
 
 **Run**:
 One invocation of a Worker's Agent, from the Outpost starting its program to that program ending. A Worker has a Run at a time, and restarting the Agent in its window starts a new Run of the same Worker. The Agent's bearer lasts one Run.

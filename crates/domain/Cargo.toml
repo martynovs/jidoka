@@ -8,10 +8,12 @@ license.workspace = true
 [package.metadata.jidoka]
 layer = "domain"
 
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+
 [dev-dependencies]
 anyhow = "1"
 quint-connect = "0.1.2"
-serde = { version = "1", features = ["derive"] }
 
 [lints]
 workspace = true
