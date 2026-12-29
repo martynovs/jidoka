@@ -605,10 +605,14 @@ mod tests {
             vec!["ci/test".to_owned()]
         );
         // ACTION_REQUIRED deduplication and head pruning.
+        let approvals = ["external-ci".to_owned(), "deploy".to_owned()];
+        assert_eq!(tracker.unreported_approvals("sha2", &approvals), approvals);
         assert_eq!(
             tracker.record_approvals("sha2", &["external-ci".to_owned()]),
             vec!["external-ci".to_owned()]
         );
+        assert_eq!(tracker.unreported_approvals("sha2", &approvals), ["deploy"]);
+        assert_eq!(tracker.unreported_approvals("sha3", &approvals), approvals);
         assert_eq!(
             tracker.record_approvals("sha2", &["external-ci".to_owned()]),
             Vec::<String>::new()

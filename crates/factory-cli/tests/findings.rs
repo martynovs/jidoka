@@ -445,6 +445,27 @@ fn guarded_paths_and_post_merge_handoffs() {
 }
 
 #[test]
+fn repeated_post_merge_actions_find_the_original_handoff_beyond_the_first_page() {
+    let store = Sqlite::memory().unwrap();
+    for _ in 0..100 {
+        store.send_handoff("p", "other action", 1).unwrap();
+    }
+    let actions = [PostMergeAction {
+        action: "Rotate certificate".into(),
+        why_only_human: "Hardware key required".into(),
+    }];
+    let first = record_post_merge_handoffs(&store, "p", 8, &actions, 2).unwrap();
+    assert_eq!(first.len(), 1);
+    assert_eq!(
+        record_post_merge_handoffs(&store, "p", 8, &actions, 3).unwrap(),
+        Vec::<MessageId>::new()
+    );
+    let next = record_post_merge_handoffs(&store, "p", 9, &actions, 4).unwrap();
+    assert_eq!(next.len(), 1);
+    assert_ne!(next, first);
+}
+
+#[test]
 fn parse_event_payload_validates_structured_fields() {
     use jidoka_factory_cli::findings::parse_event_payload;
 

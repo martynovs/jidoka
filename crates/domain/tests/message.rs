@@ -12,6 +12,21 @@ fn agent() -> Sender {
 }
 
 #[test]
+fn resolving_an_input_cannot_close_a_handoff_or_resolve_the_same_copy_twice() {
+    let mut book = Book::default();
+    let input = book.input("p", Inbox::Human, "review this");
+    let handoff = book.hand_off("p", "deploy this");
+    assert_eq!(book.resolve_input(handoff), Err(Refusal::NotOpen));
+    assert_eq!(book.messages()[&handoff].state, State::Open);
+    assert_eq!(book.resolve_input(input), Ok(()));
+    assert_eq!(book.resolve_input(input), Err(Refusal::NotOpen));
+    assert_eq!(
+        book.resolve_input(book.next_id()),
+        Err(Refusal::NoSuchMessage)
+    );
+}
+
+#[test]
 fn a_decision_request_goes_to_the_coordinator_and_its_first_reply_closes_it() {
     let mut book = Book::default();
     let id = book.request("p", Sender::Machine, "run the UI review?");
