@@ -100,6 +100,145 @@ fn names(failures: &[Failure]) -> Vec<&str> {
         .collect()
 }
 
+fn claimed_for_preparation(
+    store: &Sqlite,
+    worker: &WorkerId,
+) -> (Key, jidoka_factory_store::CommandId) {
+    use jidoka_factory_store::{Advertisement, Fleet as _, GLOBAL, RoleSetting};
+    store
+        .set_role_setting(
+            GLOBAL,
+            "developer",
+            &RoleSetting {
+                silent_after: Some(1),
+                ..RoleSetting::default()
+            },
+        )
+        .unwrap();
+    assert!(
+        store
+            .advertise(
+                "o1",
+                &Advertisement {
+                    revision: Some(0),
+                    explicit_program: true,
+                    hosts: Some(vec![("original".to_owned(), 1, None)]),
+                    ..Advertisement::default()
+                }
+            )
+            .unwrap()
+    );
+    let key = Key {
+        issue: "i1".to_owned(),
+        role: "developer".to_owned(),
+    };
+    let command = store.place(&key, worker.clone(), 1).unwrap();
+    store.bind(worker, "o1", "original").unwrap();
+    assert!(
+        store
+            .claim("o1", command, 2)
+            .unwrap()
+            .unwrap()
+            .claim
+            .granted
+    );
+    (key, command)
+}
+
+#[test]
+fn a_long_preparation_and_an_unresolved_timeout_are_not_agent_silence() {
+    use jidoka_domain::provisioning::Action;
+    use jidoka_factory_cli::silence::{DEFAULT_SILENCE_GRACE_MS, respond_to_silent};
+    use jidoka_factory_store::Preparation;
+
+    let dir = std::env::temp_dir().join(format!("jidoka-preparation-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("factory.db");
+    let store = Sqlite::open(&path).unwrap();
+    let worker = WorkerId("w1".to_owned());
+    let (key, command) = claimed_for_preparation(&store, &worker);
+    look(&store, 3);
+    look(&store, 90_000);
+    assert_eq!(silent(&store, true).len(), 0);
+    let start = Preparation {
+        worker: &worker,
+        command,
+        attempt: "fa",
+        revision: 0,
+        agent: "",
+        action: Action::Begin,
+    };
+    let deadline = store
+        .prepare_worker("o1", &start, &|| 90_001)
+        .unwrap()
+        .unwrap()
+        .deadline;
+    look(&store, deadline - 2);
+    assert_eq!(silent(&store, true).len(), 0);
+    let authorize = Preparation {
+        action: Action::Authorize,
+        ..start
+    };
+    assert!(
+        store
+            .prepare_worker("o1", &authorize, &|| deadline - 1)
+            .unwrap()
+            .is_some()
+    );
+    drop(store);
+
+    let store = Sqlite::open(&path).unwrap();
+    let late = deadline + LIMIT + DEFAULT_SILENCE_GRACE_MS;
+    look(&store, late);
+    look(&store, late + 1);
+    assert_eq!(
+        store
+            .events(0, 100)
+            .unwrap()
+            .iter()
+            .filter(|e| e.kind == "preparation_timed_out")
+            .count(),
+        1
+    );
+    assert_eq!(
+        store
+            .failures(None, false, FailureId(0), 100)
+            .unwrap()
+            .len(),
+        0
+    );
+    assert_eq!(
+        respond_to_silent(&store, &mut BTreeMap::new(), 2, 0, late + 2).unwrap(),
+        0
+    );
+    assert_eq!(store.worker_standing(&worker).unwrap(), Some((key, true)));
+    assert_eq!(
+        store
+            .prepare_worker("o1", &authorize, &|| late + 3)
+            .unwrap(),
+        None
+    );
+    assert!(
+        store
+            .prepare_worker(
+                "o1",
+                &Preparation {
+                    action: Action::Started,
+                    ..start
+                },
+                &|| late + 4
+            )
+            .unwrap()
+            .is_some()
+    );
+    look(&store, late + 4 + 60_000);
+    assert_eq!(silent(&store, true).len(), 0);
+    look(&store, late + 4 + 60_001);
+    assert_eq!(names(&silent(&store, true)), ["w1"]);
+    drop(store);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn a_claimed_worker_waits_without_a_silence_alert_until_its_named_host_returns() {
     use jidoka_auth::{Account, ProjectId};

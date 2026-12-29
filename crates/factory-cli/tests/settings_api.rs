@@ -56,7 +56,8 @@ async fn serve() -> Served {
         .change_directory(&admins(), 1, "set up", &mut |directory| {
             let root = directory.forge_sign_in(&account("1", "root"), 1)?;
             directory.invite(root, "gitlab", "bob", 1_000)?;
-            directory.forge_sign_in(&account("2", "bob"), 2)?;
+            let bob = directory.forge_sign_in(&account("2", "bob"), 2)?;
+            directory.adopt(bob, &jidoka_auth::ProjectId("widgets".to_owned()))?;
             Ok(())
         })
         .unwrap();
@@ -77,7 +78,15 @@ async fn call(
     user: Option<u64>,
     body: Option<Value>,
 ) -> (u16, Value) {
-    let url = format!("{base}/api/settings");
+    request(format!("{base}/api/settings"), method, user, body).await
+}
+
+async fn request(
+    url: String,
+    method: &'static str,
+    user: Option<u64>,
+    body: Option<Value>,
+) -> (u16, Value) {
     tokio::task::spawn_blocking(move || {
         let agent: ureq::Agent = ureq::Agent::config_builder()
             .http_status_as_error(false)
@@ -124,7 +133,7 @@ async fn the_seconds_between_polls_are_the_default_until_an_admin_sets_them_and_
     let served = serve().await;
     assert_eq!(
         call(&served.base, "GET", Some(ROOT), None).await,
-        (200, json!({"pollSecs": 60}))
+        (200, json!({"pollSecs": 60, "agentPins": []}))
     );
     assert_eq!(
         call(
@@ -134,11 +143,11 @@ async fn the_seconds_between_polls_are_the_default_until_an_admin_sets_them_and_
             Some(json!({"pollSecs": 5}))
         )
         .await,
-        (200, json!({"pollSecs": 5}))
+        (200, json!({"pollSecs": 5, "agentPins": []}))
     );
     assert_eq!(
         call(&served.base, "GET", Some(ROOT), None).await,
-        (200, json!({"pollSecs": 5}))
+        (200, json!({"pollSecs": 5, "agentPins": []}))
     );
     assert_eq!(served.store.settings().unwrap().poll_secs, 5);
     for wrong in [0, -3, 86_401] {
@@ -163,4 +172,93 @@ async fn the_seconds_between_polls_are_the_default_until_an_admin_sets_them_and_
     assert_eq!(events.len(), 1);
     let said: Value = serde_json::from_str(&events[0].body).unwrap();
     assert_eq!(said, json!({"by": ROOT, "pollSecs": 5}));
+}
+
+#[tokio::test]
+async fn only_a_factory_admin_can_replace_or_withdraw_agent_pins() {
+    let served = serve().await;
+    let pins = json!([
+        {"agent":"claude-code","tool":"claude","version":"2.1.358"},
+        {"agent":"codex","tool":"codex","version":"0.180.0"},
+        {"agent":"pi","tool":"pi","version":"1.12.0"},
+        {"agent":"agy","tool":"antigravity-cli","version":"1.6.4"},
+        {"agent":"opencode","tool":"opencode","version":"2.6.7"},
+        {"agent":"freehand","tool":"pipx:freehand-ai","version":"0.2.1"}
+    ]);
+    let settings = json!({"pollSecs": 12, "agentPins": pins});
+    assert_eq!(
+        call(&served.base, "PUT", Some(ROOT), Some(settings.clone())).await,
+        (200, settings.clone())
+    );
+    assert_eq!(
+        call(&served.base, "GET", Some(ROOT), None).await,
+        (200, settings)
+    );
+    let before = served.store.agent_pins().unwrap();
+    let remove = json!({"pollSecs": 15, "agentPins":[]});
+    for (user, status) in [(None, 401), (Some(BOB), 403)] {
+        assert_eq!(
+            call(&served.base, "PUT", user, Some(remove.clone()))
+                .await
+                .0,
+            status
+        );
+    }
+    let project = format!("{}/api/projects/widgets/roles/developer", served.base);
+    let response = request(
+        project,
+        "PUT",
+        Some(BOB),
+        Some(json!({
+            "kind":"pi", "agentPins":[], "version":"9.9.9", "tool":"oops"
+        })),
+    )
+    .await;
+    assert_eq!(response, (200, json!({"kind":"pi"})));
+    assert_eq!(
+        call(
+            &served.base,
+            "PUT",
+            Some(ROOT),
+            Some(json!({"pollSecs": 10}))
+        )
+        .await,
+        (200, json!({"pollSecs":10,"agentPins":pins}))
+    );
+    assert_eq!(served.store.agent_pins().unwrap(), before);
+    assert_eq!(
+        call(&served.base, "PUT", Some(ROOT), Some(remove.clone())).await,
+        (200, remove)
+    );
+    let after = served.store.agent_pins().unwrap();
+    assert_eq!(after.pins.len(), 0);
+    assert!(after.revision > before.revision);
+}
+
+#[tokio::test]
+async fn a_bad_pin_refuses_the_whole_settings_change() {
+    let served = serve().await;
+    let pin = json!({"agent":"pi","tool":"pi","version":"1.12.0"});
+    let mut invalid = vec![
+        json!([pin, pin]),
+        json!([{"agent":"gemini","tool":"gemini","version":"1.0.0"}]),
+        json!([{"agent":"pi","tool":"npm:other","version":"1.0.0"}]),
+    ];
+    for version in [
+        "", "latest", "1.2", "1.2.*", "01.2.3", "1.2.-1", "x.2.3", "1.2.3.4", "1.2.3\n",
+    ] {
+        invalid.push(json!([{"agent":"pi","tool":"pi","version":version}]));
+    }
+    for pins in invalid {
+        let response = call(
+            &served.base,
+            "PUT",
+            Some(ROOT),
+            Some(json!({"pollSecs":1,"agentPins":pins})),
+        )
+        .await;
+        assert_eq!(response.0, 422, "{pins}");
+    }
+    assert_eq!(served.store.settings().unwrap().poll_secs, 60);
+    assert_eq!(served.store.agent_pins().unwrap().revision, 0);
 }
