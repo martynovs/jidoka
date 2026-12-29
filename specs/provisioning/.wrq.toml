@@ -1,0 +1,8 @@
+[jobs.provisioning]
+kind = "quint"
+model = "provisioning.qnt"
+module = "provisioning"
+init = "init"
+step = "step"
+invariants = ["NoStaleAuthorization", "FailureTracksSources", "NoDuplicateLaunch", "ConfirmationRequiresLaunch"]
+size = "small"

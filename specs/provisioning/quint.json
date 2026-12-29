@@ -1,0 +1,15 @@
+{
+  "spec": "provisioning.qnt",
+  "scenarios": "provisioning_scenarios.qnt",
+  "max_steps": 50,
+  "samples": 15000,
+  "invariants": ["NoStaleAuthorization", "FailureTracksSources", "NoDuplicateLaunch", "ConfirmationRequiresLaunch"],
+  "witnesses": ["NeverAdopted", "NeverRecovered"],
+  "mutants": [
+    { "knob": "PIN_RECHECKED", "to": "false", "violates": "NoStaleAuthorization" },
+    { "knob": "LAST_SOURCE", "to": "false", "violates": "FailureTracksSources" },
+    { "knob": "ATTEMPT_FENCED", "to": "false", "violates": "NoDuplicateLaunch" }
+  ],
+  "crate": "jidoka-domain",
+  "replay": "provisioning_replay"
+}
