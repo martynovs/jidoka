@@ -1,0 +1,79 @@
+name: Handbook
+
+on:
+  push:
+    branches: [main]
+    paths: &sources
+      - 'mdbook/**'
+      - 'architecture/**'
+      - 'anchr.toml'
+      - 'specs/**/*.qnt'
+      - 'crates/*/tests/**/*.rs'
+      - 'crates/*/Cargo.toml'
+      - 'api/**'
+      - 'mise.toml'
+      - 'mise.lock'
+      - '.mise/locks/**'
+      - 'justfile'
+      - 'just/*.justfile'
+      - 'just/handbook.jq'
+      - 'just/mdbook-sections.jq'
+      - 'just/scripts/check-book.js'
+      - 'just/scripts/serve-book.js'
+      - '.github/workflows/pages.yml'
+  pull_request:
+    paths: *sources
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Retrying an older run must not displace a pending build of main.
+concurrency:
+  group: handbook-${{ github.ref }}
+  queue: max
+
+jobs:
+  book:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: jdx/mise-action@v3
+      - run: mise exec -- just mdbook
+      - uses: actions/upload-pages-artifact@v3
+        if: github.ref == 'refs/heads/main'
+        with:
+          path: tmp/mdbook
+
+  publish:
+    needs: book
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: jdx/mise-action@v3
+        with:
+          install_args: yq
+      # A retry can carry an older artifact even when the builds never overlap.
+      - id: current
+        run: |
+          git fetch --depth=1 origin refs/heads/main
+          paths=$(yq -er '.on.push.paths[]' .github/workflows/pages.yml)
+          mapfile -t sources <<< "$paths"
+          if git diff --quiet HEAD FETCH_HEAD -- "${sources[@]/#/:(glob)}"; then
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+          else
+            status=$?
+            if [[ "$status" != 1 ]]; then exit "$status"; fi
+            echo "Skipping an older handbook; its sources changed on main."
+          fi
+      - id: deployment
+        if: steps.current.outputs.publish == 'true'
+        uses: actions/deploy-pages@v4
