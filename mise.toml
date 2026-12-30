@@ -1,0 +1,10 @@
+[tools]
+bun = "1.5.0"
+"github:martynovs/anchr" = "0.3.0"
+"github:martynovs/wrq" = "0.1.20"
+jq = "1.8.2"
+just = "1.60.0"
+mdbook = "0.5.4"
+node = "22.24.0"
+"npm:likec4" = "1.62.0"
+yq = "4.55.1"
