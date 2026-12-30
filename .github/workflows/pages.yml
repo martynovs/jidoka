@@ -3,7 +3,8 @@ name: Handbook
 on:
   push:
     branches: [main]
-    paths: &sources
+  pull_request:
+    paths:
       - 'mdbook/**'
       - 'architecture/**'
       - 'anchr.toml'
@@ -21,8 +22,6 @@ on:
       - 'just/scripts/check-book.js'
       - 'just/scripts/serve-book.js'
       - '.github/workflows/pages.yml'
-  pull_request:
-    paths: *sources
   workflow_dispatch:
 
 permissions:
@@ -57,23 +56,12 @@ jobs:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: jdx/mise-action@v3
-        with:
-          install_args: yq
-      # A retry can carry an older artifact even when the builds never overlap.
+      # A rerun may carry an older artifact even when builds never overlap.
       - id: current
-        run: |
-          git fetch --depth=1 origin refs/heads/main
-          paths=$(yq -er '.on.push.paths[]' .github/workflows/pages.yml)
-          mapfile -t sources <<< "$paths"
-          if git diff --quiet HEAD FETCH_HEAD -- "${sources[@]/#/:(glob)}"; then
-            echo "publish=true" >> "$GITHUB_OUTPUT"
-          else
-            status=$?
-            if [[ "$status" != 1 ]]; then exit "$status"; fi
-            echo "Skipping an older handbook; its sources changed on main."
-          fi
+        uses: actions/checkout@v4
+        with:
+          ref: refs/heads/main
+          persist-credentials: false
       - id: deployment
-        if: steps.current.outputs.publish == 'true'
+        if: steps.current.outputs.commit == github.sha
         uses: actions/deploy-pages@v4

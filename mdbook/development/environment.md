@@ -19,7 +19,7 @@ command with `mise exec --`. For example, to build the [handbook](../handbook.md
 mise exec -- just mdbook
 ```
 
-`mise.toml` selects just, wrq, mdBook, jq, yq, Bun, Node.js, LikeC4 and anchr. If a command runs
+`mise.toml` selects just, wrq, mdBook, jq, Bun, Node.js, LikeC4 and anchr. If a command runs
 the wrong binary, check which executable mise selects from the repository root:
 
 ```sh

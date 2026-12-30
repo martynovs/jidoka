@@ -29,6 +29,6 @@ When moving a page or section, update its incoming links and add a redirect for 
 
 ## Publishing
 
-Select **GitHub Actions** as the repository's Pages source. The Handbook workflow in `.github/workflows/pages.yml` builds pull requests that touch the listed inputs. On `main` it uploads the complete site and publishes it to Pages. To rebuild without a source change, run the workflow manually on `main`.
+Every push to `main` builds and publishes the [handbook, C4 views and API reference](https://martynovs.github.io/jidoka/). A rerun only deploys if its commit is still the tip of `main`. To republish the latest commit, run **Handbook** manually on `main` in GitHub Actions.
 
-Before deploying, the workflow compares the build's inputs with the current `main`. If a newer change affected those files, it skips the old artifact. When adding a build input outside `mdbook/`, include it in the workflow's shared path list so both the build trigger and the deployment check see it.
+Pull requests build the site without publishing it when they change a path listed under `pull_request` in `.github/workflows/pages.yml`. Add new build inputs to that list.
