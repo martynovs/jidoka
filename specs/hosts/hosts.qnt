@@ -1,4 +1,4 @@
-// A Host that fails (docs/events.md): the Outpost reports a fault of one Host, and the work of each Role is held to two thresholds counted from
+// A Host that fails (mdbook/events/recovery.md#a-host-or-an-outpost-that-fails): the Outpost reports a fault of one Host, and the work of each Role is held to two thresholds counted from
 // the fault. Past the fast one the Factory places no new work of that Role on the Host; past the slow one it starts a new Worker for each
 // affected Worker of that Role on another Host that is not affected and has a slot free, and the old Worker is superseded. A Worker that
 // has nowhere to go stays where it is. The capacity of a Host is its slots: a Worker holds one.

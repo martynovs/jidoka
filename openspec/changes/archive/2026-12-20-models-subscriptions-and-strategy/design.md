@@ -4,7 +4,7 @@ Tracked in GitHub issue `#19`.
 
 ## Context
 
-- `CONTEXT.md` already defines `Strategy` ("A named rule set that assigns Agent kinds and models to the Roles of a Pipeline..."), but has no `Subscription` term yet.
+- `mdbook/glossary.md` already defines `Strategy` ("A named rule set that assigns Agent kinds and models to the Roles of a Pipeline..."), but has no `Subscription` term yet.
 - `crates/factory-cli/src/brief.rs` currently resolves only `AgentKind` from `layers.rs`, and `crates/outpost-cli/src/agent.rs` passes no model or effort configuration.
 - Verified live `agy usage --json` output structure: `command.data.groups[].{ name, buckets[].{ id, window, remaining_fraction, reset_time } }`.
 - Verified live CLI flags across all six Agent kinds:

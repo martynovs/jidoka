@@ -167,7 +167,7 @@ module command {
   action crash: bool = s' = { ...s, asked: Set(), answers: Set() }
 
   // The Outpost learns of the supersessions, records them in its own store and stops the Agents of those Workers. It applies a grant and
-  // reconciles one at a time (`docs/events.md`), so the three are one step here: with the stop and the record apart, a grant landing between
+  // reconciles one at a time (`mdbook/events/recovery.md#command-claims`), so the three are one step here: with the stop and the record apart, a grant landing between
   // them would start an Agent for a Worker already recorded as superseded.
   action reconcile: bool = s' = {
     ...s,

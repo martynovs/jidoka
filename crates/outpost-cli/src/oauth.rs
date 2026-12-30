@@ -1,5 +1,5 @@
 //! Local MCP OAuth authorization server and Manager MCP endpoint
-//! ([ADR 0012](../../../docs/adr/0012-people-authenticate-with-passkeys-and-the-factory-approves-each-manager.md)).
+//! ([ADR 0012](../../../mdbook/adr/access.md#adr-0012)).
 //!
 //! The Outpost approves nothing itself: `/oauth/authorize` opens a Manager request on the Factory, directs the owner's browser to the
 //! Factory's consent screen for a passkey tap, and exchanges the Factory-issued token once through PKCE `S256` at `/oauth/token`. Every

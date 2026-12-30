@@ -1,5 +1,5 @@
 //! Pure Usage accounting and aggregation across Workers, issues, Roles, and Projects
-//! ([ADR 0014](../../../docs/adr/0014-agents-report-usage-and-telemetry-over-opentelemetry.md)).
+//! ([ADR 0014](../../../mdbook/adr/agents.md#adr-0014)).
 //!
 //! A Worker that exported no OpenTelemetry Usage is recorded as [`UsageStatus::Unknown`] with a
 //! reason, never as zero.

@@ -1,4 +1,4 @@
-//! An optional Step ([work](../../../docs/work.md)): a Course that reaches one asks the Project's Coordinator whether it runs, and the
+//! An optional Step ([work](../../../mdbook/work/pipeline.md#optional-steps-and-completion)): a Course that reaches one asks the Project's Coordinator whether it runs, and the
 //! decision, which the Coordinator or a person makes, is what the Course follows.
 
 #![expect(

@@ -2,13 +2,13 @@
 
 ## 1. Factory pins and placement
 
-- [x] 1.1 Add Factory-admin configuration for exact versions and approved mise identifiers for all six Agent kinds. Persist it in both Factory stores. Test invalid versions, removal, unauthorized changes and Project settings that attempt to override pins. Document the configuration and prerequisites in `docs/self-hosting.md`.
+- [x] 1.1 Add Factory-admin configuration for exact versions and approved mise identifiers for all six Agent kinds. Persist it in both Factory stores. Test invalid versions, removal, unauthorized changes and Project settings that attempt to override pins. Document the configuration and prerequisites in `mdbook/self-hosting/outpost.md`.
 - [x] 1.2 Add the authenticated pin read, revision-bound advertisements and start authorization to TypeSpec and regenerate Rust on wrq. Exercise the live Factory placement and claim paths with a changed pin, an old advertisement, an explicit Host capability and a Manager-only Outpost. Verify no stale choice can start and document Link compatibility.
 
 ## 2. Provisioning decisions and Host Failures
 
 - [x] 2.1 Implement the sans-IO decision and `specs/provisioning` together. Register simulator, bounded wrq exploration and Rust replay including crash boundaries, delayed verification, supersession, two faults and retries. Require recovery witnesses and mutants for stale authorization, premature clear and duplicate launch. Map guards and exclusions to the implementation and run `just ci quint` and `just quint-wrq`.
-- [x] 2.2 Wire typed provisioning Events through durable reporting and Factory ingestion into distinct installation and CLI Causes. Test duration, versions, tool, file, missing flag, redaction, duplicate delivery, the resulting Wait, unaffected kinds, no Worker replacement and recovery without clearing unrelated faults. Document Event and Failure behavior in `docs/events.md`.
+- [x] 2.2 Wire typed provisioning Events through durable reporting and Factory ingestion into distinct installation and CLI Causes. Test duration, versions, tool, file, missing flag, redaction, duplicate delivery, the resulting Wait, unaffected kinds, no Worker replacement and recovery without clearing unrelated faults. Document Event and Failure behavior in `mdbook/events/recovery.md#provisioning-on-a-host`.
 - [x] 2.3 Carry verified Project attribution into Alert delivery. Exercise two Projects with file failures on one Host: one open Failure, Alerts in the Outpost's Inbox and each affected Project's human and Coordinator Inboxes, no cross-Project file details and no premature resolution.
 
 ## 3. Verified Agent installations

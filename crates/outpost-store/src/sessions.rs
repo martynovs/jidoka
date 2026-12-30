@@ -1,7 +1,7 @@
 use crate::{Error, WorkerId};
 
 /// Metadata for a collected Agent Session stored on the Outpost
-/// ([ADR 0020](../../../docs/adr/0020-the-outpost-collects-each-session-from-the-agents-own-files.md)).
+/// ([ADR 0020](../../../mdbook/adr/agents.md#adr-0020)).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionRecord {
     /// Worker identifier the Session belongs to.

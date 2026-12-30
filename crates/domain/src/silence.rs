@@ -1,4 +1,4 @@
-//! A Worker that no Event shows working ([events](../../../docs/events.md#an-agent-that-stops-working)): the Factory is the only detector. A
+//! A Worker that no Event shows working ([events](../../../mdbook/events/recovery.md#an-agent-that-stops-working)): the Factory is the only detector. A
 //! Worker is silent when it has not been heard for longer than its limit, unless it is within the wait timeout of a Decision request, has a
 //! Failure of its own, or the link to its Outpost is quiet, which is the Outpost's Failure and not the Worker's. A look at the Workers opens a
 //! Failure of silence for each that is silent. A Failure ends when its Worker has been heard again, and when it is no longer current;

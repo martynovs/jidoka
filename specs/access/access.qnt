@@ -1,4 +1,4 @@
-// Who a User is and what a User may do in a Project (docs/access.md): only an invited account, or the Factory admin the deployment names,
+// Who a User is and what a User may do in a Project (mdbook/access/users.md): only an invited account, or the Factory admin the deployment names,
 // becomes a User at the first Forge sign-in, and the sign-in is closed once the User has a passkey; a passkey belongs to one User; a person
 // adopts a Project and is its first admin, and only a Project's admin grants Access to it; a User registers an Outpost and owns it, and the
 // Factory routes a Project's work to it only while its owner may write there. Time is a counter that an action advances.

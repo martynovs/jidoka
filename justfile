@@ -5,6 +5,7 @@ mod ci 'just/ci.justfile'
 import 'just/api.justfile'
 import 'just/gate.justfile'
 import 'just/layers.justfile'
+import 'just/mdbook.justfile'
 import 'just/itest.justfile'
 import 'just/quint.justfile'
 

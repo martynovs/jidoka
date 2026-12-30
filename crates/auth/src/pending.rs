@@ -1,4 +1,4 @@
-//! What is begun and finished in two requests ([sign-in research](../../../docs/research/sign-in.md)): a Forge sign-in is begun by a redirect
+//! What is begun and finished in two requests ([sign-in research](../../../mdbook/research/README.md#sign-in)): a Forge sign-in is begun by a redirect
 //! and finished by the Forge's redirect back, a passkey ceremony by a challenge and its answer. What the first request keeps for the second is
 //! used once and before it expires, and a use that finds it expired or of another kind uses nothing up for the one it is not for.
 

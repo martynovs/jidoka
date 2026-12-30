@@ -1,6 +1,6 @@
-//! Tracking the Forges ([ADR 0008](../../../docs/adr/0008-the-factory-polls-forges-and-takes-no-webhooks.md)): the Factory polls each
+//! Tracking the Forges ([ADR 0008](../../../mdbook/adr/forges.md#adr-0008)): the Factory polls each
 //! adopted Project's Forge and registers an issue it has no record of, which goes through a Job in the Triage Role
-//! ([work](../../../docs/work.md#from-an-issue-to-jobs)): in one transaction the issue is recorded and a Triage Worker placed for it.
+//! ([work](../../../mdbook/work/issues.md)): in one transaction the issue is recorded and a Triage Worker placed for it.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, PoisonError};

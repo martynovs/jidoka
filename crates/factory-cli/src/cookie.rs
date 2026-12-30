@@ -1,4 +1,4 @@
-//! The cookie of the UI API ([sign-in research](../../../docs/research/sign-in.md)): a random 256-bit value that only the browser holds, whose
+//! The cookie of the UI API ([sign-in research](../../../mdbook/research/README.md#sign-in)): a random 256-bit value that only the browser holds, whose
 //! SHA-256 names the sign-in in the store, so that a read of the store gives no cookie. `__Host-` makes the browser refuse it from another
 //! origin or path, `Secure`, `HttpOnly` and `SameSite=Strict` keep it from scripts and cross-site requests.
 

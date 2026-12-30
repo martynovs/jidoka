@@ -3,7 +3,7 @@
 Tracked in GitHub issue `#3`.
 
 ## 1. Glossary and Domain
-- [x] 1.1 Update `CONTEXT.md` Agent entry to include Antigravity (`agy`), OpenCode, and Freehand.
+- [x] 1.1 Update `mdbook/glossary.md` Agent entry to include Antigravity (`agy`), OpenCode, and Freehand.
 - [x] 1.2 Add `AgentKind::Agy` (`"agy"`), `AgentKind::OpenCode` (`"opencode"`), and `AgentKind::Freehand` (`"freehand"`) to `crates/domain/src/agent.rs` and update domain/factory tests if any enumerate `AgentKind::ALL`.
 
 ## 2. Outpost Agent launch, MCP injection, and OTLP

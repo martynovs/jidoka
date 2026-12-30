@@ -1,4 +1,4 @@
-//! A Worker that no Event shows working ([events](../../../docs/events.md#an-agent-that-stops-working)): what an Event says of a Worker is
+//! A Worker that no Event shows working ([events](../../../mdbook/events/recovery.md#an-agent-that-stops-working)): what an Event says of a Worker is
 //! noted as it is looked at, and each pass of the Driver looks at every current Worker with the rules of `jidoka_domain::silence`, opening a
 //! Failure of silence for those that are silent and ending it for those that are not. Past the grace window, [`respond_to_silent`] supersedes
 //! silent Workers up to the restart cap so work resumes automatically.
@@ -150,7 +150,7 @@ impl Links {
     }
 }
 
-/// The Failures of Outposts whose link is quiet ([events](../../../docs/events.md#a-host-or-an-outpost-that-fails)): one that has not called
+/// The Failures of Outposts whose link is quiet ([events](../../../mdbook/events/recovery.md#a-host-or-an-outpost-that-fails)): one that has not called
 /// for longer than `LINK` is a Failure of that Outpost, told to its own Inbox and to the Coordinator of each Project with a Worker, and it
 /// ends when the Outpost calls again. One that has never called is no Failure until there is a Worker for it to start, since it may not be up
 /// yet.

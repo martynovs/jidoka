@@ -1,4 +1,4 @@
-//! The Hosts an Outpost provides, and the faults it notices on them ([events](../../../docs/events.md#a-host-or-an-outpost-that-fails)): each
+//! The Hosts an Outpost provides, and the faults it notices on them ([events](../../../mdbook/events/recovery.md#a-host-or-an-outpost-that-fails)): each
 //! Host has a name, the number of Workers it holds, and the directory its Workers work in. A Host has a fault while a [`Probe`] says so; the
 //! disk of its directory running out is the one the Outpost checks.
 

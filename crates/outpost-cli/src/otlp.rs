@@ -1,4 +1,4 @@
-//! The Outpost's receiver of the OpenTelemetry its Agents export ([ADR 0014](../../../docs/adr/0014-agents-report-usage-and-telemetry-over-opentelemetry.md)):
+//! The Outpost's receiver of the OpenTelemetry its Agents export ([ADR 0014](../../../mdbook/adr/agents.md#adr-0014)):
 //! an Agent on the Host posts its logs as OTLP over `http/json` to the address it was started with, and each model call it reports becomes a
 //! `worker_usage` Event of the Worker that the Agent tagged it with. Nothing else of what is posted is kept: the account and the machine that
 //! the exporters add to every record are dropped here.

@@ -1,4 +1,4 @@
-//! The rules of `docs/access.md`, case by case.
+//! The rules of `mdbook/access/users.md`, case by case.
 
 #![expect(
     clippy::unwrap_used,

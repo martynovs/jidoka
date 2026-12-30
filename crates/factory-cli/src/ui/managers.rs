@@ -1,4 +1,4 @@
-//! The consent page of a Manager's authorization ([ADR 0012](../../../../docs/adr/0012-people-authenticate-with-passkeys-and-the-factory-approves-each-manager.md)):
+//! The consent page of a Manager's authorization ([ADR 0012](../../../../mdbook/adr/access.md#adr-0012)):
 //! the owner of an Outpost sees what it asks for, and approves it only with a tap of one of their own passkeys that the Factory asked for that
 //! request, in their browser. A request is the owner's alone: to anyone else it does not exist, a Factory admin included, since what a Manager
 //! may do is the Access of the User that approved it.

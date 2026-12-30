@@ -1,6 +1,6 @@
 // An issue's Course through the default Pipeline `dev` (plan, development, review, mechanical merge). A Worker can advance only the visit
 // of its own Role for which it is current. The Factory's merge Job has no Worker: a confirmed merge completes it, and its other outcomes
-// return it to development or review. An Agent may say done from any Worker; a refused done changes nothing (docs/work.md, ADR 0004).
+// return it to development or review. An Agent may say done from any Worker; a refused done changes nothing (mdbook/work/pipeline.md, ADR 0004).
 // Triage's Worker stays the current Worker of its Role until the Course is complete, which closes the Workers of the issue, and its late done
 // moves nothing either.
 module course {

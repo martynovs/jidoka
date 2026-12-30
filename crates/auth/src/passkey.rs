@@ -1,4 +1,4 @@
-//! The port of passkeys ([sign-in research](../../../docs/research/sign-in.md)): the registration of an authenticator and the sign-in with one,
+//! The port of passkeys ([sign-in research](../../../mdbook/research/README.md#sign-in)): the registration of an authenticator and the sign-in with one,
 //! each a challenge the Factory sends and an answer the browser gives. What the answer proves (the origin, the challenge, the signature, user
 //! verification, the counter) is on the other side of the port; this crate keeps whose credential it is, once.
 

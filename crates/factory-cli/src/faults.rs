@@ -1,4 +1,4 @@
-//! The faults the Factory itself notices, and the Failures they open ([events](../../../docs/events.md#failures)): an Outpost's report that it
+//! The faults the Factory itself notices, and the Failures they open ([events](../../../mdbook/events/failures.md)): an Outpost's report that it
 //! could not start the Agent of a Worker, and a Forge that cannot be polled. A Failure of a Worker ends when the Worker says it is working or
 //! is replaced or closed; a Failure of a Forge when the Forge answers again.
 

@@ -1,5 +1,5 @@
 //! Offline read-only Outpost Session refusal-friction miner
-//! ([ADR 0020](../../../docs/adr/0020-the-outpost-collects-each-session-from-the-agents-own-files.md)).
+//! ([ADR 0020](../../../mdbook/adr/agents.md#adr-0020)).
 
 use std::collections::BTreeMap;
 

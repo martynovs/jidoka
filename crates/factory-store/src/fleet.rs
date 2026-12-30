@@ -1,5 +1,5 @@
 //! The Hosts of the Outposts, with their slots and their faults, and the Host that each current Worker is on
-//! ([events](../../../docs/events.md#a-host-or-an-outpost-that-fails)).
+//! ([events](../../../mdbook/events/recovery.md#a-host-or-an-outpost-that-fails)).
 
 use jidoka_domain::agent::AgentKind;
 use jidoka_domain::command::{CommandId, WorkerId};

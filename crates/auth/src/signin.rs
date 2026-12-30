@@ -1,4 +1,4 @@
-//! The sign-ins of the UI API ([access](../../../docs/access.md), [sign-in research](../../../docs/research/sign-in.md)): what a cookie names. A
+//! The sign-ins of the UI API ([access](../../../mdbook/access/users.md#invitations-and-first-sign-in), [sign-in research](../../../mdbook/research/README.md#sign-in)): what a cookie names. A
 //! sign-in is made by a Forge sign-in or a passkey, ends when it has been idle or alive too long or when it is ended, and every sign-in of a User
 //! ends when their passkeys are dropped. The cookie's value is the shell's; this holds the SHA-256 of it, as opaque text.
 

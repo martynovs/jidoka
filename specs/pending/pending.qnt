@@ -1,4 +1,4 @@
-// What a first request keeps for a second (docs/research/sign-in.md): the state, nonce and verifier of a Forge sign-in, the state of a passkey
+// What a first request keeps for a second (mdbook/research/README.md#sign-in): the state, nonce and verifier of a Forge sign-in, the state of a passkey
 // ceremony. It is taken once, before it ends, by the request it is for; a taking that finds it ended, or that is of another kind, serves nothing.
 module pending {
   // Bounds on the exploration, not rules of the Factory.

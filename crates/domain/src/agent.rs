@@ -1,4 +1,4 @@
-//! The kinds of Agent the Factory knows ([CONTEXT](../../../CONTEXT.md)): the program an Agent is. The Factory supports all of them in its
+//! The kinds of Agent the Factory knows ([Glossary](../../../mdbook/glossary.md#agent)): the program an Agent is. The Factory supports all of them in its
 //! rules; which of them an Outpost can run is what that Outpost advertises.
 
 /// The kind of an Agent: its program.

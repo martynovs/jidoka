@@ -1,5 +1,5 @@
-//! Non-repeatable Forge write Intents with visible ids ([ADR 0015](../../../docs/adr/0015-forge-writes-that-cannot-repeat-are-recorded-and-reconciled-before-they-are-sent.md))
-//! and Forge comment neutralisation ([ADR 0016](../../../docs/adr/0016-the-factory-is-the-only-writer-to-a-forges-api.md)).
+//! Non-repeatable Forge write Intents with visible ids ([ADR 0015](../../../mdbook/adr/forges.md#adr-0015))
+//! and Forge comment neutralisation ([ADR 0016](../../../mdbook/adr/forges.md#adr-0016)).
 
 use std::fmt;
 

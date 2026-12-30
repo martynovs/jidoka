@@ -1,7 +1,7 @@
 schema: spec-driven
 
 context: |
-  Use Jidoka's vocabulary from CONTEXT.md strictly and avoid every _Avoid_ word listed there.
+  Use Jidoka's vocabulary from mdbook/glossary.md strictly and avoid every _Avoid_ word listed there.
   State machines are sans-IO and Quint model-replayed (specs/ + crates/domain/tests/*_replay.rs).
   Rust builds, lints, and tests run on wrq via `just ci ...`, never locally with `cargo`.
   All repository-defined commands (mise, cleanup) run as the Agents' user, never the Outpost user.

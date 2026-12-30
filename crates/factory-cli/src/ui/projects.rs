@@ -1,5 +1,5 @@
 //! The Projects the Factory tracks, through the UI API: a Factory admin lists, sets and removes them, and says each one's token, which is
-//! sealed at once and never read back ([ADR 0010](../../../../docs/adr/0010-secrets-are-envelope-encrypted.md)). Each change is an Event.
+//! sealed at once and never read back ([ADR 0010](../../../../mdbook/adr/access.md#adr-0010)). Each change is an Event.
 
 use axum::http::StatusCode;
 use jidoka_auth::UserId;

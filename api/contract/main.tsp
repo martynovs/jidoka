@@ -3,7 +3,7 @@ import "@typespec/http";
 using Http;
 
 /**
- * The API of the web UI and of a Manager on another machine: the only HTTP the Factory serves. What each operation means is in `docs/`;
+ * The API of the web UI and of a Manager on another machine: the only HTTP the Factory serves. What each operation means is in `mdbook/`;
  * this file says what crosses.
  */
 @service(#{ title: "Jidoka" })

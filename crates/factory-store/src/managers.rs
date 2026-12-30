@@ -1,4 +1,4 @@
-//! The authorizations of Managers ([ADR 0012](../../../docs/adr/0012-people-authenticate-with-passkeys-and-the-factory-approves-each-manager.md)):
+//! The authorizations of Managers ([ADR 0012](../../../mdbook/adr/access.md#adr-0012)):
 //! an Outpost asks, for its owner's Manager, to act on some Projects for some minutes; the owner approves with a passkey, and the Outpost is
 //! then given a token that is good until the time the approval and the minutes make. The Factory keeps the request and the SHA-256 of the
 //! token, and no more.

@@ -1,5 +1,5 @@
 //! Typed review Findings, Step gate calculation, revisit answering, and post-merge human-only actions
-//! ([ADR 0013](../../../docs/adr/0013-a-done-carries-typed-findings-and-a-step-may-gate-on-them.md)).
+//! ([ADR 0013](../../../mdbook/adr/pipelines.md#adr-0013)).
 
 use std::collections::BTreeMap;
 

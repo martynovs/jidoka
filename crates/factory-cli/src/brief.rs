@@ -1,4 +1,4 @@
-//! A Worker's Brief ([work](../../../docs/work.md#configuration-and-briefs)): the text its Agent starts with, built when the Outpost asks for
+//! A Worker's Brief ([work](../../../mdbook/work/briefs.md)): the text its Agent starts with, built when the Outpost asks for
 //! it from what the Factory holds of the issue and its Course. The fixed sections are the Factory's (the issue, where the work stands, how
 //! to report it done); the section on what the Role does is the default for the Role, until a Project configures it.
 

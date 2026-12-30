@@ -1,4 +1,4 @@
-//! The Pipelines of an issue, by the layers of the configuration ([work](../../../docs/work.md#configuration-and-briefs)): from the lowest
+//! The Pipelines of an issue, by the layers of the configuration ([work](../../../mdbook/work/briefs.md)): from the lowest
 //! layer, the default in the code, the global default in the database, the Project's file in its repository (`.jidoka/pipelines.toml`) and
 //! the Project's override in the database. A Pipeline is taken whole from the highest layer that has one of its name and that is one.
 //! A Project's file is TOML, a table by Pipeline name, each a list of `[[<name>.steps]]` with a `name`, a `role`, and `routes` from outcomes to

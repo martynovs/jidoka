@@ -1,6 +1,6 @@
 //! One pass of an Outpost against the Factory: read the Commands by cursor, ask for a claim of each before applying it, learn the
 //! supersessions, watch the Agents and report the Events by cursor. The Factory has no call of its own to the Outpost, so every pass is the
-//! Outpost's ([ADR 0009](../../../docs/adr/0009-commands-are-recorded-and-claimed-before-any-effect.md)).
+//! Outpost's ([ADR 0009](../../../mdbook/adr/outposts.md#adr-0009)).
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};

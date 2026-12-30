@@ -1,4 +1,4 @@
-//! Messages and the Inboxes they are delivered to ([events](../../../docs/events.md#who-handles)): a Decision request goes to the Project's
+//! Messages and the Inboxes they are delivered to ([events](../../../mdbook/events/handling.md)): a Decision request goes to the Project's
 //! Coordinator, which answers it or escalates it to the human Inbox, and the first reply closes a Message.
 
 use std::collections::BTreeMap;

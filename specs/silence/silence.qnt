@@ -1,4 +1,4 @@
-// An Agent that stops working (docs/events.md): the Factory is the only detector. A Worker that no Event has shown working for longer than its
+// An Agent that stops working (mdbook/events/recovery.md#an-agent-that-stops-working): the Factory is the only detector. A Worker that no Event has shown working for longer than its
 // limit is silent, unless it is within the wait timeout of a Decision request, has a Failure of its own, or the link to its Outpost is itself
 // quiet, which is the Outpost's Failure and not the Worker's. A sweep opens a Failure for each silent Worker; a Failure ends when its Worker is
 // heard again, replaced or closed, and not because the Worker is waiting, has another Failure or the link went quiet, which only stop a new one.

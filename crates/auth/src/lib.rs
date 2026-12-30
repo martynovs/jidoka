@@ -1,4 +1,4 @@
-//! Who a User is and what they may do ([access](../../../docs/access.md), [ADR 0012](../../../docs/adr/0012-people-authenticate-with-passkeys-and-the-factory-approves-each-manager.md)):
+//! Who a User is and what they may do ([access](../../../mdbook/access/users.md), [ADR 0012](../../../mdbook/adr/access.md#adr-0012)):
 //! the invitation bound to a Forge account at the first sign-in, the passkeys that take over from it, the drop that reopens it, and the
 //! Access a User has in a Project. It decides; checking a Forge's answer or a passkey's signature is the shell's, which hands this the result.
 

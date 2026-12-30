@@ -1,4 +1,4 @@
-// The Messages of a Project and the Inboxes they are delivered to (docs/events.md): a Decision request goes to the Coordinator's Inbox, which
+// The Messages of a Project and the Inboxes they are delivered to (mdbook/events/handling.md): a Decision request goes to the Coordinator's Inbox, which
 // answers it or escalates it to the human Inbox with the request attached; the first reply closes a Message. The answer to a Decision request
 // that an Agent sent is delivered to the Agent's Inbox. A Notice, a Reply and an Alert need no answer and are never open; the Alerts of a
 // Failure that is resolved hide, read or not.

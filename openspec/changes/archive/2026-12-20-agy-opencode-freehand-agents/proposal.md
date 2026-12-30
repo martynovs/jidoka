@@ -6,7 +6,7 @@ Jidoka currently supports three Agent kinds (`claude-code`, `codex`, `pi`), whil
 
 ## What Changes
 
-- Add `AgentKind::Agy` (`"agy"`), `AgentKind::OpenCode` (`"opencode"`), and `AgentKind::Freehand` (`"freehand"`) to `CONTEXT.md` and `crates/domain/src/agent.rs`.
+- Add `AgentKind::Agy` (`"agy"`), `AgentKind::OpenCode` (`"opencode"`), and `AgentKind::Freehand` (`"freehand"`) to `mdbook/glossary.md` and `crates/domain/src/agent.rs`.
 - Implement launch arguments, Session resume, additive Outpost MCP endpoint injection, and native OTLP telemetry wiring (where supported) for `agy`, `opencode`, and `freehand` in `crates/outpost-cli/src/agent.rs` and `crates/outpost-cli/src/sync.rs`.
 - Detect provisioned Agent binaries on `PATH` in `crates/outpost-cli` so an Outpost advertises only the Agent kinds installed on its Host (while keeping tests injectable without external binaries).
 
@@ -19,6 +19,6 @@ Jidoka currently supports three Agent kinds (`claude-code`, `codex`, `pi`), whil
 
 ## Impact
 
-- `CONTEXT.md` (Agent glossary entry).
+- `mdbook/glossary.md` (Agent glossary entry).
 - `crates/domain/src/agent.rs` (`AgentKind` enum and `ALL`).
 - `crates/outpost-cli/src/agent.rs`, `crates/outpost-cli/src/sync.rs`, `crates/outpost-cli/src/app.rs`, and unit tests.

@@ -1,4 +1,4 @@
-//! The Command lifecycle of [ADR 0009](../../../docs/adr/0009-commands-are-recorded-and-claimed-before-any-effect.md), for one issue and
+//! The Command lifecycle of [ADR 0009](../../../mdbook/adr/outposts.md#adr-0009), for one issue and
 //! Role: the Factory records a Command when it decides it, and an Outpost applies it only after the Factory grants a claim.
 //!
 //! [`Factory`] is the Factory's record; [`Outpost`] is what an Outpost keeps in its own store. The link between them is the caller's.

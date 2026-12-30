@@ -1,5 +1,5 @@
 //! How the Outpost starts each kind of Agent, from what the research found of their command lines
-//! ([MCP injection](../../../docs/research/agent-mcp-additive-injection.md)): the argument list and the environment, with the Brief in a
+//! ([MCP injection](../../../mdbook/research/README.md#mcp-server-conflicts)): the argument list and the environment, with the Brief in a
 //! file, the Outpost's MCP endpoint added to whatever the repository already configures, and no bearer in either.
 //! The Factory knows every kind of Agent; the Outpost advertises only the kinds it can start here.
 

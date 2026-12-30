@@ -3,7 +3,7 @@
 Tracked in GitHub issue `#19`.
 
 ## 1. Glossary, Docs, and Domain Strategy
-- [x] 1.1 Define **Subscription** in `CONTEXT.md` and document model/effort, real Subscription quota reporting, cooldowns, and adaptive Strategy placement in `docs/work.md`.
+- [x] 1.1 Define **Subscription** in `mdbook/glossary.md` and document model/effort, real Subscription quota reporting, cooldowns, and adaptive Strategy placement in `mdbook/work/placement.md#strategies-and-subscriptions`.
 - [x] 1.2 Implement `crates/domain/src/strategy.rs` (`SubscriptionId`, `QuotaReport`, `Capability`, `Candidate`, `Strategy`, `PlacementDecision`, `WaitReason`, `choose`) and unit tests covering multi-Agent/multi-Subscription switching, shared cooldowns, reset timestamps, and `WaitReason`.
 
 ## 2. Protocol & Factory Store

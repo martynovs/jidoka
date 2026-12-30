@@ -1,4 +1,4 @@
-//! The first sign-in by a Forge account ([access](../../../docs/access.md), [sign-in research](../../../docs/research/sign-in.md)): the browser is
+//! The first sign-in by a Forge account ([access](../../../mdbook/access/users.md#invitations-and-first-sign-in), [sign-in research](../../../mdbook/research/README.md#sign-in)): the browser is
 //! sent to the Forge with an attempt that only it holds, the Forge sends it back with a code, and if the Forge says the code is an account that
 //! is invited, or is a Factory admin the configuration names, and has no passkey yet, the account is a User and is signed in.
 

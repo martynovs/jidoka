@@ -1,0 +1,10 @@
+pages = ["mdbook/adr/*.md"]
+sources = ["architecture/**/*.c4", "specs/**/*.qnt", "api/protocol/*.tsp"]
+
+[[source]]
+globs = ["crates/*/tests/**/*.rs"]
+test-attributes = ["test", "tokio::test", "quint_run"]
+
+[forge]
+url = "https://github.com/martynovs/jidoka"
+branch = "main"

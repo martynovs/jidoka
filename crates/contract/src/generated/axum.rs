@@ -8667,7 +8667,7 @@ pub mod jidoka_api {
         info(
             title = "Jidoka",
             version = "0.0.0",
-            description = "The API of the web UI and of a Manager on another machine: the only HTTP the Factory serves. What each operation means is in `docs/`;\nthis file says what crosses."
+            description = "The API of the web UI and of a Manager on another machine: the only HTTP the Factory serves. What each operation means is in `mdbook/`;\nthis file says what crosses."
         ),
         paths(
             list_commands::run,

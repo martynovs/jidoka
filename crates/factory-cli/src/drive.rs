@@ -1,7 +1,7 @@
 //! Moving Courses: the Factory reads what the Agents of an Outpost said was done, and moves the issue's Course along its Pipeline, which
-//! places the Worker of the next Step ([work](../../../docs/work.md#moving-a-pipeline-forward)).
+//! places the Worker of the next Step ([work](../../../mdbook/work/pipeline.md)).
 //!
-//! Only an explicit done moves a Course ([ADR 0004](../../../docs/adr/0004-only-an-explicit-done-advances-a-pipeline.md)): an Outpost
+//! Only an explicit done moves a Course ([ADR 0004](../../../mdbook/adr/pipelines.md#adr-0004)): an Outpost
 //! reports it as an `agent_done` Event, and the done of Triage names the Pipeline. The cursor moves atomically with the change or, when
 //! placement waits, with the durable record of the done to retry.
 

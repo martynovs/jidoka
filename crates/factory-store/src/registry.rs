@@ -1,5 +1,5 @@
 //! What the Factory is told to track and the secrets it holds for it: the Projects, each with the token it works on its repository with
-//! ([ADR 0010](../../../docs/adr/0010-secrets-are-envelope-encrypted.md)). The store keeps a secret sealed and never reads it; what seals and
+//! ([ADR 0010](../../../mdbook/adr/access.md#adr-0010)). The store keeps a secret sealed and never reads it; what seals and
 //! opens it is `jidoka_secrets::Vault`.
 
 use jidoka_auth::{forge_endpoint, forge_identity_endpoint};

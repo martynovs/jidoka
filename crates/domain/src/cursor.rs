@@ -1,4 +1,4 @@
-//! An Outpost's Event stream reconciled with the Factory by cursor ([ADR 0007](../../../docs/adr/0007-state-and-events-are-written-together-and-reconciled-by-cursors.md)).
+//! An Outpost's Event stream reconciled with the Factory by cursor ([ADR 0007](../../../mdbook/adr/pipelines.md#adr-0007)).
 //!
 //! The Outpost numbers its Events from 1 as they happen, with or without a link, and sends batches. The Factory keeps the Events that
 //! continue its stream and answers how far it holds it, so a batch that is lost, repeated or late does no harm: the Outpost sends

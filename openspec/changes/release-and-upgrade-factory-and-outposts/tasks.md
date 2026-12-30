@@ -2,7 +2,7 @@
 
 ## 1. Publish matching builds
 
-- [ ] 1.1 Expose the full embedded commit for both programs and add a release build entry that prepares the local builder for `ci/factory.Dockerfile`, builds the tagged Factory image and packages the Linux and macOS Outposts. Verify all embedded identities and archive targets against one source commit. Document the repeatable build in `docs/self-hosting.md`.
+- [ ] 1.1 Expose the full embedded commit for both programs and add a release build entry that prepares the local builder for `ci/factory.Dockerfile`, builds the tagged Factory image and packages the Linux and macOS Outposts. Verify all embedded identities and archive targets against one source commit. Document the repeatable build in `mdbook/self-hosting/build.md`.
 - [ ] 1.2 Extend `.github/workflows/release-outpost.yml` to publish by commit, validate immutable manifest contents and promote only complete `main` builds. Test missing archives, wrong checksums or commits, a tag build, retry of the same commit and out-of-order publication. Demonstrate the last good selection survives interruption.
 
 ## 2. Update admission and recovery

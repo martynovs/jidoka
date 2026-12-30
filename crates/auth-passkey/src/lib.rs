@@ -1,4 +1,4 @@
-//! Passkeys on `webauthn-rs` ([sign-in research](../../../docs/research/sign-in.md)): the registration of an authenticator and the sign-in with
+//! Passkeys on `webauthn-rs` ([sign-in research](../../../mdbook/research/README.md#sign-in)): the registration of an authenticator and the sign-in with
 //! one, behind `jidoka_auth::Passkeys`. The Factory is the Relying Party at one origin. User verification is required and attestation is `none`.
 //! What the Factory keeps is a record per credential, as JSON, and the state of a ceremony as JSON, both of `webauthn-rs`'s own types.
 

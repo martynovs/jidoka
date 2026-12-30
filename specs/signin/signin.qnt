@@ -1,4 +1,4 @@
-// The sign-ins of the UI API (docs/access.md, docs/research/sign-in.md): a sign-in is made by a Forge sign-in or a passkey, lives while it is used
+// The sign-ins of the UI API (mdbook/access/users.md#invitations-and-first-sign-in, mdbook/research/README.md#sign-in): a sign-in is made by a Forge sign-in or a passkey, lives while it is used
 // within its idle time and made within its absolute time, can be ended, and all of a User's end when their passkeys are dropped. Time is a counter.
 module signin {
   // Bounds on the exploration, not rules of the Factory.

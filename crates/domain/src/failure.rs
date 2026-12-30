@@ -1,4 +1,4 @@
-//! Failures ([events](../../../docs/events.md#failures)): a fault in the machinery is one record however many Events report it, until it is
+//! Failures ([events](../../../mdbook/events/failures.md)): a fault in the machinery is one record however many Events report it, until it is
 //! resolved, and the Inboxes that are told of it by an Alert depend on what it is a fault of.
 
 use std::collections::BTreeMap;

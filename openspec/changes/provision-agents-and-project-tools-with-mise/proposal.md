@@ -2,7 +2,7 @@
 
 ## Why
 
-The Outpost advertises programs found on the Agents' `PATH`. That neither establishes which binary a Worker will use nor installs the Project's tools on a clean Host. [ADR 0011](../../../docs/adr/0011-mise-provisions-agents-and-project-tools.md) calls for two separate uses of mise.
+The Outpost advertises programs found on the Agents' `PATH`. That neither establishes which binary a Worker will use nor installs the Project's tools on a clean Host. [ADR 0011](../../../mdbook/adr/agents.md#adr-0011) calls for two separate uses of mise.
 
 ## What Changes
 

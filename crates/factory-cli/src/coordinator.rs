@@ -1,4 +1,4 @@
-//! A Project's Coordinator ([events](../../../docs/events.md#who-handles)): an Agent like any other, one for each Project, that answers the
+//! A Project's Coordinator ([events](../../../mdbook/events/handling.md)): an Agent like any other, one for each Project, that answers the
 //! Decision requests of its Agents or passes them to the people. Its Worker is current for the Role `coordinator` on the Project's reserved
 //! issue `<project>#0`, is placed when a Decision request is sent and none is current, and has the tools to read the requests, answer them,
 //! escalate them and send a notice, which every other Role has not.

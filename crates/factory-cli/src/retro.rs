@@ -1,6 +1,6 @@
 //! Offline read-only Factory retrospective analyzers:
 //! - Miss Deriver over recorded Factory Events
-//! - Usage aggregation over recorded `worker_usage` rows and placed Workers ([ADR 0014](../../../docs/adr/0014-agents-report-usage-and-telemetry-over-opentelemetry.md))
+//! - Usage aggregation over recorded `worker_usage` rows and placed Workers ([ADR 0014](../../../mdbook/adr/agents.md#adr-0014))
 
 use std::collections::BTreeMap;
 

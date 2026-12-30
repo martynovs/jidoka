@@ -1,4 +1,4 @@
-//! One-time hashed Outpost enrolment codes ([ADR 0019](../../../docs/adr/0019-an-outpost-is-enrolled-with-a-one-time-code.md))
+//! One-time hashed Outpost enrolment codes ([ADR 0019](../../../mdbook/adr/outposts.md#adr-0019))
 //! and Outpost Event stream epoch resets for database-loss recovery.
 
 use jidoka_auth::UserId;

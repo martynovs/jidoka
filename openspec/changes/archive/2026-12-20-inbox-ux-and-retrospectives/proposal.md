@@ -21,6 +21,6 @@ Today's Inbox rule ("the first reply closes it") prevents a User from asking a c
 
 ## Impact
 
-- `CONTEXT.md`, `docs/events.md`, and `docs/work.md` (already updated).
+- `mdbook/glossary.md`, `mdbook/events/handling.md#the-human-inbox`, and `mdbook/events/usage.md#retention-and-retrospectives` (already updated).
 - `specs/inbox/inbox.qnt` and `crates/domain::message` + `crates/domain/tests/message_replay.rs` (must be updated together to preserve Quint replay).
 - Factory UI/API, Manager tools, and offline retrospective tooling.

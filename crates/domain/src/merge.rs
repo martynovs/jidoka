@@ -1,4 +1,4 @@
-//! Pure CI mode, Repair mode, and merge-gate rules ([work](../../../docs/work.md#moving-a-pipeline-forward)).
+//! Pure CI mode, Repair mode, and merge-gate rules ([work](../../../mdbook/work/pipeline.md)).
 
 use std::collections::{BTreeMap, BTreeSet};
 

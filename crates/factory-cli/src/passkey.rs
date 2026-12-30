@@ -1,4 +1,4 @@
-//! Passkeys ([sign-in research](../../../docs/research/sign-in.md)): a signed-in User registers an authenticator, and a person signs in with
+//! Passkeys ([sign-in research](../../../mdbook/research/README.md#sign-in)): a signed-in User registers an authenticator, and a person signs in with
 //! one. Each is a ceremony of two requests that the Factory binds to each other: the first keeps what the port needs for the answer as a
 //! pending record that only the browser of the cookie can take, once, before it ends; the second takes it.
 

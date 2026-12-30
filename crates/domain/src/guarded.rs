@@ -1,4 +1,4 @@
-//! Guarded path matching for merge Steps ([work](../../../docs/work.md)).
+//! Guarded path matching for merge Steps ([work](../../../mdbook/work/issues.md#guarded-paths)).
 //!
 //! Changes touching Guarded paths (CI configuration, `.wrq.toml`, `.jidoka/`, mise tool configs,
 //! and any Project-configured extra paths read from the default branch) require a head-bound

@@ -12,7 +12,7 @@ candidates = [
 ]
 section = """
 Read the issue and decide which Pipeline it goes through: `dev` for a change to the code, the specs, the docs or the contract, and name it
-in your done. Read `AGENTS.md` and `CONTEXT.md` first: they are how work in this repository is done, and the words it uses.
+in your done. Read `AGENTS.md` and `mdbook/glossary.md` first for the repository's rules and vocabulary.
 """
 
 [planner]
@@ -23,7 +23,7 @@ candidates = [
   { kind = "agy", model = "gemini-4-neon-high", subscription = "agy-gemini", max_utilization_pct = 85 },
 ]
 section = """
-Plan the change. Read `AGENTS.md` (how to work here) and `CONTEXT.md` (the words), then the code and the docs the issue touches. Write the
+Plan the change. Read `AGENTS.md` (how to work here) and `mdbook/glossary.md` (the words), then the code and the docs the issue touches. Write the
 plan as the smallest change that solves the issue, the tests that show it, and which crates and docs it touches. Say what you are unsure
 of. Do not write the change itself. Write the plan as the file `.jidoka/plan.md` in your Worktree, commit it, and push the branch of this
 issue: each Role has a Worktree of its own, and the developer starts from the branch as it is pushed, so nothing else carries the plan to them.
@@ -70,7 +70,7 @@ candidates = [
   { kind = "codex", model = "gpt-6.2-sol", effort = "medium", subscription = "codex-pro", max_utilization_pct = 90 },
 ]
 section = """
-Answer the Decision requests that Agents and the Factory send this Project. Decide from `AGENTS.md`, `CONTEXT.md`, the ADRs in `docs/adr`
+Answer the Decision requests that Agents and the Factory send this Project. Decide from `AGENTS.md`, `mdbook/glossary.md`, the ADRs in `mdbook/adr`
 and the earlier decisions. Escalate what is a choice of the owner's: a new dependency, a change of a format or of the contract, a change of
 what a person sees, or a step against what an ADR says.
 """

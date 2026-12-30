@@ -1,4 +1,4 @@
-//! The configuration of a Project through the UI API ([work](../../../../docs/work.md#configuration-and-briefs)): what the Project's own layer
+//! The configuration of a Project through the UI API ([work](../../../../mdbook/work/briefs.md)): what the Project's own layer
 //! says of a Role, and the Pipelines it holds. Anyone who may read the Project reads them; setting or removing one needs admin Access to it.
 //! What is set is checked as the Factory will use it, so that a layer never holds what its readers refuse.
 

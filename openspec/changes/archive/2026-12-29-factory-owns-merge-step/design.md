@@ -23,7 +23,7 @@
 
 - A delayed Forge observation can postpone review or merging. Report the Wait; never substitute an observed SHA for an accepted one.
 - Forge APIs vary in expected-head enforcement, changed-path completeness and merged-history data. Cover these at the Forge seam for GitHub, GitLab and Forgejo and make absence explicit; do not silently weaken the gate for an adapter.
-- Native merge APIs enforce the expected source head, not an atomic snapshot of all the gates. The [self-hosting rollout](../../../docs/self-hosting.md#5-end-to-end-pipeline-evidence-self-update-and-retrospectives) explains why automatic merges require a fixed target branch.
+- Native merge APIs enforce the expected source head, not an atomic snapshot of all the gates. The [self-hosting rollout](../../../../mdbook/self-hosting/operations.md) explains why automatic merges require a fixed target branch.
 - An old completed Course is not a trusted merge decision. A less automated cutover is preferable to manufacturing approval for stored rows.
 
 ## Migration Plan

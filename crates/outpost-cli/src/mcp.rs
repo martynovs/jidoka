@@ -1,5 +1,5 @@
 //! The Outpost's MCP endpoint, which is the only one: an Agent on the Host reaches it, and every tool call becomes an Event of the Outpost
-//! ([access](../../../docs/access.md)). An Agent authenticates with a bearer that the Outpost mints for each run of the Agent, bound to its
+//! ([access](../../../mdbook/access/agents.md#bearers)). An Agent authenticates with a bearer that the Outpost mints for each run of the Agent, bound to its
 //! Worker and to the tools of its Role, sent on every request. It speaks both eras of the protocol by needing no session: `initialize` is
 //! answered for the clients that send it, and no request needs one.
 

@@ -3,7 +3,7 @@ use jidoka_domain::usage::{UsageRecord, WorkerMeta};
 use crate::Error;
 
 /// Persistent OpenTelemetry `worker_usage` accounting on the Factory
-/// ([ADR 0014](../../../docs/adr/0014-agents-report-usage-and-telemetry-over-opentelemetry.md)).
+/// ([ADR 0014](../../../mdbook/adr/agents.md#adr-0014)).
 pub trait Usage: Send + Sync {
     /// Persist one `worker_usage` Event keyed by `(outpost, seq)` (idempotent on duplicates).
     ///

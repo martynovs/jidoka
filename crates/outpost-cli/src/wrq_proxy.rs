@@ -1,5 +1,5 @@
 //! Outpost loopback `wrq` HTTP proxy, `PATH` wrapper hooks, and active `wrq` wait tracking
-//! ([ADR 0018](../../../docs/adr/0018-a-done-carries-evidence-of-the-wrq-jobs-the-project-requires.md)).
+//! ([ADR 0018](../../../mdbook/adr/pipelines.md#adr-0018)).
 //!
 //! Agents never hold the upstream `wrq` credential. They talk to the Outpost's loopback proxy
 //! (or run a thin `wrq` wrapper that notifies `/wrq/hook/start` and `/wrq/hook/finish`) using

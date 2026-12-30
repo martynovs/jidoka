@@ -1,5 +1,5 @@
 //! Pure sans-IO `wrq` Evidence verification for Steps that require verified job runs on `done`
-//! ([ADR 0018](../../../docs/adr/0018-a-done-carries-evidence-of-the-wrq-jobs-the-project-requires.md)).
+//! ([ADR 0018](../../../mdbook/adr/pipelines.md#adr-0018)).
 
 use std::collections::{BTreeMap, BTreeSet};
 

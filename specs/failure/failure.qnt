@@ -1,4 +1,4 @@
-// The Failures of a Factory (docs/events.md): Events of one kind of fault on one subject join the one open Failure, a resolved Failure stays
+// The Failures of a Factory (mdbook/events/failures.md): Events of one kind of fault on one subject join the one open Failure, a resolved Failure stays
 // closed and a later Event starts another, and a Host, an Outpost or a Forge is resolved only when the Factory sees the cause clear.
 module failure {
   // How many Failures a trace may open: a bound on the exploration, not a rule of the Factory.

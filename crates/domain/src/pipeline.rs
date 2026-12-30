@@ -1,4 +1,4 @@
-//! A Pipeline and an issue's Course through it ([work](../../../docs/work.md#moving-a-pipeline-forward)): Steps for Roles, and routes from each
+//! A Pipeline and an issue's Course through it ([work](../../../mdbook/work/pipeline.md)): Steps for Roles, and routes from each
 //! Step's outcomes to the next Step, back to an earlier one, or to the end. A Course advances on a Worker's done, a Coordinator's decision,
 //! or the Factory's mechanical merge outcome.
 

@@ -1,4 +1,4 @@
-//! The decision on an optional Step ([work](../../../docs/work.md)): a Course that reaches one makes the Project's Coordinator a Decision
+//! The decision on an optional Step ([work](../../../mdbook/work/pipeline.md#optional-steps-and-completion)): a Course that reaches one makes the Project's Coordinator a Decision
 //! request about it, and the answer is not text but the decision to run the Step or not, which the Course follows, in one transaction with
 //! the reply that closes the request. The Coordinator decides it with its tool; a person decides it, once it was passed to them, in the UI.
 

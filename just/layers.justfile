@@ -1,5 +1,4 @@
-# The layers of the crates, from the lowest: a crate depends only on its own layer or a lower one, and nothing outside `tooling` depends on
-# `tooling` except as a dev-dependency (`docs/architecture.md`).
+# Only dev-dependencies may point to a higher layer (mdbook/development/crates.md).
 
 # Fail when a crate names no layer, or depends on a higher one.
 layers:

@@ -1,4 +1,4 @@
-//! Persisted Forge write Intents ([ADR 0015](../../../docs/adr/0015-forge-writes-that-cannot-repeat-are-recorded-and-reconciled-before-they-are-sent.md)).
+//! Persisted Forge write Intents ([ADR 0015](../../../mdbook/adr/forges.md#adr-0015)).
 
 use jidoka_domain::intent::{IntentKind, VisibleId};
 

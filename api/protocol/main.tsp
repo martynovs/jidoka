@@ -5,7 +5,7 @@ using Http;
 /**
  * The link between the Factory and one Outpost, as the Outpost sees it: every operation is a call the Outpost makes to the
  * Factory over its registered iroh link, and the Factory has no call of its own to the Outpost ([ADR 0005], [ADR 0009]).
- * What a call means is in `docs/`; this file says only what crosses.
+ * What a call means is in `mdbook/`; this file says only what crosses.
  *
  * This is the part the first slice needs, the Command lifecycle: read Commands by cursor, ask for a claim, report Events and
  * reconcile their cursor. The Outpost is identified by its endpoint id on the link, so no message names it.

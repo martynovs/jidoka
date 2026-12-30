@@ -1,4 +1,4 @@
-//! The layers of the configuration of a Role ([work](../../../docs/work.md#configuration-and-briefs)): what its Brief says it does and which
+//! The layers of the configuration of a Role ([work](../../../mdbook/work/briefs.md)): what its Brief says it does and which
 //! kind of Agent its Workers are. From the lowest layer to the highest: the default in the code, the Factory's global default in the
 //! database, the Project's own file in its repository (`.jidoka/roles.toml`) and the Project's override in the database. Each setting is
 //! the highest layer's that says anything: a layer need not say all of them.

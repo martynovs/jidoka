@@ -1,4 +1,4 @@
-// Outpost Run watchdogs and LLM-provider fault hygiene (docs/events.md):
+// Outpost Run watchdogs and LLM-provider fault hygiene (mdbook/events/failures.md#responses-by-failure-kind):
 // - Per-Run generation ids drop late signals from prior Runs.
 // - First consecutive context_overflow opens a fresh Session once and redelivers unread Inbox Messages; a second consecutive overflow opens a Failure.
 // - Strict typed LLM-provider Causes: provider_auth_failed opens a Failure with zero restarts; provider_outage backs off without consuming the Role's restart limit; provider_refusal stops retrying after 3 identical normalized 400s.

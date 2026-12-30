@@ -1,4 +1,4 @@
-//! What an Agent asks ([events](../../../docs/events.md#who-handles)): an Outpost reports that the Agent of a Worker asked for a decision or
+//! What an Agent asks ([events](../../../mdbook/events/handling.md)): an Outpost reports that the Agent of a Worker asked for a decision or
 //! for data it cannot go on without, and the Factory sends the Project's Coordinator a Decision request in the Worker's name. The reply comes
 //! back to the Inbox of the Agent that asked.
 

@@ -1,4 +1,4 @@
-//! Pipelines and runs, as `docs/work.md` describes them: a development and review cycle, an optional UI review, an explicit done.
+//! Pipelines and Courses: a development and review cycle, an optional UI review and an [explicit done](../../../mdbook/work/pipeline.md#who-marks-a-step-done).
 
 #![expect(
     clippy::unwrap_used,

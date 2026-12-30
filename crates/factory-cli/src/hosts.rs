@@ -1,4 +1,4 @@
-//! A Host that fails ([events](../../../docs/events.md#a-host-or-an-outpost-that-fails)): what the Factory does about its Workers, by the rules
+//! A Host that fails ([events](../../../mdbook/events/recovery.md#a-host-or-an-outpost-that-fails)): what the Factory does about its Workers, by the rules
 //! of `jidoka_domain::hosts`. A Role's work is held to two thresholds counted from the fault, each a setting of the Role in the layers.
 
 /// How long after the fault of a Host, in milliseconds, new work of a Role is still placed on it, unless a layer of the configuration says

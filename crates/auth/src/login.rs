@@ -1,4 +1,4 @@
-//! The port of the first sign-in by a Forge account ([sign-in research](../../../docs/research/sign-in.md)): what the Factory asks of a Forge,
+//! The port of the first sign-in by a Forge account ([sign-in research](../../../mdbook/research/README.md#sign-in)): what the Factory asks of a Forge,
 //! with the checking of its answer (the state, the issuer, the nonce, the code exchange) on the other side of it. This crate decides what the
 //! account it is told of may do; whether the Forge said it is the adapter's.
 

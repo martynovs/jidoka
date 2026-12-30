@@ -1,4 +1,4 @@
-//! What an Outpost does for the Manager of its owner ([ADR 0012](../../../docs/adr/0012-people-authenticate-with-passkeys-and-the-factory-approves-each-manager.md)):
+//! What an Outpost does for the Manager of its owner ([ADR 0012](../../../mdbook/adr/access.md#adr-0012)):
 //! it asks for an authorization, takes the token when the owner has approved it on the consent page, and relays each call of the Manager with
 //! that token. The Factory checks the token on every call, that the Message or Project is one it names, and that the owner who approved has
 //! read Access (for the Inbox) or write Access (for replies and decisions): a Manager has exactly the Access of its User. What it did is an Event that names the request and the User.

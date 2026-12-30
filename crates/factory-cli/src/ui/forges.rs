@@ -1,5 +1,5 @@
 //! The Forges a person may sign in with, through the UI API: a Factory admin lists, sets and removes them, and says the secret of each one's
-//! OAuth application, which is sealed at once and never read back ([ADR 0010](../../../../docs/adr/0010-secrets-are-envelope-encrypted.md)).
+//! OAuth application, which is sealed at once and never read back ([ADR 0010](../../../../mdbook/adr/access.md#adr-0010)).
 //! What is set is checked as the sign-in will use it. Each change is an Event.
 
 use axum::http::StatusCode;

@@ -1,4 +1,4 @@
-//! The Worktree of an issue and a Role ([work](../../../docs/work.md#sessions-and-worktrees)): a git worktree of the Host's one clone of the
+//! The Worktree of an issue and a Role ([work](../../../mdbook/work/sessions.md)): a git worktree of the Host's one clone of the
 //! Project's repository. A read-only Role can use a detached Worktree when its previous Worktree cannot be brought to the published
 //! commit without losing Leftovers. That it is a worktree of one clone matters to the Agents:
 //! Claude Code keys the trust it asks for on the root of the clone, so the one clone is trusted once and every Worktree of it is.

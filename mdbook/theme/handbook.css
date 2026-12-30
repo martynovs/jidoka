@@ -1,0 +1,103 @@
+:root {
+    --content-max-width: 840px;
+    --sidebar-width: 270px;
+    --mono-font: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+.navy {
+    --bg: #0f141e;
+    --fg: #e2e8f0;
+    --sidebar-bg: #0b1019;
+    --sidebar-fg: #cbd5e1;
+    --sidebar-active: #84beff;
+    --sidebar-spacer: #283548;
+    --icons: #a1b0c5;
+    --icons-hover: #f1f5f9;
+    --links: #79baff;
+    --inline-code-color: #e2e8f0;
+    --quote-bg: #161d2b;
+    --quote-border: #34445c;
+    --table-border-color: #2a3749;
+    --table-header-bg: #1c2636;
+    --table-alternate-bg: #141c29;
+    --theme-popup-bg: #161d2b;
+    --theme-popup-border: #34445c;
+    --theme-hover: #233046;
+    --searchbar-bg: #161d2b;
+    --searchbar-fg: #e2e8f0;
+}
+
+html {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    scroll-padding-top: calc(var(--menu-bar-height) + 1rem);
+}
+
+.menu-bar { border-bottom: 1px solid var(--table-border-color); }
+.menu-title { font-weight: 600; }
+.sidebar { border-right: 1px solid var(--table-border-color); }
+.sidebar .sidebar-scrollbox { padding: 14px 12px; }
+.chapter li.part-title {
+    font-size: 1.1rem;
+    font-weight: 650;
+    letter-spacing: .06em;
+    text-transform: uppercase;
+    color: color-mix(in srgb, var(--sidebar-fg) 74%, var(--sidebar-bg));
+    margin: 1.4rem 0 .4rem;
+    padding-left: 10px;
+}
+/* Keep deeper anchors for mdBook's scroll tracking, but show only their parent. */
+.chapter ol ol, .chapter li.chapter-item .header-toggle { display: none; }
+.on-this-page > ol > li:has(.current-header) > span > a { color: var(--sidebar-active); }
+.chapter li.chapter-item { line-height: 1.4; margin: 2px 0; }
+.chapter li.chapter-item a {
+    display: block;
+    padding: 6px 10px;
+    border-radius: 7px;
+    font-size: 1.38rem;
+    overflow-wrap: anywhere;
+}
+@media (prefers-reduced-motion: no-preference) {
+    .chapter li.chapter-item a { transition: background-color .12s ease, color .12s ease; }
+}
+.chapter li.chapter-item a:hover { background: var(--theme-hover); }
+.chapter li.chapter-item a.active {
+    color: var(--sidebar-active);
+    background: rgba(88, 166, 255, .14);
+    font-weight: 600;
+}
+
+.content main {
+    font-size: 1.6rem;
+    line-height: 1.65;
+    overflow-wrap: anywhere;
+    padding-bottom: 4rem;
+}
+.content :is(h1, h2, h3) { line-height: 1.28; letter-spacing: -.02em; text-wrap: balance; }
+.content h1 { font-size: 3rem; margin: 1.6rem 0; }
+.content h2 { font-size: 2.2rem; margin: 3.2rem 0 1.2rem; }
+.content :is(h1, h2) { border-bottom: 1px solid var(--table-border-color); padding-bottom: .6rem; }
+.content h3 { font-size: 1.85rem; margin: 2.5rem 0 .8rem; }
+.content li + li { margin-top: .55em; }
+.content a { text-underline-offset: .18em; }
+:focus-visible { outline: 2px solid var(--links); outline-offset: 3px; }
+.content :not(pre) > code { white-space: normal; }
+/* Let mdBook's table wrapper scroll before columns start splitting words. */
+.content table {
+    width: 100%;
+    font-size: 1.45rem;
+    line-height: 1.5;
+    overflow-wrap: normal;
+}
+.content :is(td, th) {
+    min-width: 12ch;
+    padding: .7rem 1rem;
+    vertical-align: top;
+}
+.content th { text-align: start; }
+.content table code { overflow-wrap: anywhere; }
+
+@media (max-width: 600px) {
+    .content h1 { font-size: 2.6rem; }
+    .content :is(ul, ol) { padding-inline-start: 2.2rem; }
+    .chapter li.chapter-item a { padding-block: 1.1rem; }
+}

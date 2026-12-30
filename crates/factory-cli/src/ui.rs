@@ -587,7 +587,7 @@ impl<S: Backing + 'static> jidoka_api::ListInbox for Ui<S> {
                 let can_act = directory.may_answer(user, &project);
                 let inbox = match input.inbox.as_str() {
                     "human" => Inbox::Human,
-                    // The Coordinator's Inbox holds what Agents and the Factory ask of it, which docs/access.md does not open to a reader.
+                    // Read Access covers only the human Inbox (mdbook/access/users.md#project-access).
                     "coordinator" if can_act => Inbox::Coordinator,
                     "coordinator" => {
                         return Err(forbidden(
