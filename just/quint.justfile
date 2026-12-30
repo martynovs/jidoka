@@ -67,7 +67,7 @@ quint-run:
         echo "model $name: ok ($(wc -w <<<"$invariants" | tr -d ' ') invariants, $(wc -w <<<"$witnesses" | tr -d ' ') witnesses, $count mutants)"
     done
 
-# Check every model's invariants over its whole state space as wrq Quint jobs (needs a current `wrq`; its Docker context is its own config).
+# Check every model's invariants over its whole state space on wrq.
 [no-exit-message]
 quint-wrq:
     @just/scripts/quiet.sh quint-wrq {{ just_executable() }} quint-wrq-run
@@ -79,40 +79,46 @@ quint-wrq-run:
     shopt -s nullglob
     files=(specs/*/.wrq.toml)
     [ "${#files[@]}" -gt 0 ] || { echo "no specs/*/.wrq.toml: nothing to check" >&2; exit 1; }
-    declare -A ids models
-    # A job this run leaves behind, paused at its largest size or because the run was interrupted, would hold the queue: the run cancels what it
-    # submitted when it ends (a job that already ended is not touched).
-    cancel_left() { for id in "${ids[@]}"; do wrq cancel "$id" >/dev/null 2>&1 || true; done; }
+    ids=()
+    updated=
+    # Unfinished jobs hold the queue. wrq leaves ended jobs alone.
+    cancel_left() {
+        if [ -n "$updated" ]; then rm -f "$updated"; fi
+        for id in ${ids[@]+"${ids[@]}"}; do wrq cancel "$id" >/dev/null 2>&1 || true; done
+    }
     trap cancel_left EXIT
     for file in "${files[@]}"; do
         job="$(basename "$(dirname "$file")")"
-        models[$job]="$file"
-        ids[$job]="$(wrq submit -f "$file" "$job")"
-        echo "[progress] $job: submitted as ${ids[$job]:0:12}"
+        id=$(wrq submit -f "$file" "$job")
+        ids+=("$id")
+        echo "[progress] $job: submitted as ${id:0:12}"
     done
-    # A job that outgrows the size it was declared with pauses at its cap and keeps its checkpoint: it is resumed with the next size up, and
-    # that size is written to its `.wrq.toml`, so that the next run starts with the size the model needs.
-    sizes=(small medium large)
     status=0
-    for job in "${!ids[@]}"; do
-        id="${ids[$job]}"
-        file="${models[$job]}"
-        outcome=0
+    for i in "${!files[@]}"; do
+        file=${files[$i]}
+        id=${ids[$i]}
+        job="$(basename "$(dirname "$file")")"
         while :; do
             outcome=0
-            wait_log="$(wrq wait "$id" 2>&1)" || outcome=$?
-            printf '%s\n' "$wait_log"
-            [ "$outcome" -ne 0 ] && grep -q 'paused at its' <<<"$wait_log" || break
-            current="$(sed -n 's/^size = "\(.*\)"$/\1/p' "$file")"
-            next=""
-            for i in "${!sizes[@]}"; do
-                if [ "${sizes[$i]}" = "$current" ] && [ "$((i + 1))" -lt "${#sizes[@]}" ]; then next="${sizes[$((i + 1))]}"; fi
-            done
-            [ -n "$next" ] || { echo "[progress] $job: paused at its cap and size $current is the largest"; break; }
-            gsed -i 's/^size = ".*"$/size = "'"$next"'"/' "$file"
-            grep -q "^size = \"$next\"\$" "$file" || { echo "$file: the size was not written" >&2; exit 1; }
-            echo "[progress] $job: paused at its cap, size $current -> $next in $file, resuming"
+            wrq wait "$id" || outcome=$?
+            # Exit 75 also covers manual pauses and interruptions. Only a cap is a size signal.
+            [ "$outcome" -eq 75 ] || break
+            wrq ls --json --at-cap --all-pages | jq -e --arg id "$id" 'any(.[]; .id == $id)' >/dev/null || break
+            current=$(sed -n 's/^size = "\(.*\)"$/\1/p' "$file")
+            case "$current" in
+                small) next=medium ;;
+                medium) next=big ;;
+                big) echo "[progress] $job: stopped at the largest size"; break ;;
+                *) echo "$file: unknown size '$current'" >&2; exit 1 ;;
+            esac
+            echo "[progress] $job: resuming at $next"
+            updated=$(mktemp tmp/quint-size.XXXXXXXX)
+            cp -p "$file" "$updated"
+            sed "s/^size = \"$current\"$/size = \"$next\"/" "$file" > "$updated"
+            grep -qx "size = \"$next\"" "$updated"
             wrq tla resume "$id" --size "$next"
+            mv "$updated" "$file"
+            updated=
         done
         if [ "$outcome" -eq 0 ]; then echo "[progress] $job: passed"; else echo "[progress] $job: FAILED"; status=1; fi
     done
