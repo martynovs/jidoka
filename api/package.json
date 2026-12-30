@@ -12,5 +12,9 @@
     "@typespec/http": "1.17.0",
     "@typespec/openapi": "1.17.0",
     "@typespec/streams": "0.87.0"
+  },
+  "devDependencies": {
+    "@scalar/api-reference": "1.89.0",
+    "@typespec/openapi3": "1.17.0"
   }
 }

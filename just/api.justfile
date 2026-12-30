@@ -4,7 +4,7 @@
 api:
     #!/usr/bin/env bash
     set -euo pipefail
-    (cd api && bun install --frozen-lockfile >/dev/null)
+    (cd api && bun install --frozen-lockfile --omit=dev >/dev/null)
     for contract in protocol contract; do
         (cd api && bunx tsp compile "$contract")
         rustfmt --edition 2024 "crates/$contract"/src/generated/*.rs
@@ -14,7 +14,7 @@ api:
 api-check:
     #!/usr/bin/env bash
     set -euo pipefail
-    (cd api && bun install --frozen-lockfile >/dev/null)
+    (cd api && bun install --frozen-lockfile --omit=dev >/dev/null)
     stale=0
     for contract in protocol contract; do
         fresh="$PWD/tmp/api-check/$contract"

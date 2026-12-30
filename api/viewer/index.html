@@ -1,0 +1,132 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Jidoka API reference</title>
+    <style>
+      body {
+        margin: 0;
+        background: #0f141e;
+        color: #cbd5e1;
+        font: 14px/1.5 system-ui, sans-serif;
+      }
+      .handbook {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 0 24px;
+        padding: 6px 18px;
+        background: #0b1019;
+        border-bottom: 1px solid #1e293b;
+      }
+      .handbook strong {
+        color: #f1f5f9;
+        font-size: 16px;
+      }
+      .handbook nav {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 0 18px;
+        margin-left: auto;
+      }
+      .handbook a {
+        display: flex;
+        align-items: center;
+        min-height: 44px;
+        color: #60a5fa;
+        font-weight: 500;
+        text-decoration: none;
+      }
+      .handbook a:hover, .handbook a:focus-visible {
+        text-decoration: underline;
+        text-underline-offset: 3px;
+      }
+      @media (min-width: 1000px) {
+        .handbook {
+          position: sticky;
+          top: 0;
+          z-index: 10;
+        }
+      }
+      @media (max-width: 640px) {
+        .handbook nav { margin-left: 0; }
+      }
+      body.dark-mode {
+        --scalar-background-1: #0f141e;
+        --scalar-background-2: #151e2c;
+        --scalar-background-3: #1e293b;
+        --scalar-border-color: #29364a;
+        --scalar-color-2: #b6c4d6;
+        --scalar-color-3: #94a3b8;
+        --scalar-color-accent: #60a5fa;
+        --scalar-sidebar-background-1: #0b1019;
+        --scalar-sidebar-border-color: #1e293b;
+        --scalar-sidebar-search-background: var(--scalar-background-2);
+        --scalar-sidebar-item-hover-background: var(--scalar-background-2);
+        --scalar-sidebar-item-active-background: var(--scalar-background-3);
+      }
+    </style>
+  </head>
+  <body>
+    <header class="handbook" data-scalar-scroll-header>
+      <strong>Jidoka API reference</strong>
+      <span>The Outpost Link uses irpc over iroh, not HTTP.</span>
+      <nav aria-label="Handbook">
+        <a href="../">Back to handbook</a>
+        <a href="../c4/">C4 architecture</a>
+      </nav>
+    </header>
+    <noscript>
+      <main>
+        Enable JavaScript to browse the reference or download the OpenAPI files:
+        <a href="./contract.json" download>UI API</a> and <a href="./protocol.json" download>Outpost Link</a>.
+      </main>
+    </noscript>
+    <div id="app"></div>
+    <script src="./scalar.js"></script>
+    <script>
+      const shared = {
+        theme: 'deepSpace',
+        darkMode: true,
+        setPageTitle: ({ document }) => `${document.title} | Jidoka API reference`,
+        documentDownloadType: 'direct',
+        showOperationId: true,
+        hideClientButton: true,
+        hideTestRequestButton: true,
+        hideOpenInAiLinks: true,
+        agent: { disabled: true },
+        showDeveloperTools: 'never',
+        telemetry: false,
+      }
+
+      Scalar.createApiReference('#app', [
+        {
+          ...shared,
+          title: 'UI API (HTTP)',
+          slug: 'contract',
+          url: './contract.json',
+          default: true,
+          servers: [{ url: 'https://factory.example.com', description: 'Example Factory' }],
+          httpClients: ['shell/curl'],
+        },
+        {
+          ...shared,
+          title: 'Outpost Link (irpc)',
+          slug: 'protocol',
+          url: './protocol.json',
+          httpClients: [],
+          localization: {
+            translations: {
+              common: { httpMethod: 'OpenAPI method', path: 'OpenAPI path' },
+              actions: {
+                copyEndpointUrl: 'Copy OpenAPI path',
+                copyEndpointUrlFailed: 'Could not copy the OpenAPI path',
+              },
+            },
+          },
+        },
+      ])
+    </script>
+  </body>
+</html>
