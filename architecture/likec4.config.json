@@ -1,0 +1,7 @@
+{
+  "name": "jidoka",
+  "title": "Jidoka",
+  "styles": {
+    "customCss": "./viewer.css"
+  }
+}

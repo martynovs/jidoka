@@ -1,0 +1,303 @@
+specification {
+  element person {
+    style {
+      shape person
+      color amber
+    }
+  }
+  element assistant {
+    style {
+      shape agent
+      color amber
+    }
+  }
+  element external {
+    style {
+      color slate
+    }
+  }
+  element system
+  element container
+  element component
+  element datastore {
+    technology 'SQLite or Postgres'
+    style {
+      shape cylinder
+    }
+  }
+  relationship calls {
+    line solid
+  }
+  relationship state {
+    line dashed
+  }
+}
+
+model {
+  user = person 'User' {
+    description 'Adopts Projects and answers Handoffs and Escalations.'
+  }
+  manager = assistant 'Manager' {
+    summary 'Acts for a User in approved Projects.'
+    description 'A User runs this Agent themselves. Its Authorization lasts for a limited time and cannot exceed their Access.'
+  }
+  agent = assistant 'Agent on a Host' {
+    summary 'Works on an issue or coordinates a Project.'
+    description 'An Outpost starts this Agent in a terminal. Its Worker binds it to a Host slot, a Role and a Worktree.'
+  }
+  clone = external 'Clone and Worktrees' {
+    technology 'Git'
+    summary 'Owned by the Agents’ user.'
+    description 'The Clone has no Git remote or Forge key. The Outpost exchanges commits with it as bundles.'
+    style {
+      shape storage
+    }
+  }
+  forge = external 'Forge' {
+    summary 'Hosts repositories, issues and merge requests.'
+    description 'GitHub, GitLab, Forgejo or Gitea. The Factory writes through the Forge API. The Outpost transfers commits over SSH.'
+  }
+  wrq = external 'wrq' {
+    summary 'Runs checks and records their results.'
+    description 'The queue records the Project, issue and Content hash for each wrq job. A Step can require those job ids as Evidence.'
+    style {
+      shape queue
+    }
+  }
+
+  jidoka = system 'Jidoka' {
+    metadata { requirements 'adr-0006' }
+    summary 'Runs coding Agents and asks people for decisions.'
+    description '''
+      The [[jidoka.factory]] tracks issues through their Pipelines. Each [[jidoka.outpost]] runs on a User’s machine and connects out to the Factory.
+    '''
+
+    factory = container 'Factory' {
+      metadata { requirements ['adr-0002', 'adr-0010', 'adr-0016'] }
+      technology 'Rust · jidoka-factory'
+      summary 'Tracks Projects and places Workers.'
+      description 'One program serves the web UI and the Outpost Link, polls Forges and moves issues through their Pipelines.'
+
+      web = component 'Web UI and UI API' {
+        metadata { requirements ['adr-0012', 'adr-0019'] }
+        technology 'HTML · Axum · HTTP'
+        summary 'Serves the UI at / and JSON at /api/…'
+        description '''
+          The browser presents a Sign-in cookie. The Factory checks Access before showing a Project or accepting a decision. A User approves a Manager with a passkey.
+
+          The [API reference](../api/) describes the UI API. A running Factory serves its own document at `/api/openapi.json`.
+        '''
+        style {
+          shape browser
+        }
+      }
+      outpostLink = component 'Outpost Link' {
+        metadata { requirements ['adr-0005', 'adr-0009', 'adr-0019'] }
+        technology 'irpc over iroh'
+        summary 'Answers calls from Outposts.'
+        description '''
+          The Factory identifies the peer by its endpoint id. An unregistered Outpost can redeem an Enrolment code. Registered Outposts can claim Commands and report Events by cursor.
+
+          The Link uses `jidoka/outpost-link/2`. Its paths in the [API reference](../api/#protocol) describe RPC operations, not HTTP routes.
+        '''
+      }
+      poll = component 'Forge poller' {
+        metadata { requirements ['adr-0008', 'adr-0015', 'adr-0016'] }
+        technology 'Forge adapters'
+        summary 'Starts Triage and reconciles merges.'
+        description 'Polls each Project for issues and merge requests, registers the public halves of Forge keys and checks merge conditions before acting on an Intent.'
+      }
+      drive = component 'Course driver' {
+        metadata { requirements ['adr-0003', 'adr-0004', 'adr-0013'] }
+        technology 'Rust · domain'
+        summary 'Applies Agent Events in order.'
+        description 'Reads each Outpost’s Event stream. An accepted done advances the Course. Missing Evidence can instead send a Reply to the Agent.'
+      }
+      evidence = component 'Evidence verification' {
+        metadata { requirements 'adr-0018' }
+        technology 'Rust · wrq client'
+        summary 'Checks the required wrq jobs.'
+        description 'Compares the results, Project, issue and Content hash of the submitted jobs with the Step requirements and the branch head tree on the Forge.'
+      }
+    }
+    factoryStore = datastore 'Factory store' {
+      metadata { requirements ['adr-0003', 'adr-0007', 'adr-0009', 'adr-0010', 'adr-0015'] }
+      summary 'Courses, Commands, Events and Inboxes.'
+      description 'Keeps Project state, Access, sealed secrets and Outpost registrations. State changes and their Events commit together.'
+    }
+
+    outpost = container 'Outpost' {
+      metadata { requirements ['adr-0001', 'adr-0005'] }
+      technology 'Rust · jidoka-outpost'
+      summary 'Runs Agents on local Hosts.'
+      description 'Connects to the Factory and provides Hosts on its own machine. An Outpost with no Hosts can carry a Manager’s calls.'
+
+      sync = component 'Worker lifecycle' {
+        metadata { requirements ['adr-0009', 'adr-0011', 'adr-0020'] }
+        technology 'Rust · sync'
+        summary 'Claims Commands and watches Runs.'
+        description 'Advertises Hosts, reads Commands by cursor and waits for a claim before acting. Prepares the Worktree and tools, checks that the Run may start and reports Events back to the Factory.'
+      }
+      terminals = component 'Terminal drivers' {
+        technology 'Orca or hc'
+        summary 'Open and observe Worker terminals.'
+        description 'The Outpost probes the configured drivers, locates terminals by label and can adopt a running terminal after a restart.'
+      }
+      agentMcp = component 'Agent MCP' {
+        technology 'HTTP · /mcp'
+        summary 'Checks the Worker, Run and Role.'
+        description 'The Outpost grants tools for one Run. Calls to done and ask become Events. Inbox and Coordinator calls use the Link. Only eligible Workers can use push and sync.'
+      }
+      telemetry = component 'OpenTelemetry receiver' {
+        metadata { requirements 'adr-0014' }
+        technology 'OTLP HTTP/JSON · POST /v1/logs'
+        summary 'Records Usage without an MCP bearer.'
+        description 'Shares the MCP listener. Counts model calls only for Workers with a live bearer. Any process that can reach the listener can submit logs.'
+      }
+      managerMcp = component 'Manager MCP' {
+        metadata { requirements 'adr-0012' }
+        technology 'OAuth · /manager/mcp'
+        summary 'Uses the owner’s Authorization.'
+        description 'When configured, the Outpost directs the owner to the Factory for consent. The Factory checks the Authorization on each Manager call.'
+      }
+      proxy = component 'wrq proxy' {
+        technology 'HTTP · /wrq/…'
+        summary 'Keeps the upstream token local.'
+        description 'When configured, the Outpost authenticates a Run, adds the Worker and issue to the request and forwards it with its own wrq credential.'
+      }
+      mirror = component 'Mirror' {
+        metadata { requirements 'adr-0017' }
+        technology 'Bare Git repository'
+        summary 'Fetches and pushes for Agents.'
+        description 'The Outpost holds the private Forge key for each Project, checks the Forge host key and pushes from its own Mirror with a lease.'
+        style {
+          shape storage
+        }
+      }
+    }
+    outpostStore = datastore 'Outpost store' {
+      metadata { requirements ['adr-0007', 'adr-0020'] }
+      summary 'Workers, Sessions, Events and cursors.'
+      description 'Each Outpost has its own store. It keeps the sealed endpoint key and the local state needed to resume after a disconnect.'
+    }
+  }
+
+  user -[calls]-> jidoka.factory.web 'Signs in and answers Messages'
+  manager -[calls]-> jidoka.outpost.managerMcp 'Presents an OAuth bearer'
+  agent -[calls]-> jidoka.outpost.agentMcp 'Presents a per-Run bearer'
+  agent -[calls]-> jidoka.outpost.telemetry 'Sends Usage without a bearer'
+  agent -[calls]-> jidoka.outpost.proxy 'Submits checks' {
+    description 'The wrq client uses the Run bearer when the proxy is configured.'
+  }
+  agent -[state]-> clone 'Works in a Worktree'
+
+  jidoka.factory.web -[state]-> jidoka.factoryStore 'Checks Access and saves decisions'
+  jidoka.factory.web -[calls]-> forge 'Verifies first Sign-in' {
+    technology 'OAuth or OIDC'
+  }
+  jidoka.factory.outpostLink -[state]-> jidoka.factoryStore 'Grants claims and stores Events'
+  jidoka.factory.poll -[calls]-> forge 'Polls issues and merges changes' {
+    technology 'Forge API'
+  }
+  jidoka.factory.poll -[state]-> jidoka.factoryStore 'Records issues and Intents'
+  jidoka.factory.drive -[state]-> jidoka.factoryStore 'Reads Events and places Workers'
+  jidoka.factory.drive -[calls]-> forge 'Reads the branch head' {
+    technology 'Forge API'
+  }
+  jidoka.factory.drive -[calls]-> jidoka.factory.evidence 'Checks done'
+  jidoka.factory.poll -[calls]-> jidoka.factory.evidence 'Rechecks before merge'
+  jidoka.factory.evidence -[calls]-> wrq 'Reads wrq job results' {
+    technology 'HTTP'
+  }
+
+  jidoka.outpost.sync -[calls]-> jidoka.factory.outpostLink 'Claims Commands and reports Events' {
+    description 'The Outpost dials the Factory directly or via an iroh relay. The Factory never dials the Outpost.'
+  }
+  jidoka.outpost.managerMcp -[calls]-> jidoka.factory.outpostLink 'Relays Manager calls'
+  jidoka.outpost.agentMcp -[calls]-> jidoka.factory.outpostLink 'Reads Inboxes and sends answers'
+  jidoka.outpost.sync -[state]-> jidoka.outpostStore 'Reconciles Workers and cursors'
+  jidoka.outpost.agentMcp -[state]-> jidoka.outpostStore 'Records done and ask'
+  jidoka.outpost.telemetry -[state]-> jidoka.outpostStore 'Records Usage Events'
+  jidoka.outpost.sync -[calls]-> jidoka.outpost.terminals 'Opens or adopts terminals'
+  jidoka.outpost.terminals -[calls]-> agent 'Starts and watches Runs'
+  jidoka.outpost.sync -[calls]-> jidoka.outpost.mirror 'Prepares the Clone'
+  jidoka.outpost.agentMcp -[calls]-> jidoka.outpost.mirror 'Handles push and sync'
+  jidoka.outpost.mirror -[state]-> clone 'Exchanges Git bundles'
+  jidoka.outpost.mirror -[calls]-> forge 'Fetches and pushes commits' {
+    technology 'Git over SSH'
+  }
+  jidoka.outpost.proxy -[calls]-> wrq 'Forwards tagged requests' {
+    technology 'HTTP'
+  }
+}
+
+views {
+  style jidoka.factory._, jidoka.factoryStore {
+    color blue
+  }
+  style jidoka.outpost._, jidoka.outpostStore {
+    color green
+  }
+
+  view index {
+    title 'System context'
+    description 'Who works with Jidoka, where issues live and where checks run.'
+    autoLayout LeftRight 80 46
+    include user, manager, agent, jidoka, forge, wrq
+    include
+      agent -> jidoka with { title 'Reports work and runs checks' },
+      jidoka -> forge with { title 'Tracks issues and publishes changes' },
+      jidoka -> wrq with { title 'Submits checks and verifies Evidence' }
+    rank same { user, manager, agent }
+  }
+
+  view containers of jidoka {
+    title 'Jidoka containers'
+    description 'The Factory and each Outpost have separate stores. See [[view:networking]] for the calls between them.'
+    autoLayout LeftRight 70 42
+    include jidoka.*, user, manager, agent, forge, wrq
+    include
+      agent -> outpost with { title 'Calls MCP and runs checks' },
+      outpost -> factory with { title 'Outpost Link · irpc over iroh' },
+      outpost -> outpostStore with { title 'Records Events and cursors' },
+      factory -> factoryStore with { title 'Records Commands and Events' },
+      factory -> forge with { title 'Reads and writes via the Forge API' }
+  }
+
+  view networking {
+    title 'Outpost Link and trust boundaries'
+    description 'The browser uses HTTP. Agents call local endpoints. Only the Outpost initiates Link calls, directly or through an iroh relay.'
+    autoLayout LeftRight 72 42
+    include user, manager, agent
+    include jidoka.outpost.managerMcp, jidoka.outpost.agentMcp, jidoka.outpost.proxy, jidoka.outpost.telemetry
+    include jidoka.outpost.sync with { navigateTo outpost }
+    include jidoka.factory.web, jidoka.factory.outpostLink with { navigateTo factory }
+    include wrq
+    include user -> jidoka.factory.web with { title 'Sign-in cookie and passkey' }
+    rank same { user, manager, agent }
+  }
+
+  view factory of jidoka.factory {
+    title 'Factory components'
+    description 'The Link records Events. The Course driver reads them from the store, not from an open connection.'
+    autoLayout TopBottom 68 42
+    include jidoka.factory.*, user, jidoka.outpost, jidoka.factoryStore, forge, wrq
+    include outpostLink with { navigateTo networking }
+    include jidoka.outpost -> outpostLink with { title 'Claims Commands and reports Events' }
+    exclude jidoka.outpost -> forge, jidoka.outpost -> wrq
+  }
+
+  view outpost of jidoka.outpost {
+    title 'Outpost components'
+    description '''
+      How a claimed Worker gets a terminal and a Worktree. The Forge key stays with the Outpost. See [[view:networking]] for the Manager and wrq endpoints.
+    '''
+    autoLayout TopBottom 68 42
+    include sync, terminals, agentMcp, mirror, jidoka.outpostStore, forge
+    include jidoka.factory.outpostLink with { navigateTo networking }
+    group 'Agents’ user' {
+      color amber
+      include agent, clone
+    }
+  }
+}
