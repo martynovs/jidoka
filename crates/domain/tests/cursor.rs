@@ -21,6 +21,7 @@ fn events_are_numbered_from_one_and_sent_once() {
     assert_eq!(sender.send(3), Some(Batch { first: 3, last: 3 }));
 }
 
+// r[verify adr-0007]
 #[test]
 fn a_resend_starts_after_what_the_factory_holds() {
     let mut sender = recorded(3);

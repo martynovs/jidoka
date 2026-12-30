@@ -46,6 +46,7 @@ fn handler(peer: EndpointId) -> Handler<EchoProtocol> {
     Handler::from_sender(sender)
 }
 
+// r[verify adr-0005]
 #[tokio::test]
 async fn a_call_crosses_and_a_stranger_is_refused() {
     let server = bind(config()).await.unwrap();

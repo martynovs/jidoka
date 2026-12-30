@@ -121,6 +121,7 @@ fn an_optional_step_that_runs_is_done_like_any_other() {
     assert_eq!(course.state(), &State::At(name("develop")));
 }
 
+// r[verify adr-0004]
 #[test]
 fn only_an_explicit_done_with_a_known_outcome_moves_a_run() {
     let pipeline = dev();

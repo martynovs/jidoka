@@ -261,6 +261,7 @@ fn each_kind_of_forge_is_reached_and_what_cannot_be_is_refused() {
     );
 }
 
+// r[verify adr-0008]
 #[tokio::test]
 async fn serve_polls_the_projects_its_store_holds_and_a_project_it_cannot_reach_stops_no_other() {
     use clap::Parser as _;
@@ -1450,6 +1451,7 @@ fn non_merge_pipeline() -> jidoka_domain::pipeline::Pipeline {
     .unwrap()
 }
 
+// r[verify adr-0003]
 #[test]
 fn an_issue_whose_pipeline_completed_is_labelled_and_closed_on_the_forge() {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -2696,6 +2698,7 @@ async fn deploy_key_failure_is_recovered_by_finding_the_key_after_a_lost_create_
     assert_eq!(open(), Vec::new());
 }
 
+// r[verify adr-0016]
 #[tokio::test]
 async fn a_disconnected_outposts_key_is_revoked_after_unregistration_or_loss_of_write_access() {
     use jidoka_factory_store::Registry as _;
@@ -2703,10 +2706,12 @@ async fn a_disconnected_outposts_key_is_revoked_after_unregistration_or_loss_of_
     for unregister in [false, true] {
         let world = ForgeKeyPoll::new();
         assert!(!world.offer().await.ready);
+        assert_eq!(world.take_seen(), Vec::<&str>::new());
         let (_, troubles) = world.poller.poll();
         assert!(troubles.is_empty(), "{troubles:?}");
-        assert!(world.offer().await.ready);
         assert_eq!(world.take_seen(), ["find", "create", "issues"]);
+        assert!(world.offer().await.ready);
+        assert_eq!(world.take_seen(), Vec::<&str>::new());
 
         let keys = || world.store.forge_keys("widgets").unwrap();
         // A saved native id does not establish which key the Forge now serves at that id.

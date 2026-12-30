@@ -270,6 +270,7 @@ module merge {
   val IntentKeepsItsHead = not(s.violations.contains("retargeted Intent"))
   val SendRequiresClearInputs = not(s.violations.contains("Inputs"))
   val SendRequiresClaim = not(s.violations.contains("claim"))
+  // r[verify adr-0015]
   val NoSecondNativeMerge = not(s.violations.contains("second merge"))
   val ForgeMergesExpectedHead = not(s.violations.contains("wrong head"))
   val ReceiptSuppressesRetry = not(s.violations.contains("receipt already recorded"))

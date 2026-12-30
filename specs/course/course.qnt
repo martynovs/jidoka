@@ -132,6 +132,7 @@ module course {
   }
 
   // Only the current Worker of the Role of the Step moves the Course.
+  // r[verify adr-0004]
   val OnlyTheRightWorkerMoves = not(s.badMove)
 
   // A Worker Step has a current Worker for the visit under way; the mechanical Job has none.

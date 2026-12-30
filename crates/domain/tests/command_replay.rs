@@ -200,6 +200,7 @@ impl Driver for Replay {
     }
 }
 
+// r[verify adr-0006]
 #[quint_run(
     spec = "../../specs/command-lifecycle/command.qnt",
     max_samples = 200,

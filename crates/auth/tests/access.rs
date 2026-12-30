@@ -80,6 +80,7 @@ fn an_invitation_names_a_forge_and_expires_and_binds_the_immutable_id() {
     );
 }
 
+// r[verify adr-0012]
 #[test]
 fn a_passkey_closes_the_forge_sign_in_and_a_drop_opens_it_again() {
     let (mut directory, admin) = with_admin();
@@ -140,6 +141,7 @@ fn a_passkey_closes_the_forge_sign_in_and_a_drop_opens_it_again() {
     );
 }
 
+// r[verify adr-0002]
 #[test]
 fn the_adopter_is_the_first_admin_and_only_an_admin_grants_access() {
     let (mut directory, admin) = with_admin();

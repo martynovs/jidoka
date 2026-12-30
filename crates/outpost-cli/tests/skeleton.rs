@@ -172,6 +172,7 @@ async fn pass(outpost: &Outpost<Remote, OutpostDb, FakeDriver>) -> Result<Report
         .expect("a pass finishes")
 }
 
+// r[verify adr-0001]
 #[tokio::test]
 async fn a_command_is_claimed_applied_and_its_events_come_back_by_cursor() {
     let world = world(true).await;
@@ -234,6 +235,7 @@ async fn a_replacement_stops_the_superseded_agent_and_starts_its_own() {
     assert_eq!(report.held, 3);
 }
 
+// r[verify adr-0009]
 #[tokio::test]
 async fn a_voided_command_is_refused_and_starts_nothing() {
     let world = world(true).await;
@@ -2473,6 +2475,7 @@ async fn a_reviewer_stays_open_across_restart_while_the_factory_waits_for_the_fo
     drop(std::fs::remove_dir_all(&world.work));
 }
 
+// r[verify adr-0020]
 #[tokio::test]
 async fn outpost_collects_and_flushes_session_files_across_restart() {
     use jidoka_outpost_store::Sessions as _;

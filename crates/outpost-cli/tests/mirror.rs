@@ -202,6 +202,7 @@ fn ssh_command_error_classification_and_key_generation() {
     drop(std::fs::remove_dir_all(&dir));
 }
 
+// r[verify adr-0017]
 #[test]
 fn mirror_preparation_push_cap_lease_and_sync_round_trip() {
     let root = std::env::temp_dir().join(format!("jidoka-mirror-rt-{}", std::process::id()));

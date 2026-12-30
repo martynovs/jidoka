@@ -29,6 +29,7 @@ fn fresh() -> Postgres {
     Postgres::connect(&url(), &schema).unwrap()
 }
 
+// r[verify adr-0007]
 #[test]
 #[ignore = "needs a Postgres: just itest"]
 fn postgres_conforms() {

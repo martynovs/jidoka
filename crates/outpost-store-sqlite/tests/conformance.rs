@@ -9,6 +9,7 @@ fn sqlite_in_memory_conforms() {
     conformance(|| Sqlite::memory().unwrap());
 }
 
+// r[verify adr-0007]
 #[test]
 fn sqlite_in_a_file_conforms_and_remembers_across_a_restart() {
     let dir = std::env::temp_dir().join(format!("jidoka-outpost-store-{}", std::process::id()));

@@ -157,6 +157,7 @@ async fn assert_enrolment_refusals(service: &Service<Dynamic>, store: &Dynamic, 
     );
 }
 
+// r[verify adr-0019]
 #[tokio::test]
 async fn enrolment_ui_and_redemption_lifecycle() {
     let store = Arc::new(Dynamic::new(Sqlite::memory().unwrap()));

@@ -85,6 +85,7 @@ async fn preparation_helpers_fence_delayed_launch_without_replacing_a_clone_or_s
     std::fs::remove_dir_all(root).unwrap();
 }
 
+// r[verify adr-0011]
 #[tokio::test]
 async fn the_mise_supervisor_runs_in_an_isolated_root_and_forwards_only_the_result() {
     use std::os::unix::fs::PermissionsExt as _;

@@ -22,6 +22,7 @@ fn schema() -> String {
     )
 }
 
+// r[verify adr-0007]
 #[test]
 #[ignore = "needs a Postgres: just itest"]
 fn postgres_conforms() {

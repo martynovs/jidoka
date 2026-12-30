@@ -184,6 +184,7 @@ fn repo() -> Repo {
     }
 }
 
+// r[verify adr-0015]
 #[test]
 fn intents_reconcile_before_send_without_duplicates() {
     let store = Sqlite::memory().unwrap();

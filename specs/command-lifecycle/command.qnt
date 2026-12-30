@@ -201,6 +201,7 @@ module command {
   val StartOnce = s.startLog.indices().forall(i => s.startLog.indices().forall(j => i == j or s.startLog[i] != s.startLog[j]))
 
   // A claim is never granted for a Command the Factory had voided.
+  // r[verify adr-0009]
   val NoGrantOfVoided = s.everGranted.intersect(s.everVoided).size() == 0
 
   // A claim is granted only while its Worker is the current one: a grant that an Outpost asked for before a supersession and that

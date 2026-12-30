@@ -226,6 +226,7 @@ fn kinds(served: &Served) -> Vec<String> {
         .collect()
 }
 
+// r[verify adr-0012]
 #[tokio::test]
 async fn the_owner_sees_their_requests_only_and_approves_one_with_a_tap_asked_for_it() {
     let served = serve().await;

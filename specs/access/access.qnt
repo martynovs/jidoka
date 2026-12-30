@@ -201,6 +201,7 @@ module access {
   val OnlyTheNamedIsFactoryAdmin = s.users.keys().forall(u => not(s.users.get(u).admin) or s.users.get(u).name == ADMIN_NAME)
 
   // The Forge sign-in is closed to a User who has a passkey.
+  // r[verify adr-0012]
   val NoForgeSignInOverAPasskey = not(s.signedInOverPasskey)
 
   // A passkey belongs to one User.
@@ -208,6 +209,7 @@ module access {
     a == b or s.users.get(a).keys.intersect(s.users.get(b).keys).size() == 0))
 
   // Only an admin of a Project grants Access to it.
+  // r[verify adr-0002]
   val OnlyAnAdminGrants = not(s.grantedByNonAdmin)
 
   // What follows is stated again from what was granted and registered, not from the definitions that derive it: only an explicit grant of

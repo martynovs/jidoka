@@ -336,6 +336,7 @@ model SupersededPage {
 op readSuperseded(@query after: Cursor, @query limit?: int32 = 100): SupersededPage;
 
 /** Ask for the claim of a Command before applying it. */
+// r[verify adr-0009]
 @route("/commands/{id}/claim")
 @post
 op claim(@path id: CommandId): ClaimGranted | ClaimRefused;
@@ -344,6 +345,7 @@ op claim(@path id: CommandId): ClaimGranted | ClaimRefused;
  * Send Events. The Factory keeps those that continue its stream and ignores those it already holds, and answers how far it holds
  * the stream, so a batch that is repeated, overlaps or starts after a gap does no harm: the Outpost sends again from `held + 1`.
  */
+// r[verify adr-0007]
 @route("/events")
 @post
 op reportEvents(@body batch: EventBatch): Held;
@@ -533,6 +535,8 @@ model ForgeKeyStatus {
   ready: boolean;
 }
 
+// The Outpost offers only its public key. The Factory registers it through the Forge API.
+// r[verify adr-0016]
 @route("/mirror-routes/{project}/key")
 @put
 op offerForgeKey(@path project: string, @body offer: ForgeKeyOffer): ForgeKeyStatus | MirrorRouteUnavailable;
@@ -795,6 +799,7 @@ model EnrolRefused {
 }
 
 /** An unregistered Outpost redeems a one-time enrolment code to register its endpoint id under the code's owner. */
+// r[verify adr-0019]
 @route("/enrol")
 @post
 op enrol(@body request: EnrolRequest): EnrolAnswer | EnrolRefused;

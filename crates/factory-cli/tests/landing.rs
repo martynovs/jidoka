@@ -4921,6 +4921,7 @@ fn legacy_intent_on_non_merge_pipeline_is_reconciled_without_sending() {
     assert_eq!(forge.merge_calls, 0);
 }
 
+// r[verify adr-0015]
 #[test]
 fn independent_pollers_sharing_a_store_do_not_send_competing_writes() {
     let (store, world, first) = setup();

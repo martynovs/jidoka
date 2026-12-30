@@ -70,6 +70,7 @@ fn what_was_sealed_for_one_row_does_not_open_for_another_or_when_changed() {
     );
 }
 
+// r[verify adr-0010]
 #[test]
 fn each_secret_has_a_data_key_and_a_nonce_of_its_own() {
     let vault = vault_of(&[OLD]);

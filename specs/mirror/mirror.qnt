@@ -238,6 +238,7 @@ module mirror {
 
   val GitRequiresFactoryConfirmation = not(s.violations.contains("unconfirmed Git"))
   val GitRequiresLiveBinding = not(s.violations.contains("unbound Git"))
+  // r[verify adr-0017]
   val PublishUsesWorkerLease = not(s.violations.contains("stale lease"))
   val StartRequiresVerifiedHistory = not(s.violations.contains("unverified start"))
   val SweepRequiresVerifiedTip = not(s.violations.contains("unverified sweep"))

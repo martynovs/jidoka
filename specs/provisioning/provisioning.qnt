@@ -170,6 +170,7 @@ module provisioning {
     },
   }
 
+  // r[verify adr-0011]
   val NoStaleAuthorization = not(s.stale)
   val FailureTracksSources = s.failure == (s.faults.size() != 0)
   val NoDuplicateLaunch = s.active <= 1

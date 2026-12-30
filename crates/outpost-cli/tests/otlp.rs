@@ -278,6 +278,7 @@ fn worker(name: &str) -> WorkerId {
     WorkerId(name.to_owned())
 }
 
+// r[verify adr-0014]
 #[tokio::test]
 async fn the_usage_of_a_worker_whose_agent_runs_is_recorded_as_an_event_and_no_other() {
     let receiver = receiver().await;

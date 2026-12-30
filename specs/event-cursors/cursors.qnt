@@ -77,6 +77,7 @@ module cursors {
   }
 
   // The Factory holds a stream with no gap, so its cursor says what it has.
+  // r[verify adr-0007]
   val NoGap = s.have == 1.to(held(s))
 
   // It never holds an Event the Outpost has not recorded, and the Outpost never believes it holds more than it does.

@@ -662,6 +662,7 @@ fn driver_skips_unanswered_or_malformed_done_findings() {
     assert!(err.is_none(), "{err:?}");
 }
 
+// r[verify adr-0013]
 #[test]
 fn driver_enforces_step_gate_from_pipelines_toml() {
     use jidoka_domain::pipeline::{Course, Next, Outcome, Pipeline, State, Step, StepName};

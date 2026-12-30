@@ -137,6 +137,7 @@ fn seed_course(
     store.bind(worker, "o1", "h1")
 }
 
+// r[verify adr-0018]
 #[test]
 fn driver_refuses_missing_or_mismatched_evidence_and_accepts_passing_evidence() {
     let store = Arc::new(Sqlite::memory().unwrap());
